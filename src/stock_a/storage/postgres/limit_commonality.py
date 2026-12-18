@@ -107,8 +107,12 @@ def resolve_r03_board_snapshots_batch_in_cursor(
             ORDER BY target_session, updated_at DESC, job_id DESC
         )
         SELECT w.target_session,
-               COALESCE(ln.industry_snapshot_id, ls.industry_snapshot_id) AS industry_snapshot_id,
-               COALESCE(ln.concept_snapshot_id, ls.concept_snapshot_id) AS concept_snapshot_id
+               CASE WHEN ln.completeness_status = 'COMPLETE'
+                    THEN ln.industry_snapshot_id
+                    ELSE ls.industry_snapshot_id END AS industry_snapshot_id,
+               CASE WHEN ln.completeness_status = 'COMPLETE'
+                    THEN ln.concept_snapshot_id
+                    ELSE ls.concept_snapshot_id END AS concept_snapshot_id
         FROM wanted w
         LEFT JOIN ledger_native ln ON ln.target_session = w.target_session
         LEFT JOIN latest_stage ls ON ls.target_session = w.target_session
@@ -298,9 +302,10 @@ def read_limit_commonality_refresh_days(
     cutoff: date,
     sessions: Sequence[date],
     candidate_days: Sequence[date] = (),
+    explicit_maintenance_days: Sequence[date] = (),
     initial_window_sessions: int = INITIAL_COMMONALITY_WINDOW_SESSIONS,
 ) -> list[date]:
-    """识别需要补算或重算共性窄表的合法交易日（首启仅最近 30 会话；已产历史修订同步纳入；完整四桶+完成态校验）。"""
+    """识别需要补算或重算共性窄表的合法交易日（首启严格限最近 30 官方会话；已产历史修订单独纳入；全目录×四桶业务键精确校验）。"""
     valid_sessions = [d for d in sessions if d <= cutoff]
     if not valid_sessions:
         return []
@@ -309,7 +314,7 @@ def read_limit_commonality_refresh_days(
     with _transaction(config, write=False) as (_, cursor, _):
         if not commonality_schema_ready_in_cursor(cursor):
             return []
-        # 除最近 30 会话与显式候选日外，同步纳入历史已产或已登记完成态的日期，避免历史修订被 30 日窗口漏掉
+        # 仅将历史已产或已登记完成态的日期纳入修订追踪，绝不因旧业务初始化 candidate_days 扩大首启 30 会话窗口
         existing_tracked_days: set[date] = set()
         cursor.execute(
             """
@@ -338,13 +343,14 @@ def read_limit_commonality_refresh_days(
                 r[0] for r in cursor.fetchall() if type(r[0]) is date
             )
 
+        scoped_base = set(recent_window) | existing_tracked_days
+        # 普通 candidate_days 仅在首启 30 会话或已追踪历史内生效；仅显式维护日可超出首启窗口
+        explicit_set = {d for d in explicit_maintenance_days if d <= cutoff}
+        candidate_in_scope = {
+            d for d in candidate_days if d <= cutoff and d in scoped_base
+        }
         probe_days = sorted(
-            (
-                set(recent_window)
-                | {d for d in candidate_days if d <= cutoff}
-                | existing_tracked_days
-            )
-            & valid_set
+            (scoped_base | candidate_in_scope | explicit_set) & valid_set
         )
         if not probe_days:
             return []
@@ -368,62 +374,93 @@ def read_limit_commonality_refresh_days(
         if not snaps_by_day:
             return []
 
-        # 批量读取每个绑定快照在目录中的真实合法板块数（期望行数 = 板块数 × 4 桶）
-        all_snaps = sorted(
-            {
-                snap_id
-                for day_snaps in snaps_by_day.values()
-                for snap_id in day_snaps.values()
-            }
-        )
-        catalog_board_counts: dict[tuple[int, str], int] = {}
-        if all_snaps:
+        target_days = sorted(snaps_by_day.keys())
+        # 全业务键精确比对：核对每个目标日的 (board_kind, board_native_id, security_board, snapshot_id)
+        # 与当日合法绑定快照目录 × 4 桶是否完全同构（同数换组、缺一桶多一桶均可立即发现）
+        day_kind_pairs: list[tuple[date, str, int]] = [
+            (day, bkind, int(snap_id))
+            for day in target_days
+            for bkind, snap_id in snaps_by_day[day].items()
+            if bkind in COMMONALITY_BOARD_KINDS
+        ]
+        key_diff_by_day: dict[date, tuple[int, int, int, int, datetime | None]] = {}
+        if day_kind_pairs:
             cursor.execute(
                 """
-                SELECT snapshot_id, board_kind, COUNT(DISTINCT board_native_id)
-                FROM stock.tdx_sector_catalog
-                WHERE snapshot_id = ANY(%s::bigint[])
-                  AND board_kind IN ('INDUSTRY', 'CONCEPT')
-                GROUP BY snapshot_id, board_kind
+                WITH target_snaps AS (
+                    SELECT * FROM unnest(%s::date[], %s::text[], %s::bigint[])
+                        AS ts(trade_date, board_kind, snapshot_id)
+                ), buckets AS (
+                    SELECT unnest(%s::text[]) AS security_board
+                ), expected_keys AS (
+                    SELECT ts.trade_date, c.board_kind, c.board_native_id,
+                           b.security_board, ts.snapshot_id
+                    FROM target_snaps ts
+                    JOIN stock.tdx_sector_catalog c
+                      ON c.snapshot_id = ts.snapshot_id
+                     AND c.board_kind = ts.board_kind
+                    CROSS JOIN buckets b
+                ), actual_keys AS (
+                    SELECT trade_date, board_kind, board_native_id,
+                           security_board, snapshot_id, computed_at
+                    FROM stock.limit_board_commonality_day
+                    WHERE trade_date = ANY(%s::date[])
+                ), joined AS (
+                    SELECT COALESCE(e.trade_date, a.trade_date) AS trade_date,
+                           (e.trade_date IS NOT NULL) AS in_expected,
+                           (a.trade_date IS NOT NULL) AS in_actual,
+                           (e.trade_date IS NOT NULL AND a.trade_date IS NOT NULL
+                            AND e.snapshot_id <> a.snapshot_id) AS snap_mismatch,
+                           a.computed_at
+                    FROM expected_keys e
+                    FULL OUTER JOIN actual_keys a
+                      ON a.trade_date = e.trade_date
+                     AND a.board_kind = e.board_kind
+                     AND a.board_native_id = e.board_native_id
+                     AND a.security_board = e.security_board
+                )
+                SELECT trade_date,
+                       COUNT(*) FILTER (WHERE in_expected) AS exp_cnt,
+                       COUNT(*) FILTER (WHERE in_expected AND NOT in_actual) AS missing_cnt,
+                       COUNT(*) FILTER (WHERE in_actual AND NOT in_expected) AS extra_cnt,
+                       COUNT(*) FILTER (WHERE snap_mismatch) AS snap_mismatch_cnt,
+                       MIN(computed_at) FILTER (WHERE in_actual) AS min_comp
+                FROM joined
+                GROUP BY trade_date
                 """,
-                (all_snaps,),
+                (
+                    [x[0] for x in day_kind_pairs],
+                    [x[1] for x in day_kind_pairs],
+                    [x[2] for x in day_kind_pairs],
+                    list(COMMONALITY_SECURITY_BOARDS),
+                    target_days,
+                ),
             )
-            for snap_id, bkind, cnt in cursor.fetchall():
-                catalog_board_counts[(int(snap_id), str(bkind))] = int(cnt)
-
-        target_days = sorted(snaps_by_day.keys())
-        cursor.execute(
-            """
-            SELECT trade_date, board_kind,
-                   COUNT(*) AS row_cnt,
-                   COUNT(DISTINCT board_native_id) AS board_cnt,
-                   MIN(snapshot_id) AS min_snap,
-                   MAX(snapshot_id) AS max_snap,
-                   MIN(computed_at) AS min_comp
-            FROM stock.limit_board_commonality_day
-            WHERE trade_date = ANY(%s::date[])
-            GROUP BY trade_date, board_kind
-            """,
-            (target_days,),
-        )
-        existing_rows: dict[date, dict[str, tuple[int, int, int, int, datetime]]] = {}
-        for day, bkind, rcnt, bcnt, min_snap, max_snap, min_comp in cursor.fetchall():
-            existing_rows.setdefault(day, {})[str(bkind)] = (
-                int(rcnt),
-                int(bcnt),
-                int(min_snap),
-                int(max_snap),
+            for (
+                day,
+                exp_cnt,
+                miss_cnt,
+                extra_cnt,
+                snap_mis,
                 min_comp,
-            )
+            ) in cursor.fetchall():
+                key_diff_by_day[day] = (
+                    int(exp_cnt or 0),
+                    int(miss_cnt or 0),
+                    int(extra_cnt or 0),
+                    int(snap_mis or 0),
+                    min_comp,
+                )
 
         completeness_by_day: dict[
-            date, tuple[str, int | None, int | None, datetime]
+            date, tuple[str, int | None, int | None, int | None, int | None, datetime]
         ] = {}
         if has_completeness:
             cursor.execute(
                 """
                 SELECT target_session, completeness_status,
-                       industry_snapshot_id, concept_snapshot_id, last_verified_at
+                       industry_snapshot_id, concept_snapshot_id,
+                       row_count, expected_row_count, last_verified_at
                 FROM stock.module_session_completeness
                 WHERE module_code = %s
                   AND scope_key = 'DEFAULT'
@@ -431,62 +468,47 @@ def read_limit_commonality_refresh_days(
                 """,
                 (COMMONALITY_MODULE_CODE, target_days),
             )
-            for day, cstat, ind_s, con_s, last_v in cursor.fetchall():
+            for day, cstat, ind_s, con_s, rcnt, ercnt, last_v in cursor.fetchall():
                 completeness_by_day[day] = (
                     str(cstat),
                     int(ind_s) if ind_s is not None else None,
                     int(con_s) if con_s is not None else None,
+                    int(rcnt) if rcnt is not None else None,
+                    int(ercnt) if ercnt is not None else None,
                     last_v,
                 )
 
         need_days: list[date] = []
-        bucket_multiplier = len(COMMONALITY_SECURITY_BOARDS)
         for day in target_days:
             snaps = snaps_by_day[day]
             cov_comp = cov_by_day[day]
-            saved_kinds = existing_rows.get(day, {})
-            # 1. 核对目录×四桶物理键完整（缺任意一组或四桶缺任意一层立即发现）
-            expected_kinds = {
-                k
-                for k, sid in snaps.items()
-                if catalog_board_counts.get((sid, k), 0) > 0
-            }
-            if set(saved_kinds.keys()) != expected_kinds:
-                need_days.append(day)
-                continue
-            rows_match = True
-            for k in expected_kinds:
-                exp_boards = catalog_board_counts.get((snaps[k], k), 0)
-                rcnt, bcnt, min_snap, max_snap, _min_comp = saved_kinds[k]
-                if (
-                    min_snap != snaps[k]
-                    or max_snap != snaps[k]
-                    or bcnt != exp_boards
-                    or rcnt != exp_boards * bucket_multiplier
-                ):
-                    rows_match = False
-                    break
-            if not rows_match:
+            exp_cnt, miss_cnt, extra_cnt, snap_mis, min_comp = key_diff_by_day.get(
+                day, (0, 0, 0, 0, None)
+            )
+            # 1. 全目录×四桶业务键精确一致（缺键、多键、快照失配一律重算）
+            if miss_cnt > 0 or extra_cnt > 0 or snap_mis > 0:
                 need_days.append(day)
                 continue
 
-            # 2. 核对完成水位（复用 module_session_completeness，彻底避免 IS DISTINCT FROM 导致的永久重算）
+            # 2. 核对完成水位（复用 module_session_completeness，同输入重确认后下次 0 工作）
             if has_completeness:
                 mc = completeness_by_day.get(day)
                 if mc is None:
                     need_days.append(day)
                     continue
-                cstat, mc_ind, mc_con, last_v = mc
+                cstat, mc_ind, mc_con, mc_rcnt, mc_ercnt, last_v = mc
                 if (
                     cstat != "COMPLETE"
                     or mc_ind != snaps.get("INDUSTRY")
                     or mc_con != snaps.get("CONCEPT")
+                    or mc_rcnt != exp_cnt
+                    or mc_ercnt != exp_cnt
                     or last_v < cov_comp
                 ):
                     need_days.append(day)
                     continue
             else:
-                if any(saved_kinds[k][4] < cov_comp for k in expected_kinds):
+                if exp_cnt > 0 and (min_comp is None or min_comp < cov_comp):
                     need_days.append(day)
                     continue
         return need_days
@@ -593,23 +615,53 @@ def persist_limit_board_commonality_for_session(
             )
             evidence_map.update(extra_ev)
 
-        # 集合级严格对账（绝不只比较 COUNT）：核对真实 T0 键集合、名录外集合及三板别覆盖一致
+        # 集合级严格全属性身份对账：核对真实 T0 键集合、listing_start、板别、RAW/限价 capture、限价/收盘价、名录外集合及三板别覆盖
         cursor.execute(
             """
-            SELECT source_symbol, listing_start, outside_roster
+            SELECT source_symbol, listing_start, outside_roster, board_at_t0,
+                   raw_source_capture_id, raw_limit_price, raw_t0_close
             FROM stock.limit_research_event
             WHERE t0_session = %s AND currently_confirmed
             """,
             (session,),
         )
         saved_t0_rows = cursor.fetchall()
-        saved_t0_symbols = {str(r[0]) for r in saved_t0_rows}
-        saved_extra_symbols = {str(r[0]) for r in saved_t0_rows if r[2] is True}
+        saved_t0_by_sym = {
+            str(r[0]): (r[1], r[2], r[3], r[4], r[5], r[6]) for r in saved_t0_rows
+        }
+        saved_t0_symbols = set(saved_t0_by_sym.keys())
+        saved_extra_symbols = {
+            sym for sym, vals in saved_t0_by_sym.items() if vals[1] is True
+        }
         reconciliation_reasons: list[str] = []
         if len(saved_t0_rows) != int(saved_confirmed_total or 0):
             reconciliation_reasons.append("CONFIRMED_TOTAL_COUNT_MISMATCH")
         if saved_t0_symbols != set(bundle.coverage.confirmed):
             reconciliation_reasons.append("CONFIRMED_T0_SYMBOL_SET_MISMATCH")
+        if saved_t0_symbols != set(bundle.birth_candidates.keys()):
+            reconciliation_reasons.append("CONFIRMED_T0_BIRTH_CANDIDATE_MISMATCH")
+        else:
+            for sym, saved_vals in saved_t0_by_sym.items():
+                birth = bundle.birth_candidates.get(sym)
+                if birth is None:
+                    reconciliation_reasons.append(f"MISSING_BIRTH_CANDIDATE:{sym}")
+                    break
+                s_ls, _s_extra, s_board, s_raw_cap, s_upper, s_close = saved_vals
+                if s_ls != birth.listing_start:
+                    reconciliation_reasons.append(
+                        f"CONFIRMED_T0_LISTING_START_MISMATCH:{sym}"
+                    )
+                    break
+                if (
+                    s_board != birth.board
+                    or s_raw_cap != birth.raw_source_capture_id
+                    or s_upper != birth.raw_limit_price
+                    or s_close != birth.raw_close
+                ):
+                    reconciliation_reasons.append(
+                        f"CONFIRMED_T0_EVIDENCE_MISMATCH:{sym}"
+                    )
+                    break
         if bundle.roster is not None:
             calc_extra = set(bundle.coverage.extra_confirmed or ())
             if saved_extra_symbols != calc_extra:
@@ -631,6 +683,58 @@ def persist_limit_board_commonality_for_session(
                     break
         reconciliation_mismatch = bool(reconciliation_reasons)
 
+        cursor.execute("SELECT CURRENT_TIMESTAMP")
+        (computed_at,) = cursor.fetchone()
+        expected_row_count = len(members_by_key) * len(COMMONALITY_SECURITY_BOARDS)
+
+        if reconciliation_mismatch:
+            # 实际 T0 事实与重分类不一致：保原确证证据零改动，绝不把不可靠重分类写成有效派生统计或下界，显式阻断
+            if _completeness_table_ready_in_cursor(cursor):
+                cursor.execute(
+                    """
+                    INSERT INTO stock.module_session_completeness (
+                        module_code, scope_key, target_session, completeness_status,
+                        row_count, expected_row_count,
+                        industry_snapshot_id, concept_snapshot_id,
+                        invalidated_reason, verified_research_cutoff,
+                        last_verified_at, updated_at
+                    )
+                    VALUES (%s, 'DEFAULT', %s, 'INCOMPLETE', 0, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (module_code, scope_key, target_session)
+                    DO UPDATE SET
+                        completeness_status = 'INCOMPLETE',
+                        expected_row_count = EXCLUDED.expected_row_count,
+                        industry_snapshot_id = EXCLUDED.industry_snapshot_id,
+                        concept_snapshot_id = EXCLUDED.concept_snapshot_id,
+                        invalidated_reason = EXCLUDED.invalidated_reason,
+                        verified_research_cutoff = EXCLUDED.verified_research_cutoff,
+                        updated_at = EXCLUDED.updated_at
+                    """,
+                    (
+                        COMMONALITY_MODULE_CODE,
+                        session,
+                        expected_row_count,
+                        snaps.get("INDUSTRY"),
+                        snaps.get("CONCEPT"),
+                        ",".join(reconciliation_reasons),
+                        cutoff,
+                        computed_at,
+                        computed_at,
+                    ),
+                )
+            return {
+                "status": "RECONCILIATION_MISMATCH",
+                "trade_date": session.isoformat(),
+                "row_count": 0,
+                "expected_rows": expected_row_count,
+                "verified_rows": 0,
+                "written_rows": 0,
+                "deleted_rows": 0,
+                "reconciliation_mismatch": True,
+                "reconciliation_reasons": reconciliation_reasons,
+                "snapshot_ids": snaps,
+            }
+
         rows: list[BoardCommonalityRow] = aggregate_board_commonality_day(
             trade_date=session,
             roster=bundle.roster,
@@ -640,37 +744,6 @@ def persist_limit_board_commonality_for_session(
             snapshot_id_by_kind=snaps,
             source_time_quality_by_kind={k: "NON_PIT" for k in snaps},
         )
-        if reconciliation_mismatch:
-            rows = [
-                BoardCommonalityRow(
-                    trade_date=r.trade_date,
-                    board_kind=r.board_kind,
-                    board_native_id=r.board_native_id,
-                    security_board=r.security_board,
-                    member_count=r.member_count,
-                    assessable_count=r.assessable_count,
-                    confirmed_roster_count=r.confirmed_roster_count,
-                    confirmed_extra_count=r.confirmed_extra_count,
-                    confirmed_total_count=r.confirmed_total_count,
-                    excluded_st_count=r.excluded_st_count,
-                    not_applicable_count=r.not_applicable_count,
-                    unknown_eligibility_count=r.unknown_eligibility_count,
-                    unknown_st_count=r.unknown_st_count,
-                    missing_raw_or_limit_count=r.missing_raw_or_limit_count,
-                    unknown_limit_count=r.unknown_limit_count,
-                    assessment_status=(
-                        "PARTIAL"
-                        if r.assessment_status == "COMPLETE"
-                        else r.assessment_status
-                    ),
-                    source_time_quality=r.source_time_quality,
-                    snapshot_id=r.snapshot_id,
-                )
-                for r in rows
-            ]
-
-        cursor.execute("SELECT CURRENT_TIMESTAMP")
-        (computed_at,) = cursor.fetchone()
 
         written_rows = 0
         deleted_rows = 0
@@ -805,11 +878,58 @@ def persist_limit_board_commonality_for_session(
             )
             deleted_rows = int(cursor.rowcount or 0)
 
+        # 同事务独立目录×四桶全业务键读回核验（绝不以 len(rows) 自证）
+        exp_kinds = [k for k in snaps if k in COMMONALITY_BOARD_KINDS]
+        exp_snaps = [int(snaps[k]) for k in exp_kinds]
+        cursor.execute(
+            """
+            WITH target_snaps AS (
+                SELECT * FROM unnest(%s::text[], %s::bigint[]) AS ts(board_kind, snapshot_id)
+            ), buckets AS (
+                SELECT unnest(%s::text[]) AS security_board
+            ), expected_keys AS (
+                SELECT c.board_kind, c.board_native_id, b.security_board, ts.snapshot_id
+                FROM target_snaps ts
+                JOIN stock.tdx_sector_catalog c
+                  ON c.snapshot_id = ts.snapshot_id
+                 AND c.board_kind = ts.board_kind
+                CROSS JOIN buckets b
+            ), actual_keys AS (
+                SELECT board_kind, board_native_id, security_board, snapshot_id
+                FROM stock.limit_board_commonality_day
+                WHERE trade_date = %s
+            )
+            SELECT COUNT(*) FILTER (WHERE e.board_native_id IS NOT NULL) AS exp_cnt,
+                   COUNT(*) FILTER (WHERE a.board_native_id IS NOT NULL) AS act_cnt,
+                   COUNT(*) FILTER (WHERE e.board_native_id IS NOT NULL AND a.board_native_id IS NULL) AS miss_cnt,
+                   COUNT(*) FILTER (WHERE a.board_native_id IS NOT NULL AND e.board_native_id IS NULL) AS extra_cnt,
+                   COUNT(*) FILTER (WHERE e.board_native_id IS NOT NULL AND a.board_native_id IS NOT NULL AND e.snapshot_id <> a.snapshot_id) AS snap_mis_cnt
+            FROM expected_keys e
+            FULL OUTER JOIN actual_keys a
+              ON a.board_kind = e.board_kind
+             AND a.board_native_id = e.board_native_id
+             AND a.security_board = e.security_board
+            """,
+            (exp_kinds, exp_snaps, list(COMMONALITY_SECURITY_BOARDS), session),
+        )
+        rb_exp, rb_act, rb_miss, rb_extra, rb_snap_mis = cursor.fetchone()
+        rb_exp_int = int(rb_exp or 0)
+        rb_act_int = int(rb_act or 0)
+        readback_ok = bool(
+            rb_exp_int == expected_row_count
+            and rb_act_int == rb_exp_int
+            and int(rb_miss or 0) == 0
+            and int(rb_extra or 0) == 0
+            and int(rb_snap_mis or 0) == 0
+        )
+
         # 同事务登记/刷新现役 module_session_completeness 完成水位（同输入 0 写入也推进 last_verified_at，避免永久重算）
         if _completeness_table_ready_in_cursor(cursor):
-            comp_status = "INCOMPLETE" if reconciliation_mismatch else "COMPLETE"
+            comp_status = "COMPLETE" if readback_ok else "INCOMPLETE"
             inv_reason = (
-                ",".join(reconciliation_reasons) if reconciliation_mismatch else None
+                None
+                if readback_ok
+                else f"READBACK_KEY_MISMATCH:exp={rb_exp_int},act={rb_act_int},miss={rb_miss},extra={rb_extra},snap={rb_snap_mis}"
             )
             cursor.execute(
                 """
@@ -837,8 +957,8 @@ def persist_limit_board_commonality_for_session(
                     COMMONALITY_MODULE_CODE,
                     session,
                     comp_status,
-                    len(rows),
-                    len(rows),
+                    rb_act_int,
+                    rb_exp_int,
                     snaps.get("INDUSTRY"),
                     snaps.get("CONCEPT"),
                     inv_reason,
@@ -848,21 +968,36 @@ def persist_limit_board_commonality_for_session(
                 ),
             )
 
+        if not readback_ok:
+            return {
+                "status": "READBACK_MISMATCH",
+                "trade_date": session.isoformat(),
+                "row_count": rb_act_int,
+                "expected_rows": rb_exp_int,
+                "verified_rows": rb_act_int,
+                "written_rows": written_rows,
+                "deleted_rows": deleted_rows,
+                "reconciliation_mismatch": False,
+                "reconciliation_reasons": [
+                    f"READBACK_KEY_MISMATCH:exp={rb_exp_int},act={rb_act_int},miss={rb_miss},extra={rb_extra},snap={rb_snap_mis}"
+                ],
+                "snapshot_ids": snaps,
+            }
+
         overall_status = (
-            "PARTIAL"
-            if reconciliation_mismatch
-            else "NO_CHANGE"
-            if written_rows == 0 and deleted_rows == 0
-            else "COMPLETED"
+            "NO_CHANGE" if written_rows == 0 and deleted_rows == 0 else "COMPLETED"
         )
         return {
             "status": overall_status,
             "trade_date": session.isoformat(),
-            "row_count": len(rows),
+            "row_count": rb_act_int,
+            "expected_rows": rb_exp_int,
+            "verified_rows": rb_act_int,
+            "verified_empty_catalog": rb_exp_int == 0,
             "written_rows": written_rows,
             "deleted_rows": deleted_rows,
-            "reconciliation_mismatch": reconciliation_mismatch,
-            "reconciliation_reasons": reconciliation_reasons,
+            "reconciliation_mismatch": False,
+            "reconciliation_reasons": [],
             "snapshot_ids": snaps,
         }
 
@@ -880,7 +1015,7 @@ def _fetch_commonality_rows_by_day_board(
     dict[tuple[date, str, str], int],
     dict[tuple[date, str, str], str],
 ]:
-    """批量从窄表读取当前合法有效的分层行与板块名称（统一 R03 快照绑定、STALE 阻断与时钟门禁）。"""
+    """批量从窄表读取当前合法有效的分层行与板块名称（统一必需 COMPLETE 台账、last_verified_at>=cov.computed_at、R03 快照与时钟门禁）。"""
     if not sessions:
         return {}, {}, {}, {}
     valid_snaps_by_day = resolve_r03_board_snapshots_batch_in_cursor(
@@ -890,29 +1025,49 @@ def _fetch_commonality_rows_by_day_board(
         return {}, {}, {}, {}
 
     valid_days = sorted(valid_snaps_by_day.keys())
-    # 若 module_session_completeness 明确标 STALE / INCOMPLETE，阻断该日旧行读取
-    if _completeness_table_ready_in_cursor(cursor):
-        cursor.execute(
-            """
-            SELECT target_session, completeness_status
-            FROM stock.module_session_completeness
-            WHERE module_code = %s
-              AND scope_key = 'DEFAULT'
-              AND target_session = ANY(%s::date[])
-            """,
-            (COMMONALITY_MODULE_CODE, valid_days),
+    has_completeness = _completeness_table_ready_in_cursor(cursor)
+    completeness_join = ""
+    completeness_clauses: list[str] = []
+    extra_params: list[Any] = []
+    if has_completeness:
+        # 严格门禁：必需存在 COMPLETE 登记、快照一致、last_verified_at >= cov.computed_at 且 <= clock
+        expected_days = valid_days
+        expected_ind = [valid_snaps_by_day[d].get("INDUSTRY") for d in expected_days]
+        expected_con = [valid_snaps_by_day[d].get("CONCEPT") for d in expected_days]
+        completeness_join = """
+        JOIN (
+            SELECT * FROM unnest(%s::date[], %s::bigint[], %s::bigint[])
+                AS es(trade_date, expected_ind_snap, expected_con_snap)
+        ) es ON es.trade_date = t.trade_date
+        JOIN stock.module_session_completeness cmc
+          ON cmc.module_code = %s
+         AND cmc.scope_key = 'DEFAULT'
+         AND cmc.target_session = t.trade_date
+         AND cmc.completeness_status = 'COMPLETE'
+         AND cmc.industry_snapshot_id IS NOT DISTINCT FROM es.expected_ind_snap
+         AND cmc.concept_snapshot_id IS NOT DISTINCT FROM es.expected_con_snap
+         AND cmc.last_verified_at >= cov.computed_at
+         AND (%s::timestamptz IS NULL OR cmc.last_verified_at <= %s)
+        """
+        extra_params.extend(
+            [
+                expected_days,
+                expected_ind,
+                expected_con,
+                COMMONALITY_MODULE_CODE,
+                clock,
+                clock,
+            ]
         )
-        blocked_days = {day for day, st in cursor.fetchall() if str(st) != "COMPLETE"}
-        if blocked_days:
-            valid_days = [d for d in valid_days if d not in blocked_days]
-    if not valid_days:
-        return {}, {}, {}, {}
+    else:
+        completeness_clauses.append("t.computed_at >= cov.computed_at")
 
     clauses = [
         "t.trade_date = ANY(%s::date[])",
         "(%s::timestamptz IS NULL OR (t.computed_at <= %s AND cov.computed_at <= %s))",
+        *completeness_clauses,
     ]
-    params: list[Any] = [valid_days, clock, clock, clock]
+    params: list[Any] = [*extra_params, valid_days, clock, clock, clock]
     if board_kind in COMMONALITY_BOARD_KINDS:
         clauses.append("t.board_kind = %s")
         params.append(board_kind)
@@ -933,6 +1088,7 @@ def _fetch_commonality_rows_by_day_board(
         FROM stock.limit_board_commonality_day t
         JOIN stock.limit_research_coverage_day cov
           ON cov.trade_date = t.trade_date AND NOT cov.needs_refresh
+        {completeness_join}
         LEFT JOIN stock.tdx_sector_catalog c
           ON c.snapshot_id = t.snapshot_id
          AND c.board_kind = t.board_kind
@@ -1294,11 +1450,11 @@ def read_limit_commonality_groups(
             cursor, research_date=research_date, clock=cutoff_clock
         )
 
-        # 计算当日未映射至任何当日已绑定板块的 T0 数量与当日总确证 T0 数
+        # 计算当日未映射至任何当日已绑定板块的 T0 数量与当日总确证 T0 数（同时取 listing_start 供跨日身份核对）
         snaps_today = resolve_r03_board_snapshots_in_cursor(cursor, session=session)
         cursor.execute(
             """
-            SELECT e.source_symbol
+            SELECT e.source_symbol, e.listing_start
             FROM stock.limit_research_event e
             JOIN stock.limit_research_coverage_day d
               ON d.trade_date = e.t0_session AND NOT d.needs_refresh
@@ -1306,7 +1462,20 @@ def read_limit_commonality_groups(
             """,
             (session,),
         )
-        confirmed_t0_syms = {str(r[0]) for r in cursor.fetchall()}
+        t0_ls_map = {
+            str(sym): (ls if isinstance(ls, date) else None)
+            for sym, ls in cursor.fetchall()
+        }
+        confirmed_t0_syms = set(t0_ls_map.keys())
+        comparable_t0_syms_for_prev = (
+            sorted(
+                sym
+                for sym, ls in t0_ls_map.items()
+                if ls is not None and prev_session is not None and ls <= prev_session
+            )
+            if prev_session is not None
+            else []
+        )
         mapped_t0_syms: set[str] = set()
         if snaps_today and confirmed_t0_syms:
             cursor.execute(
@@ -1340,7 +1509,9 @@ def read_limit_commonality_groups(
                 ORDER BY day.research_date DESC, day.accepted_at DESC
                 LIMIT 1
             ) d ON TRUE
-            JOIN stock.catalyst_theme_event te ON te.theme_id = t.theme_id
+            JOIN stock.catalyst_theme_event te
+              ON te.theme_id = t.theme_id
+             AND te.linked_at <= %s
             JOIN stock.catalyst_event ev
               ON ev.catalyst_event_id = te.catalyst_event_id
              AND ev.verification_status IN ('VERIFIED', 'PARTIAL')
@@ -1367,6 +1538,7 @@ def read_limit_commonality_groups(
             (
                 research_date,
                 research_date,
+                cutoff_clock,
                 cutoff_clock,
                 cutoff_clock,
                 cutoff_clock,
@@ -1457,7 +1629,7 @@ def read_limit_commonality_groups(
             )
 
         comparable_new_cluster_keys: set[tuple[str, str]] = set()
-        if snap_changed_candidates and confirmed_t0_syms:
+        if snap_changed_candidates and comparable_t0_syms_for_prev:
             cursor.execute(
                 """
                 WITH pairs AS (
@@ -1488,7 +1660,7 @@ def read_limit_commonality_groups(
                     [x[1] for x in snap_changed_candidates],
                     [x[2] for x in snap_changed_candidates],
                     [x[3] for x in snap_changed_candidates],
-                    sorted(confirmed_t0_syms),
+                    comparable_t0_syms_for_prev,
                 ),
             )
             for bkind, bid, comp_cnt in cursor.fetchall():
@@ -1825,9 +1997,16 @@ def read_limit_commonality_series(
             prev_members = {str(r[0]) for r in cursor.fetchall()}
 
         curr_evidence = None
+        prev_evidence = None
         curr_unresolved_identity: set[str] = set()
+        prev_unresolved_identity: set[str] = set()
         left_probe = (
             (t0_by_day.get(prev_session, set()) - t0_by_day.get(session, set()))
+            if prev_session and prev_snap is not None and curr_snap is not None
+            else set()
+        )
+        added_probe = (
+            (t0_by_day.get(session, set()) - t0_by_day.get(prev_session, set()))
             if prev_session and prev_snap is not None and curr_snap is not None
             else set()
         )
@@ -1858,6 +2037,36 @@ def read_limit_commonality_series(
                     c_ls = curr_ls_map.get(sym)
                     if p_ls is None or c_ls is None or p_ls != c_ls:
                         curr_unresolved_identity.add(sym)
+        if added_probe and prev_session is not None:
+            cursor.execute(
+                """
+                SELECT directory_capture_id, stock_basic_capture_id
+                FROM stock.limit_research_coverage_day
+                WHERE trade_date = %s AND NOT needs_refresh
+                """,
+                (prev_session,),
+            )
+            prow = cursor.fetchone()
+            if prow:
+                prev_evidence, prev_ls_map, _prev_in_dir = (
+                    load_limit_symbol_evidence_in_cursor(
+                        cursor,
+                        session=prev_session,
+                        cutoff=cutoff,
+                        symbols=sorted(added_probe),
+                        directory_capture_id=prow[0],
+                        stock_basic_capture_id=prow[1],
+                    )
+                )
+                curr_id_map = t0_identity_by_day.get(session, {})
+                for sym in added_probe:
+                    c_ls = curr_id_map.get(sym)
+                    p_ls = prev_ls_map.get(sym)
+                    # 当日新上市(c_ls > prev_session)为合法新主体，仅在上市段缺失或前日存在不同上市段时标身份未证
+                    if c_ls is None:
+                        prev_unresolved_identity.add(sym)
+                    elif c_ls <= prev_session and (p_ls is None or p_ls != c_ls):
+                        prev_unresolved_identity.add(sym)
 
         adjacent_evolution = compute_adjacent_session_evolution(
             curr_confirmed=(
@@ -1877,7 +2086,9 @@ def read_limit_commonality_series(
             curr_board_members=curr_members,
             prev_board_members=prev_members,
             curr_evidence_by_symbol=curr_evidence,
+            prev_evidence_by_symbol=prev_evidence,
             curr_unresolved_identity=curr_unresolved_identity,
+            prev_unresolved_identity=prev_unresolved_identity,
             curr_snapshot_id=curr_snap,
             prev_snapshot_id=prev_snap,
             curr_status=(
@@ -1997,6 +2208,25 @@ def read_limit_commonality_members(
         member_symbols = [str(r[1]) for r in rows if r[1]]
         cutoff_clock = _research_day_cutoff_clock(research_date)
 
+        # 统一有效性门禁：校选中组共性窄表是否当前有效（四桶齐全 + COMPLETE 台账 + 水位与快照一致）
+        valid_by_key, _v_names, _v_snaps, _v_qual = (
+            _fetch_commonality_rows_by_day_board(
+                cursor,
+                sessions=(session,),
+                board_kind=board_kind,
+                board_native_id=board_native_id,
+                clock=cutoff_clock,
+            )
+        )
+        valid_buckets = valid_by_key.get((session, board_kind, board_native_id), {})
+        group_commonality_valid = all(
+            b in valid_buckets for b in COMMONALITY_SECURITY_BOARDS
+        )
+        commonality_status = "VALID" if group_commonality_valid else "NOT_COMPUTED"
+        member_view_status = (
+            "AVAILABLE" if group_commonality_valid else "COMMONALITY_NOT_COMPUTED"
+        )
+
         if scope == "LIMIT_UP":
             from .limit_research import read_limit_daily_context
 
@@ -2015,12 +2245,14 @@ def read_limit_commonality_members(
                        ) AS unknown_streak_cnt,
                        SUM(
                            CASE WHEN rc.provider = 'BAOSTOCK'
+                                 AND r.raw_amount_quality = 'RAW_SOURCE_VALUE_OBSERVED'
                                  AND r.amount_quality = 'OBSERVED'
                                  AND r.amount_unit_status = 'CNY_VERIFIED'
                                 THEN r.raw_amount END
                        ) AS group_raw_amount_sum,
                        COUNT(*) FILTER (
                            WHERE rc.provider = 'BAOSTOCK'
+                             AND r.raw_amount_quality = 'RAW_SOURCE_VALUE_OBSERVED'
                              AND r.amount_quality = 'OBSERVED'
                              AND r.amount_unit_status = 'CNY_VERIFIED'
                              AND r.raw_amount IS NOT NULL
@@ -2058,6 +2290,7 @@ def read_limit_commonality_members(
                        e.birth_d2_scenario, e.birth_board_resonance,
                        e.t0_evidence_quality,
                        CASE WHEN rc.provider = 'BAOSTOCK'
+                             AND r.raw_amount_quality = 'RAW_SOURCE_VALUE_OBSERVED'
                              AND r.amount_quality = 'OBSERVED'
                              AND r.amount_unit_status = 'CNY_VERIFIED'
                             THEN r.raw_amount END AS raw_amount,
@@ -2182,7 +2415,13 @@ def read_limit_commonality_members(
             return {
                 "view": "members",
                 "member_scope": "LIMIT_UP",
-                "status": "AVAILABLE",
+                "status": member_view_status,
+                "commonality_status": commonality_status,
+                "commonality_note": (
+                    None
+                    if group_commonality_valid
+                    else "该板块共性聚合未完成或上游已更新待刷新，当前仅展示独立现役 T0 事实，不代表组共性已完成。"
+                ),
                 "target_session": session.isoformat(),
                 "board_kind": board_kind,
                 "board_native_id": board_native_id,
@@ -2275,7 +2514,13 @@ def read_limit_commonality_members(
             return {
                 "view": "members",
                 "member_scope": "NON_LIMIT_UP",
-                "status": "AVAILABLE",
+                "status": member_view_status,
+                "commonality_status": commonality_status,
+                "commonality_note": (
+                    None
+                    if group_commonality_valid
+                    else "该板块共性聚合未完成或上游已更新待刷新，当前仅展示独立现役可评估非涨停成员。"
+                ),
                 "target_session": session.isoformat(),
                 "board_kind": board_kind,
                 "board_native_id": board_native_id,
@@ -2305,6 +2550,7 @@ def read_limit_commonality_members(
             SELECT r.source_symbol,
                    CASE WHEN r.raw_close_quality = 'OBSERVED' THEN r.raw_close END AS raw_close,
                    CASE WHEN rc.provider = 'BAOSTOCK'
+                         AND r.raw_amount_quality = 'RAW_SOURCE_VALUE_OBSERVED'
                          AND r.amount_quality = 'OBSERVED'
                          AND r.amount_unit_status = 'CNY_VERIFIED'
                         THEN r.raw_amount END AS raw_amount,
@@ -2413,7 +2659,13 @@ def read_limit_commonality_members(
         return {
             "view": "members",
             "member_scope": "NON_LIMIT_UP",
-            "status": "AVAILABLE",
+            "status": member_view_status,
+            "commonality_status": commonality_status,
+            "commonality_note": (
+                None
+                if group_commonality_valid
+                else "该板块共性聚合未完成或上游已更新待刷新，当前仅展示独立现役可评估非涨停成员。"
+            ),
             "target_session": session.isoformat(),
             "board_kind": board_kind,
             "board_native_id": board_native_id,
@@ -2446,6 +2698,40 @@ def read_limit_commonality_members(
         }
 
 
+def _build_auto_residual_items(
+    samples_by_symbol: Mapping[str, Mapping[str, Any]],
+    *,
+    covered_by_top: set[str],
+    mapped_t0_symbols: set[str],
+    has_binding: bool,
+) -> list[dict[str, Any]]:
+    """构造未被头部组覆盖（或降级状态下全量）的真实 T0 残余清单，绝不返回总量非零但 items 为空的摘要。"""
+    return [
+        {
+            "limit_event_id": s.get("limit_event_id"),
+            "source_symbol": sym,
+            "listing_start": s["listing_start"].isoformat()
+            if isinstance(s.get("listing_start"), date)
+            else s.get("listing_start"),
+            "board_at_t0": s.get("board_at_t0"),
+            "t0_streak_exact": s.get("t0_streak_exact"),
+            "t0_streak_lower_bound": s.get("t0_streak_lower_bound"),
+            "streak_is_exact": s.get("t0_streak_exact") is not None,
+            "has_new_change": s.get("has_new_change"),
+            "unmapped_board": (sym not in mapped_t0_symbols) if has_binding else None,
+            "mapping_status": (
+                "MAPPED"
+                if sym in mapped_t0_symbols
+                else "UNMAPPED"
+                if has_binding
+                else "MAPPING_UNKNOWN"
+            ),
+        }
+        for sym, s in sorted(samples_by_symbol.items())
+        if sym not in covered_by_top
+    ]
+
+
 def read_commonality_summary_for_auto(
     cursor: Any,
     *,
@@ -2456,17 +2742,23 @@ def read_commonality_summary_for_auto(
     top_excess_limit: int = 8,
     members_preview_limit: int = 10,
 ) -> dict[str, Any]:
-    """为 Auto 准入与轻量上下文提供完整程序候选及分层摘要（严格官方日历、时钟与绑定门禁）。"""
+    """为 Auto 准入与轻量上下文提供完整程序候选及分层摘要（严格官方日历、时钟同源一致性与绑定门禁）。"""
+    fallback_residuals = _build_auto_residual_items(
+        samples_by_symbol,
+        covered_by_top=set(),
+        mapped_t0_symbols=set(),
+        has_binding=False,
+    )
     if market_session is None:
         return {
             "status": "NO_MARKET_SESSION",
             "groups_all": [],
             "top_excess_groups": [],
             "new_cluster_groups": [],
-            "residual_t0_items": [],
+            "residual_t0_items": fallback_residuals,
             "group_total": 0,
             "new_group_total": 0,
-            "residual_t0_total": len(samples_by_symbol),
+            "residual_t0_total": len(fallback_residuals),
             "unmapped_t0_count": None,
             "mapping_unknown_t0_count": len(samples_by_symbol),
             "has_more": False,
@@ -2477,32 +2769,31 @@ def read_commonality_summary_for_auto(
             "groups_all": [],
             "top_excess_groups": [],
             "new_cluster_groups": [],
-            "residual_t0_items": [],
+            "residual_t0_items": fallback_residuals,
             "group_total": 0,
             "new_group_total": 0,
-            "residual_t0_total": len(samples_by_symbol),
+            "residual_t0_total": len(fallback_residuals),
             "unmapped_t0_count": None,
             "mapping_unknown_t0_count": len(samples_by_symbol),
             "has_more": False,
         }
 
-    # 严格使用官方交易日历查找相邻上一会话（绝不跨缺日取窄表最近两行）
+    # 严格复用现役唯一官方交易日历（research/entry_context/sessions.py::_load_calendar），绝不查多日历混杂表
     if sessions:
         cal_days = sorted(
             {d for d in sessions if type(d) is date and d <= market_session}
         )
     else:
-        cursor.execute(
-            """
-            SELECT session_date
-            FROM stock.calendar_sessions
-            WHERE is_open AND session_date <= %s
-            ORDER BY session_date DESC
-            LIMIT 2
-            """,
-            (market_session,),
+        from stock_a.research.entry_context.sessions import (
+            ResearchEntryError,
+            _load_calendar,
         )
-        cal_days = sorted(r[0] for r in cursor.fetchall() if type(r[0]) is date)
+
+        try:
+            _, _, _, official_sessions = _load_calendar(market_session)
+            cal_days = [d for d in official_sessions if d <= market_session]
+        except ResearchEntryError:
+            cal_days = []
 
     if not cal_days or cal_days[-1] != market_session:
         prev_day = None
@@ -2520,10 +2811,10 @@ def read_commonality_summary_for_auto(
             "groups_all": [],
             "top_excess_groups": [],
             "new_cluster_groups": [],
-            "residual_t0_items": [],
+            "residual_t0_items": fallback_residuals,
             "group_total": 0,
             "new_group_total": 0,
-            "residual_t0_total": len(samples_by_symbol),
+            "residual_t0_total": len(fallback_residuals),
             "unmapped_t0_count": None,
             "mapping_unknown_t0_count": len(samples_by_symbol),
             "has_more": False,
@@ -2563,7 +2854,22 @@ def read_commonality_summary_for_auto(
                 )
                 mapped_t0_symbols.add(sym_str)
 
-    # 预检快照变更但前日 COMPLETE < 2、当日 >= 2 的候选组真实成员可比性
+    # 仅保留具备合法上市段且 listing_start <= prev_day 的当日 T0 用于跨快照可比身份交集
+    comparable_auto_syms_for_prev: list[str] = []
+    if prev_day is not None:
+        for sym, s in sorted(samples_by_symbol.items()):
+            raw_ls = s.get("listing_start")
+            ls_date = (
+                raw_ls
+                if isinstance(raw_ls, date)
+                else date.fromisoformat(raw_ls)
+                if isinstance(raw_ls, str) and len(raw_ls) == 10
+                else None
+            )
+            if ls_date is not None and ls_date <= prev_day:
+                comparable_auto_syms_for_prev.append(sym)
+
+    # 预检快照变更但前日 COMPLETE < 2、当日 >= 2 且 clock 成员与窄表一致的候选组真实成员可比性
     snap_changed_pairs: list[tuple[str, str, int, int]] = []
     pre_entries: list[
         tuple[
@@ -2574,6 +2880,7 @@ def read_commonality_summary_for_auto(
             list[dict[str, Any]],
             int | None,
             int | None,
+            bool,
         ]
     ] = []
     for bkind, bid in sorted(set(today_keys)):
@@ -2588,6 +2895,12 @@ def read_commonality_summary_for_auto(
         # 若窄表记录确证 >= 1 但按 clock 读取的真实 T0 成员为空，绝不作为空 stocks 伪候选
         if confirmed_total == 0 or not members:
             continue
+        # 严格 clock 同源一致性：只有当前 clock 下可见真实成员数与窄表总确证数一致时，才能用窄表聚合异常值排名/标新增
+        clock_consistent = bool(
+            m["confirmed_total_count"] is not None
+            and len(members) == confirmed_total
+            and all(b in buckets for b in COMMONALITY_SECURITY_BOARDS)
+        )
         prev_buckets = by_key.get((prev_day, bkind, bid)) if prev_day else None
         prev_m = (
             compute_board_commonality_metrics(
@@ -2606,7 +2919,8 @@ def read_commonality_summary_for_auto(
             else None
         )
         if (
-            prev_m is not None
+            clock_consistent
+            and prev_m is not None
             and prev_m.get("assessment_status") == "COMPLETE"
             and prev_confirmed is not None
             and prev_confirmed < 2
@@ -2616,10 +2930,12 @@ def read_commonality_summary_for_auto(
             and prev_snap != today_snap
         ):
             snap_changed_pairs.append((bkind, bid, prev_snap, today_snap))
-        pre_entries.append((bkind, bid, m, prev_m, members, prev_snap, today_snap))
+        pre_entries.append(
+            (bkind, bid, m, prev_m, members, prev_snap, today_snap, clock_consistent)
+        )
 
     comparable_new_keys: set[tuple[str, str]] = set()
-    if snap_changed_pairs and samples_by_symbol:
+    if snap_changed_pairs and comparable_auto_syms_for_prev:
         cursor.execute(
             """
             WITH pairs AS (
@@ -2650,7 +2966,7 @@ def read_commonality_summary_for_auto(
                 [x[1] for x in snap_changed_pairs],
                 [x[2] for x in snap_changed_pairs],
                 [x[3] for x in snap_changed_pairs],
-                sorted(samples_by_symbol.keys()),
+                comparable_auto_syms_for_prev,
             ),
         )
         for bkind, bid, comp_cnt in cursor.fetchall():
@@ -2658,8 +2974,20 @@ def read_commonality_summary_for_auto(
                 comparable_new_keys.add((str(bkind), str(bid)))
 
     groups_all: list[dict[str, Any]] = []
-    for bkind, bid, m, prev_m, members, prev_snap, today_snap in pre_entries:
+    consistent_group_count = 0
+    for (
+        bkind,
+        bid,
+        m,
+        prev_m,
+        members,
+        prev_snap,
+        today_snap,
+        clock_consistent,
+    ) in pre_entries:
         confirmed_total = int(m["confirmed_total_count"] or 0)
+        if clock_consistent:
+            consistent_group_count += 1
         # 严格区分精确连板与下界连板，绝不把缺失默认 1 当已证首板
         max_streak = max(
             (
@@ -2678,7 +3006,8 @@ def read_commonality_summary_for_auto(
             else None
         )
         new_cluster = bool(
-            prev_m is not None
+            clock_consistent
+            and prev_m is not None
             and prev_m.get("assessment_status") == "COMPLETE"
             and prev_confirmed is not None
             and prev_confirmed < 2
@@ -2696,16 +3025,29 @@ def read_commonality_summary_for_auto(
                 "stocks": members,
                 "limit_up_count": len(members),
                 "narrow_confirmed_total_count": confirmed_total,
-                "confirmed_roster_count": m["confirmed_roster_count"],
-                "confirmed_extra_count": m["confirmed_extra_count"],
-                "assessable_count": m["assessable_count"],
-                "density": fraction_to_float(m["density"]),
-                "expected": fraction_to_float(m["expected"]),
-                "excess": fraction_to_float(m["excess"]),
-                "excess_exact": m["excess"],
-                "lift": fraction_to_float(m["lift"]),
-                "denominator_complete": m["denominator_complete"],
-                "assessment_status": m["assessment_status"],
+                "clock_consistent": clock_consistent,
+                "confirmed_roster_count": m["confirmed_roster_count"]
+                if clock_consistent
+                else None,
+                "confirmed_extra_count": m["confirmed_extra_count"]
+                if clock_consistent
+                else None,
+                "assessable_count": m["assessable_count"] if clock_consistent else None,
+                "density": fraction_to_float(m["density"])
+                if clock_consistent
+                else None,
+                "expected": fraction_to_float(m["expected"])
+                if clock_consistent
+                else None,
+                "excess": fraction_to_float(m["excess"]) if clock_consistent else None,
+                "excess_exact": m["excess"] if clock_consistent else None,
+                "lift": fraction_to_float(m["lift"]) if clock_consistent else None,
+                "denominator_complete": bool(
+                    clock_consistent and m["denominator_complete"]
+                ),
+                "assessment_status": m["assessment_status"]
+                if clock_consistent
+                else "PARTIAL",
                 "new_cluster_signal": new_cluster,
                 "prev_confirmed_total_count": prev_confirmed,
                 "single_stock_streak_only": len(members) == 1 and max_streak >= 2,
@@ -2719,16 +3061,27 @@ def read_commonality_summary_for_auto(
             }
         )
 
-    if not groups_all and samples_by_symbol:
+    if (not groups_all or consistent_group_count == 0) and samples_by_symbol:
+        degraded_residuals = _build_auto_residual_items(
+            samples_by_symbol,
+            covered_by_top=set(),
+            mapped_t0_symbols=mapped_t0_symbols,
+            has_binding=bool(snaps),
+        )
         return {
             "status": "NOT_COMPUTED",
+            "reason": (
+                "CLOCK_SAMPLE_MISMATCH_WITH_NARROW_TABLE"
+                if groups_all and consistent_group_count == 0
+                else "NO_VALID_GROUPS_AT_CLOCK"
+            ),
             "groups_all": [],
             "top_excess_groups": [],
             "new_cluster_groups": [],
-            "residual_t0_items": [],
+            "residual_t0_items": degraded_residuals,
             "group_total": 0,
             "new_group_total": 0,
-            "residual_t0_total": len(samples_by_symbol),
+            "residual_t0_total": len(degraded_residuals),
             "unmapped_t0_count": len(set(samples_by_symbol.keys()) - mapped_t0_symbols)
             if snaps
             else None,
@@ -2796,30 +3149,12 @@ def read_commonality_summary_for_auto(
             }
         )
 
-    residual_items = [
-        {
-            "limit_event_id": s.get("limit_event_id"),
-            "source_symbol": sym,
-            "listing_start": s["listing_start"].isoformat()
-            if isinstance(s.get("listing_start"), date)
-            else s.get("listing_start"),
-            "board_at_t0": s.get("board_at_t0"),
-            "t0_streak_exact": s.get("t0_streak_exact"),
-            "t0_streak_lower_bound": s.get("t0_streak_lower_bound"),
-            "streak_is_exact": s.get("t0_streak_exact") is not None,
-            "has_new_change": s.get("has_new_change"),
-            "unmapped_board": (sym not in mapped_t0_symbols) if snaps else None,
-            "mapping_status": (
-                "MAPPED"
-                if sym in mapped_t0_symbols
-                else "UNMAPPED"
-                if snaps
-                else "MAPPING_UNKNOWN"
-            ),
-        }
-        for sym, s in sorted(samples_by_symbol.items())
-        if sym not in covered_by_top
-    ]
+    residual_items = _build_auto_residual_items(
+        samples_by_symbol,
+        covered_by_top=covered_by_top,
+        mapped_t0_symbols=mapped_t0_symbols,
+        has_binding=bool(snaps),
+    )
     return {
         "status": "AVAILABLE",
         "groups_all": groups_by_excess,
@@ -2853,30 +3188,58 @@ def read_limit_history_prior_signal_comparison_in_cursor(
     *,
     window_sessions: Sequence[date],
     all_sessions: Sequence[date],
+    as_of: date | None = None,
     saved_before: datetime | None = None,
     board_kind: str | None = None,
     board_native_id: str | None = None,
+    theme_id: int | None = None,
 ) -> dict[str, Any]:
     """落实 R2 §16.3 前置 D0/D1 信号双分母对照：统计「前置信号总体 → 次日可评估涨停发生率 / 非涨停对照」。
 
-    严格合同：
-    - 前置信号仅取严格前一日（prev_session < t0_session）的 D0 正式准入与 D1 结构信号，绝不用未来信息；
-    - 遵循 module_session_completeness 门禁与 limit_research_coverage_day 有效覆盖；
-    - 缺合法数据或前置模块未完成时诚实返回 NOT_COMPUTED，绝不伪造对照或策略收益。
+    严格合同（C01）：
+    - 目标日同域分母严格复用 limit_eligibility.py 口径（选定名录 + 合法上市段/非BJ/三板别 + RAW 非ST/无板别冲突 + 同 RAW capture 唯一限价事实）；
+    - 前置规则明确区分 FOCUS_FORMAL（四场景 D0 正式准入 READY）与 D1（十类结构新生锚），各自独立核验 module_session_completeness=COMPLETE、上市段连续性及前日 capture；
+    - 严格三态：任一规则已证正向 → POSITIVE；全部所选模块均完成且全部可证为负 → NEGATIVE；其余（含仅一侧完成且未命中、缺行、UNKNOWN/NOT_READY、重上市换段）→ UNKNOWN 单列，绝不将缺证当 FALSE；
+    - 主题筛选无法构造可证当日历史总体/负样本，明确返回 NOT_COMPUTED，绝不用全市场或当前主题成员冒充同域；
+    - AS_SAVED 视角缺可靠可见对照证据保持 NOT_COMPUTED；全市场未涨停对照路径结局缺同域事实明确 NOT_COMPUTED。
     """
+    signal_definition = (
+        "PRIOR_FOCUS_FORMAL_4SCENARIO_READY_OR_D1_NEW_STRUCTURE"
+        "（前日 FOCUS_FORMAL 四场景正式准入 READY 或 D1 十类结构当日新生锚；"
+        "仅前日 FOCUS_FORMAL 与 D1 均 COMPLETE 且可证全部未命中时计入无信号对照，其余单列 UNKNOWN）"
+    )
+    empty_payload: dict[str, Any] = {
+        "status": "NOT_COMPUTED",
+        "reason": None,
+        "signal_definition": signal_definition,
+        "denominator_note": "分母1=前日前置信号总体中当日同域可评估样本（排除ST/BJ/停牌/无制度/名录外）；与分母2（已涨停样本内前置占比）严格分离；后验非严格PIT。",
+        "non_limit_up_path_status": "NOT_COMPUTED",
+        "non_limit_up_path_reason": "NO_SAME_DOMAIN_NON_LIMIT_OUTCOME_FACT",
+        "board_filter_pit_note": None,
+        "evaluated_sessions": 0,
+        "both_modules_complete_sessions": 0,
+        "window_sessions": len(window_sessions),
+        "prior_signal_assessable_total": None,
+        "prior_signal_limit_up_count": None,
+        "prior_signal_non_limit_up_count": None,
+        "prior_signal_limit_up_rate": None,
+        "non_signal_assessable_total": None,
+        "non_signal_limit_up_count": None,
+        "non_signal_limit_up_rate": None,
+        "unknown_signal_assessable_total": None,
+        "unknown_signal_limit_up_count": None,
+    }
     if saved_before is not None:
         return {
-            "status": "NOT_COMPUTED",
+            **empty_payload,
             "reason": "AS_SAVED_PRIOR_SIGNAL_CONTROL_UNAVAILABLE",
-            "denominator_note": "前置信号总体→次日涨停发生率需完整历史对照，AS_SAVED 视角暂不构造回溯对照。",
-            "evaluated_sessions": 0,
-            "prior_signal_assessable_total": None,
-            "prior_signal_limit_up_count": None,
-            "prior_signal_non_limit_up_count": None,
-            "prior_signal_limit_up_rate": None,
-            "non_signal_assessable_total": None,
-            "non_signal_limit_up_count": None,
-            "non_signal_limit_up_rate": None,
+            "denominator_note": "前置信号总体→次日涨停发生率需完整历史对照，AS_SAVED 视角缺可靠可见证据保持 NOT_COMPUTED。",
+        }
+    if theme_id is not None:
+        return {
+            **empty_payload,
+            "reason": "THEME_FILTER_CONTROL_UNIVERSE_UNAVAILABLE",
+            "denominator_note": "已指定产业主题筛选：主题关系无法构造可证的当日历史完整总体与负样本，对照保持 NOT_COMPUTED，不用全市场或当前主题成员冒充同域。",
         }
     session_idx = {d: i for i, d in enumerate(all_sessions)}
     pairs: list[tuple[date, date]] = []
@@ -2886,26 +3249,18 @@ def read_limit_history_prior_signal_comparison_in_cursor(
             pairs.append((d, all_sessions[idx - 1]))
     if not pairs:
         return {
-            "status": "NOT_COMPUTED",
+            **empty_payload,
             "reason": "NO_ADJACENT_PRIOR_SESSION_IN_WINDOW",
-            "denominator_note": "前置信号总体→次日涨停发生率（与已涨停样本内前置占比分母不同）。",
-            "evaluated_sessions": 0,
-            "prior_signal_assessable_total": None,
-            "prior_signal_limit_up_count": None,
-            "prior_signal_non_limit_up_count": None,
-            "prior_signal_limit_up_rate": None,
-            "non_signal_assessable_total": None,
-            "non_signal_limit_up_count": None,
-            "non_signal_limit_up_rate": None,
         }
 
-    # 若指定了板块筛选，仅取当日合法绑定快照下的板块成员作为有界对照范围
+    cutoff_day = as_of or max(window_sessions)
     board_filter_active = bool(
         board_kind in COMMONALITY_BOARD_KINDS and board_native_id
     )
     day_list = [p[0] for p in pairs]
     prev_list = [p[1] for p in pairs]
     snap_by_day: dict[date, int] = {}
+    board_pit_note: str | None = None
     if board_filter_active:
         snaps_map = resolve_r03_board_snapshots_batch_in_cursor(
             cursor, sessions=day_list
@@ -2916,18 +3271,11 @@ def read_limit_history_prior_signal_comparison_in_cursor(
                 snap_by_day[d] = sid
         if not snap_by_day:
             return {
-                "status": "NOT_COMPUTED",
+                **empty_payload,
                 "reason": "BOARD_BINDING_MISSING_IN_WINDOW",
-                "denominator_note": "选中板块在历史窗口内缺少合法 R03 绑定快照，无法构造前置信号对照。",
-                "evaluated_sessions": 0,
-                "prior_signal_assessable_total": None,
-                "prior_signal_limit_up_count": None,
-                "prior_signal_non_limit_up_count": None,
-                "prior_signal_limit_up_rate": None,
-                "non_signal_assessable_total": None,
-                "non_signal_limit_up_count": None,
-                "non_signal_limit_up_rate": None,
+                "denominator_note": "选中板块在历史窗口内缺少合法 R03 目标日绑定快照，无法构造同域前置信号对照。",
             }
+        board_pit_note = f"NON_PIT_TDX_TARGET_DAY_BINDING（窗口内已绑定 {len(snap_by_day)}/{len(window_sessions)} 官方会话）"
         pairs = [(d, p) for d, p in pairs if d in snap_by_day]
         day_list = [p[0] for p in pairs]
         prev_list = [p[1] for p in pairs]
@@ -2935,18 +3283,18 @@ def read_limit_history_prior_signal_comparison_in_cursor(
     board_join_sql = (
         """
         JOIN stock.tdx_sector_catalog tc
-          ON tc.snapshot_id = p.snap_id
+          ON tc.snapshot_id = vd.snap_id
          AND tc.board_kind = %s
          AND tc.board_native_id = %s
         JOIN stock.tdx_sector_members tm
           ON tm.catalog_id = tc.id
-         AND tm.source_symbol = l.source_symbol
+         AND tm.source_symbol = dir.source_symbol
         """
         if board_filter_active
         else ""
     )
     snap_array = [snap_by_day.get(d) for d in day_list]
-    sql_params: list[Any] = [day_list, prev_list, snap_array]
+    sql_params: list[Any] = [day_list, prev_list, snap_array, cutoff_day]
     if board_filter_active:
         sql_params.extend([board_kind, board_native_id])
 
@@ -2955,83 +3303,204 @@ def read_limit_history_prior_signal_comparison_in_cursor(
         WITH pairs AS (
             SELECT * FROM unnest(%s::date[], %s::date[], %s::bigint[])
                 AS p(trade_date, prev_session, snap_id)
+        ), bounds AS (
+            SELECT %s::date AS cutoff_day
         ), valid_days AS (
-            SELECT p.trade_date, p.prev_session, p.snap_id
+            SELECT p.trade_date, p.prev_session, p.snap_id,
+                   cov.directory_capture_id, cov.stock_basic_capture_id,
+                   EXISTS (
+                       SELECT 1 FROM stock.module_session_completeness mc
+                       WHERE mc.module_code = 'FOCUS_FORMAL'
+                         AND mc.scope_key = 'DEFAULT'
+                         AND mc.target_session = p.prev_session
+                         AND mc.completeness_status = 'COMPLETE'
+                   ) AS d0_mod_complete,
+                   EXISTS (
+                       SELECT 1 FROM stock.module_session_completeness mc
+                       WHERE mc.module_code = 'D1'
+                         AND mc.scope_key = 'DEFAULT'
+                         AND mc.target_session = p.prev_session
+                         AND mc.completeness_status = 'COMPLETE'
+                   ) AS d1_mod_complete
             FROM pairs p
             JOIN stock.limit_research_coverage_day cov
               ON cov.trade_date = p.trade_date
              AND NOT cov.needs_refresh
              AND cov.assessment_status = 'COMPLETE'
+             AND cov.directory_capture_id IS NOT NULL
+             AND cov.stock_basic_capture_id IS NOT NULL
             WHERE EXISTS (
                 SELECT 1 FROM stock.module_session_completeness mc
-                WHERE mc.module_code IN ('D0', 'D1')
+                WHERE mc.module_code IN ('FOCUS_FORMAL', 'D1')
                   AND mc.scope_key = 'DEFAULT'
                   AND mc.target_session = p.prev_session
                   AND mc.completeness_status = 'COMPLETE'
             )
-        ), prior_signals AS (
-            SELECT DISTINCT vd.trade_date, d0.source_symbol
-            FROM valid_days vd
-            JOIN stock.source_d0_formal_admission_day_facts d0
-              ON d0.target_session = vd.prev_session
-             AND d0.raw_state = 'TRUE'
-             AND d0.admission_status = 'READY'
-            UNION
-            SELECT DISTINCT vd.trade_date, d1.source_symbol
-            FROM valid_days vd
-            JOIN stock.source_d1_structure_day_facts d1
-              ON d1.target_session = vd.prev_session
-             AND d1.generation_state = 'GENERATED'
-             AND d1.anchor_created_session = vd.prev_session
         ), assessable_next AS (
-            SELECT p.trade_date, l.source_symbol, l.close_limit_up,
-                   (ps.source_symbol IS NOT NULL) AS has_prior_signal
-            FROM valid_days p
+            -- 严格复刻 limit_eligibility.py 同域资格门禁，并按 (trade_date, source_symbol) 去重杜绝重复限价行扩分母
+            SELECT DISTINCT ON (vd.trade_date, dir.source_symbol)
+                   vd.trade_date, vd.prev_session, vd.d0_mod_complete, vd.d1_mod_complete,
+                   dir.source_symbol, b.ipo_date AS listing_start, l.close_limit_up
+            FROM valid_days vd
+            CROSS JOIN bounds bd
+            JOIN stock.source_baostock_session_directory dir
+              ON dir.session_date = vd.trade_date
+             AND dir.source_capture_id = vd.directory_capture_id
+            JOIN stock.source_captures dir_cap
+              ON dir_cap.capture_id = dir.source_capture_id
+             AND dir_cap.provider = 'BAOSTOCK'
+             AND dir_cap.range_end_session <= bd.cutoff_day
+            {board_join_sql}
+            JOIN stock.source_baostock_stock_basic b
+              ON b.source_capture_id = vd.stock_basic_capture_id
+             AND b.source_symbol = dir.source_symbol
+             AND b.field_quality = 'OBSERVED'
+             AND b.security_type = 'STOCK'
+             AND b.market IN ('SH', 'SZ')
+             AND LEFT(dir.source_symbol, 3) <> 'BJ.'
+             AND b.board IN ('MAIN_BOARD', 'GEM', 'STAR_BOARD')
+             AND b.board = dir.board
+             AND b.ipo_date IS NOT NULL
+             AND b.ipo_date <= vd.trade_date
+             AND (b.out_date IS NULL OR b.out_date > vd.trade_date)
+            JOIN stock.source_captures basic_cap
+              ON basic_cap.capture_id = b.source_capture_id
+             AND basic_cap.provider = 'BAOSTOCK'
+             AND basic_cap.range_end_session <= bd.cutoff_day
+            JOIN stock.source_raw_daily raw
+              ON raw.session_date = vd.trade_date
+             AND raw.source_symbol = dir.source_symbol
+             AND raw.board = dir.board
+             AND raw.raw_is_st_quality = 'OBSERVED'
+             AND raw.raw_is_st_value = '0'
+            JOIN stock.source_captures raw_cap
+              ON raw_cap.capture_id = raw.raw_source_capture_id
+             AND raw_cap.provider = 'BAOSTOCK'
+             AND raw_cap.range_end_session <= bd.cutoff_day
             JOIN stock.source_price_limit_day_facts l
-              ON l.target_session = p.trade_date
+              ON l.target_session = vd.trade_date
+             AND l.source_symbol = raw.source_symbol
+             AND l.source_capture_id = raw.raw_source_capture_id
              AND l.limit_status = 'ASSESSABLE'
              AND l.close_limit_up IN ('TRUE', 'FALSE')
-            {board_join_sql}
-            LEFT JOIN prior_signals ps
-              ON ps.trade_date = p.trade_date
-             AND ps.source_symbol = l.source_symbol
+             AND (
+                 l.close_limit_up = 'FALSE'
+                 OR (
+                     raw.raw_close_quality = 'OBSERVED'
+                     AND raw.raw_close IS NOT NULL
+                     AND raw.raw_close > 0
+                     AND l.upper_limit IS NOT NULL
+                     AND l.upper_limit > 0
+                 )
+             )
+            ORDER BY vd.trade_date, dir.source_symbol, l.id DESC
+        ), evaluated AS (
+            SELECT a.trade_date, a.source_symbol, a.close_limit_up,
+                   a.d0_mod_complete, a.d1_mod_complete,
+                   CASE
+                       WHEN NOT a.d0_mod_complete OR a.prev_session < a.listing_start THEN 'UNKNOWN'
+                       WHEN d0_agg.pos_cnt > 0 THEN 'POSITIVE'
+                       WHEN d0_agg.row_cnt > 0 AND d0_agg.unk_cnt = 0 THEN 'NEGATIVE'
+                       ELSE 'UNKNOWN'
+                   END AS d0_state,
+                   CASE
+                       WHEN NOT a.d1_mod_complete OR a.prev_session < a.listing_start THEN 'UNKNOWN'
+                       WHEN d1_agg.pos_cnt > 0 THEN 'POSITIVE'
+                       WHEN d1_agg.row_cnt > 0 AND d1_agg.unk_cnt = 0 THEN 'NEGATIVE'
+                       ELSE 'UNKNOWN'
+                   END AS d1_state
+            FROM assessable_next a
+            LEFT JOIN stock.source_raw_daily prev_raw
+              ON prev_raw.session_date = a.prev_session
+             AND prev_raw.source_symbol = a.source_symbol
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*) AS row_cnt,
+                       COUNT(*) FILTER (WHERE d0.raw_state = 'TRUE' AND d0.admission_status = 'READY') AS pos_cnt,
+                       COUNT(*) FILTER (WHERE d0.raw_state = 'UNKNOWN' OR d0.admission_status = 'NOT_READY') AS unk_cnt
+                FROM stock.source_d0_formal_admission_day_facts d0
+                WHERE a.d0_mod_complete
+                  AND a.prev_session >= a.listing_start
+                  AND d0.target_session = a.prev_session
+                  AND d0.source_symbol = a.source_symbol
+                  AND d0.history_window_start >= a.listing_start
+                  AND (
+                      prev_raw.id IS NULL
+                      OR d0.source_capture_id IN (prev_raw.qfq_source_capture_id, prev_raw.raw_source_capture_id)
+                  )
+            ) d0_agg ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT COUNT(*) AS row_cnt,
+                       COUNT(*) FILTER (WHERE d1.generation_state = 'GENERATED' AND d1.anchor_created_session = a.prev_session) AS pos_cnt,
+                       COUNT(*) FILTER (WHERE d1.generation_state = 'UNKNOWN') AS unk_cnt
+                FROM stock.source_d1_structure_day_facts d1
+                WHERE a.d1_mod_complete
+                  AND a.prev_session >= a.listing_start
+                  AND d1.target_session = a.prev_session
+                  AND d1.source_symbol = a.source_symbol
+                  AND d1.history_window_start >= a.listing_start
+                  AND (
+                      prev_raw.id IS NULL
+                      OR d1.target_capture_id IN (prev_raw.qfq_source_capture_id, prev_raw.raw_source_capture_id)
+                  )
+            ) d1_agg ON TRUE
+        ), classified AS (
+            SELECT trade_date, close_limit_up, d0_mod_complete, d1_mod_complete,
+                   CASE
+                       WHEN d0_state = 'POSITIVE' OR d1_state = 'POSITIVE' THEN 'POSITIVE'
+                       WHEN d0_state = 'NEGATIVE' AND d1_state = 'NEGATIVE' THEN 'NEGATIVE'
+                       ELSE 'UNKNOWN'
+                   END AS prior_signal_state
+            FROM evaluated
         )
-        SELECT (SELECT COUNT(*) FROM valid_days) AS evaluated_sessions,
-               COUNT(*) FILTER (WHERE has_prior_signal) AS sig_total,
-               COUNT(*) FILTER (WHERE has_prior_signal AND close_limit_up = 'TRUE') AS sig_up,
-               COUNT(*) FILTER (WHERE has_prior_signal AND close_limit_up = 'FALSE') AS sig_non_up,
-               COUNT(*) FILTER (WHERE NOT has_prior_signal) AS nonsig_total,
-               COUNT(*) FILTER (WHERE NOT has_prior_signal AND close_limit_up = 'TRUE') AS nonsig_up
-        FROM assessable_next
+        SELECT COUNT(DISTINCT trade_date) AS evaluated_sessions,
+               COUNT(DISTINCT trade_date) FILTER (WHERE d0_mod_complete AND d1_mod_complete) AS both_mod_sessions,
+               COUNT(*) FILTER (WHERE prior_signal_state = 'POSITIVE') AS sig_total,
+               COUNT(*) FILTER (WHERE prior_signal_state = 'POSITIVE' AND close_limit_up = 'TRUE') AS sig_up,
+               COUNT(*) FILTER (WHERE prior_signal_state = 'POSITIVE' AND close_limit_up = 'FALSE') AS sig_non_up,
+               COUNT(*) FILTER (WHERE prior_signal_state = 'NEGATIVE') AS nonsig_total,
+               COUNT(*) FILTER (WHERE prior_signal_state = 'NEGATIVE' AND close_limit_up = 'TRUE') AS nonsig_up,
+               COUNT(*) FILTER (WHERE prior_signal_state = 'UNKNOWN') AS unk_total,
+               COUNT(*) FILTER (WHERE prior_signal_state = 'UNKNOWN' AND close_limit_up = 'TRUE') AS unk_up
+        FROM classified
         """,
         tuple(sql_params),
     )
     row = cursor.fetchone()
     eval_days = int(row[0] or 0) if row else 0
+    both_mod_days = int(row[1] or 0) if row else 0
     if eval_days == 0:
         return {
-            "status": "NOT_COMPUTED",
-            "reason": "NO_COMPLETE_PRIOR_D0_D1_SESSIONS",
-            "denominator_note": "窗口内缺少同时具备完整涨停覆盖与前日完整 D0/D1 信号的交易日。",
-            "evaluated_sessions": 0,
-            "prior_signal_assessable_total": None,
-            "prior_signal_limit_up_count": None,
-            "prior_signal_non_limit_up_count": None,
-            "prior_signal_limit_up_rate": None,
-            "non_signal_assessable_total": None,
-            "non_signal_limit_up_count": None,
-            "non_signal_limit_up_rate": None,
+            **empty_payload,
+            "reason": "NO_VALID_ASSESSABLE_SESSIONS_WITH_PRIOR_MODULES",
+            "board_filter_pit_note": board_pit_note,
+            "denominator_note": "窗口内缺少同时具备合法同域可评估样本与前日已完成 FOCUS_FORMAL/D1 信号的交易日。",
         }
-    sig_total = int(row[1] or 0)
-    sig_up = int(row[2] or 0)
-    sig_non_up = int(row[3] or 0)
-    nonsig_total = int(row[4] or 0)
-    nonsig_up = int(row[5] or 0)
+    sig_total = int(row[2] or 0)
+    sig_up = int(row[3] or 0)
+    sig_non_up = int(row[4] or 0)
+    nonsig_total = int(row[5] or 0)
+    nonsig_up = int(row[6] or 0)
+    unk_total = int(row[7] or 0)
+    unk_up = int(row[8] or 0)
+    full_coverage = (
+        eval_days == len(window_sessions)
+        and both_mod_days == len(window_sessions)
+        and unk_total == 0
+    )
     return {
-        "status": "AVAILABLE" if eval_days == len(window_sessions) else "PARTIAL",
+        "status": "AVAILABLE" if full_coverage else "PARTIAL",
         "reason": None,
-        "denominator_note": "分母1=前日D0/D1前置信号总体中当日可评估样本数（含非涨停对照）；与分母2（已涨停样本中的前置占比）严格分离；仅市场路径观察非策略收益。",
+        "signal_definition": signal_definition,
+        "denominator_note": (
+            "分母1=前日 FOCUS_FORMAL/D1 前置信号总体中当日同域可评估样本数（排除ST/BJ/停牌/无制度/名录外）；"
+            "仅双模块均完成且可证未命中时进入无信号对照，其余单列 UNKNOWN；与分母2（已涨停样本内前置占比）严格分离；"
+            "后验非严格PIT，仅市场路径观察非策略收益。"
+        ),
+        "non_limit_up_path_status": "NOT_COMPUTED",
+        "non_limit_up_path_reason": "NO_SAME_DOMAIN_NON_LIMIT_OUTCOME_FACT",
+        "board_filter_pit_note": board_pit_note,
         "evaluated_sessions": eval_days,
+        "both_modules_complete_sessions": both_mod_days,
         "window_sessions": len(window_sessions),
         "prior_signal_assessable_total": sig_total,
         "prior_signal_limit_up_count": sig_up,
@@ -3044,4 +3513,6 @@ def read_limit_history_prior_signal_comparison_in_cursor(
         "non_signal_limit_up_rate": fraction_to_float(Fraction(nonsig_up, nonsig_total))
         if nonsig_total > 0
         else None,
+        "unknown_signal_assessable_total": unk_total,
+        "unknown_signal_limit_up_count": unk_up,
     }

@@ -2059,8 +2059,20 @@ def read_auto_context(
             upper_id=upper_id,
         )
         source_gaps = _source_gaps(cursor, day=server_today, before=clock)
+        from stock_a.research.entry_context.sessions import (
+            ResearchEntryError,
+            _load_calendar,
+        )
+
         from .auto_research_admission import _collect_full_limit_up_samples
         from .limit_commonality import read_commonality_summary_for_auto
+
+        official_sessions: Sequence[date] | None = None
+        if market_session is not None:
+            try:
+                _, _, _, official_sessions = _load_calendar(market_session)
+            except ResearchEntryError:
+                official_sessions = None
 
         full_t0_samples = _collect_full_limit_up_samples(
             cursor,
@@ -2073,10 +2085,58 @@ def read_auto_context(
             market_session=market_session,
             clock=clock,
             samples_by_symbol={str(s["source_symbol"]): s for s in full_t0_samples},
+            sessions=official_sessions,
         )
+        # 在已准入上下文中实时按 Jaccard>=0.8 提供已准入主题的附属高重叠板块映射（无新增持久化预算表）
+        affiliated_by_theme: dict[str, list[dict[str, Any]]] = {}
+        if admission_state["admitted"] and commonality_ctx.get("status") == "AVAILABLE":
+            admitted_theme_keys = {
+                str(t.get("theme_key") or "")
+                for t in (budget_summary.get("selected_themes") or ())
+                if t.get("theme_key")
+            }
+            theme_stock_sets: dict[str, set[str]] = {}
+            for t in budget_summary.get("selected_themes") or ():
+                tkey = str(t.get("theme_key") or "")
+                if not tkey:
+                    continue
+                syms = {
+                    str(s.get("source_symbol") or "")
+                    for s in (t.get("stocks") or ())
+                    if s.get("source_symbol")
+                }
+                if syms:
+                    theme_stock_sets[tkey] = syms
+            for g in commonality_ctx.get("groups_all") or ():
+                gkey = str(g.get("theme_key") or "")
+                if not gkey or gkey in admitted_theme_keys:
+                    continue
+                gsyms = {
+                    str(s.get("source_symbol") or "")
+                    for s in (g.get("stocks") or ())
+                    if s.get("source_symbol")
+                }
+                if not gsyms:
+                    continue
+                for tkey, tsyms in theme_stock_sets.items():
+                    inter = gsyms & tsyms
+                    union = gsyms | tsyms
+                    if union and (len(inter) * 5 >= len(union) * 4):
+                        affiliated_by_theme.setdefault(tkey, []).append(
+                            {
+                                "board_kind": g.get("board_kind"),
+                                "board_native_id": g.get("board_native_id"),
+                                "board_name": g.get("name"),
+                                "overlap_count": len(inter),
+                                "unique_symbols": sorted(gsyms - tsyms),
+                            }
+                        )
+                        break
         commonality_payload = {
             k: v for k, v in commonality_ctx.items() if k != "groups_all"
         }
+        if affiliated_by_theme:
+            commonality_payload["affiliated_groups_by_theme"] = affiliated_by_theme
 
         rows: list[dict[str, Any]] = []
         admitted_stock_set = set(admission_state["stock_key_set"])

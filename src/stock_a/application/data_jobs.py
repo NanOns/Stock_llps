@@ -6113,7 +6113,10 @@ def _execute_shared_production_chain_impl(
     limit_units: dict[tuple[str, date], dict[str, Any]] = {
         (unit["stage_code"], unit["target_session"]): unit
         for unit in plan.get("stage_units", ())
-        if unit.get("stage_code") in _LIMIT_RESEARCH_STAGE_TABLES
+        if (
+            unit.get("stage_code") in _LIMIT_RESEARCH_STAGE_TABLES
+            or unit.get("stage_code") == "LIMIT_COMMONALITY"
+        )
         and unit.get("status") == "NOT_STARTED"
     }
     started_limit_units: set[tuple[str, date]] = set()
@@ -6174,11 +6177,13 @@ def _execute_shared_production_chain_impl(
         day: date,
         *,
         rows: int,
+        expected_rows: int | None = None,
         quality: str,
         no_change: bool = False,
     ) -> None:
         _begin_limit_stage_shared(stage, day)
         unit = limit_units[stage, day]
+        exp_val = rows if expected_rows is None else expected_rows
         data_job_pg.mark_progress_verified(
             config,
             job_id=job_id,
@@ -6186,7 +6191,7 @@ def _execute_shared_production_chain_impl(
             target_session=day,
             business_table=unit["business_table"],
             verified_rows=rows,
-            expected_rows=rows,
+            expected_rows=exp_val,
             inserted_rows=0,
             updated_rows=0,
             quality_status=(
@@ -6952,11 +6957,10 @@ def _execute_shared_production_chain_impl(
             read_limit_commonality_refresh_days,
         )
 
-        # 仅把真实出生/共性受影响日传入候选，绝不因 M5 到期日无限扩大历史扫描
+        # 仅把已计划共性日与本轮显式触发日传入（首启严格限最近 30 会话 + 历史已产修订，绝不把旧 limit_candidate_day_set 全量扩窗）
         cand_days = sorted(
             (
                 set(planned_limit_commonality_days)
-                | set(limit_candidate_day_set)
                 | {d for d in extra_candidate_days if d in session_set_cal}
             )
             & session_set_cal
@@ -6982,24 +6986,25 @@ def _execute_shared_production_chain_impl(
                 )
                 r_status = str(res.get("status") or "")
                 if r_status in {"COMPLETED", "NO_CHANGE"}:
+                    verified_cnt = int(
+                        res.get("verified_rows", res.get("row_count") or 0)
+                    )
+                    expected_cnt = int(
+                        res.get("expected_rows", res.get("row_count") or 0)
+                    )
                     _record_limit_stage_shared(
                         "LIMIT_COMMONALITY",
                         c_day,
-                        rows=int(res.get("row_count") or 0),
+                        rows=verified_cnt,
+                        expected_rows=expected_cnt,
                         quality="COMPLETE",
                         no_change=(r_status == "NO_CHANGE"),
                     )
-                elif r_status in {"SCHEMA_NOT_DEPLOYED", "MISSING_R03_BINDING"}:
-                    # 客观缺绑定或未部署：明确 NO_CHANGE 退出，不无限重试
-                    _record_limit_stage_shared(
-                        "LIMIT_COMMONALITY",
-                        c_day,
-                        rows=0,
-                        quality=r_status,
-                        no_change=True,
-                    )
+                elif r_status == "SCHEMA_NOT_DEPLOYED":
+                    # 未部署 0132 时不记完成态，直接安全跳过
+                    continue
                 else:
-                    # PARTIAL（对账失配）或 MISSING_OR_STALE_BIRTH_COVERAGE：绝不静默成功
+                    # 缺 R03 绑定、对账失配、读回失配或覆盖缺失：绝不冒充 0 行 NO_CHANGE 完成，显式标未闭合且不拖坏上游基础
                     reasons = ",".join(res.get("reconciliation_reasons") or ())
                     err_msg = f"涨停市场共性({c_day})未闭合：status={r_status}" + (
                         f", reasons={reasons}" if reasons else ""

@@ -694,13 +694,26 @@ def collect_market_admission_candidates(
         for tid, bkind, bid in cursor.fetchall():
             theme_linked_boards.setdefault(int(tid), set()).add((str(bkind), str(bid)))
 
+    from stock_a.research.entry_context.sessions import (
+        ResearchEntryError,
+        _load_calendar,
+    )
+
     from .limit_commonality import read_commonality_summary_for_auto
+
+    official_sessions: Sequence[date] | None = None
+    if market_session is not None:
+        try:
+            _, _, _, official_sessions = _load_calendar(market_session)
+        except ResearchEntryError:
+            official_sessions = None
 
     commonality_summary = read_commonality_summary_for_auto(
         cursor,
         market_session=market_session,
         clock=clock,
         samples_by_symbol=samples_by_symbol,
+        sessions=official_sessions,
     )
     if commonality_summary.get("status") == "AVAILABLE":
         board_clusters = [

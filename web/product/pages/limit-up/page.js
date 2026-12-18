@@ -312,7 +312,7 @@ export function mount(root, context = {}) {
   for (const [key, label] of [
     ["board", "按板别"],
     ["commonality_intensity", "按 T0 板块聚集情况（多股/单股，需0132）"],
-    ["participation_kind", "按新增参与 vs 延续参与"],
+    ["participation_kind", "按市场层前日新增 vs 延续涨停"],
     ["streak", "按梯队证据"],
     ["one_word", "按一字涨停"],
     ["early", "按提前发现证据"],
@@ -1370,13 +1370,19 @@ export function mount(root, context = {}) {
     if (priorComp) {
       historyBody.append(
         createEvidenceBlock({
-          summary: `前置 D0/D1 信号双分母对照（${statusLabel(priorComp.status)}）`,
+          summary: `前置 FOCUS_FORMAL / D1 信号双分母对照（${statusLabel(priorComp.status)}）`,
           open: true,
           rows: [
+            ...(priorComp.signal_definition
+              ? [["规则口径", priorComp.signal_definition]]
+              : []),
             ["双分母说明", priorComp.denominator_note || "—"],
+            ...(priorComp.board_filter_pit_note
+              ? [["板块筛选质量", priorComp.board_filter_pit_note]]
+              : []),
             [
-              "有效评价会话",
-              `${formatInt(priorComp.evaluated_sessions)}${priorComp.window_sessions ? ` / ${formatInt(priorComp.window_sessions)}` : ""}`,
+              "有效评价会话（含双模块完整）",
+              `${formatInt(priorComp.evaluated_sessions)}${priorComp.window_sessions ? ` / ${formatInt(priorComp.window_sessions)}` : ""}${priorComp.both_modules_complete_sessions != null ? `（双模块完整 ${formatInt(priorComp.both_modules_complete_sessions)} 日）` : ""}`,
             ],
             [
               "前置信号总体（可评估 / 次日涨停 / 非涨停对照 / 涨停发生率）",
@@ -1385,10 +1391,22 @@ export function mount(root, context = {}) {
                 : `${formatInt(priorComp.prior_signal_assessable_total)} / ${formatInt(priorComp.prior_signal_limit_up_count)} / ${formatInt(priorComp.prior_signal_non_limit_up_count)} / ${priorComp.prior_signal_limit_up_rate == null ? "NA" : formatPercent(priorComp.prior_signal_limit_up_rate)}`,
             ],
             [
-              "同期无前置信号对照（可评估 / 次日涨停 / 涨停发生率）",
+              "同期已证无前置信号对照（可评估 / 次日涨停 / 涨停发生率）",
               priorComp.non_signal_assessable_total == null
                 ? "未计算"
                 : `${formatInt(priorComp.non_signal_assessable_total)} / ${formatInt(priorComp.non_signal_limit_up_count)} / ${priorComp.non_signal_limit_up_rate == null ? "NA" : formatPercent(priorComp.non_signal_limit_up_rate)}`,
+            ],
+            ...(priorComp.unknown_signal_assessable_total != null
+              ? [
+                  [
+                    "前置信号未知单列（可评估 / 其中次日涨停；不归入无信号对照）",
+                    `${formatInt(priorComp.unknown_signal_assessable_total)} / ${formatInt(priorComp.unknown_signal_limit_up_count)}`,
+                  ],
+                ]
+              : []),
+            [
+              "未涨停对照路径结局",
+              "未计算（全市场未涨停个股无同域 30 日结局表，不生成伪收益）",
             ],
           ],
         }),

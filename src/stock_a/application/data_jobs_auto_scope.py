@@ -1315,7 +1315,7 @@ def compute_auto_daily_scope(
             if pending_in_scope:
                 fully_complete_biz_days -= pending_in_scope
 
-        # 0132 市场共性窄表独立缺口检测（仅在 0132 已部署且非纯基础模式时检查，0131 环境零开销跳过）
+        # 0132 市场共性窄表独立缺口检测（仅在 0132 已部署且非纯基础模式时检查；首启严格限最近 30 会话 + 历史已产修订，绝不传全量 limit_candidate_days 扩窗）
         if has_applied_migration(coordinator.config, 132):
             from stock_a.storage.postgres.limit_commonality import (
                 read_limit_commonality_refresh_days,
@@ -1326,7 +1326,6 @@ def compute_auto_daily_scope(
                     coordinator.config,
                     cutoff=target,
                     sessions=official_sessions,
-                    candidate_days=limit_candidate_days,
                 )
             except Exception as exc:  # noqa: BLE001
                 limit_scope_error = (

@@ -615,17 +615,19 @@ export function renderCommonalityWorkspace(
             "相邻会话原子演化（延续 / 新增 / 离开 / 净变化）",
             evo.status === "UNKNOWN"
               ? `未知（${evo.reason || "前一官方会话缺失"}）`
-              : `${formatInt(evo.continued_count)} / +${formatInt(evo.added_count)} / -${formatInt(evo.left_count)} / 净 ${evo.net_change > 0 ? `+${evo.net_change}` : evo.net_change}${evo.prev_is_lower_bound || evo.curr_is_lower_bound ? "（部分覆盖下界）" : ""}`,
+              : evo.status === "COMPLETE"
+                ? `${formatInt(evo.continued_count)} / +${formatInt(evo.added_count)} / -${formatInt(evo.left_count)} / 净 ${evo.net_change > 0 ? `+${evo.net_change}` : evo.net_change}`
+                : `部分可证：观察差 ${formatInt(evo.observed_continued_count)}/+${formatInt(evo.observed_added_count)}/-${formatInt(evo.observed_left_count)} · 可证下界 ${formatInt(evo.proven_continued_count)}/+${formatInt(evo.proven_added_count)}/-${formatInt(evo.proven_left_count)}（未知不作确定性增减）`,
           ],
           ...(evo.status !== "UNKNOWN"
             ? [
                 [
-                  "新增拆解（既有成员 / 新进板块成员）",
-                  `${formatInt(evo.added_existing_member_symbols?.length)} / ${formatInt(evo.added_new_member_symbols?.length)}`,
+                  "新增拆解（既有成员 / 新进板块 / 前日未知未证 / 身份未证）",
+                  `${formatInt(evo.added_existing_member_symbols?.length)} / ${formatInt(evo.added_new_member_symbols?.length)} / ${formatInt(evo.added_unproven_prev_unknown_symbols?.length)} / ${formatInt(evo.added_identity_unresolved_symbols?.length)}`,
                 ],
                 [
-                  "离开拆解（已证不涨停 / 移出板块 / 停牌或ST / 限价未知 / 身份未证）",
-                  `${formatInt(evo.left_assessed_not_limit_up_symbols?.length)} / ${formatInt(evo.left_removed_from_board_symbols?.length)} / ${formatInt(evo.left_ineligible_or_suspended_symbols?.length)} / ${formatInt(evo.left_unknown_limit_or_eligibility_symbols?.length)} / ${formatInt(evo.left_identity_unresolved_symbols?.length)}`,
+                  "离开拆解（已证不涨停 / 移出板块 / 停牌或ST / 限价未知 / 身份未证 / 同码身份未知重叠）",
+                  `${formatInt(evo.left_assessed_not_limit_up_symbols?.length)} / ${formatInt(evo.left_removed_from_board_symbols?.length)} / ${formatInt(evo.left_ineligible_or_suspended_symbols?.length)} / ${formatInt(evo.left_unknown_limit_or_eligibility_symbols?.length)} / ${formatInt(evo.left_identity_unresolved_symbols?.length)} / ${formatInt(evo.identity_unresolved_overlap_symbols?.length)}`,
                 ],
               ]
             : []),
@@ -688,11 +690,22 @@ export function renderCommonalityWorkspace(
       const membersSummaryBlock = (() => {
         const ps = membersRes.profile_summary;
         if (!ps) return null;
+        const commWarnRows =
+          membersRes.status === "COMMONALITY_NOT_COMPUTED"
+            ? [
+                [
+                  "共性聚合有效性",
+                  membersRes.commonality_note ||
+                    "该板块共性聚合未完成或待刷新，当前仅展示独立现役事实。",
+                ],
+              ]
+            : [];
         if (state.memberScope === "LIMIT_UP") {
           return createEvidenceBlock({
-            summary: `全组涨停画像统计（共 ${formatInt(ps.group_total_count)} 只）与当前页统计分列`,
-            open: false,
+            summary: `全组涨停画像统计（共 ${formatInt(ps.group_total_count)} 只）与当前页统计分列${membersRes.status === "COMMONALITY_NOT_COMPUTED" ? " · 共性待刷新" : ""}`,
+            open: membersRes.status === "COMMONALITY_NOT_COMPUTED",
             rows: [
+              ...commWarnRows,
               [
                 "全组连板分布（精确首板 / 连板≥2 / 未知）",
                 `${formatInt(ps.group_exact_first_count)} / ${formatInt(ps.group_multi_streak_count)} / ${formatInt(ps.group_unknown_streak_count)}`,
@@ -713,9 +726,10 @@ export function renderCommonalityWorkspace(
           });
         }
         return createEvidenceBlock({
-          summary: `专题内未涨停同类统计（全组已证可评估 ${formatInt(ps.group_non_limit_total)} 只）`,
-          open: false,
+          summary: `专题内未涨停同类统计（全组已证可评估 ${formatInt(ps.group_non_limit_total)} 只）${membersRes.status === "COMMONALITY_NOT_COMPUTED" ? " · 共性待刷新" : ""}`,
+          open: membersRes.status === "COMMONALITY_NOT_COMPUTED",
           rows: [
+            ...commWarnRows,
             [
               "当前页结构分类（有信号 / 无信号 / 输入未知）",
               `${formatInt(ps.page_with_signal)} / ${formatInt(ps.page_without_signal)} / ${formatInt(ps.page_structure_unknown)}`,

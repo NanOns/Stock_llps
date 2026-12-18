@@ -322,28 +322,41 @@ def compute_board_commonality_metrics(
     )
     extra_known = unknown_row is not None and confirmed_extra is not None
 
-    # 区分「名录内可评估子集统计」与「严格完整分母」
+    # 区分「名录内可评估子集统计」与「严格完整分母」；先核已知板别合法性再计算子集密度
     n_total: int | None = None
     k_roster: int | None = None
     extra_val: int | None = None if confirmed_extra is None else int(confirmed_extra)
     confirmed_total: int | None = None
     observed_roster_density: Fraction | None = None
+    reconciliation_ok = True
+    reconciliation_errors: list[str] = []
 
     if roster_counts_present:
-        n_total = sum(int(known_rows[b]["assessable_count"]) for b in TARGET_BOARDS)
-        k_roster = sum(
-            int(known_rows[b]["confirmed_roster_count"]) for b in TARGET_BOARDS
-        )
-        observed_roster_density = Fraction(k_roster, n_total) if n_total > 0 else None
-        if extra_known:
-            confirmed_total = k_roster + int(confirmed_extra)
-        elif (
-            unknown_row is not None
-            and unknown_row.get("confirmed_total_count") is not None
-        ):
-            confirmed_total = k_roster + int(unknown_row["confirmed_total_count"])
-        else:
-            confirmed_total = k_roster
+        local_subset_valid = True
+        for b in TARGET_BOARDS:
+            n_gr = int(known_rows[b]["assessable_count"])
+            k_gr = int(known_rows[b]["confirmed_roster_count"])
+            if n_gr < 0 or k_gr < 0 or k_gr > n_gr:
+                local_subset_valid = False
+                reconciliation_ok = False
+                reconciliation_errors.append(f"{b}:k_gr({k_gr})>n_gr({n_gr})")
+        if local_subset_valid:
+            n_total = sum(int(known_rows[b]["assessable_count"]) for b in TARGET_BOARDS)
+            k_roster = sum(
+                int(known_rows[b]["confirmed_roster_count"]) for b in TARGET_BOARDS
+            )
+            observed_roster_density = (
+                Fraction(k_roster, n_total) if n_total > 0 else None
+            )
+            if extra_known:
+                confirmed_total = k_roster + int(confirmed_extra)
+            elif (
+                unknown_row is not None
+                and unknown_row.get("confirmed_total_count") is not None
+            ):
+                confirmed_total = k_roster + int(unknown_row["confirmed_total_count"])
+            else:
+                confirmed_total = k_roster
     else:
         # 仅保留真实已证确证下界；空行/全 NULL 绝不归 0
         confirmed_parts = [
@@ -354,8 +367,6 @@ def compute_board_commonality_metrics(
         confirmed_total = sum(confirmed_parts) if confirmed_parts else None
 
     # 严格跨层守恒对账（含 N>=K>=0, 0<=k<=n<=N, k<=K, 以及非涨停子集守恒 n-k <= N-K）
-    reconciliation_ok = True
-    reconciliation_errors: list[str] = []
     if not all_four_buckets_present:
         reconciliation_ok = False
         reconciliation_errors.append("MISSING_SECURITY_BOARD_BUCKET")
@@ -366,7 +377,7 @@ def compute_board_commonality_metrics(
         and market_board_coverage[b].get("close_limit_up") is not None
         for b in TARGET_BOARDS
     )
-    market_day_complete = market_day_status in {None, "COMPLETE"}
+    market_day_complete = market_day_status == "COMPLETE"
 
     e_acc = Fraction(0)
     if roster_counts_present and market_complete:
@@ -665,30 +676,42 @@ def compute_adjacent_session_evolution(
     curr_board_members: Set[str] | None = None,
     prev_board_members: Set[str] | None = None,
     curr_evidence_by_symbol: Mapping[str, LimitDayEvidence] | None = None,
+    prev_evidence_by_symbol: Mapping[str, LimitDayEvidence] | None = None,
     curr_unresolved_identity: Set[str] | None = None,
+    prev_unresolved_identity: Set[str] | None = None,
     curr_snapshot_id: int | None = None,
     prev_snapshot_id: int | None = None,
     curr_status: str = "COMPLETE",
     prev_status: str | None = None,
 ) -> dict[str, Any]:
-    """计算严格相邻官方会话的确定性原子演化（缺前日或当日均绝不跨缺口补值，同码不同上市段不延续）。"""
+    """计算严格相邻官方会话的确定性原子演化（缺前日或当日均绝不跨缺口补值，同码身份未知不同时计入确定性加减）。"""
     empty_base = {
         "status": "UNKNOWN",
         "continued_count": None,
         "added_count": None,
         "left_count": None,
         "net_change": None,
+        "observed_continued_count": None,
+        "observed_added_count": None,
+        "observed_left_count": None,
+        "observed_net_change": None,
+        "proven_continued_count": None,
+        "proven_added_count": None,
+        "proven_left_count": None,
         "continued_symbols": [],
         "added_symbols": [],
         "left_symbols": [],
         "added_existing_member_symbols": [],
         "added_new_member_symbols": [],
+        "added_unproven_prev_unknown_symbols": [],
+        "added_identity_unresolved_symbols": [],
         "left_assessed_not_limit_up_symbols": [],
         "left_removed_from_board_symbols": [],
         "left_ineligible_or_suspended_symbols": [],
         "left_unknown_limit_or_eligibility_symbols": [],
         "left_identity_unresolved_symbols": [],
         "identity_changed_symbols": [],
+        "identity_unresolved_overlap_symbols": [],
         "snapshot_changed": None,
         "board_members_added_count": None,
         "board_members_removed_count": None,
@@ -710,29 +733,28 @@ def compute_adjacent_session_evolution(
     curr_set = frozenset(curr_confirmed)
     prev_set = frozenset(prev_confirmed)
     unresolved_set = set(curr_unresolved_identity or ())
+    prev_unresolved_set = set(prev_unresolved_identity or ())
 
-    # 按真实上市段身份区分延续 vs 同码换上市段 vs 身份未证
+    # 按真实上市段身份区分延续 vs 确证不同主体换段 vs 同码身份未知（绝不同时计入确定性加减）
     continued: list[str] = []
     added: list[str] = []
     left: list[str] = []
     identity_changed: list[str] = []
+    identity_unresolved_overlap: list[str] = []
     both_syms = sorted(curr_set & prev_set)
     for sym in both_syms:
-        if sym in unresolved_set:
-            added.append(sym)
-            left.append(sym)
+        if sym in unresolved_set or sym in prev_unresolved_set:
+            identity_unresolved_overlap.append(sym)
             continue
         if curr_identities is not None or prev_identities is not None:
             c_ls = (curr_identities or {}).get(sym)
             p_ls = (prev_identities or {}).get(sym)
             if c_ls is None or p_ls is None:
-                # 任一端缺失上市段证据：不能断言同一主体延续
-                unresolved_set.add(sym)
-                added.append(sym)
-                left.append(sym)
+                # 任一端缺失上市段证据：单列未知重叠，绝不同时算确定性新增与离开
+                identity_unresolved_overlap.append(sym)
                 continue
             if c_ls != p_ls:
-                # 同代码不同上市段：明确为不同主体，绝不判延续
+                # 双方均已证上市段且不同：确证为不同主体，分别计入离开旧主体与新增新主体
                 identity_changed.append(sym)
                 added.append(sym)
                 left.append(sym)
@@ -761,11 +783,36 @@ def compute_adjacent_session_evolution(
 
     added_existing: list[str] = []
     added_new_member: list[str] = []
+    added_unproven_prev_unknown: list[str] = []
+    added_identity_unresolved: list[str] = []
     for sym in added:
+        if sym in identity_changed:
+            added_existing.append(sym)
+            continue
+        if sym in prev_unresolved_set:
+            added_identity_unresolved.append(sym)
+            continue
         if prev_board_members is not None and sym not in prev_board_members:
             added_new_member.append(sym)
-        else:
+            continue
+        # 核对前日非涨停/资格证据：prev PARTIAL 且无明确前日非涨停/不适用证据时，不可证明为真实新增
+        prev_proven_absent = prev_status == "COMPLETE"
+        if prev_evidence_by_symbol is not None and sym in prev_evidence_by_symbol:
+            p_cls = _classify(prev_evidence_by_symbol.get(sym))
+            if p_cls in {
+                "close_not_limit_up",
+                "excluded_st",
+                "not_applicable",
+                "excluded_bj",
+                "outside_scope",
+            }:
+                prev_proven_absent = True
+            elif p_cls != "close_limit_up" and prev_status != "COMPLETE":
+                prev_proven_absent = False
+        if prev_proven_absent:
             added_existing.append(sym)
+        else:
+            added_unproven_prev_unknown.append(sym)
 
     left_not_limit_up: list[str] = []
     left_removed_board: list[str] = []
@@ -774,7 +821,10 @@ def compute_adjacent_session_evolution(
     left_unresolved: list[str] = []
 
     for sym in left:
-        if sym in unresolved_set or sym in identity_changed:
+        if sym in identity_changed:
+            # 确证同码不同主体，离开原因单独归入 identity_changed_symbols，不再混入未知
+            continue
+        if sym in unresolved_set:
             left_unresolved.append(sym)
             continue
         if curr_board_members is not None and sym not in curr_board_members:
@@ -791,14 +841,35 @@ def compute_adjacent_session_evolution(
         else:
             left_unknown.append(sym)
 
+    proven_added_count = len(added_existing) + len(added_new_member)
+    proven_left_count = (
+        len(left_not_limit_up)
+        + len(left_removed_board)
+        + len(left_ineligible)
+        + len(identity_changed)
+    )
+    added_uncertain = bool(
+        identity_unresolved_overlap
+        or added_unproven_prev_unknown
+        or added_identity_unresolved
+    )
+    left_uncertain = bool(
+        identity_unresolved_overlap or left_unknown or left_unresolved
+    )
+    continued_uncertain = bool(identity_unresolved_overlap)
+
     # 新增聚集事实提示：
     # 1. 前日必须 COMPLETE 才能充分证明 prev < 2（PARTIAL 前日仅为下界，不可证不足 2）；
-    # 2. 当日至少 COMPLETE 或 PARTIAL 且可比原有成员中已确证 >= 2；
+    # 2. 排除新进板块成员、前日未知与身份未证样本后，合法已证可比成员中已确证 >= 2；
     # 3. 快照变化时须具备真实成员集合比较（成员未变或原有成员已达 >=2 均可合法判定）。
     can_compare_members = (not snapshot_changed) or members_comparable
-    comparable_curr_count = (
-        len(curr_set) - len(added_new_member) if members_comparable else len(curr_set)
+    excluded_for_new_cluster = (
+        set(added_new_member)
+        | set(added_unproven_prev_unknown)
+        | set(added_identity_unresolved)
+        | set(identity_unresolved_overlap)
     )
+    comparable_curr_count = len(curr_set - excluded_for_new_cluster)
     new_cluster_signal = bool(
         prev_status == "COMPLETE"
         and curr_status in {"COMPLETE", "PARTIAL"}
@@ -813,29 +884,47 @@ def compute_adjacent_session_evolution(
         if (
             curr_status == "COMPLETE"
             and prev_status == "COMPLETE"
-            and not left_unknown
-            and not left_unresolved
+            and not added_uncertain
+            and not left_uncertain
         )
         else "PARTIAL"
+    )
+    exact_continued = None if continued_uncertain else len(continued)
+    exact_added = None if added_uncertain else proven_added_count
+    exact_left = None if left_uncertain else proven_left_count
+    exact_net = (
+        exact_added - exact_left
+        if exact_added is not None and exact_left is not None
+        else None
     )
     return {
         "status": evo_status,
         "reason": None,
-        "continued_count": len(continued),
-        "added_count": len(added),
-        "left_count": len(left),
-        "net_change": len(added) - len(left),
+        "continued_count": exact_continued,
+        "added_count": exact_added,
+        "left_count": exact_left,
+        "net_change": exact_net,
+        "observed_continued_count": len(continued),
+        "observed_added_count": len(added),
+        "observed_left_count": len(left),
+        "observed_net_change": len(added) - len(left),
+        "proven_continued_count": len(continued),
+        "proven_added_count": proven_added_count,
+        "proven_left_count": proven_left_count,
         "continued_symbols": continued,
         "added_symbols": added,
         "left_symbols": left,
         "added_existing_member_symbols": added_existing,
         "added_new_member_symbols": added_new_member,
+        "added_unproven_prev_unknown_symbols": added_unproven_prev_unknown,
+        "added_identity_unresolved_symbols": added_identity_unresolved,
         "left_assessed_not_limit_up_symbols": left_not_limit_up,
         "left_removed_from_board_symbols": left_removed_board,
         "left_ineligible_or_suspended_symbols": left_ineligible,
         "left_unknown_limit_or_eligibility_symbols": left_unknown,
         "left_identity_unresolved_symbols": left_unresolved,
         "identity_changed_symbols": identity_changed,
+        "identity_unresolved_overlap_symbols": identity_unresolved_overlap,
         "snapshot_changed": snapshot_changed,
         "board_members_added_count": members_added_count,
         "board_members_removed_count": members_removed_count,
