@@ -1634,9 +1634,29 @@ def read_limit_commonality_theme_members(
             )
             fin_directions[d_code] = fin_directions.get(d_code, 0) + 1
 
+        response_status = "AVAILABLE"
+        non_limit_eligibility_status: str | None = None
+        if scope == "NON_LIMIT_UP":
+            if non_limit_coverage_available is False:
+                response_status = "NOT_COMPUTED"
+                non_limit_eligibility_status = "COVERAGE_MISSING"
+            elif non_limit_coverage_available is None:
+                response_status = "AVAILABLE"
+                non_limit_eligibility_status = "NO_VERIFIED_CANDIDATES"
+            elif non_limit_unknown_eligibility_count > 0:
+                if len(candidate_subjects) == 0 and non_limit_ineligible_count == 0:
+                    response_status = "UNKNOWN"
+                    non_limit_eligibility_status = "ALL_UNKNOWN"
+                else:
+                    response_status = "PARTIAL"
+                    non_limit_eligibility_status = "PARTIAL_UNKNOWN"
+            else:
+                response_status = "AVAILABLE"
+                non_limit_eligibility_status = "COMPLETE"
+
         return {
             "view": "theme_members",
-            "status": "AVAILABLE",
+            "status": response_status,
             "target_session": session.isoformat(),
             "research_date": research_date.isoformat() if research_date else None,
             "theme_id": int(theme_id),
@@ -1659,6 +1679,7 @@ def read_limit_commonality_theme_members(
                 "non_limit_ineligible_excluded_count": non_limit_ineligible_count,
                 "non_limit_unknown_eligibility_excluded_count": non_limit_unknown_eligibility_count,
                 "non_limit_coverage_available": non_limit_coverage_available,
+                "non_limit_eligibility_status": non_limit_eligibility_status,
                 "peer_category_counts": peer_category_counts
                 if scope == "NON_LIMIT_UP"
                 else None,

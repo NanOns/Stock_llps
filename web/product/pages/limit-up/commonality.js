@@ -547,10 +547,24 @@ export function renderCommonalityWorkspace(
         ],
       ];
       if (state.themeMemberScope === "NON_LIMIT_UP") {
-        evidenceRows.push([
-          "未涨停已证产业同类排除说明",
-          `已排除待核/未证关系 ${formatInt(sum.non_limit_candidate_unverified_excluded_count || 0)} 只、争议/反证 ${formatInt(sum.non_limit_disputed_excluded_count || 0)} 只、当日不具备资格 ${formatInt(sum.non_limit_ineligible_excluded_count || 0)} 只；仅限专题内观察，不入正式选股/Focus/Cohort`,
-        ]);
+        const unknownCnt =
+          sum.non_limit_unknown_eligibility_excluded_count || 0;
+        const covAvail = sum.non_limit_coverage_available;
+        const eligText =
+          covAvail === false
+            ? `缺当日有效涨停覆盖（${res.status || "NOT_COMPUTED"}），${formatInt(unknownCnt)} 只待评价已证关系暂无法判定当日资格，绝不混作已证未涨停或确证为 0`
+            : covAvail === true && unknownCnt > 0
+              ? `${res.status === "UNKNOWN" ? "全部资格未知（UNKNOWN）" : "部分覆盖（PARTIAL）"}，${formatInt(unknownCnt)} 只已证关系当日资格未知（未知ST/缺限价/跨上市段）未纳入已证统计`
+              : covAvail === true
+                ? "当日覆盖完整（AVAILABLE），全部待评价已证关系已完成当日资格判定"
+                : "无待评价已证非涨停产业关系（AVAILABLE）";
+        evidenceRows.push(
+          ["未涨停资格覆盖状态", eligText],
+          [
+            "未涨停已证产业同类排除说明",
+            `已排除待核/未证关系 ${formatInt(sum.non_limit_candidate_unverified_excluded_count || 0)} 只、争议/反证 ${formatInt(sum.non_limit_disputed_excluded_count || 0)} 只、当日不具备资格 ${formatInt(sum.non_limit_ineligible_excluded_count || 0)} 只、当日资格未知 ${formatInt(unknownCnt)} 只；仅限专题内观察，不入正式选股/Focus/Cohort`,
+          ],
+        );
       }
 
       const infoBlock = createEvidenceBlock({
@@ -710,13 +724,37 @@ export function renderCommonalityWorkspace(
         total: res.total || 0,
         offset: state.themeMemberOffset,
         limit: COMMONALITY_PAGE_SIZE,
-        emptyState: {
-          kind: "empty",
-          title:
-            state.themeMemberScope === "LIMIT_UP"
-              ? "该主题当日无关联涨停 T0"
-              : "该主题当日无已证未涨停产业同类",
-        },
+        emptyState: (() => {
+          if (state.themeMemberScope === "LIMIT_UP") {
+            return { kind: "empty", title: "该主题当日无关联涨停 T0" };
+          }
+          const unknownCnt =
+            sum.non_limit_unknown_eligibility_excluded_count || 0;
+          if (sum.non_limit_coverage_available === false) {
+            return {
+              kind: "empty",
+              title: "当日缺少有效涨停覆盖，无法判定未涨停已证产业同类",
+              detail: `存在 ${formatInt(unknownCnt)} 只已证产业关系，因当日缺有效涨停覆盖暂不可评价（非确证无同类）。`,
+            };
+          }
+          if (unknownCnt > 0 && !state.themePeerCategory) {
+            return {
+              kind: "empty",
+              title: "当日无可确认的未涨停已证产业同类（存在资格未知）",
+              detail: `另有 ${formatInt(unknownCnt)} 只已证产业关系当日资格未知（未知ST/缺限价/跨上市段）未纳入统计，非确证无同类。`,
+            };
+          }
+          if (state.themePeerCategory) {
+            return {
+              kind: "empty",
+              title: "当前结构筛选下无已证未涨停产业同类",
+            };
+          }
+          return {
+            kind: "empty",
+            title: "该主题当日确证无已证未涨停产业同类",
+          };
+        })(),
         onPageChange: (next) => {
           state.themeMemberOffset = next;
           loadThemeDrilldown();

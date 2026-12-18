@@ -680,8 +680,16 @@ def read_limit_history(
         cursor,
         _,
     ):
+        board_clock = (
+            saved_before - timedelta(microseconds=1)
+            if saved_before is not None
+            else None
+        )
         commonality_ready = False
         selected_board_intensity_map: dict[date, str] = {}
+        market_comm_days: list[date] = []
+        market_comm_ind_sids: list[int | None] = []
+        market_comm_con_sids: list[int | None] = []
         intensity_meta: dict[str, Any] | None = None
         if group_by == "commonality_intensity":
             if board_filter_active:
@@ -697,17 +705,24 @@ def read_limit_history(
                 commonality_ready = bool(intensity_meta.get("schema_ready"))
             else:
                 commonality_ready = commonality_schema_ready_in_cursor(cursor)
+                if commonality_ready and window:
+                    market_comm_snaps = resolve_r03_board_snapshots_batch_in_cursor(
+                        cursor, sessions=window, clock=board_clock
+                    )
+                    market_comm_days = sorted(market_comm_snaps.keys())
+                    market_comm_ind_sids = [
+                        market_comm_snaps[d].get("INDUSTRY") for d in market_comm_days
+                    ]
+                    market_comm_con_sids = [
+                        market_comm_snaps[d].get("CONCEPT") for d in market_comm_days
+                    ]
                 intensity_meta = {
                     "mode": "UNSELECTED_MULTI_BOARD_OVERVIEW",
                     "schema_ready": commonality_ready,
+                    "window_sessions": len(window),
+                    "bound_sessions": len(market_comm_days),
                     "note": "未选定单一板块组；多板块重叠仅作市场层描述，不代表单一客观组制度超额强度，请先选择板块组。",
                 }
-
-        board_clock = (
-            saved_before - timedelta(microseconds=1)
-            if saved_before is not None
-            else None
-        )
         board_bound_sessions_count: int | None = None
         board_catalog_sessions_count: int | None = None
         board_replaced_sessions = 0
@@ -808,9 +823,8 @@ def read_limit_history(
             else:
                 intensity_col_sql = (
                     """
-                    CASE WHEN bounds.saved_before IS NOT NULL THEN 'UNKNOWN'
-                         WHEN comm_max.max_confirmed >= 2 THEN 'MARKET_MULTI_STOCK_CLUSTER'
-                         WHEN comm_max.max_confirmed = 1 THEN 'MARKET_SINGLE_STOCK_IN_BOARD'
+                    CASE WHEN comm_max.max_confirmed >= 2 THEN 'MARKET_MULTI_STOCK_CLUSTER'
+                         WHEN comm_max.max_confirmed = 1 AND comm_max.all_boards_complete THEN 'MARKET_SINGLE_STOCK_IN_BOARD'
                          ELSE 'UNKNOWN' END
                     """
                     if commonality_ready
@@ -818,29 +832,9 @@ def read_limit_history(
                 )
                 intensity_join_sql = (
                     """
-                    LEFT JOIN LATERAL (
-                        SELECT MAX(grp.board_confirmed) AS max_confirmed
-                        FROM (
-                            SELECT lbc.board_kind, lbc.board_native_id, SUM(lbc.confirmed_total_count) AS board_confirmed
-                            FROM stock.limit_board_commonality_day lbc
-                            JOIN stock.module_session_completeness r03_mc
-                              ON r03_mc.module_code = 'R03_SECTOR_NATIVE' AND r03_mc.scope_key = 'DEFAULT'
-                             AND r03_mc.target_session = lbc.trade_date AND r03_mc.completeness_status = 'COMPLETE'
-                             AND lbc.snapshot_id = CASE lbc.board_kind WHEN 'INDUSTRY' THEN r03_mc.industry_snapshot_id ELSE r03_mc.concept_snapshot_id END
-                            JOIN stock.module_session_completeness cmc
-                              ON cmc.module_code = 'LIMIT_COMMONALITY' AND cmc.scope_key = 'DEFAULT'
-                             AND cmc.target_session = lbc.trade_date AND cmc.completeness_status = 'COMPLETE'
-                             AND cmc.last_verified_at >= c.computed_at
-                             AND cmc.industry_snapshot_id IS NOT DISTINCT FROM r03_mc.industry_snapshot_id
-                             AND cmc.concept_snapshot_id IS NOT DISTINCT FROM r03_mc.concept_snapshot_id
-                            JOIN stock.tdx_sector_catalog tc
-                              ON tc.snapshot_id = lbc.snapshot_id AND tc.board_kind = lbc.board_kind AND tc.board_native_id = lbc.board_native_id
-                            JOIN stock.tdx_sector_members tm ON tm.catalog_id = tc.id AND tm.source_symbol = e.source_symbol
-                            WHERE lbc.trade_date = e.t0_session AND bounds.saved_before IS NULL
-                            GROUP BY lbc.board_kind, lbc.board_native_id
-                            HAVING COUNT(*) = 4 AND COUNT(lbc.confirmed_total_count) = 4
-                        ) grp
-                    ) comm_max ON TRUE
+                    LEFT JOIN market_comm_sym_max comm_max
+                      ON comm_max.trade_date = e.t0_session
+                     AND comm_max.source_symbol = e.source_symbol
                     """
                     if commonality_ready
                     else ""
@@ -1451,6 +1445,52 @@ def read_limit_history(
             expected AS (SELECT * FROM unnest(%s::date[], %s::date[]) AS k(birth, due)),
             sel_comm AS (SELECT * FROM unnest(%s::date[], %s::text[]) AS sc(trade_date, intensity_group)),
             board_bindings AS (SELECT * FROM unnest(%s::date[], %s::bigint[]) AS bb(trade_date, snapshot_id)),
+            market_comm_bindings AS (SELECT * FROM unnest(%s::date[], %s::bigint[], %s::bigint[]) AS mcb(trade_date, expected_ind_snap, expected_con_snap)),
+            market_comm_sym_max AS (
+                SELECT grp.trade_date,
+                       tm.source_symbol,
+                       MAX(grp.board_confirmed) AS max_confirmed,
+                       BOOL_AND(grp.board_complete) AS all_boards_complete
+                FROM (
+                    SELECT lbc.trade_date,
+                           lbc.snapshot_id,
+                           lbc.board_kind,
+                           lbc.board_native_id,
+                           SUM(lbc.confirmed_total_count) AS board_confirmed,
+                           BOOL_AND(lbc.assessment_status = 'COMPLETE') AS board_complete
+                    FROM market_comm_bindings mcb
+                    CROSS JOIN bounds
+                    JOIN stock.limit_research_coverage_day cov
+                      ON cov.trade_date = mcb.trade_date
+                     AND NOT cov.needs_refresh
+                     AND (bounds.saved_before IS NULL OR cov.computed_at < bounds.saved_before)
+                    JOIN stock.module_session_completeness cmc
+                      ON cmc.module_code = 'LIMIT_COMMONALITY'
+                     AND cmc.scope_key = 'DEFAULT'
+                     AND cmc.target_session = mcb.trade_date
+                     AND cmc.completeness_status = 'COMPLETE'
+                     AND cmc.last_verified_at >= cov.computed_at
+                     AND (bounds.saved_before IS NULL OR cmc.last_verified_at < bounds.saved_before)
+                     AND cmc.industry_snapshot_id IS NOT DISTINCT FROM mcb.expected_ind_snap
+                     AND cmc.concept_snapshot_id IS NOT DISTINCT FROM mcb.expected_con_snap
+                    JOIN stock.limit_board_commonality_day lbc
+                      ON lbc.trade_date = mcb.trade_date
+                     AND lbc.snapshot_id = CASE lbc.board_kind
+                         WHEN 'INDUSTRY' THEN mcb.expected_ind_snap
+                         ELSE mcb.expected_con_snap
+                     END
+                     AND (bounds.saved_before IS NULL OR lbc.computed_at < bounds.saved_before)
+                    GROUP BY lbc.trade_date, lbc.snapshot_id, lbc.board_kind, lbc.board_native_id
+                    HAVING COUNT(*) = 4 AND COUNT(lbc.confirmed_total_count) = 4
+                ) grp
+                JOIN stock.tdx_sector_catalog tc
+                  ON tc.snapshot_id = grp.snapshot_id
+                 AND tc.board_kind = grp.board_kind
+                 AND tc.board_native_id = grp.board_native_id
+                JOIN stock.tdx_sector_members tm
+                  ON tm.catalog_id = tc.id
+                GROUP BY grp.trade_date, tm.source_symbol
+            ),
             base AS (
                 SELECT {group_column} AS group_key,
                        e.limit_event_id, e.source_symbol, e.listing_start, e.t0_session,
@@ -1555,6 +1595,9 @@ def read_limit_history(
             sel_comm_labels,
             board_binding_days,
             board_binding_sids,
+            market_comm_days,
+            market_comm_ind_sids,
+            market_comm_con_sids,
             list(window),
             theme_id,
             theme_id,
