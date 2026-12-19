@@ -3,7 +3,7 @@
  * - 统一接口：mount / setSeries / setOverlays / setOptions / resetView / resize / destroy
  * - 支持日/周/月 K 线（未闭合周期虚线轮廓标注）、缺 Bar 留空、MA5/10/20/60 均线开关
  * - 支持副图成交量 / 成交额切换、D1 支撑压力区与锚点冻结线、事件三角标记
- * - 支持鼠标滚轮缩放、拖拽平移、双击复位、同轴十字光标与动态图例
+ * - 支持鼠标滚轮局部缩放、Shift+滚轮/横向滚动/左键拖拽平移日期、键盘微调、双击复位与同轴十字光标
  * - 严格按帧合并重绘，destroy() 彻底释放 ResizeObserver 与全部事件监听
  */
 
@@ -74,21 +74,141 @@ export class StockPriceChart {
   _buildDom() {
     this.container.innerHTML = "";
     this.container.style.position = "relative";
+    this.container.style.display = "flex";
+    this.container.style.flexDirection = "column";
+
+    this.stage = document.createElement("div");
+    this.stage.className = "chart-stage";
+    this.container.appendChild(this.stage);
 
     this.hud = document.createElement("div");
     this.hud.className = "chart-hud";
-    this.container.appendChild(this.hud);
+    this.stage.appendChild(this.hud);
 
     this.canvas = document.createElement("canvas");
     this.canvas.className = "price-chart-canvas";
+    this.canvas.tabIndex = 0;
+    this.canvas.setAttribute(
+      "aria-label",
+      "K线图：滚轮缩放，Shift加滚轮或左键拖拽左右移动日期，双击复位",
+    );
     this.canvas.style.width = "100%";
     this.canvas.style.height = "100%";
     this.canvas.style.display = "block";
-    this.container.appendChild(this.canvas);
+    this.canvas.style.outline = "none";
+    this.stage.appendChild(this.canvas);
     this.ctx = this.canvas.getContext("2d");
 
+    this.footer = document.createElement("div");
+    this.footer.className = "chart-footer-bar";
+
+    const infoWrap = document.createElement("div");
+    infoWrap.className = "chart-footer-info";
+    this.rangeLabel = document.createElement("span");
+    this.rangeLabel.className = "chart-footer-range";
+    this.hintLabel = document.createElement("span");
+    this.hintLabel.className = "chart-footer-hint";
+    this.hintLabel.textContent =
+      "滚轮缩放 · Shift+滚轮/拖拽移日期 · 方向键微调 · 双击复位";
+    this.hintLabel.title =
+      "操作说明：直接滚轮=以光标为中心局部缩放；Shift+滚轮 或 触控板横向滑动 或 鼠标左键拖拽=左右移动日期；点击图表后可用 ←/→ 平移、+/- 缩放、0 复位；双击图表=恢复默认视野";
+    infoWrap.append(this.rangeLabel, this.hintLabel);
+
+    const actions = document.createElement("div");
+    actions.className = "chart-footer-actions";
+    const mkBtn = (text, title, onClick) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chart-nav-btn";
+      btn.textContent = text;
+      btn.title = title;
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onClick();
+      });
+      return btn;
+    };
+    this.btnPanLeft = mkBtn("◀", "向左看更早日期（Shift+滚轮上 / ←）", () =>
+      this.panByRatio(-0.2),
+    );
+    this.btnPanRight = mkBtn("▶", "向右看更新日期（Shift+滚轮下 / →）", () =>
+      this.panByRatio(0.2),
+    );
+    this.btnZoomIn = mkBtn("＋", "放大局部K线（滚轮上 / +）", () =>
+      this.zoomAt(0.8, 0.5),
+    );
+    this.btnZoomOut = mkBtn("－", "缩小查看更多日期（滚轮下 / -）", () =>
+      this.zoomAt(1.25, 0.5),
+    );
+    this.btnReset = mkBtn("复位", "恢复默认显示范围（双击 / 0）", () =>
+      this.resetView(),
+    );
+    actions.append(
+      this.btnPanLeft,
+      this.btnPanRight,
+      this.btnZoomIn,
+      this.btnZoomOut,
+      this.btnReset,
+    );
+
+    this.footer.append(infoWrap, actions);
+    this.container.appendChild(this.footer);
+
     this.resizeObserver = new ResizeObserver(() => this.scheduleDraw());
-    this.resizeObserver.observe(this.container);
+    this.resizeObserver.observe(this.stage);
+  }
+
+  panByBars(deltaBars) {
+    const total = this.series.bars.length;
+    if (total <= 1) return false;
+    const span = Math.max(1, this.viewEnd - this.viewStart);
+    if (span >= total) return false;
+    const step =
+      deltaBars === 0
+        ? 0
+        : deltaBars > 0
+          ? Math.ceil(deltaBars)
+          : Math.floor(deltaBars);
+    const nextStart = Math.max(
+      0,
+      Math.min(total - span, this.viewStart + step),
+    );
+    if (nextStart === this.viewStart) return false;
+    this.viewStart = nextStart;
+    this.viewEnd = nextStart + span;
+    this.scheduleDraw();
+    return true;
+  }
+
+  panByRatio(ratio) {
+    const span = Math.max(1, this.viewEnd - this.viewStart);
+    const delta =
+      Math.max(1, Math.round(span * Math.abs(ratio))) * (ratio < 0 ? -1 : 1);
+    return this.panByBars(delta);
+  }
+
+  zoomAt(factor, anchorRatio = 0.5) {
+    const total = this.series.bars.length;
+    if (total <= 5) return false;
+    const span = Math.max(1, this.viewEnd - this.viewStart);
+    const minSpan = Math.min(total, 12);
+    let nextSpan = Math.max(
+      minSpan,
+      Math.min(total, Math.round(span * factor)),
+    );
+    if (nextSpan === span) {
+      if (factor < 1 && span > minSpan) nextSpan = span - 1;
+      else if (factor > 1 && span < total) nextSpan = span + 1;
+      else return false;
+    }
+    const clampedRatio = Math.max(0, Math.min(1, anchorRatio));
+    const anchor = this.viewStart + span * clampedRatio;
+    let nextStart = Math.round(anchor - nextSpan * clampedRatio);
+    nextStart = Math.max(0, Math.min(total - nextSpan, nextStart));
+    this.viewStart = nextStart;
+    this.viewEnd = nextStart + nextSpan;
+    this.scheduleDraw();
+    return true;
   }
 
   _bindEvents() {
@@ -96,26 +216,77 @@ export class StockPriceChart {
       e.preventDefault();
       const total = this.series.bars.length;
       if (total <= 5) return;
-      const span = this.viewEnd - this.viewStart;
-      const factor = e.deltaY > 0 ? 1.18 : 0.84;
-      const nextSpan = Math.max(12, Math.min(total, Math.round(span * factor)));
-      if (nextSpan === span) return;
 
+      // Shift+滚轮 或 触控板横向滚动：左右滚动日期（平移可视窗口）
+      // 兼容 Windows/Chrome 将 Shift+滚轮自动转成 deltaX 而 deltaY=0 的行为
+      const isHorizontalIntent =
+        e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY);
+      if (isHorizontalIntent) {
+        const rawDelta =
+          Math.abs(e.deltaX) >= Math.abs(e.deltaY) && e.deltaX !== 0
+            ? e.deltaX
+            : e.deltaY;
+        if (rawDelta === 0) return;
+        const span = Math.max(1, this.viewEnd - this.viewStart);
+        const step = Math.max(1, Math.round(span * 0.12));
+        this.panByBars(rawDelta > 0 ? step : -step);
+        return;
+      }
+
+      // 直接滚轮 / Ctrl+滚轮：以鼠标 X 位置为锚点局部缩放
+      if (e.deltaY === 0) return;
+      const factor = e.ctrlKey
+        ? e.deltaY > 0
+          ? 1.1
+          : 0.91
+        : e.deltaY > 0
+          ? 1.18
+          : 0.84;
       const rect = this.canvas.getBoundingClientRect();
       const ratio = Math.max(
         0,
         Math.min(1, (e.clientX - rect.left - 8) / Math.max(1, rect.width - 80)),
       );
-      const anchor = this.viewStart + span * ratio;
-      let nextStart = Math.round(anchor - nextSpan * ratio);
-      nextStart = Math.max(0, Math.min(total - nextSpan, nextStart));
-      this.viewStart = nextStart;
-      this.viewEnd = nextStart + nextSpan;
-      this.scheduleDraw();
+      this.zoomAt(factor, ratio);
+    };
+
+    this._onKeyDown = (e) => {
+      if (this.series.bars.length <= 1) return;
+      const fast = e.shiftKey ? 0.35 : 0.12;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        this.panByRatio(-fast);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        this.panByRatio(fast);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        this.zoomAt(0.84, 0.5);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        this.zoomAt(1.18, 0.5);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        this.resetView();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        const span = Math.max(1, this.viewEnd - this.viewStart);
+        this.viewStart = 0;
+        this.viewEnd = Math.min(this.series.bars.length, span);
+        this.scheduleDraw();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        const total = this.series.bars.length;
+        const span = Math.max(1, this.viewEnd - this.viewStart);
+        this.viewEnd = total;
+        this.viewStart = Math.max(0, total - span);
+        this.scheduleDraw();
+      }
     };
 
     this._onMouseDown = (e) => {
       if (e.button !== 0) return;
+      this.canvas.focus({ preventScroll: true });
       this.isDragging = true;
       this.dragStartX = e.clientX;
       this.dragStartViewStart = this.viewStart;
@@ -187,6 +358,7 @@ export class StockPriceChart {
 
     this.canvas.style.cursor = "crosshair";
     this.canvas.addEventListener("wheel", this._onWheel, { passive: false });
+    this.canvas.addEventListener("keydown", this._onKeyDown);
     this.canvas.addEventListener("mousedown", this._onMouseDown);
     window.addEventListener("mousemove", this._onMouseMove);
     window.addEventListener("mouseup", this._onMouseUp);
@@ -296,8 +468,32 @@ export class StockPriceChart {
     this.hud.style.color = colors.text;
   }
 
+  _updateFooter() {
+    if (!this.rangeLabel) return;
+    const bars = this.series.bars;
+    const total = bars.length;
+    if (total === 0) {
+      this.rangeLabel.textContent = "";
+      this.btnPanLeft.disabled = true;
+      this.btnPanRight.disabled = true;
+      this.btnZoomIn.disabled = true;
+      this.btnZoomOut.disabled = true;
+      this.btnReset.disabled = true;
+      return;
+    }
+    const span = Math.max(1, this.viewEnd - this.viewStart);
+    const first = bars[this.viewStart]?.time || "";
+    const last = bars[Math.max(this.viewStart, this.viewEnd - 1)]?.time || "";
+    this.rangeLabel.textContent = `${first} ~ ${last} (${span}/${total})`;
+    this.btnPanLeft.disabled = this.viewStart <= 0;
+    this.btnPanRight.disabled = this.viewEnd >= total;
+    this.btnZoomIn.disabled = span <= Math.min(total, 12);
+    this.btnZoomOut.disabled = span >= total;
+    this.btnReset.disabled = false;
+  }
+
   draw() {
-    const rect = this.container.getBoundingClientRect();
+    const rect = this.stage.getBoundingClientRect();
     const width = Math.floor(rect.width);
     const height = Math.floor(rect.height);
     if (width < 40 || height < 40) return;
@@ -325,6 +521,7 @@ export class StockPriceChart {
         ? bars[this.hoverIndex]
         : bars[bars.length - 1];
     this._updateHud(activeBar, colors);
+    this._updateFooter();
 
     if (visible.length === 0) {
       ctx.fillStyle = colors.muted;
@@ -593,6 +790,7 @@ export class StockPriceChart {
     if (this.rafId) cancelAnimationFrame(this.rafId);
     if (this.resizeObserver) this.resizeObserver.disconnect();
     this.canvas.removeEventListener("wheel", this._onWheel);
+    this.canvas.removeEventListener("keydown", this._onKeyDown);
     this.canvas.removeEventListener("mousedown", this._onMouseDown);
     window.removeEventListener("mousemove", this._onMouseMove);
     window.removeEventListener("mouseup", this._onMouseUp);

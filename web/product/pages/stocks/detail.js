@@ -68,7 +68,7 @@ export function mountStockDetailView(
     period: "DAILY", // DAILY | WEEKLY | MONTHLY
     coordinate: "FORWARD_ADJUSTED", // FORWARD_ADJUSTED | RAW_UNADJUSTED
     visibleCount: 80,
-    requestedSessions: 80,
+    requestedSessions: 200,
     volumeMode: "volume",
     showMA: { ma5: true, ma10: true, ma20: true, ma60: true },
     showOverlays: true,

@@ -51,6 +51,7 @@ _ASSET_TYPES = {
     "pages/stocks/page.css": "text/css; charset=utf-8",
     "pages/limit-up/page.js": "text/javascript; charset=utf-8",
     "pages/limit-up/commonality.js": "text/javascript; charset=utf-8",
+    "pages/limit-up/event-detail.js": "text/javascript; charset=utf-8",
     "pages/limit-up/page.css": "text/css; charset=utf-8",
     "pages/catalysts/page.js": "text/javascript; charset=utf-8",
     "pages/catalysts/page.css": "text/css; charset=utf-8",

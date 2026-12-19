@@ -4941,120 +4941,22 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, **result})
                 return
             if parsed.path == "/api/product/limit-up/history":
-                from datetime import timedelta
+                from stock_a.service.research_routes import handle_limit_history_get
 
-                from stock_a.research.limit_research import OUTCOME_HORIZONS
-                from stock_a.storage.postgres.limit_commonality_history import (
-                    LIMIT_HISTORY_GROUP_BYS,
-                )
-                from stock_a.storage.postgres.limit_research import read_limit_history
-
-                values = _query(
-                    self.path,
-                    {
-                        "from",
-                        "to",
-                        "as_of",
-                        "research_date",
-                        "horizon",
-                        "group_by",
-                        "sample_group",
-                        "board_kind",
-                        "board_native_id",
-                        "theme_id",
-                        "offset",
-                        "limit",
-                        "view",
+                result = handle_limit_history_get(
+                    raw_path=self.path,
+                    config=self.preview_server.state.config,
+                    research_cutoff=self.preview_server.state.research_cutoff,
+                    helpers={
+                        "PreviewHttpError": PreviewHttpError,
+                        "_query": _query,
+                        "_iso_date": _iso_date,
+                        "_nonnegative_int": _nonnegative_int,
+                        "_positive_int": _positive_int,
+                        "_positive_id": _positive_id,
+                        "_official_calendar": _official_calendar,
+                        "_require_research_cutoff": _require_research_cutoff,
                     },
-                )
-                as_of = _iso_date(values.get("as_of"), "as_of")
-                _require_research_cutoff(
-                    as_of, self.preview_server.state.research_cutoff
-                )
-                start = _iso_date(values.get("from"), "from")
-                end = _iso_date(values.get("to", as_of.isoformat()), "to")
-                horizon = _nonnegative_int(values.get("horizon", "5"), "horizon", 30)
-                group_by = values.get("group_by", "board")
-                view = values.get("view", "RETROSPECTIVE")
-                if (
-                    start > end
-                    or end > as_of
-                    or horizon not in OUTCOME_HORIZONS
-                    or group_by not in LIMIT_HISTORY_GROUP_BYS
-                    or view not in {"RETROSPECTIVE", "AS_SAVED"}
-                ):
-                    raise PreviewHttpError(
-                        400,
-                        "LIMIT_HISTORY_QUERY_INVALID",
-                        "历史研究日期、期限或分组无效",
-                    )
-                research_date = None
-                if values.get("research_date") is not None:
-                    today = datetime.now(timezone(timedelta(hours=8))).date()
-                    research_date = _iso_date(
-                        values.get("research_date"), "research_date"
-                    )
-                    if research_date > today:
-                        raise PreviewHttpError(
-                            400,
-                            "CATALYST_RESEARCH_DATE_INVALID",
-                            "研究自然日不得晚于今天。",
-                        )
-                    if research_date < as_of:
-                        raise PreviewHttpError(
-                            400,
-                            "CATALYST_RESEARCH_DATE_INVALID",
-                            "研究自然日不得早于历史观察日 as_of。",
-                        )
-                sessions = _official_calendar(as_of)["sessions"]
-                if as_of not in sessions:
-                    raise PreviewHttpError(
-                        400,
-                        "LIMIT_HISTORY_QUERY_INVALID",
-                        "历史观察日须为官方交易会话。",
-                    )
-                board_kind = values.get("board_kind")
-                board_native_id = values.get("board_native_id")
-                if board_kind is not None and board_kind not in {"INDUSTRY", "CONCEPT"}:
-                    raise PreviewHttpError(
-                        400,
-                        "LIMIT_HISTORY_QUERY_INVALID",
-                        "历史研究板块类型仅支持 INDUSTRY / CONCEPT。",
-                    )
-                if board_native_id is not None:
-                    board_native_id = board_native_id.strip() or None
-                if (board_kind is None) != (board_native_id is None):
-                    raise PreviewHttpError(
-                        400,
-                        "LIMIT_HISTORY_QUERY_INVALID",
-                        "按板块筛选历史研究时须同时指定 board_kind 与 board_native_id。",
-                    )
-                theme_id_raw = values.get("theme_id")
-                theme_id = (
-                    _positive_id(theme_id_raw, "CATALYST_THEME_ID_INVALID", "主题ID")
-                    if theme_id_raw
-                    else None
-                )
-                result = read_limit_history(
-                    self.preview_server.state.config,
-                    start=start,
-                    end=end,
-                    as_of=as_of,
-                    sessions=sessions,
-                    horizon=horizon,
-                    group_by=group_by,
-                    view=view,
-                    research_date=research_date,
-                    sample_group=values.get("sample_group"),
-                    board_kind=board_kind,
-                    board_native_id=board_native_id,
-                    theme_id=theme_id,
-                    offset=_nonnegative_int(values.get("offset", "0"), "offset"),
-                    limit=_positive_int(
-                        _nonnegative_int(values.get("limit", "50"), "limit", 100),
-                        "limit",
-                        100,
-                    ),
                 )
                 self._send_json(200, {"ok": True, **result})
                 return
