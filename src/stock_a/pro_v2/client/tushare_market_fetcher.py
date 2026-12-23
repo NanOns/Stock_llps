@@ -197,9 +197,13 @@ class TushareProClient:
         on_quota_exhausted: Callable[[str, str], None] | None = None,
     ) -> None:
         self.config = config or load_pro_v2_config(validate_volume=False)
+        default_ledger_path = (
+            self.config.inbox_root / "_quota_ledger.json" if pro_api is None else None
+        )
         self.rate_limiter = rate_limiter or TokenBucketRateLimiter(
             max_calls_per_minute=self.config.tushare.max_calls_per_minute,
             daily_quota_limit=self.config.tushare.daily_quota_limit,
+            ledger_state_path=default_ledger_path,
             minute_cooldown_seconds=float(self.config.tushare.minute_cooldown_seconds),
         )
         self._pro_api = pro_api

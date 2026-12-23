@@ -177,11 +177,11 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
     ),
     "disclosure_date": ApiUnitSpec(
         "disclosure_date",
-        3000,
+        6000,
         {},
         {},
         ("ts_code", "end_date", "ann_date"),
-        note="含 modify_date",
+        note="官方上限6000，含 modify_date",
     ),
     "daily": ApiUnitSpec(
         "daily",
@@ -326,8 +326,15 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "pit_ann_date", "update_flag"),
-        force_float_cols=("free_cashflow",),
-        note="free_cashflow强转Float64",
+        force_float_cols=(
+            "free_cashflow",
+            "n_cashflow_act",
+            "n_cashflow_inv_act",
+            "n_cash_flows_fnc_act",
+            "n_incr_cash_cash_equ",
+            "c_cash_equ_end_period",
+        ),
+        note="保留n_incr_cash_cash_equ供V4 pcfNcfTTM，n_cashflow_act供经营现金流质量",
     ),
     "fina_indicator": ApiUnitSpec(
         "fina_indicator",
@@ -364,7 +371,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "last_parent_net": 10000.0,
         },
         {},
-        ("ts_code", "end_date", "pit_ann_date", "update_flag"),
+        ("ts_code", "end_date", "pit_ann_date", "type"),
         force_float_cols=(
             "p_change_min",
             "p_change_max",
@@ -372,7 +379,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "net_profit_max",
             "last_parent_net",
         ),
-        note="万元->元",
+        note="万元->元；官方表无update_flag，不以固定零冒充更正证据",
     ),
     "express": ApiUnitSpec(
         "express",
@@ -474,31 +481,56 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "d0_ma5:f64 d0_ma10:f64 d0_ma20:f64 d0_phc20:f64 d0_phh20:f64 d0_ols20_slope:f64 d0_ols20_r2:f64 d0_liq20_median:f64 d0_amr20:f64"
     ),
     "daily_cross_section": _s(
-        "trade_date:date ts_code:cat bar_state:cat is_research_universe:bool is_bj:bool is_st:bool sw_l1_code:cat sw_l2_code:cat "
-        "raw_close:f64 pct_chg:f64 raw_amount:f64 turnover_rate:f64 turnover_rate_f:f64 turnover_pct60:f64 total_mv:f64 circ_mv:f64 "
-        "pe_ttm:f64 pb:f64 dv_ttm:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 dv_ttm_pct5y:f64 rps20:f64 rps60:f64 rps120:f64 "
-        "d0_signal:cat d1_structure:cat d2_state:cat risk_lower_bound:f64 risk_upper_bound:f64 "
+        "trade_date:date ts_code:cat bar_state:cat is_research_universe:bool is_bj:bool is_st:bool "
+        "sw_l1_code:cat sw_l2_code:cat sw_l3_code:cat "
+        "raw_close:f64 pct_chg:f64 raw_amount:f64 up_limit:f64 down_limit:f64 "
+        "turnover_rate:f64 turnover_rate_f:f64 turnover_pct60:f64 total_mv:f64 circ_mv:f64 "
+        "pe_ttm:f64 pb:f64 ps_ttm:f64 dv_ttm:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 dv_ttm_pct5y:f64 "
+        "rps5:f64 rps5_chg1:f64 rps5_chg3:f64 rps20:f64 rps20_chg1:f64 rps20_chg3:f64 rps60:f64 rps120:f64 "
+        "ma_bull:bool d0_signal:cat d1_structure:cat d2_state:cat active_d2_episode_count:i32 "
+        "risk_lower_bound:f64 risk_upper_bound:f64 "
         "improvement_age_status:cat improvement_age_sessions:i32 priority_v1_rank:i32 enhanced_v2_score:f64 "
         "sw_l2_loo_confirmed_raw:f64 r03_support_sector_code:cat r03_support_level:cat r03_loo_qual_tier:cat "
         "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 f_score:u8 sue:f64 sloan_accrual:f64 "
-        "moneyflow_net_yuan:f64 moneyflow_net_ratio:f64"
+        "moneyflow_net_yuan:f64 moneyflow_net_ratio:f64 exclusion_reason:str"
     ),
     "w1_core_freeze": _s(
-        "trade_date:date ts_code:cat bar_state:cat is_research_universe:bool is_bj:bool is_st:bool sw_l1_code:cat sw_l2_code:cat "
+        "trade_date:date ts_code:cat observed_at:str pit_coverage_status:cat "
+        "bar_state:cat is_research_universe:bool is_bj:bool is_st:bool sw_l1_code:cat sw_l2_code:cat "
         "raw_close:f64 pct_chg:f64 raw_amount:f64 turnover_rate:f64 turnover_rate_f:f64 total_mv:f64 circ_mv:f64 "
-        "pe_ttm:f64 pb:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 d0_signal:cat d1_structure:cat d2_state:cat priority_v1_rank:i32 "
-        "r03_support_sector_code:cat r03_loo_qual_tier:cat risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 w1_snapshot_seq:i64"
+        "pe_ttm:f64 pb:f64 ps_ttm:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 "
+        "ma_bull:bool rps5:f64 rps20:f64 sw_l2_loo_confirmed_raw:f64 "
+        "d0_signal:cat d1_structure:cat d2_state:cat priority_v1_rank:i32 "
+        "r03_support_sector_code:cat r03_loo_qual_tier:cat "
+        "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 "
+        "trigger_reason:str exclusion_reason:str rule_version:str w1_snapshot_seq:i64"
+    ),
+    "d2_episode_state": _s(
+        "trade_date:date ts_code:cat episode_id:str parent_episode_id:str state:cat "
+        "birth_date:date anchor_price:f64 invalidation_line:f64 age_sessions:i32 "
+        "interrupted_kind:cat reentry_count:i32 is_active:bool"
+    ),
+    "r03_frozen_baskets": _s(
+        "trade_date:date event_id:str sector_level:cat sector_code:cat ts_code:cat "
+        "birth_date:date birth_price_source:cat suspend_quote_age:i32 "
+        "seed_benchmark_ret:f64 basket_benchmark_ret:f64 is_event_active:bool"
     ),
     "limit_events": _s(
         "trade_date:date ts_code:cat board_group:cat is_st:bool limit_regime_status:cat up_limit:f64 down_limit:f64 "
-        "raw_close:f64 is_limit_up:bool is_limit_down:bool is_broken_limit_up:bool is_one_word_up:bool streak_days:i32"
+        "raw_close:f64 is_limit_up:bool is_limit_down:bool is_broken_limit_up:bool is_one_word_up:bool streak_days:i32 "
+        "prior_pattern:cat fwd_ret_1d:f64 fwd_ret_3d:f64 fwd_ret_5d:f64 fwd_ret_10d:f64 fwd_ret_20d:f64 fwd_ret_30d:f64 "
+        "fwd_maturity_status:cat fwd_last_matured_date:date"
     ),
     "limit_board_coverage_day": _s(
-        "trade_date:date board_group:cat n_total:i32 k_limit_up:i32 excluded_st:i32 touched_not_closed:i32 limit_data_missing:i32 unknown_outside_roster:i32"
+        "trade_date:date board_group:cat n_total:i32 k_limit_up:i32 n_total_ex_st:i32 k_limit_up_ex_st:i32 "
+        "st_limit_up_count:i32 excluded_st:i32 touched_not_closed:i32 limit_data_missing:i32 unknown_outside_roster:i32"
     ),
     "sector_daily_metrics": _s(
         "trade_date:date sector_level:cat sector_code:cat sector_name:str member_count:i32 active_count:i32 "
-        "wilson_lower:f64 qual_tier:cat rotation_state:cat has_suspended_birth_member:bool overlap_score:f64 moneyflow_net_yuan:f64 median_pe_ttm_pct5y:f64"
+        "wilson_lower:f64 qual_tier:cat rotation_state:cat has_suspended_birth_member:bool overlap_score:f64 "
+        "limit_up_count:i32 limit_up_count_ex_st:i32 expected_limit_up:f64 excess_limit_up:f64 "
+        "commonality_lift:f64 commonality_lift_ex_st:f64 evolution_streak_days:i32 "
+        "moneyflow_net_yuan:f64 median_pe_ttm_pct5y:f64"
     ),
     "tdx_gn_today_only": _s("observed_date:date gn_code:cat gn_name:str ts_code:cat"),
     "market_thermometer": _s(
@@ -638,10 +670,74 @@ def apply_unit_standardization(df: pl.DataFrame, api_name: str) -> pl.DataFrame:
     return result.with_columns(scale_exprs) if scale_exprs else result
 
 
-def sanitize_df(df: pl.DataFrame, table_name: str) -> pl.DataFrame:
-    """按目标全湖 Schema 补齐缺失列、强转类型，并将全部浮点 NaN/±Inf 清洗为 None。"""
+# 每张全湖表的非空必选业务键（非空批次绝不允许缺失或转为 NULL）
+TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "dims/trade_cal": ("exchange", "trade_date"),
+    "dims/stock_basic": ("ts_code",),
+    "dims/security_alias_map": ("canonical_security_id", "ts_code"),
+    "dims/namechange": ("ts_code", "start_date"),
+    "dims/sw_industry_classify": ("index_code",),
+    "dims/sw_industry_members": ("ts_code", "in_date"),
+    "price_features_by_sym": ("ts_code", "trade_date"),
+    "daily_cross_section": ("trade_date", "ts_code"),
+    "w1_core_freeze": ("trade_date", "ts_code"),
+    "d2_episode_state": ("trade_date", "ts_code", "episode_id"),
+    "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
+    "limit_events": ("trade_date", "ts_code"),
+    "limit_board_coverage_day": ("trade_date", "board_group"),
+    "sector_daily_metrics": ("trade_date", "sector_level", "sector_code"),
+    "tdx_gn_today_only": ("observed_date", "gn_code", "ts_code"),
+    "market_thermometer": ("trade_date",),
+    "symbol_details/moneyflow_margin": ("ts_code", "trade_date"),
+    "symbol_details/top_list_inst": ("ts_code", "trade_date", "seq_no"),
+    "symbol_details/block_trade": ("ts_code", "trade_date", "row_seq"),
+    "symbol_details/top10": ("ts_code", "end_date", "holder_name"),
+    "symbol_details/fundamentals_pit": ("ts_code", "end_date", "pit_ann_date"),
+    "symbol_details/dividend": ("ts_code", "end_date", "ann_date"),
+    "symbol_details/forecast_express": (
+        "ts_code",
+        "source_kind",
+        "end_date",
+        "pit_ann_date",
+    ),
+    "symbol_details/holdernumber": ("ts_code", "end_date", "ann_date"),
+    "symbol_details/holdertrade": ("ts_code", "ann_date", "holder_name", "in_de"),
+    "symbol_details/pledge": ("ts_code", "end_date"),
+    "symbol_details/repurchase": ("ts_code", "ann_date"),
+}
+
+
+def sanitize_df(
+    df: pl.DataFrame,
+    table_name: str,
+    *,
+    strict_columns: bool = False,
+) -> pl.DataFrame:
+    """按目标全湖 Schema 校验必选业务键与日期、补齐合法可空列、强转类型并清洗浮点 NaN/±Inf。
+
+    安全红线：
+    - 0 行输入（即便不含目标列）直接返回目标 0 行强类型空表，绝不凭空生成 1 行全 NULL；
+    - 非空输入缺少必选业务键列、必选业务键含 NULL 或日期列解析产生新增 NULL 一律抛 ValueError。
+    """
     schema = get_table_schema(table_name)
+    if df.height == 0:
+        return create_empty_polars_df(table_name)
+
+    schema_names = {field.name for field in schema}
+    if strict_columns:
+        unknown_cols = sorted(set(df.columns) - schema_names)
+        if unknown_cols:
+            raise ValueError(
+                f"表 {table_name} 存在未登记列（防静默丢列）：{unknown_cols}"
+            )
+
+    required_keys = TABLE_REQUIRED_KEYS.get(table_name, ())
+    missing_req = [k for k in required_keys if k not in df.columns]
+    if missing_req:
+        raise ValueError(f"表 {table_name} 非空批次缺少必选业务键列：{missing_req}")
+
     exprs: list[pl.Expr] = []
+    date_checks: list[tuple[str, int]] = []
     for field in schema:
         target = _pa_to_pl_dtype(field.type)
         if field.name not in df.columns:
@@ -660,12 +756,20 @@ def sanitize_df(df: pl.DataFrame, table_name: str) -> pl.DataFrame:
             src_dtype = df.schema[field.name]
             if isinstance(src_dtype, (pl.String, pl.Categorical)):
                 cleaned_str = col_expr.cast(pl.String, strict=False).str.strip_chars()
+                non_empty_cnt = int(
+                    df.select(
+                        (cleaned_str.is_not_null() & (cleaned_str != "")).sum()
+                    ).item()
+                )
+                date_checks.append((field.name, non_empty_cnt))
                 parsed_iso = cleaned_str.str.to_date("%Y-%m-%d", strict=False)
                 parsed_compact = cleaned_str.str.to_date("%Y%m%d", strict=False)
                 exprs.append(
                     pl.coalesce([parsed_iso, parsed_compact]).alias(field.name)
                 )
             else:
+                non_null_cnt = int(df.select(col_expr.is_not_null().sum()).item())
+                date_checks.append((field.name, non_null_cnt))
                 exprs.append(col_expr.cast(pl.Date, strict=False).alias(field.name))
         elif isinstance(target, pl.Categorical):
             exprs.append(
@@ -675,4 +779,21 @@ def sanitize_df(df: pl.DataFrame, table_name: str) -> pl.DataFrame:
             )
         else:
             exprs.append(col_expr.cast(target, strict=False).alias(field.name))
-    return df.select(exprs)
+
+    result = df.select(exprs)
+    for col_name, expected_non_null in date_checks:
+        actual_non_null = int(
+            result.select(pl.col(col_name).is_not_null().sum()).item()
+        )
+        if actual_non_null < expected_non_null:
+            raise ValueError(
+                f"表 {table_name} 日期列 {col_name} 含无法解析的非法日期值"
+                f"（有效非空 {actual_non_null}/{expected_non_null}）"
+            )
+    for req_key in required_keys:
+        null_cnt = int(result.select(pl.col(req_key).is_null().sum()).item())
+        if null_cnt > 0:
+            raise ValueError(
+                f"表 {table_name} 必选业务键列 {req_key} 含 {null_cnt} 条 NULL 记录"
+            )
+    return result

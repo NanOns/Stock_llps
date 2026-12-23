@@ -1,6 +1,6 @@
 # Stock A × Tushare Pro V2.3 分阶段开发实施计划书
 
-> **文档版本**：V1.3（`FINAL / READY_FOR_EXECUTION`｜基于 `PRD/TDD FINAL V2.3` + `T1 账号实测 39/39 PASS` + **3 轮独立只读红队审计全量闭环修订**）  
+> **文档版本**：V1.4（`FINAL / READY_FOR_EXECUTION`｜基于 `PRD/TDD FINAL V2.4` + `T1 账号实测 39/39 PASS` + **2026-12-23 线上独立审计 01–12 项全量闭环修订**）  
 > **编制日期**：2026-12-23  
 > **目标分支**：`feat/tushare-pro-v2`（完全独立分支，100% 不碰 `dev` / `main` 与老库 `stock_a` 及生产端口 `28765`）  
 > **目标数据库**：独立新库 `127.0.0.1:5432/stock_a_v2`（schema `stock`，属主 `stock_a`，已建库连通，8 张轻量表 `< 60 MB`，迁移独立从 `0001_pro_v2_init.sql` 起算）  
@@ -31,8 +31,8 @@
 | **`moneyflow_hsgt` 北向资金** | `2024-08-19` 后 `north_money`/`south_money`/`hgt`/`sgt` **非空且为字符串类型**（实为总成交额/百万元） | 入湖强转 `Float64`（空串转 `None`）；严格按 `trade_date < 2024-08-19`（净买入）vs `>= 2024-08-19`（总成交额）双轨物理隔离 |
 | **`margin` & `margin_detail`** | `margin` 返回 3 行**含 `exchange_id='BSE'`（北交所）**；`margin_detail` 4,494 行**含 ETF（如 `510050.SH`）** | `margin` 温度计聚合**强制过滤 `exchange_id IN ('SSE','SZSE')`**；`margin_detail` 入湖/明细**强制半连接 `stock_basic` 剔除 ETF/基金**，研究口径过滤 `~is_bj` |
 | **`stock_basic` & `stk_limit`** | `stock_basic(L)` 已达 **5,584 行**（逼近 6,000 上限，含 `920097.BJ`），`stock_basic(D)` 默认仅 6 列且含 **`T600018.SH`**（7 位退市码）；`stk_limit` 单日 **5,660 行**（达 5,800 上限 97.6%） | `stock_basic` 显式传全量 `fields` 并按 `exchange IN ('SSE','SZSE','BSE')` 分拉合并；`normalize_ts_code()` 显式兼容 `^T\d{6}\.(SH\|SZ)$`；`stk_limit` 超 90% 阈值改按 `offset/limit` 或 `ts_code` 分批防截断 |
-| **`stk_holdertrade` & `cashflow` & `trade_cal`** | `stk_holdertrade` 实测 `total_share/after_share/after_ratio/avg_price` 全 `null`；`cashflow.free_cashflow` 全 `null`；`trade_cal` 日期列名为 `cal_date` | 近 90 日净减持直接汇总 `change_ratio / 100.0`（缺失时再关联 `daily_basic.total_share * 10000`）；`free_cashflow` 显式强转 `Float64` 防 `Null` dtype；`trade_cal` 入湖重命名 `cal_date -> trade_date` |
-| **`index_daily` / `index_member_all` / `disclosure_date`** | `399317.SZ`（国证 A 指）、`index_member_all`（`Y/N`）、`disclosure_date`（含 `modify_date`，按 `end_date` 返回 5,508 行）全部实测通过 | 8 大指数常量与制度日历统一放 `config/contracts/`（`.py` 内零硬编码日期/代码字面量）；`index_member_all` 按 L1 分拉 `Y/N` 触顶 2000 下钻 L2/L3 |
+| **`stk_holdertrade` & `cashflow` & `trade_cal`** | `stk_holdertrade` 实测 `total_share/after_share/after_ratio/avg_price` 全 `null`；`cashflow.free_cashflow` 全 `null`；`trade_cal` 日期列名为 `cal_date` | 近 90 日净减持按方向（`DE - IN`）汇总 `change_ratio / 100.0`，缺失比例时须关联事件对应日期的已标准化流通股本 **`daily_basic.float_share`**（不可证则置 `UNKNOWN`，禁误用总股本）；`cashflow` 强转 `Float64` 显式保留 **`n_incr_cash_cash_equ`**（供 V4 `pcfNcfTTM`）与 `n_cashflow_act`；`trade_cal` 入湖重命名 `cal_date -> trade_date` |
+| **`index_daily` / `index_member_all` / `disclosure_date` / `forecast`** | `399317.SZ`（国证 A 指）、`index_member_all`（`Y/N`）、`disclosure_date`（含 `modify_date`，官方上限 `6,000`，按 `end_date` 返回 5,508 行）实测通过；`forecast` 官方表不含 `update_flag` | 8 大指数常量与制度日历统一放 `config/contracts/`；`disclosure_date` 限额设为 `6,000` 并走 `offset/limit` 分页；`forecast` 去重键为 `(ts_code, end_date, pit_ann_date, type)`，不以固定 `"0"` 冒充更正证据；`rate_limiter` 按接口每日 `100,000` 次上限+落盘持久化+60s 滑动窗硬上限 |
 
 ---
 
@@ -58,11 +58,11 @@ flowchart TD
 | :---: | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
 | **Phase 0** | 依赖安装、Git 守卫 & `runtime_config.py` 白名单适配、R15 合规首提交（含 `0001_pro_v2_init.sql`）、应用 8 表迁移、`config`/`rate_limiter`/`schemas`/`pg_state` 底座（1,660 行） | 无（T1 已 PASS） | 0.5 天 | `LOCAL_AUDIT_PASS` | 100% | `stock_a_git_guard.py` 与 `load_runtime_config()` 均 PASS；8 表（含 `lease_token UUID`）+中文注释落 `stock_a_v2` 读回零错；0 行占位 Parquet 可被 DuckDB 零错查询；老库 `stock_a` 零变化 | `RESULT_V2_P0.md` |
 | **Phase 1** | 31 接口双模块采集器（100% Tushare 原生 + 单位白名单）、不可变快照与 PG 读租约 GC、进程唯一 DuckDB 游标池、50 股小样本+最小基底投影闭环（3,040 行） | Phase 0 | 1.5 天 | `LOCAL_AUDIT_PASS` | 100% | 50 股样本 31 接口拉齐进 `raw/`（16 分桶+年分区）；T1 全部字段/单位陷阱过关；三态限流解析（无权/分控/日控）验证通过；最小 50 股基底快照支持并发读+发布 0 冲突、单股 5 年 QFQ/周月 K `≤ 30ms` | `RESULT_V2_P1.md` |
-| **Phase 2** | 6 大自研算法核心模块向量化 + 修复 2 项旧 Bug + **双集 Parity Harness 严格对账**（4,000 行） | Phase 1 | 2.5 天 | `TODO` | 0% | **【硬门禁 G2】** `400×400` 密集集 + `20×1500` 长窗集离散结论 **100% 一致**、连续误差 `≤ 1e-6`；`state.py` CORE 死锁与 `limit_commonality.py` 名录外污染成对反例 PASS | `RESULT_V2_P2.md` |
-| **Phase 3** | 资金筹码五维排雷、PIT 财报（F-Score/SUE/Sloan）、双轨温度计+独立截面物化器、观察池跟踪（含自选/老库只读导入）、Wave 0–4 调度与 **5 年全市场一次性初始化**（3,300 行） | Phase 2 | 2.5 天（含 5.5–6.5h 初始化） | `TODO` | 0% | **【硬门禁 G3】** 50 股全波段演练 PASS → 5,500+ 股 5 年全量初始化闭环（100 股 `_inbox` 追加+1,000 股/单域合桶防写放大）；5 年重算 `≤ 30s`、增量 `≤ 2s`、峰值内存 `≤ 2.5 GB`、稳态磁盘 `≤ 10 GB`；T3/T4/T5 PASS | `RESULT_V2_P3.md` |
-| **Phase 4** | 动态因子注册表（DAG+Barra）、AST 白名单高速回测、`AGY_V4/Astra V4` 7 项契约适配、20 个 `/api/v2/*` 路由、`cli.py`/`preview_http.py` V2 独立启动模式挂载（2,980 行） | Phase 3 | 2.0 天 | `TODO` | 0% | `product-serve --pro-v2` 启动 **0 触碰老库 `stock_a`（跳过 `DataJobCoordinator`）**；20 路由契约+边界反例全 PASS（含 `64KB` 回测/筛选、`2MB` 资产导入、`V4` 7 项契约）；首屏 `≤ 20ms`、筛选 `≤ 100ms`、回测 `1–3s` | `RESULT_V2_P4.md` |
-| **Phase 5** | `web/product/` 全部 10+ 处断点修复（含 `catalyst-evidence.js`/`search.js`/`event-detail.js`/`chart-adapters.js`/`static_assets.py`）、8 主导航页切 V2 + `#/catalysts` 脱钩、**T6 1920×1080 真实浏览器验收** | Phase 4 | 2.0 天 | `TODO` | 0% | **【硬门禁 G1】** 全部断点闭合；1920×1080 浏览器走通黄金闭环（切日→筛选→同尺 K 线→入池→晚到数据零改写 17:20 信号）；前端静态扫描 0 处遗留 `/api/preview/*`、`/api/product/*`、`/api/source-symbol/*` | `RESULT_V2_P5.md` |
-| **Phase 6** | 按「保留清单」剥离 `cli.py`/精简 `preview_http.py`、注销旧路由、22 万行旧泥潭成建制退役、完整灾备恢复演练、50 股跨源对照与终验推送 | Phase 5 (`LOCAL_AUDIT_PASS`) | 1.0 天 | `TODO` | 0% | 全部新源码满足 `AGENTS.md` A04（单文件 `≤ 3,000 行`）与职责清晰；全仓 AST 0 死链、`python -m stock_a product-serve` 正常启动；`verify_pro_v2.py` T1–T6 一键全 PASS；灾备恢复一致；`ruff`/`prettier`/Git 守卫 0 错并推 `feat/tushare-pro-v2` | `RESULT_V2_P6.md` |
+| **Phase 2** | 6 大自研算法核心模块向量化 + 修复 2 项旧 Bug + **双集 Parity Harness 严格对账（A 类旧核 / B 类已批准变更 / 换源差异三类拆分，含 `V02/V07/V10`）** | Phase 1 | 2.5 天 | `TODO` | 0% | **【硬门禁 G2】** A 类同源同输入 `400×400` + `20×1500` 离散结论 **100% 一致**、连续误差 `≤ 1e-6`；B 类已批准变更（涨停含 ST 双口径、2026-07-06 主板 ST 10%、R03 停牌 ≤20 日出生、CORE 死锁与名录外污染修复）独立手算并单列差异；`V02/V07/V10` PASS | `RESULT_V2_P2.md` |
+| **Phase 3** | 资金筹码五维排雷、PIT 财报（F-Score/SUE/Sloan）、双轨温度计+独立截面物化器、观察池跟踪、Wave 0–4 调度、**50 股跨源对照提前核验**与 **5 年全市场一次性初始化**（含 `V03/V04/V05/V08/V09`） | Phase 2 | 2.5 天（含 5.5–6.5h 初始化） | `TODO` | 0% | **【硬门禁 G3】** 50 股全波段演练 + 50 股跨源对照 PASS → 5,500+ 股 5 年全量初始化闭环；5 年重算 `≤ 30s`、增量 `≤ 2s`、流式峰值内存目标 `≤ 2.5 GB`（硬上界 `≤ 8 GB`）、稳态磁盘 `≤ 10 GB`；`T3/T4/T5` 与 `V03/V04/V05/V08/V09` PASS | `RESULT_V2_P3.md` |
+| **Phase 4** | 动态因子注册表（DAG+Barra）、AST 白名单高速回测（含 `V12`）、`AGY_V4/Astra V4` 7 项契约适配、20 个 `/api/v2/*` 路由、`cli.py`/`preview_http.py` V2 独立启动模式挂载 | Phase 3 | 2.0 天 | `TODO` | 0% | `product-serve --pro-v2` 启动 **0 触碰老库 `stock_a`**；20 路由契约+边界反例与 `V12` 全 PASS（T+1 开盘涨停保守拒买、`H=1` T+1 开盘买→T+2 收盘卖、按标签成熟日切分样本外、`V4` `pcfNcfTTM` 用 `n_incr_cash_cash_equ`）；首屏 `≤ 20ms`、筛选 `≤ 100ms`、回测 `1–3s` | `RESULT_V2_P4.md` |
+| **Phase 5** | `web/product/` 全部 10+ 处断点修复、8 主导航页切 V2 + `#/catalysts` 脱钩、**T6 1920×1080 真实浏览器验收（含 `V13` 与灾备演练前置）** | Phase 4 | 2.0 天 | `TODO` | 0% | **【硬门禁 G1】** 全部断点闭合；1920×1080 浏览器走通黄金闭环与 `V13`（历史无冻结提示、迟开机、多谱系同股、退出后回看、灾备备份恢复演练）；前端静态扫描 0 处遗留旧路由 | `RESULT_V2_P5.md` |
+| **Phase 6** | 按「保留清单」剥离 `cli.py`/精简 `preview_http.py`、注销旧路由、22 万行旧泥潭成建制退役、灾备复核与终验推送 | Phase 5 (`LOCAL_AUDIT_PASS`) | 1.0 天 | `TODO` | 0% | 全部新源码满足 `AGENTS.md` A04（单文件 `≤ 3,000 行`）；全仓 AST 0 死链；`verify_pro_v2.py` T1–T6 + `V01–V13` 一键全 PASS；`ruff`/`prettier`/Git 守卫 0 错并推 `feat/tushare-pro-v2`（若正式改库名须同步改 `config.py`/`pg_state.py` 强校验） | `RESULT_V2_P6.md` |
 
 ---
 
@@ -262,7 +262,7 @@ flowchart TD
 - **`P6-02`**：将完整备份包（`lake/raw/` + `lake/derived/w1_core_freeze/` + `stock_a_v2` 8 表 `pg_dump` + `config/private/` + 自定义 `factors/`）恢复至 `G:/codex_tmp/restore_drill/`，重建 `derived/snapshots/` 验证 100% 一致后清理临时目录。
 - **`P6-03`**：严格将换源口径差与算法实现分开归因；验证只读老库导入 Focus 打标 `LEGACY_IMPORTED` 且零写老库。
 - **`P6-04`**：逐文件核查 `git diff --cached`，通过 `ruff format --check src/stock_a`、`ruff check --select E701,E702 src/stock_a`、`prettier --check`、`devtools/stock_a_git_guard.py`，中文提交并 `git push origin feat/tushare-pro-v2`（严禁碰 `main`/`dev`）。
-- **Phase 6 收口扶正约定（用户已确认）**：Phase 0 已直接采用无 `pro_v2_` 前缀的 8 张原生表名（`wave_watermark / active_snapshot / backfill_checkpoint / job_runs / user_watchlist / watch_pool / watch_daily_track / snapshot_leases`）；待 Phase 6 旧代码退役完成后，将 `src/stock_a/pro_v2/*` 扁平扶正至 `src/stock_a/*`、`migrations_v2/` 归位 `migrations/`，并在正式切换主线时由超管将 `stock_a` 归档为 `stock_a_legacy`、`stock_a_v2` 扶正改名为 `stock_a` 并同步更新 `config/runtime.defaults.json`。
+- **Phase 6 收口扶正约定（用户已确认）**：Phase 0 已直接采用无 `pro_v2_` 前缀的 8 张原生表名（`wave_watermark / active_snapshot / backfill_checkpoint / job_runs / user_watchlist / watch_pool / watch_daily_track / snapshot_leases`）；待 Phase 6 旧代码退役完成后，将 `src/stock_a/pro_v2/*` 扁平扶正至 `src/stock_a/*`、`migrations_v2/` 归位 `migrations/`；正式切换主线改库名（`stock_a_v2 -> stock_a`）须同步解除 `config.py` / `pg_state.py` 中的 `stock_a_v2` 强校验并先完成完整灾备与回退验证，现阶段绝不改库名。
 
 ---
 

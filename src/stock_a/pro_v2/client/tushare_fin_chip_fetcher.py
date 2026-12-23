@@ -266,7 +266,8 @@ class TushareFinChipFetcher:
             return df
         df = apply_unit_standardization(df, "forecast")
         df = parse_date_columns(df, ("ann_date", "end_date"))
-        df = _ensure_pit_and_update_flag(df, use_f_ann_date=False)
+        if "pit_ann_date" not in df.columns and "ann_date" in df.columns:
+            df = df.with_columns(pl.col("ann_date").alias("pit_ann_date"))
         return _sanitize_raw_floats(_dedup_by_spec(df, "forecast"))
 
     # ---------- #25 express ----------

@@ -46,6 +46,8 @@ YEAR_PARTITIONED_SNAPSHOT_TABLES: frozenset[str] = frozenset(
     {
         "price_features_by_sym",
         "daily_cross_section",
+        "d2_episode_state",
+        "r03_frozen_baskets",
         "limit_events",
         "sector_daily_metrics",
         "symbol_details/moneyflow_margin",
@@ -62,6 +64,8 @@ EXTERNAL_SNAPSHOT_TABLES: frozenset[str] = frozenset({"w1_core_freeze"})
 TABLE_SORT_AND_ROWGROUP: dict[str, tuple[tuple[str, ...], int]] = {
     "price_features_by_sym": (("ts_code", "trade_date"), 25_000),
     "daily_cross_section": (("trade_date", "ts_code"), 15_000),
+    "d2_episode_state": (("trade_date", "ts_code", "episode_id"), 25_000),
+    "r03_frozen_baskets": (("trade_date", "event_id", "ts_code"), 25_000),
     "limit_events": (("trade_date", "ts_code"), 25_000),
     "sector_daily_metrics": (("trade_date", "sector_level", "sector_code"), 25_000),
     "symbol_details/moneyflow_margin": (("ts_code", "trade_date"), 25_000),

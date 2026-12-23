@@ -231,7 +231,7 @@
     "tushare": {
       "tier_points": 2000,
       "max_calls_per_minute": 180,
-      "daily_quota_limit": 50000,
+      "daily_quota_limit": 100000,
       "timeout_seconds": 30,
       "minute_cooldown_seconds": 62
     },

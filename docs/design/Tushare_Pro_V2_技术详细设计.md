@@ -1,6 +1,6 @@
 # Stock A｜Tushare Pro 2000 积分全量升级与百倍提速重构 技术详细设计（FINAL V2.3）
 
-> **文档状态**：FINAL V2.3（`READY_FOR_CODING`｜已完成全新独立 5 轮串行子 Agent 红队审计与逐轮修订 + Astra 独立设计审计融合｜独立新库 `stock_a_v2`，8 张轻量表）  
+> **文档状态**：FINAL V2.4（`READY_FOR_CODING`｜已完成独立红队审计与 2026-12-23 线上独立审计 01–12 项全量闭环修订｜独立新库 `stock_a_v2`，8 张原生无前缀表）  
 > **适用范围**：`feat/tushare-pro-v2` 独立分支（独立新项目模式：独立新建 PG 库 `stock_a_v2` + 全新 Parquet 湖，100% 不碰 `dev` 与老库 `stock_a`）  
 > **技术栈**：Python 3.12+、`tushare`、`polars`、`numba`、`duckdb 1.5.5`、`pyarrow 24.0.0`、PostgreSQL 16（轻量状态库）、原生 ES Module 前端 `web/product/`
 
@@ -18,7 +18,7 @@
 - **PostgreSQL 独立新库（`127.0.0.1:5432/stock_a_v2`，100% 物理隔离老库 `stock_a`）**：仅存放 **7 张业务/观察池表 + 1 张跨进程读租约运行表 `pro_v2_snapshot_leases`（共 8 张 `< 60 MB`）** + `pg_advisory_lock` 全局发布串行锁，迁移独立从 `0001_pro_v2_init.sql` 起算，彻底摆脱老库 `stock_a` 的 `migration_ledger / identity.py / binding.py` 校验耦合，随时无损切回 `dev` 或生产 `28765`。
 - **依赖许可边界**：`polars` 核心库采用宽松开源 **MIT 协议**（商业化仅限云端 Polars Cloud），底层持久化全部为开放标准 Parquet，无厂商锁定与后续收费风险。
 
-### 1.2 新模块目录结构（单文件 ≤ 1,500 行，净代码 ≤ 15,000 行）
+### 1.2 新模块目录结构（遵循 `AGENTS.md` A04 单文件 ≤ 3,000 行，职责清晰，取消僵化总行数配额）
 
 ```text
 src/stock_a/pro_v2/
@@ -87,7 +87,7 @@ src/stock_a/pro_v2/
 | 1 | 日历 | `trade_cal` | 按年 | 6,000 | 全量按年拉 | 静态/年初 | `exchange='SSE'`，`is_open=1` |
 | 2 | 名录 | `stock_basic` | 按状态 | 6,000 | **`L`/`D`/`P` 三态分拉合并**（达 5,500 告警分页兜底） | 盘前 08:40 | 保留退市股；`is_bj = ts_code.endswith('.BJ')`；配套 `dims/security_alias_map` 维护吸并/重新上市/北交所 `920` 换码稳定 `canonical_security_id` |
 | 3 | 更名/ST | `namechange` | 按年/全量 | 6,000 | 按年分片；日常盘前增量 | 盘前 08:40 | 按 `(ts_code, start_date DESC, ann_date DESC)` 裁剪同日重叠为严格左闭右开 `[start_date, next_start_date)`；空 `end_date` 填 `9999-12-31`；独立正则分离 `is_st`（`ST/*ST/SST/S*ST/G*ST/PT`）与 `is_delisting_period`（`退$/^退市`） |
-| 4 | 财报日历 | `disclosure_date` | 按季度/日 | 3,000 | **Wave 4 驱动**：扫 `[T-7d, T]` `actual_date/pre_date/modify_date` 并集 | 盘后滚动 | 配合周末低速 20% 轮询兜底捕获财报更正/重述 |
+| 4 | 财报日历 | `disclosure_date` | 按季度/日 | **6,000** | **Wave 4 驱动**：扫 `[T-7d, T]` `actual_date/pre_date/modify_date` 并集；逼近上限走 `offset/limit` 分页防截断 | 盘后滚动 | 配合周末低速 20% 轮询兜底捕获财报更正/重述 |
 | 5 | 日线 | `daily` | 按 `trade_date` | 6,000 | 单日 ≤ 5,500，触及 ≥ 5,700 报错 | **15:30–16:30** | **`vol*100` 转股、`amount*1000` 转元**；停牌日缺行 |
 | 6 | 复权 | `adj_factor` | 按 `trade_date` | 6,000 | 单日全市场 | **15:30–16:30** | 永久存原始因子，供静态 HFQ 与动态 `T` 日 QFQ |
 | 7 | 估值 | `daily_basic` | 按 `trade_date` | 6,000 | 单日全市场 | **16:00–17:00** | `total_mv`/`circ_mv` 万元×10000 转元 |
@@ -99,17 +99,17 @@ src/stock_a/pro_v2/
 | 13 | 两融总 | `margin` | 按 `trade_date` | 6,000 | T+1 09:05 后拉 T 日 | **次日 08:30–09:05** | 沪深两市两融汇总 |
 | 14 | 两融明细 | `margin_detail` | 按 `trade_date` | 6,000 | T+1 09:05 后拉 T 日（含周五延迟重试） | **次日 08:30–09:05** | 个股融资余额/买入/偿还 |
 | 15 | 龙虎榜 | `top_list` | 按 `trade_date` | 6,000 | 单日全市场 | **20:00 左右** | 上榜个股汇总、净买入与异动原因 |
-| 16 | 龙虎机构 | `top_inst`（或东财公开免费补齐） | 按 `trade_date` | 6,000 | **T1 实测定权**：有权走 Tushare，拒权切东财 `akshare` 非阻塞补齐（仅限近期增量，历史 5 年不硬爬 6 万次反爬） | **20:00 左右** | **显式区分 `board_span`（`1D` vs `3D`）**：当日净买仅算 `1D`（防双算），多日净买剔重叠 `3D`；同 `reason` 下多条 `'机构专用'` 附 `seq_no` 全保留严禁按名称去重 |
+| 16 | 龙虎机构 | `top_inst`（2000 档 100% 原生） | 按 `trade_date` | 6,000 | **T1 实测 100% 原生有权**，彻底取消 `akshare` 爬虫依赖 | **20:00 左右** | **显式区分 `board_span`（`1D` vs `3D`）**：当日净买仅算 `1D`（防双算），多日净买剔重叠 `3D`；同 `reason` 下多条 `'机构专用'` 附 `seq_no` 全保留严禁按名称去重 |
 | 17 | 申万分类 | `index_classify` | 全量 | 2,000 | `src='SW2021'` L1/L2/L3 分拉 | 静态/季更 | 申万 2021 一/二/三级目录 |
 | 18 | 申万成分 | `index_member_all` | 按 `l1_code` + `is_new` | **2,000** | **显式分拉 `is_new='Y'` 与 `is_new='N'` 合并**，触顶 2000 按 L2/L3 拆片 | 盘后滚动 | 完整保留历史退出成员；空 `out_date` 填 `9999-12-31` |
-| 19–21 | 财务三表 | `income` / `balancesheet` / `cashflow` | **按 `ts_code`** | 2,000 | **首次统一提前至 `2018-01-01` 按股续传**（保 `2022-01-04` 起 SUE 8 季同比满窗）；日常 Wave 4 定向+周末兜底 | 盘后滚动 | `report_type='1'`；复合去重键 `(ts_code, end_date, pit_ann_date, update_flag)`；**PIT 取首行必排 `update_flag DESC`** |
-| 22 | 财务指标 | `fina_indicator` | **按 `ts_code` + 时间窗** | **100** | 按 `[2018-01-01..today]` 拆双时间窗拉；任何接口触上限 `90%`（如 `>=90` 行）强制 `end_date` 二分拆窗防静默截断 | 盘后滚动 | 复合去重键 `(ts_code, end_date, pit_ann_date, update_flag)`；**PIT 取首行必按 `(end_date DESC, pit_ann_date DESC, update_flag DESC)`** |
+| 19–21 | 财务三表 | `income` / `balancesheet` / `cashflow` | **按 `ts_code`** | 2,000 | **首次统一提前至 `2018-01-01` 按股续传**（保 `2022-01-04` 起 SUE 8 季同比满窗）；日常 Wave 4 定向+周末兜底 | 盘后滚动 | `report_type='1'`；复合去重键 `(ts_code, end_date, pit_ann_date, update_flag)`；**PIT 取首行必排 `update_flag DESC`**；`cashflow` 强转保留 `n_incr_cash_cash_equ`（供 V4 `pcfNcfTTM`）与 `n_cashflow_act` |
+| 22 | 财务指标 | `fina_indicator` | **按 `ts_code` + 时间窗** | **100** | 按 `[2018-01-01..today]` 拆双时间窗拉；任何接口触上限 `90%`（如 `>=90` 行）强制 `end_date` 二分拆窗防静默截断 | 盘后滚动 | 复合去重键 `(ts_code, end_date, ann_date)`（官方表不含 `f_ann_date/update_flag`）；仅对显式百分数列白名单 `/ 100.0` |
 | 23 | 分红除权 | `dividend` | 按 `ts_code` / `ann_date` | 2,000 | 首次按股拉取自 **`2020-01-01`（或全量）**起保 2022 F-Score 第 7 项上年同期送转还原；日常按 `ann_date`/`ex_date` | 盘后滚动 | 区分预案/实施公告/除权；已实施须 `coalesce(imp_ann_date, ex_date) <= T` |
-| 24–25 | 预告/快报 | `forecast` / `express` | `forecast` 按 `ann_date`（≤3500）；`express` 兼容 `ann_date` / `ts_code` | **3,500** / 2,000 | T1 实测公告日全市场能力，不行则走 Wave 4 按股定向补拉 | 盘后滚动 | 百分数字段一律 **`/ 100.0`**；**`express` 取 `yoy_dedu_np`（缺失标 `DEDU_UNAVAILABLE`），归母净利同比基于同口径自行重算，严禁跨口径互验误杀** |
+| 24–25 | 预告/快报 | `forecast` / `express` | `forecast` 按 `ann_date`（≤3500）；`express` 按 `ann_date` | **3,500** / 2,000 | T1 实测支持按公告日全市场查询 | 盘后滚动 | `forecast` 去重键 `(ts_code, end_date, pit_ann_date, type)`（官方无 `update_flag`，禁以固定零充当更正证据）；百分数 `/ 100.0`；`express` 基于 `n_income` 与上年 `yoy_net_profit` 重算增速（扭亏单列） |
 | 26 | 股东户数 | `stk_holdernumber` | 按 `ann_date` | 3,000 | 按月分片/日常按日 | 盘后滚动 | `ann_date <= T` 后按 **`end_date DESC`** 排序 |
 | 27 | 十大流通 | `top10_floatholders` | **按 `ts_code`** | 2,000 | 首次按股拉；日常同 Wave 4 定向+周末兜底 | 盘后滚动 | 复合去重键 `(ts_code, end_date, ann_date, holder_name)` |
-| 28 | 增减持 | `stk_holdertrade` | 按 `ann_date` | 3,000 | 按月分片/日常按日 | 盘后滚动 | 明确流通股分母与增减方向；`change_ratio / 100.0` 转小数 |
-| 29 | 股权质押 | `pledge_stat` | 首次按 `ts_code` / 日常按周快照 | **1,000** | 首次按股防 offset 截断；全市场周快照核齐后**消失的已解押股显式记 `0`（防假红灯延续 10 天）** | 周更/盘后 | 仅有截止日 `end_date` 无公告日，历史回看标 **`NON_PIT_END_DATE`** |
+| 28 | 增减持 | `stk_holdertrade` | 按 `ann_date` | 3,000 | 按月分片/日常按日 | 盘后滚动 | 明确增减方向（`DE - IN`）与同日已标准化流通股本 **`float_share`** 分母（不可证则标 `UNKNOWN`，禁误用总股本）；`change_ratio / 100.0` 转小数 |
+| 29 | 股权质押 | `pledge_stat` | 首次按 `ts_code` / 日常按周快照 | **1,000** | 首次按股防 offset 截断；本周缺行除非有清零证据或全市场周快照证实已解押，否则标末次已知日期与本期未知 | 周更/盘后 | 仅有截止日 `end_date` 无公告日，历史回看标 **`NON_PIT_END_DATE`** |
 | 30 | 回购 | `repurchase` | 按 `ann_date` | 2,000 | 按季分片/日常按日 | 盘后滚动 | 正向催化标签 |
 | 31 | 大宗交易 | `block_trade` | 按 `trade_date` | **1,000** | 达上限按 `ts_code` 前缀拆片；**严禁 `anti_join`！按 `trade_date` 整日完整拉齐后锁内先删后插整日替换（保留 `row_seq` 防合法同笔误删或重跑翻倍）** | **21:00 左右** | 量=万股、额=万元；折价率 = `1.0 - (price / raw_daily.close)` |
 
@@ -131,10 +131,12 @@ G:/Stock_A_Data/lake/
     │       ├── dims/                                  # 基础维表镜像（<15MB），API/DuckDB 100% 物理绝缘 raw/
     │       │   └── {trade_cal,stock_basic,security_alias_map,namechange,sw_industry_classify,sw_industry_members}.parquet   # 彻底移除 TDX GN，防历史快照/回测误读穿帮
     │       ├── price_features_by_sym/year=YYYY/part.parquet   # Float64 RAW+HFQ+bar_state/missing_cumsum+三条管道特征(含d0_*与hfq_atr20_prev), sort(ts_code,trade_date), row_group=25_000 -> 单股5年 <15ms
-    │       ├── daily_cross_section/year=YYYY/part.parquet     # sort(trade_date,ts_code), row_group=15_000; 含逐股真LOO结果、risk上/下界、improvement_age三态、双换手列 -> 单日筛选 <50ms
-    │       ├── limit_events/year=YYYY/part.parquet            # 按年分区，含ST、NO_PRICE_LIMIT、LIMIT_DATA_MISSING、历史制度与前置形态/1-30日结果
-    │       ├── limit_board_coverage_day.parquet               # 每日各板别N_r/K_r/excluded_st/touched_not_closed汇总（供E_g/lift_g与炸板率秒查）
-    │       ├── sector_daily_metrics/year=YYYY/part.parquet    # 按年分区，仅存申万PIT未剔除原生态板块指标(Native/Qual/Rotation/Overlap/资金流)；逐股真LOO存daily_cross_section
+    │       ├── daily_cross_section/year=YYYY/part.parquet     # sort(trade_date,ts_code), row_group=15_000; 含RPS5/20及1/3日变化、PS_TTM、限价、ma_bull、逐股真LOO、risk上/下界、improvement_age三态、双换手列 -> 单日筛选 <50ms
+    │       ├── d2_episode_state/year=YYYY/part.parquet        # D2多Episode并行存活谱系(episode_id/parent/anchor/invalidation_line/age/reentry)，跨年不断链
+    │       ├── r03_frozen_baskets/year=YYYY/part.parquet      # R03未结束事件真实冻结成员篮子与双基准，避免随成员变更重算历史
+    │       ├── limit_events/year=YYYY/part.parquet            # 按年分区，含ST、NO_PRICE_LIMIT、LIMIT_DATA_MISSING、历史制度与前置形态/1-30日成熟结果(历史切日自动隐藏T后成熟值)
+    │       ├── limit_board_coverage_day.parquet               # 每日各板别含ST与不含ST双口径N_r/K_r/st_limit_up_count/excluded_st/touched_not_closed汇总
+    │       ├── sector_daily_metrics/year=YYYY/part.parquet    # 按年分区，申万PIT板块Native/Qual/Rotation/Overlap/涨停共性期望与Lift双口径/跨日演化/资金流；逐股真LOO存daily_cross_section
     │       ├── tdx_gn_today_only.parquet                      # 仅存最新交易日当日TDX GN参考（绑定observed_date，严禁历史日读取）
     │       ├── market_thermometer.parquet                     # 5年仅~1,200行，含eod/full双轨总分、MKT-02宽度、四轴复合环境与分项就绪态
     │       └── symbol_details/                                # API专用个股明细镜像，时序大表按 year=YYYY 分区消除 5-12s 单日增量重写放大！
@@ -153,9 +155,12 @@ G:/Stock_A_Data/lake/
 2. **冷启动空态与 0 行强类型占位（杜绝 DuckDB `IO Error` 500）**：
    - 无有效 `active_snapshot_dir` 时返回明确空态 `200 { ok: true, initialized: false, state: "LAKE_UNINITIALIZED" }`；
    - 任何快照发布时，若某域尚未拉取，按 `schemas.py` 自动写入 0 行空 Parquet 占位文件（结构占位绝不替代 PG 水印中的真实业务就绪态）。
-3. **按数据域依赖传播图精确推算受影响窗口（废除手拍 `[year, year+1]` 盲区）**：
-   - 估值分位更正触发该股自更正日起至 `min(今天, +1250 个 ACTUAL 交易日)` 全部后续年份重算；价格/复权更正触发全市场自更正日起至 `min(今天, +250 日)`（温度计/RPS 需到 +250 日）+ 长停牌跨年复牌窗口 + D2/R03 状态机重放到与旧快照状态完全对齐收敛；财报迟到更正（如 `pit_ann_date = D_ann`）必须从 `max(D_ann, prev_materialized)` 起重算受影响年份至今全部 `daily_cross_section`（`fundamentals_pit / F-Score / SUE 8季`）与 `watch_daily_track`；
-   - `w1_core_freeze` 重建仅允许使用带 `observed_at <= T 17:20` 证据的原料，严禁事后混入晚到字段；未受影响年份及未改动 `symbol_details` 经 `safe_hardlink_or_copy`（遇 NTFS `WinError 1142` 1,023 上限或跨盘自动降级 `shutil.copy2`）零拷贝复用，永不原地修改共享硬链接文件；写者进程在每次文件替换与目录提交前校验 PG 锁连接活性，失联即刻抛错停写。
+3. **按数据域依赖传播图精确推算受影响窗口（含预热倒推、跨年续接与前向成熟补写）**：
+   - **数据清洗红线（`sanitize_df`）**：0 行输入直接返回目标 0 行强类型空表（严禁凭空造 1 行全 NULL）；非空输入强校验必选业务键存在、非 NULL 且日期列无非法解析失败；
+   - **预热倒推与跨年不丢状态**：按实际依赖倒推预热（例如 MA60 + 250 日分位至少需要 309 个有效交易日，不足则显式标明）；按年流式分批时跨年交界必须携带必要滑窗尾段、`d2_episode_state` 存活谱系与 `r03_frozen_baskets` 冻结篮子，状态机须比较完整内部状态收敛后方可停止重放；
+   - **前向结果反向成熟补写**：`D` 日新 K 线须反向补写 `D-1..D-30`（含跨年上年末）尚未成熟的 `limit_events` 前向结果，且“信号时点冻结”与“后续结果成熟”物理分离（历史页面截止 `T` 隐藏 `T` 后成熟结果）；
+   - **更正起点与依赖累计**：价格/复权更正按实际依赖窗口累计传播（如 20 日指标再入 250 日分位可达 `+268` 日），单股普通除权不触发全市场历史重算；估值分位更正触发该股至 `min(今天, +1250 ACTUAL 日)`；财报漏采或更正从**该项首次改变计算结果的可用日**（结合输出下界与实际依赖）起重建，纠正旧 `max(D_ann, prev_materialized)` 漏算，且 12 月才公告的更正绝不倒灌进 9 月；
+   - **五年历史 PIT 与实盘 17:20 冻结**：历史回测统一以 Tushare Pro 各接口现行稳定提供时间为准（`PRO_SCHEDULE_REPLAY`），实盘 W1 达 `CORE_READY` 永久冻结当日 17:20 完整决策断面（`STRICT_LIVE_FREEZE`，含 `observed_at/ma_bull/rps5/rps20/sw_l2_loo_confirmed_raw/trigger_reason/rule_version`）；未受影响年份经 `safe_hardlink_or_copy` 零拷贝复用，写者进程在每次替换前校验 PG 锁活性。
 4. **跨进程 PG 读租约保护、同日宽限与 `_trash/` 安全延迟 GC**：
    - 彻底废除纯进程内 `RefCount`；HTTP API 与独立 CLI 读者统一向 PG **`pro_v2_snapshot_leases(snapshot_dir, holder_pid, host, expires_at)`** 登记/续约 TTL 60s 读租约；
    - 旧快照先从可见范围摘除，**至少保留 2 代历史快照 + 仅对最终成批节点或与前代间隔 > 30 分钟的同日快照宽限保留至次一交易日（或发布满 24 小时）**，且无未过期 PG 存活租约时，**先原子 `rename` 移入 `_trash/` 再递归删除**（杜绝原地半删污染读者）；遇外部只读查看器占用报 `PermissionError` 时记录跳过、下轮重试回收。
@@ -197,7 +202,7 @@ G:/Stock_A_Data/lake/
 - **上市首日与除零保护**：首日 `prev_c IS NULL` 时强制 `tr = NULL`（`ATR20 = SMA(TR, 20)` 从第 21 根有效 K 线起输出）；`bias20_atr` / `ma_slope20_atr` 分母强制 `when(hfq_atr20 > 1e-6 * hfq_close)` 否则 `NULL`（相对比例判零防大价股与浮点残余除零）。
 - **周 / 月 K 线实时聚合（含均线，严守 A04）**：DuckDB 对单股 `price_features_by_sym` 截断 `trade_date <= T` 现场聚合（< 5ms）并一并计算周/月 `MA5/10/20/60`（后端计算，严禁前端自算产生残缺周 MA60），关联快照 `dims/trade_cal.parquet` 标 `is_closed = (period_end <= T)`，周中照常显示局部 K 线标 `UNFINISHED`。
 - **涨跌停四态精确公式（严分真实不限价与来源漏行，覆盖历史制度变更）**：
-  - 优先依据板别与官方制度变更日判定（**2023-04-10 前主板新股首日为 44% 限制而非不限价；退市整理首日/恢复上市首日/注册制前 5 日为真实 `NO_PRICE_LIMIT`；2026-07-06 后 ST 为 10% 限价**）；若当日属有涨跌幅限制制度但 `stk_limit` 缺失或 `pre_close` 异常，标 **`LIMIT_DATA_MISSING`**（绝不与 `NO_PRICE_LIMIT` 混同），并落盘 `limit_board_coverage_day.parquet` 汇总分板别 `N_r / K_r / excluded_st / touched_not_closed`；
+  - 优先依据板别与官方制度变更日判定（**2023-04-10 前主板新股首日为 44% 限制而非不限价；退市整理首日/恢复上市首日/注册制前 5 日为真实 `NO_PRICE_LIMIT`；2026-07-06 起主板 ST 为 10% 限价，创业板/科创板维持 20%**）；若当日属有涨跌幅限制制度但 `stk_limit` 缺失或 `pre_close` 异常，标 **`LIMIT_DATA_MISSING`**（绝不与 `NO_PRICE_LIMIT` 混同），并落盘 `limit_board_coverage_day.parquet`（含 ST 与不含 ST 双口径汇总，页面默认含 ST 并提供不含 ST 筛选对比）；
   - 在有效限价且非全天停牌行上基于精确分值（`round(x * 100)` 整数分）判定：`is_limit_up`、`is_limit_down`、`is_broken_limit_up`、`is_one_word_up`（越界先判数据异常）；
   - `namechange` 空 `end_date` 填 `date(9999, 12, 31)`；全市场涨停共性与温度计默认过滤 `~is_bj`（沪深三板）。
 - **四态风险/催化位图、双视图时点与快报口径修正**：
@@ -248,7 +253,7 @@ G:/Stock_A_Data/lake/
    - **Wave 4（财报/筹码）**：回看窗口从默认 `[T-7d, T]` 自动扩展为 `[min(last_w4_success_date, T-7d), T]`，确保多日断档或长假期间公告的财报零遗漏，且沿用固定批次键 `(batch_window_id, ts_code)` 单股级断点续传与已采指纹跳过重复拉取。
 3. **单日部分源延迟或单股真实缺数容错**：
    - **上游部分接口未出齐**（如 17:15 时 `daily` 齐但 `daily_basic < 98%`）：保留已落盘的 `raw/daily`，PG 水印置 `WAIT_SOURCE_READY` 且**绝不发布残缺快照**（API 继续由上一健康快照服务）；下次重试仅补未达标接口，不重复拉已成功接口；
-   - **单股真实缺数、合法零行告警与限流熔断**：全市场必出表（`daily/adj_factor/daily_basic`）按 `stock_basic(L) - confirmed_suspensions` 双向集合差核验；稀疏事件表（`top_list/block_trade/suspend_d`）允许合法 0 行并配置连续 0 行异常告警；`rate_limiter.py` 区分积分/权限拒权（**立即熔断降级零重试**）与单接口独立频控/网络超时，并落盘 `daily_quota_ledger` 事前核对日总配额；单股无 `suspend_d` 且缺 `daily` 显式标 `DATA_MISSING` 不误判停牌，不影响其余 5,000+ 股发布。
+   - **单股真实缺数、合法零行告警与限流熔断**：全市场必出表（`daily/adj_factor/daily_basic`）按历史 `T` 日有效上市区间（`stock_basic(L/D/P)` 还原，严禁用今日 `L` 验收历史）减去确认全天停牌做双向集合差核验；`sw_industry_members` 纳入 W1 日常刷新依赖；稀疏事件表（`top_list/block_trade/suspend_d`）严格区分未到/已核无事件/失败/截断；`rate_limiter.py` 按 **每接口每日 100,000 次上限** + 落盘持久化 + **60s 滑动窗硬上限（≤ 180 次/60s）** 防突发碰线，并区分无权熔断/分钟频控/日配额挂起三态；单股无 `suspend_d` 且缺 `daily` 显式标 `DATA_MISSING` 不误判停牌。
 
 ---
 
@@ -371,22 +376,22 @@ G:/Stock_A_Data/lake/
    - 去极值：当 `MAD > 1e-12` 时用 `clip(x, med - 5 * 1.4826 * MAD, med + 5 * 1.4826 * MAD)`；**当 `MAD <= 1e-12`（如 `dv_ttm=0`、回购/减持等零膨胀稀疏因子）严禁用 `clip(med, med)` 归零，自动切换为 1%/99% 分位数 Winsorize（唯一值 `< 3` 时标 `DEGENERATE_SECTION` 跳过标准化）**；
    - 申万 PIT 一级行业中性化（`index_member_all` 合并 `is_new=Y/N`）：**行业内有效样本 `n_ind < 5` 合并入 `OTHER` 池（防单股行业残差恒归 `0`）**；可选 `SW_L1_SIZE_PIT_MAD_ZSCORE` 同步对 `log(circ_mv)` 正交化；
    - 标准化权重采用 **`sqrt(circ_mv)` 温和加权**与等权双列对照（防前 20 只银行/茅台权重过大偏斜）；来源：2000 档 ✅。
-2. **Piotroski F-Score（0–9 分财务质量评分）**：
+2. **Piotroski F-Score（0–9 分改造口径财务质量评分，界面明确标注改造口径）**：
    - **申万 `银行 / 非银金融` 显式标 `NOT_APPLICABLE_FINANCIAL_SECTOR`**（无流动比率/毛利率且存款影响 CFO）；
-   - 严格 PIT 同报告期、同合并口径（`report_type='1'`），三表未全齐则 `valid_flag=0`；**盈利/周转率/ROA 统一采用 TTM 口径与平均总资产 `(TA_t + TA_{t-4})/2`**；9 项布尔和：`ROA>0`、`CFO>0`、`ΔROA>0`、`CFO>归母净利`、`Δ资产负债率<0`、`Δ流动比率>0`、**第 7 项经 `dividend` 送转因子除权还原后 `调整后总股本 <= 上年同期 * 1.005`（防 10 转 10 高送转误杀与吸收微额激励）**、`Δ毛利率>0`、`Δ资产周转率>0`；来源：`income/balancesheet/cashflow/fina_indicator/dividend`（2000 档 ✅）。
+   - 严格 PIT 同报告期、同合并口径（`report_type='1'`），**9 项中任一必要分项缺失一律整项标 `UNKNOWN`（`valid_flag=0`，绝不自动计 0）**；盈利/周转率/ROA 统一采用 TTM 口径与平均总资产 `(TA_t + TA_{t-4})/2`；9 项布尔和：`ROA>0`、`CFO>0`、`ΔROA>0`、`CFO>归母净利`、`Δ资产负债率<0`、`Δ流动比率>0`、**第 7 项经 `dividend` 送转因子除权还原后 `调整后总股本 <= 上年同期 * 1.005`**、`Δ毛利率>0`、`Δ资产周转率>0`；来源：`income/balancesheet/cashflow/fina_indicator/dividend`（2000 档 ✅）。
 3. **SUE（标准化未预期盈余）与 Sloan 应计质量**：
-   - **财务全量拉取起点提前至 `2018-01-01`**（保障 2022 开局凑齐 12 季 + 拆单季所需 Q1）；优先用扣非归母净利排除非经常脉冲；
-   - 累计季报拆单季必核 `Q(n)` 与 `Q(n-1)` 同批公告口径或用经 T1 核实的 `fina_indicator` 单季字段，**缺失前置累计季严禁视作 `0`**；
-   - `SUE = (Q_NI(t) - Q_NI(t-4)) / max(std([t-8, t-1]), 0.05 * median(|Q_NI_8q|))`（**`std` 窗口严格不含当期 `t` 防前视**；稳健下限防低波动股飙出 `+1000` 假尖峰；再做截面 1%/99% 截尾；不足 8 季置 `NULL`）；
-   - `Sloan_Accrual = (n_income_attr_p - n_cashflow_act) / ((TA_t + TA_{t-4})/2)`（**金融股标 `NOT_APPLICABLE_FINANCIAL_SECTOR`**，平均总资产 `<= 0` 置 `NULL`）；来源：`income/balancesheet/cashflow/fina_indicator`（2000 档 ✅）。
+   - **财务全量拉取起点提前至 `2018-01-01`**（保障 2022 开局凑齐 `t-12` 至 `t-1` 构造过去 8 个同比差）；优先用扣非归母净利排除非经常脉冲；
+   - 累计季报拆单季必核 `Q(n)` 与 `Q(n-1)` 同批公告口径，**缺失前置累计季严禁视作 `0`**；
+   - 定义单季同比差 `ΔQ(t) = Q_NI(t) - Q_NI(t-4)`，**`SUE = ΔQ(t) / max(std(ΔQ[t-8..t-1], ddof=1), 0.05 * median(|ΔQ[t-8..t-1]|))`**（`std` 严格对单季同比差 `ΔQ` 的过去 8 季样本求 `ddof=1` 标准差、不含当期 `t` 防前视；零分母或不足 8 季置 `UNKNOWN/NULL`；再做截面 1%/99% 截尾）；
+   - `Sloan_Accrual = (n_income_attr_p - n_cashflow_act) / ((TA_t + TA_{t-4})/2)`（**金融股标 `NOT_APPLICABLE_FINANCIAL_SECTOR`**，平均总资产 `<= 0` 或缺项置 `UNKNOWN/NULL`）；来源：`income/balancesheet/cashflow/fina_indicator`（2000 档 ✅）。
 4. **本地 PIT 复现 Tushare `doc_id=486` 公开因子字典**：
    - 不购买 2,000 元/年的成品因子接口；在 `registry.py` 显式维护 **`DOC_486_BLOCKLIST`** 排除卖方一致预期/高频逐笔/缺值 `free_cashflow` 等 2000 档不可算项（标 `UNSUPPORTED_IN_2000_TIER`）；
-   - Alpha101 统一使用同坐标 **`hfq_vwap = (amount * 10.0 / NULLIF(vol, 0)) * adj_factor`**（严禁拿 `RAW_VWAP` 直接与 `HFQ` OHLC 相减！）。
+   - Alpha101 统一使用已标准化的元/股单位算同坐标 **`hfq_vwap = (amount_yuan / NULLIF(vol_shares, 0)) * adj_factor`**（非正量或非法因子置 `UNKNOWN`，绝不再重复 `* 10.0`，严禁拿 `RAW_VWAP` 直接与 `HFQ` OHLC 相减！）。
 
 ### 9.3 `AGY_V4` / `Astra V4` 只读适配与晋级门禁（`pro_v2/factors/v4_adapter.py`）
 - **实证逐列映射与 7 处契约对齐（对照 `AGY_V4/agy_v4/panels.py` 与 `ASTRA_Stock_A_V4_20261222.zip` 源码核实）**：
   1. **补齐 `399317.SZ`（国证 A 指）**：8 大核心指数全齐，防 `Astra V4` `raise ValueError("七指数收盘序列覆盖不足")`；
-  2. **派生 `pcfNcfTTM`**：用严格 PIT `total_mv / cfo_ttm` 补齐 Tushare `daily_basic` 缺失的市现率（防 `Astra V4` 价值池 `FV` 全 `NaN`）；
+  2. **派生 `pcfNcfTTM`**：严格采用与 BaoStock 定义一致的 **`cashflow.n_incr_cash_cash_equ`（现金及现金等价物净增加额）构造 PIT TTM** 计算 `total_mv / n_incr_cash_cash_equ_ttm`（零/负值与缺季按旧消费者对账；`n_cashflow_act` 单独用于经营现金流质量与经营现金流估值，绝不混用）；
   3. **代码/日期/枚举转换**：`ts_code`→`source_symbol`（`sh.600000`/`sz.000001`、指数 6 位）、`trade_date`→无时区 `session_date`、`HFQ`→`QFQ` 并输出 `raw_preclose/qfq_preclose`、`turnover_rate`（总流通小数）映射 `raw_turn`、转换 `board / tradestatus / is_st` 枚举；物理剔除 TDX GN；
   4. **Tushare → BaoStock 6 表 26 列精确映射**：导出 `fund_{profit,growth,cashflow,balance,operation,dupont}` 26 字段（含股本转股、比率转小数及 21 标准季完整性检查）；
   5. **财报可用时点对齐开关**：暴露 `pub_offset_days`（默认对齐 `AGY_V4/Astra V4` 的 **`published_date + 1 自然日`**，防与 V2 盘后 `<=T` 错位 1 天）；
