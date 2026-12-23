@@ -124,6 +124,12 @@
         "role": "BUSINESS_SOURCE_CONTRACT",
         "contract": "STOCK-A-MARKET-REFERENCE-INDICES/R1",
         "consumer": "stock_a.contracts.loader.load_market_reference_indices_contract"
+      },
+      {
+        "path": "contracts/pro-v2-regime-calendar.json",
+        "role": "BUSINESS_PARAMETER_CONTRACT",
+        "contract": "STOCK-A-PRO-V2-REGIME-CALENDAR/R1",
+        "consumer": "stock_a.pro_v2.config.load_regime_calendar_contract"
       }
     ],
     "private_files": {
@@ -144,6 +150,19 @@
           ],
           "consumer": "stock_a.storage.postgres.identity.inspect_postgres（仅pg-identity）",
           "lifecycle": "STOCK_A_PG_DSN优先；仅在其缺失时由pg-identity进程内存读取；不得输出、摘要、记录、复制或传入子进程参数"
+        },
+        {
+          "path": "private/tushare.credentials.json",
+          "schema": "STOCK-A-TUSHARE-CREDENTIALS/R1",
+          "allowed_keys": [
+            "token",
+            "tier_points",
+            "api_url",
+            "timeout_seconds",
+            "note"
+          ],
+          "consumer": "stock_a.pro_v2.config.load_tushare_token（仅pro_v2）",
+          "lifecycle": "STOCK_A_TUSHARE_TOKEN优先；仅在其缺失时由pro_v2进程内存读取；不得输出、摘要、记录、复制或入Git"
         }
       ]
     },
@@ -195,5 +214,36 @@
     "migration_version": 133,
     "project_id": 1,
     "deployment_instance_id": 1
+  },
+  "pro_v2": {
+    "contract": "STOCK-A-PRO-V2-RUNTIME/R1",
+    "enabled": false,
+    "lake_root": "G:/Stock_A_Data/lake",
+    "duckdb_spill_root": "G:/codex_tmp/duckdb_spill",
+    "tdx_root": "D:/new_tdx",
+    "postgresql": {
+      "host": "127.0.0.1",
+      "port": 5432,
+      "database": "stock_a_v2",
+      "business_schema": "stock",
+      "business_login": "stock_a"
+    },
+    "tushare": {
+      "tier_points": 2000,
+      "max_calls_per_minute": 180,
+      "daily_quota_limit": 50000,
+      "timeout_seconds": 30,
+      "minute_cooldown_seconds": 62
+    },
+    "duckdb": {
+      "threads": 4,
+      "memory_limit": "6GB",
+      "lease_ttl_seconds": 60
+    },
+    "snapshot_gc": {
+      "min_keep_generations": 2,
+      "same_day_grace_minutes": 30,
+      "grace_hours": 24
+    }
   }
 }

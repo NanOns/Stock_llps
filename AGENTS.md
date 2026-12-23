@@ -108,3 +108,8 @@
 ## A28 研究范围与最小真实数据依赖
 - 来源级日/周/月 K、MA/ATR、趋势、量能、突破、搜索与比较仅依赖合法供应方、来源代码、业务日与独立价格坐标（来源捕获仅作溯源元数据）；全市场横截面、严格 PIT、权威上市总体、实体关系及历史板块成员按消费者所需证据独立评价，缺证据仅局部降级并标 `UNKNOWN / NOT_COMPUTED / NON_PIT`，不拿代码池或后验成员冒充历史真实分母。
 - 真实初始化按显式截止与动态 N 个官方会话执行（区分预热输入与选定研究输出窗，不写死 60/200/250，不假定每股每日有 Bar）。真实清理重建须专门授权，先证实 BaoStock 双坐标、TDX 成员来源及可重建路径完好再按事务执行，禁来源不可用时盲清。普通修复按真实依赖有界重算，禁顺带清第一层来源或整库。
+
+## A29 Tushare Pro V2 独立新库与数据湖分支授权（R15 草案，仅 `feat/tushare-pro-v2` 生效）
+- 独立分支与物理隔离：本分支 `feat/tushare-pro-v2` 为 Stock A × Tushare Pro V2.3 独立研发分支，全程严禁触碰 `dev`/`main` 分支、老库 `stock_a`（`127.0.0.1:5432/stock_a`）与生产服务 `28765`。Phase 0–5 期间严禁删除旧路由与现役算法纯核，须经 Phase 2 Parity、Phase 3 全量初始化与 Phase 5 浏览器全页验收获线上裁定 `CHATGPT_AUDIT_PASS` 后方可在 Phase 6 执行退役。
+- 独立新库与迁移：`src/stock_a/pro_v2/` 唯一连接 `127.0.0.1:5432/stock_a_v2`（schema `stock`，非超管账号 `stock_a`），凭据优先 `STOCK_A_V2_PG_DSN`，否则读 `config/private/postgresql.credentials.json` 并强制覆写 `dbname="stock_a_v2"`，建连强校验 `SELECT current_database() = 'stock_a_v2'`；独立前向迁移置于 `migrations_v2/`（从 `0001_pro_v2_init.sql` 起算），全部正式表与列须附原生中文注释。
+- Tushare 2000 档主源与双引擎：`src/stock_a/pro_v2/` 获准使用 Tushare Pro 2000 积分 31 接口（100% 原生，不依赖 `akshare`），Token 仅存 `config/private/tushare.credentials.json`（不入 Git、禁打印）；TDX `D:/new_tdx` 永久只读仅提供最新交易日当日 GN 参考（历史日/R03/回测物理排除）；获准在 `src/stock_a/pro_v2/` 使用 `polars`、`numba`、`pyarrow`、进程唯一纯内存 `duckdb` 游标池与受控 Parquet 数据湖（`pro_v2.lake_root`），仍严禁创建持久化 `.duckdb`、SQLite 或未登记旁路文件。

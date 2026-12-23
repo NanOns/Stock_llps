@@ -40,6 +40,7 @@ EXTENSIONS = {
     "web": {".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json", ".svg"},
     "config": {".json", ".toml", ".yaml", ".yml"},
     "migrations": {".sql"},
+    "migrations_v2": {".sql"},
     "resources": {
         ".svg",
         ".png",
@@ -192,6 +193,8 @@ FORBIDDEN_SIDECAR_IMPORTS = {
     "xlrd",
     "h5py",
 }
+PRO_V2_ALLOWED_IMPORTS = {"duckdb", "pyarrow", "polars", "numba"}
+PRO_V2_ALLOWED_SUFFIXES = {".parquet"}
 SQL_FILE_IO = re.compile(
     r"""(?i)\b(?:COPY\b[^;\r\n]*?\b(?:FROM|TO)\b|pg_read_file|pg_read_binary_file|pg_ls_dir|lo_import|lo_export)\b|\\copy\b"""
 )
@@ -298,6 +301,9 @@ CONFIG_PATH_FIELDS = {
     "postgresql.manual_export_and_backup_directory": "G:/Postgres/backups",
     "source_policy.configured_tdx_source_roots.0": "D:/new_tdx",
     "configuration_policy.root": "G:/codex work/Stock A/config",
+    "pro_v2.lake_root": "G:/Stock_A_Data/lake",
+    "pro_v2.duckdb_spill_root": "G:/codex_tmp/duckdb_spill",
+    "pro_v2.tdx_root": "D:/new_tdx",
 }
 
 
@@ -389,6 +395,17 @@ def _call_name(node: ast.Call) -> str:
 
 
 def _file_io_path_errors(path: str, text: str) -> list[str]:
+    is_pro_v2 = path.startswith("src/stock_a/pro_v2/")
+    forbidden_imports = (
+        FORBIDDEN_SIDECAR_IMPORTS - PRO_V2_ALLOWED_IMPORTS
+        if is_pro_v2
+        else FORBIDDEN_SIDECAR_IMPORTS
+    )
+    sidecar_suffixes = (
+        (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES) - PRO_V2_ALLOWED_SUFFIXES
+        if is_pro_v2
+        else (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES)
+    )
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -424,12 +441,12 @@ def _file_io_path_errors(path: str, text: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".", 1)[0]
-                if top in FORBIDDEN_SIDECAR_IMPORTS:
+                if top in forbidden_imports:
                     errors.add(f"业务源码禁止导入旁路持久化模块：{top}")
         elif isinstance(node, ast.ImportFrom):
             if node.module:
                 top = node.module.split(".", 1)[0]
-                if top in FORBIDDEN_SIDECAR_IMPORTS:
+                if top in forbidden_imports:
                     errors.add(f"业务源码禁止导入旁路持久化模块：{top}")
                 if node.module == "importlib.util" and any(
                     alias.name == "spec_from_file_location" for alias in node.names
@@ -529,15 +546,20 @@ def _file_io_path_errors(path: str, text: str) -> list[str]:
                 errors.add("业务文件I/O使用交付、运行数据或私密配置路径字段")
             suffixes = {
                 suffix
-                for suffix in (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES)
+                for suffix in sidecar_suffixes
                 if re.search(re.escape(suffix) + r"(?![A-Za-z0-9])", normalized, re.I)
             }
             if suffixes:
                 errors.add(
                     "业务文件I/O引用每日旁路或退役格式：" + ", ".join(sorted(suffixes))
                 )
-            if re.search(r"\.json(?![A-Za-z0-9])", normalized, re.I) and (
-                DAILY_FILE.search(normalized) or BUSINESS_FILE_HINT.search(normalized)
+            if (
+                not is_pro_v2
+                and re.search(r"\.json(?![A-Za-z0-9])", normalized, re.I)
+                and (
+                    DAILY_FILE.search(normalized)
+                    or BUSINESS_FILE_HINT.search(normalized)
+                )
             ):
                 errors.add("业务文件I/O引用每日或响应JSON旁路")
             if FORBIDDEN_EXTERNAL_PART.search(normalized):
@@ -613,18 +635,25 @@ def _json_path_errors(path: str, text: str) -> list[str]:
 
 
 def _sql_content_errors(path: str, text: str) -> list[str]:
-    """检查正式SQL迁移不得执行服务端/客户端外部文件读写。"""
+    """检查正式SQL迁移不得执行服务端/客户端外部文件读写，且V2迁移须附中文注释。"""
     errors: set[str] = set()
     if SQL_FILE_IO.search(text):
         errors.add("SQL迁移禁止COPY FROM/TO、\\copy或PG服务端文件读写函数")
     errors.update(_external_path_errors(path, text))
+    if path.startswith("migrations_v2/") and re.search(r"(?i)\bCREATE\s+TABLE\b", text):
+        if not re.search(
+            r"(?i)COMMENT\s+ON\s+TABLE\b[\s\S]*?[\u4e00-\u9fff]", text
+        ) or not re.search(r"(?i)COMMENT\s+ON\s+COLUMN\b[\s\S]*?[\u4e00-\u9fff]", text):
+            errors.add(
+                "V2 SQL迁移建表必须包含原生中文COMMENT ON TABLE与COMMENT ON COLUMN"
+            )
     return sorted(errors)
 
 
 def business_content_errors(path: str, raw: bytes) -> list[str]:
     """检查现役源码/配置/迁移中的固定样例及外部旁路文件引用。"""
     if (
-        path.startswith("migrations/")
+        path.startswith(("migrations/", "migrations_v2/"))
         and PurePosixPath(path).suffix.casefold() == ".sql"
     ):
         try:
@@ -636,8 +665,11 @@ def business_content_errors(path: str, raw: bytes) -> list[str]:
         return []
     if PurePosixPath(path).suffix.casefold() not in BUSINESS_SUFFIXES:
         return []
-    if path.startswith("src/stock_a/research/calendars/cn_equity_sessions_"):
-        # 仅对正式交易所日历允许固定交易日期事实。
+    if (
+        path.startswith("src/stock_a/research/calendars/cn_equity_sessions_")
+        or path == "config/contracts/pro-v2-regime-calendar.json"
+    ):
+        # 仅对正式交易所日历与V2制度变更日历合同允许固定日期事实。
         date_exempt = True
     else:
         date_exempt = False
@@ -894,7 +926,7 @@ def check_records(
 
 def check_business_root(root_path: str, errors: set[str]) -> None:
     root = os.path.abspath(root_path)
-    for family in ("src", "web", "config", "migrations"):
+    for family in ("src", "web", "config", "migrations", "migrations_v2"):
         base = os.path.join(root, family)
         if not os.path.isdir(base):
             continue

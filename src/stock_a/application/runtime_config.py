@@ -180,7 +180,20 @@ def _validate_config(config: Any) -> None:
             ],
             "consumer": "stock_a.storage.postgres.identity.inspect_postgres（仅pg-identity）",
             "lifecycle": "STOCK_A_PG_DSN优先；仅在其缺失时由pg-identity进程内存读取；不得输出、摘要、记录、复制或传入子进程参数",
-        }
+        },
+        {
+            "path": "private/tushare.credentials.json",
+            "schema": "STOCK-A-TUSHARE-CREDENTIALS/R1",
+            "allowed_keys": [
+                "token",
+                "tier_points",
+                "api_url",
+                "timeout_seconds",
+                "note",
+            ],
+            "consumer": "stock_a.pro_v2.config.load_tushare_token（仅pro_v2）",
+            "lifecycle": "STOCK_A_TUSHARE_TOKEN优先；仅在其缺失时由pro_v2进程内存读取；不得输出、摘要、记录、复制或入Git",
+        },
     ]
     if (
         private_policy.get("root") != "private"
@@ -190,7 +203,7 @@ def _validate_config(config: Any) -> None:
         or private_policy.get("registered_files") != expected_private_files
     ):
         raise DiagnosticError(
-            "CONFIG_INVALID", "私密配置登记必须精确匹配唯一PG凭据文件合同"
+            "CONFIG_INVALID", "私密配置登记必须精确匹配已批准凭据文件合同"
         )
     expected_deployment_connection = {
         "name": "STOCK_A_PG_DEPLOYMENT_DSN",
@@ -243,6 +256,14 @@ def _validate_config(config: Any) -> None:
             "BUSINESS_SOURCE_CONTRACT",
             "STOCK-A-MARKET-REFERENCE-INDICES/R1",
             "stock_a.contracts.loader.load_market_reference_indices_contract",
+        )
+    )
+    expected.add(
+        (
+            "contracts/pro-v2-regime-calendar.json",
+            "BUSINESS_PARAMETER_CONTRACT",
+            "STOCK-A-PRO-V2-REGIME-CALENDAR/R1",
+            "stock_a.pro_v2.config.load_regime_calendar_contract",
         )
     )
     if not isinstance(registered, list):
@@ -454,6 +475,26 @@ def _validate_config(config: Any) -> None:
         ):
             raise DiagnosticError(
                 "CONFIG_INVALID", f"启动安全策略{key}缺失、类型错误或值违反固定策略"
+            )
+    if "pro_v2" in root and root.get("pro_v2") is not None:
+        pro_v2 = _require_mapping(root.get("pro_v2"), "pro_v2")
+        for key in ("lake_root", "duckdb_spill_root", "tdx_root"):
+            value = pro_v2.get(key)
+            if not isinstance(value, str) or not Path(value).is_absolute():
+                raise DiagnosticError(
+                    "CONFIG_INVALID", f"配置字段pro_v2.{key}必须是绝对路径"
+                )
+        v2_pg = _require_mapping(pro_v2.get("postgresql"), "pro_v2.postgresql")
+        if (
+            v2_pg.get("host") != "127.0.0.1"
+            or v2_pg.get("port") != 5432
+            or v2_pg.get("database") != "stock_a_v2"
+            or v2_pg.get("business_schema") != "stock"
+            or v2_pg.get("business_login") != "stock_a"
+        ):
+            raise DiagnosticError(
+                "CONFIG_INVALID",
+                "pro_v2.postgresql必须固定指向独立新库127.0.0.1:5432/stock_a_v2(stock/stock_a)",
             )
     if app.get("business_login") != "stock_a":
         raise DiagnosticError("CONFIG_INVALID", "应用运行账号必须固定为stock_a")

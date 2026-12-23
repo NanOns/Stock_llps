@@ -47,6 +47,9 @@
 !/migrations/
 !/migrations/**/
 !/migrations/**/*.sql
+!/migrations_v2/
+!/migrations_v2/**/
+!/migrations_v2/**/*.sql
 !/resources/
 !/resources/**/
 !/resources/**/*.svg
