@@ -12,14 +12,16 @@ import pyarrow.parquet as pq
 
 OPEN_END_DATE_SENTINEL = date(9999, 12, 31)
 
-_CAT = pa.dictionary(pa.int32(), pa.string())
-_F64 = pa.float64()
-_D32 = pa.date32()
-_STR = pa.string()
-_U8 = pa.uint8()
-_I32 = pa.int32()
-_I64 = pa.int64()
-_BOOL = pa.bool_()
+_TYPE_MAP: dict[str, pa.DataType] = {
+    "cat": pa.dictionary(pa.int32(), pa.string()),
+    "f64": pa.float64(),
+    "date": pa.date32(),
+    "str": pa.string(),
+    "u8": pa.uint8(),
+    "i32": pa.int32(),
+    "i64": pa.int64(),
+    "bool": pa.bool_(),
+}
 
 
 @dataclass(frozen=True)
@@ -99,121 +101,52 @@ class ApiUnitSpec:
     note: str = ""
 
 
-# T1 实测 600519.SH 逐列核验：fina_indicator 显式百分数列白名单（仅这些列 / 100.0，严禁误除比率/倍数/金额列）
-FINA_INDICATOR_PERCENT_COLS: frozenset[str] = frozenset(
-    {
-        "netprofit_margin",
-        "grossprofit_margin",
-        "cogs_of_sales",
-        "expense_of_sales",
-        "profit_to_gr",
-        "saleexp_to_gr",
-        "adminexp_of_gr",
-        "finaexp_of_gr",
-        "gc_of_gr",
-        "op_of_gr",
-        "ebit_of_gr",
-        "roe",
-        "roe_waa",
-        "roe_dt",
-        "roa",
-        "npta",
-        "roic",
-        "roe_yearly",
-        "roa2_yearly",
-        "debt_to_assets",
-        "ca_to_assets",
-        "nca_to_assets",
-        "tbassets_to_totalassets",
-        "int_to_talcap",
-        "eqt_to_talcapital",
-        "currentdebt_to_debt",
-        "longdeb_to_debt",
-        "roa_yearly",
-        "roa_dp",
-        "profit_to_op",
-        "q_saleexp_to_gr",
-        "q_gc_to_gr",
-        "q_roe",
-        "q_dt_roe",
-        "q_npta",
-        "q_ocf_to_sales",
-        "basic_eps_yoy",
-        "dt_eps_yoy",
-        "cfps_yoy",
-        "op_yoy",
-        "ebt_yoy",
-        "netprofit_yoy",
-        "dt_netprofit_yoy",
-        "ocf_yoy",
-        "roe_yoy",
-        "bps_yoy",
-        "assets_yoy",
-        "eqt_yoy",
-        "tr_yoy",
-        "or_yoy",
-        "q_sales_yoy",
-        "q_op_qoq",
-        "equity_yoy",
-    }
+def _words(text: str) -> frozenset[str]:
+    return frozenset(text.split())
+
+
+# T1 实测 600519.SH 逐列核验：fina_indicator 显式百分数白名单（仅这些列 / 100.0，严禁误除比率/倍数/金额列）
+FINA_INDICATOR_PERCENT_COLS: frozenset[str] = _words(
+    "netprofit_margin grossprofit_margin cogs_of_sales expense_of_sales profit_to_gr saleexp_to_gr "
+    "adminexp_of_gr finaexp_of_gr gc_of_gr op_of_gr ebit_of_gr roe roe_waa roe_dt roa npta roic "
+    "roe_yearly roa2_yearly debt_to_assets ca_to_assets nca_to_assets tbassets_to_totalassets "
+    "int_to_talcap eqt_to_talcapital currentdebt_to_debt longdeb_to_debt roa_yearly roa_dp "
+    "profit_to_op q_saleexp_to_gr q_gc_to_gr q_roe q_dt_roe q_npta q_ocf_to_sales basic_eps_yoy "
+    "dt_eps_yoy cfps_yoy op_yoy ebt_yoy netprofit_yoy dt_netprofit_yoy ocf_yoy roe_yoy bps_yoy "
+    "assets_yoy eqt_yoy tr_yoy or_yoy q_sales_yoy q_op_qoq equity_yoy"
 )
 
 # 显式登记原值保留的比率/倍数/金额/天数/每股列（与百分数白名单严格互斥）
-FINA_INDICATOR_KEEP_RAW_COLS: frozenset[str] = frozenset(
-    {
-        "eps",
-        "dt_eps",
-        "total_revenue_ps",
-        "revenue_ps",
-        "capital_rese_ps",
-        "surplus_rese_ps",
-        "undist_profit_ps",
-        "extra_item",
-        "profit_dedt",
-        "gross_margin",
-        "current_ratio",
-        "quick_ratio",
-        "cash_ratio",
-        "ar_turn",
-        "ca_turn",
-        "fa_turn",
-        "assets_turn",
-        "op_income",
-        "ebit",
-        "ebitda",
-        "fcff",
-        "fcfe",
-        "current_exint",
-        "noncurrent_exint",
-        "interestdebt",
-        "netdebt",
-        "tangible_asset",
-        "working_capital",
-        "networking_capital",
-        "invest_capital",
-        "retained_earnings",
-        "diluted2_eps",
-        "bps",
-        "ocfps",
-        "retainedps",
-        "cfps",
-        "ebit_ps",
-        "fcff_ps",
-        "fcfe_ps",
-        "assets_to_eqt",
-        "dp_assets_to_eqt",
-        "ocf_to_shortdebt",
-        "debt_to_eqt",
-        "eqt_to_debt",
-        "eqt_to_interestdebt",
-        "tangibleasset_to_debt",
-        "tangasset_to_intdebt",
-        "tangibleasset_to_netdebt",
-        "ocf_to_debt",
-        "turn_days",
-        "fixed_assets",
-    }
+FINA_INDICATOR_KEEP_RAW_COLS: frozenset[str] = _words(
+    "eps dt_eps total_revenue_ps revenue_ps capital_rese_ps surplus_rese_ps undist_profit_ps "
+    "extra_item profit_dedt gross_margin current_ratio quick_ratio cash_ratio ar_turn ca_turn "
+    "fa_turn assets_turn op_income ebit ebitda fcff fcfe current_exint noncurrent_exint "
+    "interestdebt netdebt tangible_asset working_capital networking_capital invest_capital "
+    "retained_earnings diluted2_eps bps ocfps retainedps cfps ebit_ps fcff_ps fcfe_ps "
+    "assets_to_eqt dp_assets_to_eqt ocf_to_shortdebt debt_to_eqt eqt_to_debt "
+    "eqt_to_interestdebt tangibleasset_to_debt tangasset_to_intdebt tangibleasset_to_netdebt "
+    "ocf_to_debt turn_days fixed_assets"
 )
+
+
+def _scale_map(cols_spec: str, factor: float) -> dict[str, float]:
+    return {col: factor for col in cols_spec.split()}
+
+
+_MF_SCALES = {
+    **_scale_map(
+        "buy_sm_vol sell_sm_vol buy_md_vol sell_md_vol buy_lg_vol sell_lg_vol buy_elg_vol sell_elg_vol net_mf_vol",
+        100.0,
+    ),
+    **_scale_map(
+        "buy_sm_amount sell_sm_amount buy_md_amount sell_md_amount buy_lg_amount sell_lg_amount buy_elg_amount sell_elg_amount net_mf_amount",
+        10000.0,
+    ),
+}
+_DAILY_BASIC_SCALES = {
+    **_scale_map("turnover_rate turnover_rate_f dv_ratio dv_ttm", 0.01),
+    **_scale_map("total_share float_share free_share total_mv circ_mv", 10000.0),
+}
 
 TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
     "trade_cal": ApiUnitSpec(
@@ -222,7 +155,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {"cal_date": "trade_date"},
         ("exchange", "trade_date"),
-        note="T1: cal_date 重命名为 trade_date",
+        note="cal_date->trade_date",
     ),
     "stock_basic": ApiUnitSpec(
         "stock_basic",
@@ -230,7 +163,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code",),
-        note="L/D/P 按 SSE/SZSE/BSE 分拉合并，兼容 T600018.SH",
+        note="SSE/SZSE/BSE 分拉合并，兼容 T600018.SH",
     ),
     "namechange": ApiUnitSpec(
         "namechange",
@@ -238,7 +171,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "start_date", "ann_date"),
-        note="空 end_date 填 9999-12-31",
+        note="空 end_date 填哨兵",
     ),
     "disclosure_date": ApiUnitSpec(
         "disclosure_date",
@@ -246,7 +179,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "ann_date"),
-        note="含 modify_date，Wave 4 驱动",
+        note="含 modify_date",
     ),
     "daily": ApiUnitSpec(
         "daily",
@@ -254,7 +187,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {"vol": 100.0, "amount": 1000.0, "pct_chg": 0.01},
         {},
         ("ts_code", "trade_date"),
-        note="手->股，千元->元，百分比->小数",
+        note="手->股,千元->元",
     ),
     "adj_factor": ApiUnitSpec(
         "adj_factor", 6000, {}, {}, ("ts_code", "trade_date"), note="原始官方复权因子"
@@ -262,20 +195,10 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
     "daily_basic": ApiUnitSpec(
         "daily_basic",
         6000,
-        {
-            "turnover_rate": 0.01,
-            "turnover_rate_f": 0.01,
-            "dv_ratio": 0.01,
-            "dv_ttm": 0.01,
-            "total_share": 10000.0,
-            "float_share": 10000.0,
-            "free_share": 10000.0,
-            "total_mv": 10000.0,
-            "circ_mv": 10000.0,
-        },
+        _DAILY_BASIC_SCALES,
         {},
         ("ts_code", "trade_date"),
-        note="万股->股，万元->元，换手/股息率->小数",
+        note="万股->股,万元->元,百分比->小数",
     ),
     "index_daily": ApiUnitSpec(
         "index_daily",
@@ -283,15 +206,10 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {"vol": 100.0, "amount": 1000.0, "pct_chg": 0.01},
         {},
         ("ts_code", "trade_date"),
-        note="8 大核心指数",
+        note="8大核心指数",
     ),
     "stk_limit": ApiUnitSpec(
-        "stk_limit",
-        5800,
-        {},
-        {},
-        ("ts_code", "trade_date"),
-        note="单日逼近上限，超 90% 拆片",
+        "stk_limit", 5800, {}, {}, ("ts_code", "trade_date"), note="超90%上限拆片"
     ),
     "suspend_d": ApiUnitSpec(
         "suspend_d",
@@ -299,34 +217,15 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "trade_date", "suspend_type", "suspend_timing"),
-        note="盘中停牌服从 daily 优先裁决",
+        note="服从 daily 优先裁决",
     ),
     "moneyflow": ApiUnitSpec(
         "moneyflow",
         6000,
-        {
-            "buy_sm_vol": 100.0,
-            "sell_sm_vol": 100.0,
-            "buy_md_vol": 100.0,
-            "sell_md_vol": 100.0,
-            "buy_lg_vol": 100.0,
-            "sell_lg_vol": 100.0,
-            "buy_elg_vol": 100.0,
-            "sell_elg_vol": 100.0,
-            "net_mf_vol": 100.0,
-            "buy_sm_amount": 10000.0,
-            "sell_sm_amount": 10000.0,
-            "buy_md_amount": 10000.0,
-            "sell_md_amount": 10000.0,
-            "buy_lg_amount": 10000.0,
-            "sell_lg_amount": 10000.0,
-            "buy_elg_amount": 10000.0,
-            "sell_elg_amount": 10000.0,
-            "net_mf_amount": 10000.0,
-        },
+        _MF_SCALES,
         {},
         ("ts_code", "trade_date"),
-        note="手->股，万元->元",
+        note="手->股,万元->元",
     ),
     "moneyflow_hsgt": ApiUnitSpec(
         "moneyflow_hsgt",
@@ -342,7 +241,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "north_money",
             "south_money",
         ),
-        note="T1 实测为字符串百万元，入湖强转 Float64，双轨按制度日物理隔离",
+        note="字符串强转Float64",
     ),
     "margin": ApiUnitSpec(
         "margin",
@@ -350,7 +249,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("trade_date", "exchange_id"),
-        note="含 BSE，温度计聚合强过滤 SSE/SZSE",
+        note="温度计强过滤 SSE/SZSE",
     ),
     "margin_detail": ApiUnitSpec(
         "margin_detail",
@@ -358,20 +257,15 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "trade_date"),
-        note="含 ETF，入湖半连接 stock_basic 剔除",
+        note="半连接 stock_basic 剔除 ETF",
     ),
     "top_list": ApiUnitSpec(
         "top_list",
         6000,
-        {
-            "pct_change": 0.01,
-            "turnover_rate": 0.01,
-            "net_rate": 0.01,
-            "amount_rate": 0.01,
-        },
+        _scale_map("pct_change turnover_rate net_rate amount_rate", 0.01),
         {},
         ("ts_code", "trade_date", "reason"),
-        note="金额单位本为元，比率->小数",
+        note="金额本为元",
     ),
     "top_inst": ApiUnitSpec(
         "top_inst",
@@ -379,7 +273,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {"buy_rate": 0.01, "sell_rate": 0.01},
         {},
         ("ts_code", "trade_date", "reason", "side", "seq_no"),
-        note="T1 实测 2000 档原生有权，单位元，保留多条机构专用 seq_no",
+        note="2000档原生有权",
     ),
     "index_classify": ApiUnitSpec(
         "index_classify", 2000, {}, {}, ("index_code",), note="申万 SW2021 L1/L2/L3"
@@ -390,7 +284,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("l1_code", "l2_code", "l3_code", "ts_code", "in_date"),
-        note="Y/N 分拉合并，空 out_date 填哨兵",
+        note="Y/N 分拉合并",
     ),
     "income": ApiUnitSpec(
         "income",
@@ -398,7 +292,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "pit_ann_date", "update_flag"),
-        note="report_type=1，单位元",
+        note="report_type=1",
     ),
     "balancesheet": ApiUnitSpec(
         "balancesheet",
@@ -406,7 +300,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "pit_ann_date", "update_flag"),
-        note="report_type=1，单位元",
+        note="report_type=1",
     ),
     "cashflow": ApiUnitSpec(
         "cashflow",
@@ -415,15 +309,15 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         ("ts_code", "end_date", "pit_ann_date", "update_flag"),
         force_float_cols=("free_cashflow",),
-        note="T1: free_cashflow 全 null，显式强转 Float64",
+        note="free_cashflow强转Float64",
     ),
     "fina_indicator": ApiUnitSpec(
         "fina_indicator",
         100,
-        {col: 0.01 for col in sorted(FINA_INDICATOR_PERCENT_COLS)},
+        {c: 0.01 for c in sorted(FINA_INDICATOR_PERCENT_COLS)},
         {},
         ("ts_code", "end_date", "ann_date"),
-        note="T1: 无 f_ann_date/update_flag，仅显式百分数白名单 /100.0",
+        note="仅白名单百分数列/100",
     ),
     "dividend": ApiUnitSpec(
         "dividend",
@@ -431,7 +325,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "ann_date", "div_proc"),
-        note="每股送转/现金分红",
+        note="每股送转/分红",
     ),
     "forecast": ApiUnitSpec(
         "forecast",
@@ -445,7 +339,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         },
         {},
         ("ts_code", "end_date", "pit_ann_date", "update_flag"),
-        note="万元->元，预告变动幅->小数",
+        note="万元->元",
     ),
     "express": ApiUnitSpec(
         "express",
@@ -454,7 +348,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         ("ts_code", "end_date", "ann_date"),
         force_float_cols=("yoy_dedu_np",),
-        note="T1: yoy_net_profit 为上年净利金额(元)非增速，绝不可/100",
+        note="yoy_net_profit为上年金额元绝不/100",
     ),
     "stk_holdernumber": ApiUnitSpec(
         "stk_holdernumber",
@@ -462,7 +356,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "ann_date"),
-        note="ann_date<=T 后按 end_date DESC",
+        note="ann_date<=T 按 end_date DESC",
     ),
     "top10_floatholders": ApiUnitSpec(
         "top10_floatholders",
@@ -470,7 +364,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {"hold_ratio": 0.01, "hold_float_ratio": 0.01},
         {},
         ("ts_code", "end_date", "ann_date", "holder_name"),
-        note="持股比例->小数",
+        note="比例->小数",
     ),
     "stk_holdertrade": ApiUnitSpec(
         "stk_holdertrade",
@@ -479,7 +373,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         ("ts_code", "ann_date", "holder_name", "in_de", "change_vol"),
         force_float_cols=("after_share", "after_ratio", "avg_price", "total_share"),
-        note="T1: total_share/after_share/avg_price 常为 null，显式强转 Float64",
+        note="缺失列强转Float64",
     ),
     "pledge_stat": ApiUnitSpec(
         "pledge_stat",
@@ -492,7 +386,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         },
         {},
         ("ts_code", "end_date"),
-        note="万股->股，质押率->小数，历史标 NON_PIT_END_DATE",
+        note="万股->股,历史标NON_PIT",
     ),
     "repurchase": ApiUnitSpec(
         "repurchase",
@@ -500,7 +394,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "ann_date", "proc", "end_date"),
-        note="vol(股)/amount(元)本为标准单位",
+        note="vol(股)/amount(元)",
     ),
     "block_trade": ApiUnitSpec(
         "block_trade",
@@ -508,425 +402,108 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {"vol": 10000.0, "amount": 10000.0},
         {},
         ("ts_code", "trade_date", "row_seq"),
-        note="万股->股，万元->元，整日附 row_seq 替换",
+        note="万股->股,万元->元,整日替换",
     ),
 }
 
 
-def _schema(fields: list[tuple[str, pa.DataType]]) -> pa.Schema:
-    return pa.schema([pa.field(name, dtype, nullable=True) for name, dtype in fields])
+def _s(spec: str) -> pa.Schema:
+    fields = []
+    for item in spec.split():
+        name, code = item.split(":", 1)
+        fields.append(pa.field(name, _TYPE_MAP[code], nullable=True))
+    return pa.schema(fields)
 
 
 LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
-    "dims/trade_cal": _schema(
-        [
-            ("exchange", _CAT),
-            ("trade_date", _D32),
-            ("is_open", _U8),
-            ("pretrade_date", _D32),
-        ]
+    "dims/trade_cal": _s("exchange:cat trade_date:date is_open:u8 pretrade_date:date"),
+    "dims/stock_basic": _s(
+        "ts_code:cat symbol:str name:str area:str industry:str market:cat exchange:cat list_status:cat list_date:date delist_date:date is_bj:bool"
     ),
-    "dims/stock_basic": _schema(
-        [
-            ("ts_code", _CAT),
-            ("symbol", _STR),
-            ("name", _STR),
-            ("area", _STR),
-            ("industry", _STR),
-            ("market", _CAT),
-            ("exchange", _CAT),
-            ("list_status", _CAT),
-            ("list_date", _D32),
-            ("delist_date", _D32),
-            ("is_bj", _BOOL),
-        ]
+    "dims/security_alias_map": _s(
+        "canonical_security_id:str ts_code:cat alias_code:str alias_name:str effective_start:date effective_end:date relation_kind:cat"
     ),
-    "dims/security_alias_map": _schema(
-        [
-            ("canonical_security_id", _STR),
-            ("ts_code", _CAT),
-            ("alias_code", _STR),
-            ("alias_name", _STR),
-            ("effective_start", _D32),
-            ("effective_end", _D32),
-            ("relation_kind", _CAT),
-        ]
+    "dims/namechange": _s(
+        "ts_code:cat name:str start_date:date end_date:date ann_date:date change_reason:str is_st:bool is_delisting_period:bool"
     ),
-    "dims/namechange": _schema(
-        [
-            ("ts_code", _CAT),
-            ("name", _STR),
-            ("start_date", _D32),
-            ("end_date", _D32),
-            ("ann_date", _D32),
-            ("change_reason", _STR),
-            ("is_st", _BOOL),
-            ("is_delisting_period", _BOOL),
-        ]
+    "dims/sw_industry_classify": _s(
+        "index_code:cat industry_name:str level:cat industry_code:str is_pub:str parent_code:str src:cat"
     ),
-    "dims/sw_industry_classify": _schema(
-        [
-            ("index_code", _CAT),
-            ("industry_name", _STR),
-            ("level", _CAT),
-            ("industry_code", _STR),
-            ("is_pub", _STR),
-            ("parent_code", _STR),
-            ("src", _CAT),
-        ]
+    "dims/sw_industry_members": _s(
+        "l1_code:cat l1_name:str l2_code:cat l2_name:str l3_code:cat l3_name:str ts_code:cat name:str in_date:date out_date:date is_new:cat"
     ),
-    "dims/sw_industry_members": _schema(
-        [
-            ("l1_code", _CAT),
-            ("l1_name", _STR),
-            ("l2_code", _CAT),
-            ("l2_name", _STR),
-            ("l3_code", _CAT),
-            ("l3_name", _STR),
-            ("ts_code", _CAT),
-            ("name", _STR),
-            ("in_date", _D32),
-            ("out_date", _D32),
-            ("is_new", _CAT),
-        ]
+    "price_features_by_sym": _s(
+        "ts_code:cat trade_date:date bar_state:cat is_intraday_suspend:bool missing_cumsum:i32 adj_factor:f64 "
+        "raw_open:f64 raw_high:f64 raw_low:f64 raw_close:f64 raw_pre_close:f64 raw_vol:f64 raw_amount:f64 "
+        "hfq_open:f64 hfq_high:f64 hfq_low:f64 hfq_close:f64 hfq_ma5:f64 hfq_ma10:f64 hfq_ma20:f64 hfq_ma60:f64 "
+        "hfq_ma120:f64 hfq_ma250:f64 hfq_atr20:f64 hfq_atr20_prev:f64 hfq_prior_high20:f64 ret1:f64 ret3:f64 ret5:f64 ret20:f64 "
+        "d0_ma5:f64 d0_ma10:f64 d0_ma20:f64 d0_phc20:f64 d0_phh20:f64 d0_ols20_slope:f64 d0_ols20_r2:f64 d0_liq20_median:f64 d0_amr20:f64"
     ),
-    "price_features_by_sym": _schema(
-        [
-            ("ts_code", _CAT),
-            ("trade_date", _D32),
-            ("bar_state", _CAT),
-            ("is_intraday_suspend", _BOOL),
-            ("missing_cumsum", _I32),
-            ("adj_factor", _F64),
-            ("raw_open", _F64),
-            ("raw_high", _F64),
-            ("raw_low", _F64),
-            ("raw_close", _F64),
-            ("raw_pre_close", _F64),
-            ("raw_vol", _F64),
-            ("raw_amount", _F64),
-            ("hfq_open", _F64),
-            ("hfq_high", _F64),
-            ("hfq_low", _F64),
-            ("hfq_close", _F64),
-            ("hfq_ma5", _F64),
-            ("hfq_ma10", _F64),
-            ("hfq_ma20", _F64),
-            ("hfq_ma60", _F64),
-            ("hfq_ma120", _F64),
-            ("hfq_ma250", _F64),
-            ("hfq_atr20", _F64),
-            ("hfq_atr20_prev", _F64),
-            ("hfq_prior_high20", _F64),
-            ("ret1", _F64),
-            ("ret3", _F64),
-            ("ret5", _F64),
-            ("ret20", _F64),
-            ("d0_ma5", _F64),
-            ("d0_ma10", _F64),
-            ("d0_ma20", _F64),
-            ("d0_phc20", _F64),
-            ("d0_phh20", _F64),
-            ("d0_ols20_slope", _F64),
-            ("d0_ols20_r2", _F64),
-            ("d0_liq20_median", _F64),
-            ("d0_amr20", _F64),
-        ]
+    "daily_cross_section": _s(
+        "trade_date:date ts_code:cat bar_state:cat is_research_universe:bool is_bj:bool is_st:bool sw_l1_code:cat sw_l2_code:cat "
+        "raw_close:f64 pct_chg:f64 raw_amount:f64 turnover_rate:f64 turnover_rate_f:f64 turnover_pct60:f64 total_mv:f64 circ_mv:f64 "
+        "pe_ttm:f64 pb:f64 dv_ttm:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 dv_ttm_pct5y:f64 rps20:f64 rps60:f64 rps120:f64 "
+        "d0_signal:cat d1_structure:cat d2_state:cat risk_lower_bound:f64 risk_upper_bound:f64 "
+        "improvement_age_status:cat improvement_age_sessions:i32 priority_v1_rank:i32 enhanced_v2_score:f64 "
+        "sw_l2_loo_confirmed_raw:f64 r03_support_sector_code:cat r03_support_level:cat r03_loo_qual_tier:cat "
+        "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 f_score:u8 sue:f64 sloan_accrual:f64 "
+        "moneyflow_net_yuan:f64 moneyflow_net_ratio:f64"
     ),
-    "daily_cross_section": _schema(
-        [
-            ("trade_date", _D32),
-            ("ts_code", _CAT),
-            ("bar_state", _CAT),
-            ("is_research_universe", _BOOL),
-            ("is_bj", _BOOL),
-            ("is_st", _BOOL),
-            ("sw_l1_code", _CAT),
-            ("sw_l2_code", _CAT),
-            ("raw_close", _F64),
-            ("pct_chg", _F64),
-            ("raw_amount", _F64),
-            ("turnover_rate", _F64),
-            ("turnover_rate_f", _F64),
-            ("turnover_pct60", _F64),
-            ("total_mv", _F64),
-            ("circ_mv", _F64),
-            ("pe_ttm", _F64),
-            ("pb", _F64),
-            ("dv_ttm", _F64),
-            ("pe_ttm_pct5y", _F64),
-            ("pb_pct5y", _F64),
-            ("dv_ttm_pct5y", _F64),
-            ("rps20", _F64),
-            ("rps60", _F64),
-            ("rps120", _F64),
-            ("d0_signal", _CAT),
-            ("d1_structure", _CAT),
-            ("d2_state", _CAT),
-            ("risk_lower_bound", _F64),
-            ("risk_upper_bound", _F64),
-            ("improvement_age_status", _CAT),
-            ("improvement_age_sessions", _I32),
-            ("priority_v1_rank", _I32),
-            ("enhanced_v2_score", _F64),
-            ("sw_l2_loo_confirmed_raw", _F64),
-            ("r03_support_sector_code", _CAT),
-            ("r03_support_level", _CAT),
-            ("r03_loo_qual_tier", _CAT),
-            ("risk_flags", _U8),
-            ("risk_valid_mask", _U8),
-            ("positive_flags", _U8),
-            ("positive_valid_mask", _U8),
-            ("f_score", _U8),
-            ("sue", _F64),
-            ("sloan_accrual", _F64),
-            ("moneyflow_net_yuan", _F64),
-            ("moneyflow_net_ratio", _F64),
-        ]
+    "w1_core_freeze": _s(
+        "trade_date:date ts_code:cat bar_state:cat is_research_universe:bool is_bj:bool is_st:bool sw_l1_code:cat sw_l2_code:cat "
+        "raw_close:f64 pct_chg:f64 raw_amount:f64 turnover_rate:f64 turnover_rate_f:f64 total_mv:f64 circ_mv:f64 "
+        "pe_ttm:f64 pb:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 d0_signal:cat d1_structure:cat d2_state:cat priority_v1_rank:i32 "
+        "r03_support_sector_code:cat r03_loo_qual_tier:cat risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 w1_snapshot_seq:i64"
     ),
-    "w1_core_freeze": _schema(
-        [
-            ("trade_date", _D32),
-            ("ts_code", _CAT),
-            ("bar_state", _CAT),
-            ("is_research_universe", _BOOL),
-            ("is_bj", _BOOL),
-            ("is_st", _BOOL),
-            ("sw_l1_code", _CAT),
-            ("sw_l2_code", _CAT),
-            ("raw_close", _F64),
-            ("pct_chg", _F64),
-            ("raw_amount", _F64),
-            ("turnover_rate", _F64),
-            ("turnover_rate_f", _F64),
-            ("total_mv", _F64),
-            ("circ_mv", _F64),
-            ("pe_ttm", _F64),
-            ("pb", _F64),
-            ("pe_ttm_pct5y", _F64),
-            ("pb_pct5y", _F64),
-            ("d0_signal", _CAT),
-            ("d1_structure", _CAT),
-            ("d2_state", _CAT),
-            ("priority_v1_rank", _I32),
-            ("r03_support_sector_code", _CAT),
-            ("r03_loo_qual_tier", _CAT),
-            ("risk_flags", _U8),
-            ("risk_valid_mask", _U8),
-            ("positive_flags", _U8),
-            ("positive_valid_mask", _U8),
-            ("w1_snapshot_seq", _I64),
-        ]
+    "limit_events": _s(
+        "trade_date:date ts_code:cat board_group:cat is_st:bool limit_regime_status:cat up_limit:f64 down_limit:f64 "
+        "raw_close:f64 is_limit_up:bool is_limit_down:bool is_broken_limit_up:bool is_one_word_up:bool streak_days:i32"
     ),
-    "limit_events": _schema(
-        [
-            ("trade_date", _D32),
-            ("ts_code", _CAT),
-            ("board_group", _CAT),
-            ("is_st", _BOOL),
-            ("limit_regime_status", _CAT),
-            ("up_limit", _F64),
-            ("down_limit", _F64),
-            ("raw_close", _F64),
-            ("is_limit_up", _BOOL),
-            ("is_limit_down", _BOOL),
-            ("is_broken_limit_up", _BOOL),
-            ("is_one_word_up", _BOOL),
-            ("streak_days", _I32),
-        ]
+    "limit_board_coverage_day": _s(
+        "trade_date:date board_group:cat n_total:i32 k_limit_up:i32 excluded_st:i32 touched_not_closed:i32 limit_data_missing:i32 unknown_outside_roster:i32"
     ),
-    "limit_board_coverage_day": _schema(
-        [
-            ("trade_date", _D32),
-            ("board_group", _CAT),
-            ("n_total", _I32),
-            ("k_limit_up", _I32),
-            ("excluded_st", _I32),
-            ("touched_not_closed", _I32),
-            ("limit_data_missing", _I32),
-            ("unknown_outside_roster", _I32),
-        ]
+    "sector_daily_metrics": _s(
+        "trade_date:date sector_level:cat sector_code:cat sector_name:str member_count:i32 active_count:i32 "
+        "wilson_lower:f64 qual_tier:cat rotation_state:cat has_suspended_birth_member:bool overlap_score:f64 moneyflow_net_yuan:f64 median_pe_ttm_pct5y:f64"
     ),
-    "sector_daily_metrics": _schema(
-        [
-            ("trade_date", _D32),
-            ("sector_level", _CAT),
-            ("sector_code", _CAT),
-            ("sector_name", _STR),
-            ("member_count", _I32),
-            ("active_count", _I32),
-            ("wilson_lower", _F64),
-            ("qual_tier", _CAT),
-            ("rotation_state", _CAT),
-            ("has_suspended_birth_member", _BOOL),
-            ("overlap_score", _F64),
-            ("moneyflow_net_yuan", _F64),
-            ("median_pe_ttm_pct5y", _F64),
-        ]
+    "tdx_gn_today_only": _s("observed_date:date gn_code:cat gn_name:str ts_code:cat"),
+    "market_thermometer": _s(
+        "trade_date:date thermometer_eod:f64 thermometer_full:f64 mkt02_breadth_delta3:f64 market_env_label:cat hsgt_channel_closed:bool eod_ready:bool full_ready:bool"
     ),
-    "tdx_gn_today_only": _schema(
-        [
-            ("observed_date", _D32),
-            ("gn_code", _CAT),
-            ("gn_name", _STR),
-            ("ts_code", _CAT),
-        ]
+    "symbol_details/moneyflow_margin": _s(
+        "ts_code:cat trade_date:date moneyflow_net_yuan:f64 moneyflow_net_ratio:f64 rzye:f64 rzmre:f64 rzche:f64 rqye:f64 rzrqye:f64"
     ),
-    "market_thermometer": _schema(
-        [
-            ("trade_date", _D32),
-            ("thermometer_eod", _F64),
-            ("thermometer_full", _F64),
-            ("mkt02_breadth_delta3", _F64),
-            ("market_env_label", _CAT),
-            ("hsgt_channel_closed", _BOOL),
-            ("eod_ready", _BOOL),
-            ("full_ready", _BOOL),
-        ]
+    "symbol_details/top_list_inst": _s(
+        "ts_code:cat trade_date:date board_span:cat seq_no:i32 exalter:str side:cat buy:f64 sell:f64 net_buy:f64 reason:str"
     ),
-    "symbol_details/moneyflow_margin": _schema(
-        [
-            ("ts_code", _CAT),
-            ("trade_date", _D32),
-            ("moneyflow_net_yuan", _F64),
-            ("moneyflow_net_ratio", _F64),
-            ("rzye", _F64),
-            ("rzmre", _F64),
-            ("rzche", _F64),
-            ("rqye", _F64),
-            ("rzrqye", _F64),
-        ]
+    "symbol_details/block_trade": _s(
+        "ts_code:cat trade_date:date row_seq:i32 price:f64 vol:f64 amount:f64 discount_ratio:f64 buyer:str seller:str"
     ),
-    "symbol_details/top_list_inst": _schema(
-        [
-            ("ts_code", _CAT),
-            ("trade_date", _D32),
-            ("board_span", _CAT),
-            ("seq_no", _I32),
-            ("exalter", _STR),
-            ("side", _CAT),
-            ("buy", _F64),
-            ("sell", _F64),
-            ("net_buy", _F64),
-            ("reason", _STR),
-        ]
+    "symbol_details/top10": _s(
+        "ts_code:cat end_date:date ann_date:date holder_name:str hold_amount:f64 hold_ratio:f64 hold_float_ratio:f64 hold_change:f64 holder_type:str"
     ),
-    "symbol_details/block_trade": _schema(
-        [
-            ("ts_code", _CAT),
-            ("trade_date", _D32),
-            ("row_seq", _I32),
-            ("price", _F64),
-            ("vol", _F64),
-            ("amount", _F64),
-            ("discount_ratio", _F64),
-            ("buyer", _STR),
-            ("seller", _STR),
-        ]
+    "symbol_details/fundamentals_pit": _s(
+        "ts_code:cat end_date:date pit_ann_date:date update_flag:str revenue:f64 n_income_attr_p:f64 n_cashflow_act:f64 "
+        "total_assets:f64 roe:f64 debt_to_assets:f64 current_ratio:f64 grossprofit_margin:f64 f_score:u8 sue:f64 sloan_accrual:f64"
     ),
-    "symbol_details/top10": _schema(
-        [
-            ("ts_code", _CAT),
-            ("end_date", _D32),
-            ("ann_date", _D32),
-            ("holder_name", _STR),
-            ("hold_amount", _F64),
-            ("hold_ratio", _F64),
-            ("hold_float_ratio", _F64),
-            ("hold_change", _F64),
-            ("holder_type", _STR),
-        ]
+    "symbol_details/dividend": _s(
+        "ts_code:cat end_date:date ann_date:date imp_ann_date:date ex_date:date div_proc:str stk_div:f64 cash_div_tax:f64"
     ),
-    "symbol_details/fundamentals_pit": _schema(
-        [
-            ("ts_code", _CAT),
-            ("end_date", _D32),
-            ("pit_ann_date", _D32),
-            ("update_flag", _STR),
-            ("revenue", _F64),
-            ("n_income_attr_p", _F64),
-            ("n_cashflow_act", _F64),
-            ("total_assets", _F64),
-            ("roe", _F64),
-            ("debt_to_assets", _F64),
-            ("current_ratio", _F64),
-            ("grossprofit_margin", _F64),
-            ("f_score", _U8),
-            ("sue", _F64),
-            ("sloan_accrual", _F64),
-        ]
+    "symbol_details/forecast_express": _s(
+        "ts_code:cat source_kind:cat end_date:date pit_ann_date:date forecast_type:str p_change_min:f64 p_change_max:f64 "
+        "revenue:f64 n_income:f64 prior_net_profit:f64 recomputed_yoy:f64 is_turnaround:bool dedu_status:cat"
     ),
-    "symbol_details/dividend": _schema(
-        [
-            ("ts_code", _CAT),
-            ("end_date", _D32),
-            ("ann_date", _D32),
-            ("imp_ann_date", _D32),
-            ("ex_date", _D32),
-            ("div_proc", _STR),
-            ("stk_div", _F64),
-            ("cash_div_tax", _F64),
-        ]
+    "symbol_details/holdernumber": _s(
+        "ts_code:cat end_date:date ann_date:date holder_num:i64"
     ),
-    "symbol_details/forecast_express": _schema(
-        [
-            ("ts_code", _CAT),
-            ("source_kind", _CAT),
-            ("end_date", _D32),
-            ("pit_ann_date", _D32),
-            ("forecast_type", _STR),
-            ("p_change_min", _F64),
-            ("p_change_max", _F64),
-            ("revenue", _F64),
-            ("n_income", _F64),
-            ("prior_net_profit", _F64),
-            ("recomputed_yoy", _F64),
-            ("is_turnaround", _BOOL),
-            ("dedu_status", _CAT),
-        ]
+    "symbol_details/holdertrade": _s(
+        "ts_code:cat ann_date:date holder_name:str holder_type:str in_de:cat change_vol:f64 change_ratio:f64 total_share:f64"
     ),
-    "symbol_details/holdernumber": _schema(
-        [
-            ("ts_code", _CAT),
-            ("end_date", _D32),
-            ("ann_date", _D32),
-            ("holder_num", _I64),
-        ]
+    "symbol_details/pledge": _s(
+        "ts_code:cat end_date:date pledge_count:i32 unrest_pledge:f64 rest_pledge:f64 total_share:f64 pledge_ratio:f64"
     ),
-    "symbol_details/holdertrade": _schema(
-        [
-            ("ts_code", _CAT),
-            ("ann_date", _D32),
-            ("holder_name", _STR),
-            ("holder_type", _STR),
-            ("in_de", _CAT),
-            ("change_vol", _F64),
-            ("change_ratio", _F64),
-            ("total_share", _F64),
-        ]
-    ),
-    "symbol_details/pledge": _schema(
-        [
-            ("ts_code", _CAT),
-            ("end_date", _D32),
-            ("pledge_count", _I32),
-            ("unrest_pledge", _F64),
-            ("rest_pledge", _F64),
-            ("total_share", _F64),
-            ("pledge_ratio", _F64),
-        ]
-    ),
-    "symbol_details/repurchase": _schema(
-        [
-            ("ts_code", _CAT),
-            ("ann_date", _D32),
-            ("end_date", _D32),
-            ("proc", _STR),
-            ("vol", _F64),
-            ("amount", _F64),
-            ("high_limit", _F64),
-            ("low_limit", _F64),
-        ]
+    "symbol_details/repurchase": _s(
+        "ts_code:cat ann_date:date end_date:date proc:str vol:f64 amount:f64 high_limit:f64 low_limit:f64"
     ),
 }
 
@@ -959,22 +536,25 @@ def _pa_to_pl_dtype(dtype: pa.DataType) -> pl.DataType:
 def create_empty_arrow_table(table_name: str) -> pa.Table:
     """构造 0 行强类型 PyArrow Table（用于冷启动与未就绪域占位）。"""
     schema = get_table_schema(table_name)
-    arrays = [pa.array([], type=field.type) for field in schema]
-    return pa.Table.from_arrays(arrays, schema=schema)
+    return pa.Table.from_arrays(
+        [pa.array([], type=field.type) for field in schema], schema=schema
+    )
 
 
 def create_empty_polars_df(table_name: str) -> pl.DataFrame:
     """构造 0 行强类型 Polars DataFrame。"""
     schema = get_table_schema(table_name)
-    pl_schema = {field.name: _pa_to_pl_dtype(field.type) for field in schema}
-    return pl.DataFrame(schema=pl_schema)
+    return pl.DataFrame(
+        schema={field.name: _pa_to_pl_dtype(field.type) for field in schema}
+    )
 
 
 def write_empty_placeholder(table_name: str, output_path: Path) -> Path:
     """原子写出 0 行强类型 Parquet 占位文件（DuckDB 可零错查询）。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    table = create_empty_arrow_table(table_name)
-    pq.write_table(table, output_path, compression="zstd")
+    pq.write_table(
+        create_empty_arrow_table(table_name), output_path, compression="zstd"
+    )
     return output_path
 
 
@@ -985,11 +565,11 @@ def apply_unit_standardization(df: pl.DataFrame, api_name: str) -> pl.DataFrame:
     spec = TUSHARE_31_UNIT_SPECS[api_name]
     result = df
     if spec.rename_cols:
-        active_renames = {
+        renames = {
             old: new for old, new in spec.rename_cols.items() if old in result.columns
         }
-        if active_renames:
-            result = result.rename(active_renames)
+        if renames:
+            result = result.rename(renames)
     exprs: list[pl.Expr] = []
     for col in spec.float_string_cols:
         if col in result.columns:
@@ -1006,15 +586,12 @@ def apply_unit_standardization(df: pl.DataFrame, api_name: str) -> pl.DataFrame:
             exprs.append(pl.col(col).cast(pl.Float64, strict=False).alias(col))
     if exprs:
         result = result.with_columns(exprs)
-    scale_exprs: list[pl.Expr] = []
-    for col, factor in spec.scale_factors.items():
-        if col in result.columns:
-            scale_exprs.append(
-                (pl.col(col).cast(pl.Float64, strict=False) * factor).alias(col)
-            )
-    if scale_exprs:
-        result = result.with_columns(scale_exprs)
-    return result
+    scale_exprs = [
+        (pl.col(col).cast(pl.Float64, strict=False) * factor).alias(col)
+        for col, factor in spec.scale_factors.items()
+        if col in result.columns
+    ]
+    return result.with_columns(scale_exprs) if scale_exprs else result
 
 
 def sanitize_df(df: pl.DataFrame, table_name: str) -> pl.DataFrame:
@@ -1022,12 +599,12 @@ def sanitize_df(df: pl.DataFrame, table_name: str) -> pl.DataFrame:
     schema = get_table_schema(table_name)
     exprs: list[pl.Expr] = []
     for field in schema:
-        target_dtype = _pa_to_pl_dtype(field.type)
+        target = _pa_to_pl_dtype(field.type)
         if field.name not in df.columns:
-            exprs.append(pl.lit(None).cast(target_dtype).alias(field.name))
+            exprs.append(pl.lit(None).cast(target).alias(field.name))
             continue
         col_expr = pl.col(field.name)
-        if isinstance(target_dtype, pl.Float64):
+        if isinstance(target, pl.Float64):
             casted = col_expr.cast(pl.Float64, strict=False)
             exprs.append(
                 pl.when(casted.is_nan() | casted.is_infinite())
@@ -1035,12 +612,12 @@ def sanitize_df(df: pl.DataFrame, table_name: str) -> pl.DataFrame:
                 .otherwise(casted)
                 .alias(field.name)
             )
-        elif isinstance(target_dtype, pl.Categorical):
+        elif isinstance(target, pl.Categorical):
             exprs.append(
                 col_expr.cast(pl.String, strict=False)
                 .cast(pl.Categorical)
                 .alias(field.name)
             )
         else:
-            exprs.append(col_expr.cast(target_dtype, strict=False).alias(field.name))
+            exprs.append(col_expr.cast(target, strict=False).alias(field.name))
     return df.select(exprs)

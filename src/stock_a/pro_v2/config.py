@@ -114,104 +114,97 @@ class ProV2Config:
 def _parse_iso_date(raw: Any, label: str) -> date:
     if not isinstance(raw, str):
         raise ProV2ConfigError(
-            "REGIME_DATE_INVALID", f"制度日历字段 {label} 必须为 ISO 日期字符串"
+            "REGIME_DATE_INVALID", f"制度日历字段 {label} 须为 ISO 日期"
         )
     try:
         parsed = date.fromisoformat(raw)
-    except ValueError as error:
+    except ValueError as err:
         raise ProV2ConfigError(
-            "REGIME_DATE_INVALID", f"制度日历字段 {label} 日期非法：{raw}"
-        ) from error
+            "REGIME_DATE_INVALID", f"制度日历日期非法：{label}={raw}"
+        ) from err
     if parsed.isoformat() != raw:
         raise ProV2ConfigError(
-            "REGIME_DATE_INVALID", f"制度日历字段 {label} 必须为 YYYY-MM-DD 格式"
+            "REGIME_DATE_INVALID", f"制度日历日期须为 YYYY-MM-DD：{label}"
         )
     return parsed
 
 
 def _nearest_existing_ancestor(path: Path) -> Path:
-    current = path.resolve(strict=False)
-    while not current.exists():
-        parent = current.parent
-        if parent == current:
+    cur = path.resolve(strict=False)
+    while not cur.exists():
+        if cur.parent == cur:
             raise ProV2ConfigError(
                 "VOLUME_ROOT_MISSING", f"无法定位路径所属卷根：{path}"
             )
-        current = parent
-    return current
+        cur = cur.parent
+    return cur
 
 
 def validate_same_volume(staging_root: Path, snapshots_root: Path) -> tuple[int, int]:
     """强校验 _staging 与 snapshots 位于同一磁盘卷（st_dev 一致），保障原子 rename。"""
-    staging_anchor = _nearest_existing_ancestor(staging_root)
-    snapshots_anchor = _nearest_existing_ancestor(snapshots_root)
-    staging_dev = os.stat(staging_anchor).st_dev
-    snapshots_dev = os.stat(snapshots_anchor).st_dev
-    if staging_dev != snapshots_dev:
+    s_dev = os.stat(_nearest_existing_ancestor(staging_root)).st_dev
+    t_dev = os.stat(_nearest_existing_ancestor(snapshots_root)).st_dev
+    if s_dev != t_dev:
         raise ProV2ConfigError(
             "CROSS_VOLUME_FORBIDDEN",
-            f"_staging ({staging_root}) 与 snapshots ({snapshots_root}) 不在同一磁盘卷，禁止非原子跨盘发布",
+            f"_staging ({staging_root}) 与 snapshots ({snapshots_root}) 不在同一磁盘卷",
         )
-    return staging_dev, snapshots_dev
+    return s_dev, t_dev
 
 
 def load_regime_calendar_contract(config_root: Path) -> RegimeCalendarContract:
     """读取并校验 config/contracts/pro-v2-regime-calendar.json 制度日历合同。"""
-    resolved_root = config_root.resolve(strict=True)
-    target = (resolved_root / "contracts" / "pro-v2-regime-calendar.json").resolve(
-        strict=True
-    )
+    root = config_root.resolve(strict=True)
+    target = (root / "contracts" / "pro-v2-regime-calendar.json").resolve(strict=True)
     try:
-        target.relative_to(resolved_root)
-    except ValueError as error:
+        target.relative_to(root)
+    except ValueError as err:
         raise ProV2ConfigError(
-            "REGIME_CONTRACT_OUTSIDE_ROOT", "制度日历合同路径跳出唯一配置根"
-        ) from error
+            "REGIME_CONTRACT_OUTSIDE_ROOT", "制度日历路径跳出配置根"
+        ) from err
     doc = json.loads(target.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or doc.get("contract") != PRO_V2_REGIME_CONTRACT:
         raise ProV2ConfigError("REGIME_CONTRACT_INVALID", "制度日历合同标识不匹配")
-    init_dates = doc.get("init_start_dates") or {}
-    events = doc.get("regime_events") or {}
-    sentinels = doc.get("sentinel_dates") or {}
-    rates = doc.get("stamp_duty_rates") or {}
+    ini, ev, sen, r = (
+        doc.get("init_start_dates") or {},
+        doc.get("regime_events") or {},
+        doc.get("sentinel_dates") or {},
+        doc.get("stamp_duty_rates") or {},
+    )
     return RegimeCalendarContract(
         fundamentals_start=_parse_iso_date(
-            init_dates.get("fundamentals_start"), "fundamentals_start"
+            ini.get("fundamentals_start"), "fundamentals_start"
         ),
-        dividend_start=_parse_iso_date(
-            init_dates.get("dividend_start"), "dividend_start"
-        ),
+        dividend_start=_parse_iso_date(ini.get("dividend_start"), "dividend_start"),
         market_daily_start=_parse_iso_date(
-            init_dates.get("market_daily_start"), "market_daily_start"
+            ini.get("market_daily_start"), "market_daily_start"
         ),
         formal_research_start=_parse_iso_date(
-            init_dates.get("formal_research_start"), "formal_research_start"
+            ini.get("formal_research_start"), "formal_research_start"
         ),
         registration_main_board_effective=_parse_iso_date(
-            events.get("registration_main_board_effective"),
+            ev.get("registration_main_board_effective"),
             "registration_main_board_effective",
         ),
         stamp_duty_halved_effective=_parse_iso_date(
-            events.get("stamp_duty_halved_effective"), "stamp_duty_halved_effective"
+            ev.get("stamp_duty_halved_effective"), "stamp_duty_halved_effective"
         ),
         hsgt_net_buy_discontinued_effective=_parse_iso_date(
-            events.get("hsgt_net_buy_discontinued_effective"),
+            ev.get("hsgt_net_buy_discontinued_effective"),
             "hsgt_net_buy_discontinued_effective",
         ),
         st_limit_10pct_effective=_parse_iso_date(
-            events.get("st_limit_10pct_effective"), "st_limit_10pct_effective"
+            ev.get("st_limit_10pct_effective"), "st_limit_10pct_effective"
         ),
-        open_end_date=_parse_iso_date(sentinels.get("open_end_date"), "open_end_date"),
-        stamp_duty_before_halved=float(rates["before_halved"]),
-        stamp_duty_on_or_after_halved=float(rates["on_or_after_halved"]),
+        open_end_date=_parse_iso_date(sen.get("open_end_date"), "open_end_date"),
+        stamp_duty_before_halved=float(r["before_halved"]),
+        stamp_duty_on_or_after_halved=float(r["on_or_after_halved"]),
     )
 
 
 def mask_secret(secret: str) -> str:
     """脱敏显示凭据前缀，绝不暴露完整密钥。"""
-    if len(secret) <= 8:
-        return "***"
-    return f"{secret[:4]}***{secret[-2:]}"
+    return "***" if len(secret) <= 8 else f"{secret[:4]}***{secret[-2:]}"
 
 
 def load_tushare_token(private_root: Path | None = None) -> str:
@@ -219,17 +212,16 @@ def load_tushare_token(private_root: Path | None = None) -> str:
     env_token = os.environ.get(_TOKEN_ENV_NAME, "").strip()
     if env_token:
         return env_token
-    if private_root is None:
-        cfg = load_pro_v2_config(validate_volume=False)
-        private_root = cfg.private_root
-    resolved_private = private_root.resolve(strict=True)
-    cred_path = (resolved_private / "tushare.credentials.json").resolve(strict=True)
+    root = (
+        private_root or load_pro_v2_config(validate_volume=False).private_root
+    ).resolve(strict=True)
+    cred_path = (root / "tushare.credentials.json").resolve(strict=True)
     try:
-        cred_path.relative_to(resolved_private)
-    except ValueError as error:
+        cred_path.relative_to(root)
+    except ValueError as err:
         raise ProV2ConfigError(
-            "TUSHARE_CRED_OUTSIDE_ROOT", "Tushare 凭据文件跳出私密配置目录"
-        ) from error
+            "TUSHARE_CRED_OUTSIDE_ROOT", "Tushare 凭据文件跳出私密目录"
+        ) from err
     payload = json.loads(cred_path.read_text(encoding="utf-8"))
     token = str(payload.get("token") or "").strip() if isinstance(payload, dict) else ""
     if not token:
@@ -238,63 +230,62 @@ def load_tushare_token(private_root: Path | None = None) -> str:
 
 
 def load_pro_v2_config(
-    *,
-    ensure_lake_dirs: bool = False,
-    validate_volume: bool = True,
+    *, ensure_lake_dirs: bool = False, validate_volume: bool = True
 ) -> ProV2Config:
     """加载并强校验 Tushare Pro V2 全套运行配置。"""
     runtime_cfg, _ = load_runtime_config()
     v2 = runtime_cfg.get("pro_v2")
     if not isinstance(v2, dict) or v2.get("contract") != PRO_V2_RUNTIME_CONTRACT:
         raise ProV2ConfigError(
-            "PRO_V2_CONFIG_MISSING", "runtime.defaults.json 缺少有效的 pro_v2 配置节点"
+            "PRO_V2_CONFIG_MISSING", "runtime.defaults.json 缺少 pro_v2 节点"
         )
     paths = runtime_cfg["paths"]
     workspace_root = Path(paths["workspace_root"]).resolve(strict=True)
     config_root = Path(paths["configuration_root"]).resolve(strict=True)
-    private_root = Path(paths["private_configuration_root"]).resolve(strict=True)
+    private_rel = (
+        runtime_cfg.get("configuration_policy", {})
+        .get("private_files", {})
+        .get("root", "private")
+    )
+    private_root = (config_root / str(private_rel)).resolve(strict=True)
     lake_root = Path(v2["lake_root"])
-    derived_root = lake_root / "derived"
-    snapshots_root = derived_root / "snapshots"
-    staging_root = derived_root / "_staging"
+    derived = lake_root / "derived"
+    snapshots_root, staging_root = derived / "snapshots", derived / "_staging"
     if validate_volume:
         validate_same_volume(staging_root, snapshots_root)
     if ensure_lake_dirs:
-        for directory in (
+        for d in (
             lake_root / "raw",
             snapshots_root,
             staging_root,
-            derived_root / "_inbox",
-            derived_root / "_trash",
-            derived_root / "w1_core_freeze",
+            derived / "_inbox",
+            derived / "_trash",
+            derived / "w1_core_freeze",
             Path(v2["duckdb_spill_root"]),
         ):
-            directory.mkdir(parents=True, exist_ok=True)
+            d.mkdir(parents=True, exist_ok=True)
     pg_raw = v2["postgresql"]
     if (
         pg_raw.get("database") != PRO_V2_TARGET_DB
         or pg_raw.get("business_schema") != PRO_V2_TARGET_SCHEMA
     ):
         raise ProV2ConfigError(
-            "PRO_V2_PG_TARGET_INVALID",
-            "pro_v2.postgresql 必须固定指向 stock_a_v2.stock",
+            "PRO_V2_PG_TARGET_INVALID", "pro_v2.postgresql 须固定指向 stock_a_v2.stock"
         )
-    ts_raw = v2["tushare"]
-    duck_raw = v2["duckdb"]
-    gc_raw = v2["snapshot_gc"]
-    regime_cal = load_regime_calendar_contract(config_root)
     idx_doc = load_market_reference_indices_contract(config_root)
-    core_codes: list[str] = []
-    primary_code = ""
-    for entry in idx_doc["indices"]:
-        if entry.get("enabled") and isinstance(entry.get("ts_code"), str):
-            core_codes.append(entry["ts_code"])
-            if entry.get("role") == "PRIMARY_MARKET":
-                primary_code = entry["ts_code"]
+    enabled_items = [
+        x
+        for x in idx_doc["indices"]
+        if x.get("enabled") and isinstance(x.get("ts_code"), str)
+    ]
+    primary_code = next(
+        (x["ts_code"] for x in enabled_items if x.get("role") == "PRIMARY_MARKET"), ""
+    )
     if not primary_code:
         raise ProV2ConfigError(
             "PRIMARY_INDEX_TS_CODE_MISSING", "核心参考指数目录缺少主指数 ts_code"
         )
+    ts, dk, gc = v2["tushare"], v2["duckdb"], v2["snapshot_gc"]
     return ProV2Config(
         enabled=bool(v2.get("enabled", False)),
         workspace_root=workspace_root,
@@ -302,39 +293,37 @@ def load_pro_v2_config(
         private_root=private_root,
         lake_root=lake_root,
         raw_root=lake_root / "raw",
-        derived_root=derived_root,
+        derived_root=derived,
         snapshots_root=snapshots_root,
         staging_root=staging_root,
-        inbox_root=derived_root / "_inbox",
-        trash_root=derived_root / "_trash",
-        w1_freeze_root=derived_root / "w1_core_freeze",
+        inbox_root=derived / "_inbox",
+        trash_root=derived / "_trash",
+        w1_freeze_root=derived / "w1_core_freeze",
         duckdb_spill_root=Path(v2["duckdb_spill_root"]),
         tdx_root=Path(v2["tdx_root"]),
         postgresql=ProV2PostgresConfig(
-            host=str(pg_raw["host"]),
-            port=int(pg_raw["port"]),
-            database=str(pg_raw["database"]),
-            business_schema=str(pg_raw["business_schema"]),
-            business_login=str(pg_raw["business_login"]),
+            str(pg_raw["host"]),
+            int(pg_raw["port"]),
+            str(pg_raw["database"]),
+            str(pg_raw["business_schema"]),
+            str(pg_raw["business_login"]),
         ),
         tushare=ProV2TusharePolicy(
-            tier_points=int(ts_raw["tier_points"]),
-            max_calls_per_minute=int(ts_raw["max_calls_per_minute"]),
-            daily_quota_limit=int(ts_raw["daily_quota_limit"]),
-            timeout_seconds=int(ts_raw["timeout_seconds"]),
-            minute_cooldown_seconds=int(ts_raw["minute_cooldown_seconds"]),
+            int(ts["tier_points"]),
+            int(ts["max_calls_per_minute"]),
+            int(ts["daily_quota_limit"]),
+            int(ts["timeout_seconds"]),
+            int(ts["minute_cooldown_seconds"]),
         ),
         duckdb=ProV2DuckDBPolicy(
-            threads=int(duck_raw["threads"]),
-            memory_limit=str(duck_raw["memory_limit"]),
-            lease_ttl_seconds=int(duck_raw["lease_ttl_seconds"]),
+            int(dk["threads"]), str(dk["memory_limit"]), int(dk["lease_ttl_seconds"])
         ),
         snapshot_gc=ProV2SnapshotGCPolicy(
-            min_keep_generations=int(gc_raw["min_keep_generations"]),
-            same_day_grace_minutes=int(gc_raw["same_day_grace_minutes"]),
-            grace_hours=int(gc_raw["grace_hours"]),
+            int(gc["min_keep_generations"]),
+            int(gc["same_day_grace_minutes"]),
+            int(gc["grace_hours"]),
         ),
-        regime_calendar=regime_cal,
-        core_index_codes=tuple(core_codes),
+        regime_calendar=load_regime_calendar_contract(config_root),
+        core_index_codes=tuple(x["ts_code"] for x in enabled_items),
         primary_index_code=primary_code,
     )

@@ -987,15 +987,25 @@ def main():
             if set(local_sha) == {"0"}:
                 continue
             is_new_remote = set(remote_sha) == {"0"}
-            revision = local_sha if is_new_remote else remote_sha + ".." + local_sha
-            commits = git("rev-list", revision).decode("ascii").splitlines()
+            if is_new_remote:
+                commits = (
+                    git("rev-list", local_sha, "--not", "--remotes")
+                    .decode("ascii")
+                    .splitlines()
+                )
+            else:
+                commits = (
+                    git("rev-list", remote_sha + ".." + local_sha)
+                    .decode("ascii")
+                    .splitlines()
+                )
             if not commits:
                 # 无新提交时仅校验目标树路径白名单，不重复全量内容扫描。
                 check_records(tree_records(local_sha), errors, read_blob=None)
                 continue
             # 对待推送范围内的每个提交仅扫描实际变更文件内容，同一 (path, oid) 去重只扫一次。
             for commit in commits:
-                changed = None if is_new_remote else commit_changed_paths(commit)
+                changed = commit_changed_paths(commit)
                 check_records(
                     tree_records(commit),
                     errors,

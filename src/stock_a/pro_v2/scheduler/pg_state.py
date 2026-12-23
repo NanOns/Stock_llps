@@ -72,9 +72,7 @@ class SnapshotLease:
 
 
 def resolve_v2_pg_dsn(
-    config: ProV2Config | None = None,
-    *,
-    explicit_dsn: str | None = None,
+    config: ProV2Config | None = None, *, explicit_dsn: str | None = None
 ) -> str:
     """解析独立新库 DSN：优先显式参数/环境变量 STOCK_A_V2_PG_DSN，否则读凭据并强制覆写 dbname='stock_a_v2'。"""
     if explicit_dsn and explicit_dsn.strip():
@@ -83,13 +81,14 @@ def resolve_v2_pg_dsn(
     if env_dsn:
         return env_dsn
     cfg = config or load_pro_v2_config(validate_volume=False)
-    cred_path = (cfg.private_root / "postgresql.credentials.json").resolve(strict=True)
+    priv_root = cfg.private_root.resolve(strict=True)
+    cred_path = (priv_root / "postgresql.credentials.json").resolve(strict=True)
     try:
-        cred_path.relative_to(cfg.private_root.resolve(strict=True))
-    except ValueError as error:
+        cred_path.relative_to(priv_root)
+    except ValueError as err:
         raise ProV2DatabaseError(
             "PG_CRED_OUTSIDE_ROOT", "PG 凭据文件跳出私密配置目录"
-        ) from error
+        ) from err
     payload = json.loads(cred_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ProV2DatabaseError("PG_CRED_INVALID", "PG 凭据文件格式无效")
@@ -154,9 +153,7 @@ def acquire_publish_lock(
 
 
 def release_publish_lock(
-    conn: psycopg.Connection[Any],
-    *,
-    lock_key: int = PRO_V2_PUBLISH_LOCK_KEY,
+    conn: psycopg.Connection[Any], *, lock_key: int = PRO_V2_PUBLISH_LOCK_KEY
 ) -> bool:
     """释放 PG 会话级全局发布顾问锁。"""
     with conn.cursor() as cur:
@@ -166,36 +163,26 @@ def release_publish_lock(
 
 
 def assert_lock_alive(
-    conn: psycopg.Connection[Any],
-    *,
-    lock_key: int = PRO_V2_PUBLISH_LOCK_KEY,
+    conn: psycopg.Connection[Any], *, lock_key: int = PRO_V2_PUBLISH_LOCK_KEY
 ) -> None:
     """强校验当前连接仍存活、指向 stock_a_v2 且持有指定 pg_advisory_lock，失联立即抛错停写。"""
     if conn.closed:
         raise ProV2LockLostError(
             "LOCK_CONNECTION_CLOSED", "PG 发布锁连接已关闭，禁止继续写入"
         )
+    sql = (
+        "SELECT current_database(), EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() "
+        "AND locktype = 'advisory' AND granted IS TRUE "
+        "AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = %s)"
+    )
     try:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT current_database(),
-                       EXISTS (
-                           SELECT 1
-                           FROM pg_locks
-                           WHERE pid = pg_backend_pid()
-                             AND locktype = 'advisory'
-                             AND granted IS TRUE
-                             AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = %s
-                       )
-                """,
-                (lock_key,),
-            )
+            cur.execute(sql, (lock_key,))
             row = cur.fetchone()
-    except psycopg.Error as error:
+    except psycopg.Error as err:
         raise ProV2LockLostError(
-            "LOCK_PROBE_FAILED", f"PG 发布锁探活失败：{error}"
-        ) from error
+            "LOCK_PROBE_FAILED", f"PG 发布锁探活失败：{err}"
+        ) from err
     if not row or row[0] != PRO_V2_TARGET_DB:
         raise ProV2LockLostError(
             "LOCK_WRONG_DATABASE", "PG 发布锁连接目标库异常，立即停写"
@@ -214,8 +201,7 @@ def publish_lock_guard(
     blocking: bool = True,
 ) -> Iterator[psycopg.Connection[Any]]:
     """上下文管理器：获取顾问锁、探活确认并在退出时安全释放。"""
-    acquired = acquire_publish_lock(conn, lock_key=lock_key, blocking=blocking)
-    if not acquired:
+    if not acquire_publish_lock(conn, lock_key=lock_key, blocking=blocking):
         raise ProV2LockLostError(
             "LOCK_BUSY", f"全局发布顾问锁 {lock_key} 正被其他写者占用"
         )
@@ -231,9 +217,7 @@ def publish_lock_guard(
 
 
 def apply_migrations(
-    *,
-    config: ProV2Config | None = None,
-    dsn: str | None = None,
+    *, config: ProV2Config | None = None, dsn: str | None = None
 ) -> list[str]:
     """按文件名升序执行 migrations_v2/*.sql 前向迁移至独立新库 stock_a_v2。"""
     cfg = config or load_pro_v2_config(validate_volume=False)
@@ -252,99 +236,72 @@ def apply_migrations(
     ):
         with conn.cursor() as cur:
             for sql_file in sql_files:
-                sql_text = sql_file.read_text(encoding="utf-8")
-                cur.execute(sql_text)
+                cur.execute(sql_file.read_text(encoding="utf-8"))
                 applied.append(sql_file.name)
         conn.commit()
     return applied
-
-
-def verify_schema_and_comments(
-    *,
-    config: ProV2Config | None = None,
-    dsn: str | None = None,
-) -> dict[str, Any]:
-    """独立只读连接核验 stock_a_v2 8 张表存在性及 100% 中文表/列注释覆盖率。"""
-    cfg = config or load_pro_v2_config(validate_volume=False)
-    with connect_v2(config=cfg, dsn=dsn, read_only=True) as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT c.relname, obj_description(c.oid, 'pg_class')
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = %s
-              AND c.relkind = 'r'
-            ORDER BY c.relname
-            """,
-            (PRO_V2_TARGET_SCHEMA,),
-        )
-        table_comments = {str(name): comment for name, comment in cur.fetchall()}
-        cur.execute(
-            """
-            SELECT c.relname, a.attname, col_description(c.oid, a.attnum)
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            JOIN pg_attribute a ON a.attrelid = c.oid
-            WHERE n.nspname = %s
-              AND c.relkind = 'r'
-              AND a.attnum > 0
-              AND NOT a.attisdropped
-            ORDER BY c.relname, a.attnum
-            """,
-            (PRO_V2_TARGET_SCHEMA,),
-        )
-        column_rows = cur.fetchall()
-    missing_tables = [t for t in EXPECTED_V2_TABLES if t not in table_comments]
-    tables_without_cn_comment = [
-        t
-        for t in EXPECTED_V2_TABLES
-        if t in table_comments and not _has_chinese(table_comments[t])
-    ]
-    total_columns = 0
-    columns_without_cn_comment: list[str] = []
-    for table_name, col_name, comment in column_rows:
-        if table_name not in EXPECTED_V2_TABLES:
-            continue
-        total_columns += 1
-        if not _has_chinese(comment):
-            columns_without_cn_comment.append(f"{table_name}.{col_name}")
-    ok = not (missing_tables or tables_without_cn_comment or columns_without_cn_comment)
-    return {
-        "ok": ok,
-        "database": PRO_V2_TARGET_DB,
-        "schema": PRO_V2_TARGET_SCHEMA,
-        "table_count": len(table_comments),
-        "expected_table_count": len(EXPECTED_V2_TABLES),
-        "missing_tables": missing_tables,
-        "tables_without_cn_comment": tables_without_cn_comment,
-        "total_columns": total_columns,
-        "columns_without_cn_comment": columns_without_cn_comment,
-    }
 
 
 def _has_chinese(text: str | None) -> bool:
     return bool(text and any("\u4e00" <= ch <= "\u9fff" for ch in text))
 
 
+def verify_schema_and_comments(
+    *, config: ProV2Config | None = None, dsn: str | None = None
+) -> dict[str, Any]:
+    """独立只读连接核验 stock_a_v2 8 张表存在性及 100% 中文表/列注释覆盖率。"""
+    cfg = config or load_pro_v2_config(validate_volume=False)
+    q_tbl = (
+        "SELECT c.relname, obj_description(c.oid, 'pg_class') FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s AND c.relkind = 'r' ORDER BY c.relname"
+    )
+    q_col = (
+        "SELECT c.relname, a.attname, col_description(c.oid, a.attnum) FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid "
+        "WHERE n.nspname = %s AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum"
+    )
+    with connect_v2(config=cfg, dsn=dsn, read_only=True) as conn, conn.cursor() as cur:
+        cur.execute(q_tbl, (PRO_V2_TARGET_SCHEMA,))
+        table_comments = {str(name): comment for name, comment in cur.fetchall()}
+        cur.execute(q_col, (PRO_V2_TARGET_SCHEMA,))
+        column_rows = cur.fetchall()
+    missing_tables = [t for t in EXPECTED_V2_TABLES if t not in table_comments]
+    tables_no_cn = [
+        t
+        for t in EXPECTED_V2_TABLES
+        if t in table_comments and not _has_chinese(table_comments[t])
+    ]
+    v2_cols = [(t, c, cm) for t, c, cm in column_rows if t in EXPECTED_V2_TABLES]
+    cols_no_cn = [f"{t}.{c}" for t, c, cm in v2_cols if not _has_chinese(cm)]
+    return {
+        "ok": not (missing_tables or tables_no_cn or cols_no_cn),
+        "database": PRO_V2_TARGET_DB,
+        "schema": PRO_V2_TARGET_SCHEMA,
+        "table_count": len(table_comments),
+        "expected_table_count": len(EXPECTED_V2_TABLES),
+        "missing_tables": missing_tables,
+        "tables_without_cn_comment": tables_no_cn,
+        "total_columns": len(v2_cols),
+        "columns_without_cn_comment": cols_no_cn,
+    }
+
+
 def get_active_snapshot(conn: psycopg.Connection[Any]) -> ActiveSnapshotRecord | None:
     """读取当前活跃不可变快照单行指针（冷启动空湖返回 None）。"""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, updated_by_job_id
-            FROM stock.pro_v2_active_snapshot
-            WHERE singleton_id = 1
-            """
+            "SELECT active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, updated_by_job_id "
+            "FROM stock.pro_v2_active_snapshot WHERE singleton_id = 1"
         )
         row = cur.fetchone()
     if not row:
         return None
     return ActiveSnapshotRecord(
-        active_snapshot_dir=str(row[0]),
-        snapshot_seq=int(row[1]),
-        latest_trade_date=row[2],
-        published_at=row[3],
-        updated_by_job_id=int(row[4]) if row[4] is not None else None,
+        str(row[0]),
+        int(row[1]),
+        row[2],
+        row[3],
+        int(row[4]) if row[4] is not None else None,
     )
 
 
@@ -357,19 +314,16 @@ def set_active_snapshot(
     updated_by_job_id: int | None = None,
 ) -> None:
     """在当前事务内原子更新活跃快照单行指针（须在发布锁保护下调用）。"""
+    sql = (
+        "INSERT INTO stock.pro_v2_active_snapshot "
+        "(singleton_id, active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, updated_by_job_id) "
+        "VALUES (1, %s, %s, %s, NOW(), %s) ON CONFLICT (singleton_id) DO UPDATE SET "
+        "active_snapshot_dir = EXCLUDED.active_snapshot_dir, snapshot_seq = EXCLUDED.snapshot_seq, "
+        "latest_trade_date = EXCLUDED.latest_trade_date, published_at = NOW(), updated_by_job_id = EXCLUDED.updated_by_job_id"
+    )
     with conn.cursor() as cur:
         cur.execute(
-            """
-            INSERT INTO stock.pro_v2_active_snapshot (
-                singleton_id, active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, updated_by_job_id
-            ) VALUES (1, %s, %s, %s, NOW(), %s)
-            ON CONFLICT (singleton_id) DO UPDATE SET
-                active_snapshot_dir = EXCLUDED.active_snapshot_dir,
-                snapshot_seq = EXCLUDED.snapshot_seq,
-                latest_trade_date = EXCLUDED.latest_trade_date,
-                published_at = NOW(),
-                updated_by_job_id = EXCLUDED.updated_by_job_id
-            """,
+            sql,
             (active_snapshot_dir, snapshot_seq, latest_trade_date, updated_by_job_id),
         )
 
@@ -387,25 +341,19 @@ def upsert_wave_watermark(
     completed_at: datetime | None = None,
 ) -> None:
     """写入或更新指定交易日指定波段的就绪水印。"""
-    resolved_completed = completed_at or (
+    done_at = completed_at or (
         datetime.now(timezone.utc) if status == "READY" else None
+    )
+    sql = (
+        "INSERT INTO stock.pro_v2_wave_watermark "
+        "(trade_date, wave_code, status, row_count, w4_coverage_ratio, elapsed_ms, detail_note, completed_at, updated_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW()) ON CONFLICT (trade_date, wave_code) DO UPDATE SET "
+        "status = EXCLUDED.status, row_count = EXCLUDED.row_count, w4_coverage_ratio = EXCLUDED.w4_coverage_ratio, "
+        "elapsed_ms = EXCLUDED.elapsed_ms, detail_note = EXCLUDED.detail_note, completed_at = EXCLUDED.completed_at, updated_at = NOW()"
     )
     with conn.cursor() as cur:
         cur.execute(
-            """
-            INSERT INTO stock.pro_v2_wave_watermark (
-                trade_date, wave_code, status, row_count, w4_coverage_ratio,
-                elapsed_ms, detail_note, completed_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
-            ON CONFLICT (trade_date, wave_code) DO UPDATE SET
-                status = EXCLUDED.status,
-                row_count = EXCLUDED.row_count,
-                w4_coverage_ratio = EXCLUDED.w4_coverage_ratio,
-                elapsed_ms = EXCLUDED.elapsed_ms,
-                detail_note = EXCLUDED.detail_note,
-                completed_at = EXCLUDED.completed_at,
-                updated_at = NOW()
-            """,
+            sql,
             (
                 trade_date,
                 wave_code,
@@ -414,7 +362,7 @@ def upsert_wave_watermark(
                 w4_coverage_ratio,
                 elapsed_ms,
                 detail_note,
-                resolved_completed,
+                done_at,
             ),
         )
 
@@ -427,27 +375,15 @@ def acquire_snapshot_lease(
     lease_token: uuid.UUID | None = None,
 ) -> SnapshotLease:
     """为当前读会话登记唯一 UUID 快照读租约。"""
-    token = lease_token or uuid.uuid4()
-    pid = os.getpid()
-    host = socket.gethostname()
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO stock.pro_v2_snapshot_leases (
-                snapshot_dir, lease_token, holder_pid, host, acquired_at, expires_at
-            ) VALUES (%s, %s, %s, %s, NOW(), NOW() + (%s * INTERVAL '1 second'))
-            RETURNING expires_at
-            """,
-            (snapshot_dir, token, pid, host, ttl_seconds),
-        )
-        row = cur.fetchone()
-    return SnapshotLease(
-        snapshot_dir=snapshot_dir,
-        lease_token=token,
-        holder_pid=pid,
-        host=host,
-        expires_at=row[0],
+    token, pid, host = lease_token or uuid.uuid4(), os.getpid(), socket.gethostname()
+    sql = (
+        "INSERT INTO stock.pro_v2_snapshot_leases (snapshot_dir, lease_token, holder_pid, host, acquired_at, expires_at) "
+        "VALUES (%s, %s, %s, %s, NOW(), NOW() + (%s * INTERVAL '1 second')) RETURNING expires_at"
     )
+    with conn.cursor() as cur:
+        cur.execute(sql, (snapshot_dir, token, pid, host, ttl_seconds))
+        row = cur.fetchone()
+    return SnapshotLease(snapshot_dir, token, pid, host, row[0])
 
 
 def renew_snapshot_lease(
@@ -460,29 +396,20 @@ def renew_snapshot_lease(
     """续约指定快照读租约，返回是否续约成功。"""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            UPDATE stock.pro_v2_snapshot_leases
-            SET expires_at = NOW() + (%s * INTERVAL '1 second')
-            WHERE snapshot_dir = %s AND lease_token = %s
-            """,
+            "UPDATE stock.pro_v2_snapshot_leases SET expires_at = NOW() + (%s * INTERVAL '1 second') "
+            "WHERE snapshot_dir = %s AND lease_token = %s",
             (ttl_seconds, snapshot_dir, lease_token),
         )
         return cur.rowcount > 0
 
 
 def release_snapshot_lease(
-    conn: psycopg.Connection[Any],
-    *,
-    snapshot_dir: str,
-    lease_token: uuid.UUID,
+    conn: psycopg.Connection[Any], *, snapshot_dir: str, lease_token: uuid.UUID
 ) -> bool:
     """主动释放指定 UUID 的快照读租约（不按 PID 误删其他会话租约）。"""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            DELETE FROM stock.pro_v2_snapshot_leases
-            WHERE snapshot_dir = %s AND lease_token = %s
-            """,
+            "DELETE FROM stock.pro_v2_snapshot_leases WHERE snapshot_dir = %s AND lease_token = %s",
             (snapshot_dir, lease_token),
         )
         return cur.rowcount > 0
@@ -492,11 +419,7 @@ def list_active_leased_snapshots(conn: psycopg.Connection[Any]) -> set[str]:
     """返回当前存在未过期 PG 读租约的全部快照目录名集合。"""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT DISTINCT snapshot_dir
-            FROM stock.pro_v2_snapshot_leases
-            WHERE expires_at > NOW()
-            """
+            "SELECT DISTINCT snapshot_dir FROM stock.pro_v2_snapshot_leases WHERE expires_at > NOW()"
         )
         return {str(row[0]) for row in cur.fetchall()}
 
