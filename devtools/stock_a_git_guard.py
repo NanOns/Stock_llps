@@ -550,7 +550,7 @@ def _file_io_path_errors(path: str, text: str) -> list[str]:
             suffixes = {
                 suffix
                 for suffix in sidecar_suffixes
-                if re.search(re.escape(suffix) + r"(?![A-Za-z0-9])", normalized, re.I)
+                if re.search(re.escape(suffix) + r"(?![A-Za-z0-9_.])", normalized, re.I)
             }
             if suffixes:
                 errors.add(

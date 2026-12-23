@@ -1,0 +1,524 @@
+"""Tushare Pro 2000 积分财报/预告快报/筹码/大宗采集清洗器（接口 #19-#31）与 16 哈希分桶工具。"""
+
+from __future__ import annotations
+
+import zlib
+from collections.abc import Iterable
+from datetime import date, timedelta
+from typing import Any
+
+import polars as pl
+
+from stock_a.pro_v2.client.rate_limiter import split_date_range
+from stock_a.pro_v2.client.tushare_market_fetcher import (
+    TushareProClient,
+    _concat_frames,
+    _dedup_by_spec,
+    _sanitize_raw_floats,
+    format_ts_date,
+    normalize_ts_code,
+    parse_date_columns,
+)
+from stock_a.pro_v2.lake.schemas import (
+    TUSHARE_31_UNIT_SPECS,
+    apply_unit_standardization,
+)
+
+NUM_HASH_BUCKETS = 16
+
+FUNDAMENTAL_RAW_DOMAINS: dict[str, str] = {
+    "income": "fundamentals/income",
+    "balancesheet": "fundamentals/balancesheet",
+    "cashflow": "fundamentals/cashflow",
+    "fina_indicator": "fundamentals/fina_indicator",
+    "dividend": "fundamentals/dividend",
+    "forecast": "fundamentals/forecast",
+    "express": "fundamentals/express",
+}
+
+CHIP_RAW_DOMAINS: dict[str, str] = {
+    "stk_holdernumber": "chips/holdernumber",
+    "top10_floatholders": "chips/top10_floatholders",
+    "stk_holdertrade": "chips/holdertrade",
+    "pledge_stat": "chips/pledge_stat",
+    "repurchase": "chips/repurchase",
+}
+
+BUCKETED_RAW_DOMAINS: dict[str, str] = {
+    **FUNDAMENTAL_RAW_DOMAINS,
+    **CHIP_RAW_DOMAINS,
+}
+
+
+def bucket_for_ts_code(ts_code: str, *, num_buckets: int = NUM_HASH_BUCKETS) -> int:
+    """对规范 ts_code 计算跨进程确定的 CRC32 哈希分桶编号（0..15）。"""
+    canonical = normalize_ts_code(ts_code)
+    return int(zlib.crc32(canonical.encode("ascii")) % num_buckets)
+
+
+def bucket_dir_name(bucket: int) -> str:
+    """格式化分桶目录名（bucket=00 .. bucket=15）。"""
+    return f"bucket={bucket:02d}"
+
+
+def _ensure_pit_and_update_flag(
+    df: pl.DataFrame, *, use_f_ann_date: bool
+) -> pl.DataFrame:
+    """补齐 pit_ann_date 与 update_flag 列，保障 PIT 去重键与排序一致。"""
+    if df.is_empty():
+        return df
+    exprs: list[pl.Expr] = []
+    if use_f_ann_date and "f_ann_date" in df.columns and "ann_date" in df.columns:
+        exprs.append(
+            pl.coalesce([pl.col("f_ann_date"), pl.col("ann_date")]).alias(
+                "pit_ann_date"
+            )
+        )
+    elif "ann_date" in df.columns:
+        exprs.append(pl.col("ann_date").alias("pit_ann_date"))
+    else:
+        exprs.append(pl.lit(None).cast(pl.Date).alias("pit_ann_date"))
+
+    if "update_flag" in df.columns:
+        exprs.append(
+            pl.col("update_flag")
+            .cast(pl.String, strict=False)
+            .fill_null("0")
+            .alias("update_flag")
+        )
+    else:
+        exprs.append(pl.lit("0").alias("update_flag"))
+    return df.with_columns(exprs)
+
+
+class TushareFinChipFetcher:
+    """Tushare Pro 2000 积分财报/预告快报/筹码/大宗采集清洗器（覆盖接口 #19-#31）。"""
+
+    def __init__(self, client: TushareProClient) -> None:
+        self.client = client
+        self.config = client.config
+
+    # ---------- #19-#21 income / balancesheet / cashflow ----------
+    def _fetch_financial_statement(
+        self,
+        api_name: str,
+        *,
+        ts_code: str,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        report_type: str = "1",
+    ) -> pl.DataFrame:
+        s_dt = start_date or self.config.regime_calendar.fundamentals_start
+        e_dt = end_date or date.today()
+        df = self.client.query_date_range_safe(
+            api_name,
+            s_dt,
+            e_dt,
+            extra_params={
+                "ts_code": normalize_ts_code(ts_code),
+                "report_type": report_type,
+            },
+        )
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, api_name)
+        df = parse_date_columns(df, ("ann_date", "f_ann_date", "end_date"))
+        df = _ensure_pit_and_update_flag(df, use_f_ann_date=True)
+        return _sanitize_raw_floats(_dedup_by_spec(df, api_name))
+
+    def fetch_income(
+        self,
+        ts_code: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取合并利润表（report_type=1，去重键含 pit_ann_date 与 update_flag）。"""
+        return self._fetch_financial_statement(
+            "income", ts_code=ts_code, start_date=start_date, end_date=end_date
+        )
+
+    def fetch_balancesheet(
+        self,
+        ts_code: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取合并资产负债表（report_type=1）。"""
+        return self._fetch_financial_statement(
+            "balancesheet", ts_code=ts_code, start_date=start_date, end_date=end_date
+        )
+
+    def fetch_cashflow(
+        self,
+        ts_code: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取合并现金流量表（report_type=1，free_cashflow 强转 Float64）。"""
+        return self._fetch_financial_statement(
+            "cashflow", ts_code=ts_code, start_date=start_date, end_date=end_date
+        )
+
+    # ---------- #22 fina_indicator ----------
+    def fetch_fina_indicator(
+        self,
+        ts_code: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """按双时间窗 + >=90% 自动二分拆窗拉取财务指标，仅对显式百分数白名单 / 100.0。"""
+        s_dt = start_date or self.config.regime_calendar.fundamentals_start
+        e_dt = end_date or date.today()
+        code = normalize_ts_code(ts_code)
+        limit = TUSHARE_31_UNIT_SPECS["fina_indicator"].row_limit
+        # 首次长窗主动一分为二，触及 >=90 行再递归二分防 100 行静默截断
+        initial_windows = (
+            split_date_range(s_dt, e_dt)
+            if (e_dt - s_dt).days > 1460
+            else [(s_dt, e_dt)]
+        )
+        frames: list[pl.DataFrame] = []
+        for w_start, w_end in initial_windows:
+            part = self.client.query_date_range_safe(
+                "fina_indicator",
+                w_start,
+                w_end,
+                extra_params={"ts_code": code},
+                row_limit=limit,
+            )
+            if not part.is_empty():
+                frames.append(part)
+        df = _concat_frames(frames)
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "fina_indicator")
+        df = parse_date_columns(df, ("ann_date", "end_date"))
+        df = _ensure_pit_and_update_flag(df, use_f_ann_date=False)
+        return _sanitize_raw_floats(_dedup_by_spec(df, "fina_indicator"))
+
+    # ---------- #23 dividend ----------
+    def fetch_dividend(
+        self,
+        *,
+        ts_code: str | None = None,
+        ann_date: date | None = None,
+        ex_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取分红送股记录（支持按股、公告日或除权日）。"""
+        params: dict[str, Any] = {}
+        if ts_code is not None:
+            params["ts_code"] = normalize_ts_code(ts_code)
+        if ann_date is not None:
+            params["ann_date"] = format_ts_date(ann_date)
+        if ex_date is not None:
+            params["ex_date"] = format_ts_date(ex_date)
+        if not params:
+            raise ValueError("fetch_dividend 须至少提供 ts_code、ann_date 或 ex_date")
+        df = self.client.query_paginated_safe("dividend", params=params)
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "dividend")
+        df = parse_date_columns(
+            df,
+            (
+                "end_date",
+                "ann_date",
+                "imp_ann_date",
+                "ex_date",
+                "record_date",
+                "pay_date",
+            ),
+        )
+        return _sanitize_raw_floats(_dedup_by_spec(df, "dividend"))
+
+    # ---------- #24 forecast ----------
+    def fetch_forecast(
+        self,
+        *,
+        ts_code: str | None = None,
+        ann_date: date | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取业绩预告（百分数->小数，万元->元）。"""
+        if ann_date is not None:
+            df = self.client.query(
+                "forecast", params={"ann_date": format_ts_date(ann_date)}
+            )
+        elif ts_code is not None:
+            s_dt = start_date or self.config.regime_calendar.fundamentals_start
+            e_dt = end_date or date.today()
+            df = self.client.query_date_range_safe(
+                "forecast",
+                s_dt,
+                e_dt,
+                extra_params={"ts_code": normalize_ts_code(ts_code)},
+            )
+        elif start_date is not None and end_date is not None:
+            df = self.client.query_date_range_safe("forecast", start_date, end_date)
+        else:
+            raise ValueError("fetch_forecast 须提供 ann_date、ts_code 或日期区间")
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "forecast")
+        df = parse_date_columns(df, ("ann_date", "end_date"))
+        df = _ensure_pit_and_update_flag(df, use_f_ann_date=False)
+        return _sanitize_raw_floats(_dedup_by_spec(df, "forecast"))
+
+    # ---------- #25 express ----------
+    def fetch_express(
+        self,
+        *,
+        ts_code: str | None = None,
+        ann_date: date | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取业绩快报（按 ann_date 或 ts_code；yoy_net_profit 原值保留元金额绝不 /100）。"""
+        if ann_date is not None:
+            df = self.client.query(
+                "express", params={"ann_date": format_ts_date(ann_date)}
+            )
+        elif ts_code is not None:
+            s_dt = start_date or self.config.regime_calendar.fundamentals_start
+            e_dt = end_date or date.today()
+            df = self.client.query_date_range_safe(
+                "express",
+                s_dt,
+                e_dt,
+                extra_params={"ts_code": normalize_ts_code(ts_code)},
+            )
+        elif start_date is not None and end_date is not None:
+            df = self.client.query_date_range_safe("express", start_date, end_date)
+        else:
+            raise ValueError("fetch_express 须提供 ann_date、ts_code 或日期区间")
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "express")
+        df = parse_date_columns(df, ("ann_date", "end_date"))
+        df = _ensure_pit_and_update_flag(df, use_f_ann_date=False)
+        return _sanitize_raw_floats(_dedup_by_spec(df, "express"))
+
+    # ---------- #26 stk_holdernumber ----------
+    def fetch_stk_holdernumber(
+        self,
+        *,
+        ts_code: str | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取股东人数变化（支持按股或按公告日区间二分拉取）。"""
+        s_dt = start_date or self.config.regime_calendar.market_daily_start
+        e_dt = end_date or date.today()
+        extra = {"ts_code": normalize_ts_code(ts_code)} if ts_code is not None else None
+        df = self.client.query_date_range_safe(
+            "stk_holdernumber", s_dt, e_dt, extra_params=extra
+        )
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "stk_holdernumber")
+        df = parse_date_columns(df, ("ann_date", "end_date"))
+        return _sanitize_raw_floats(_dedup_by_spec(df, "stk_holdernumber"))
+
+    # ---------- #27 top10_floatholders ----------
+    def fetch_top10_floatholders(
+        self,
+        ts_code: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """按股拉取前十大流通股东（比例->小数，按 4 键去重）。"""
+        s_dt = start_date or self.config.regime_calendar.market_daily_start
+        e_dt = end_date or date.today()
+        df = self.client.query_date_range_safe(
+            "top10_floatholders",
+            s_dt,
+            e_dt,
+            extra_params={"ts_code": normalize_ts_code(ts_code)},
+        )
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "top10_floatholders")
+        df = parse_date_columns(df, ("ann_date", "end_date"))
+        return _sanitize_raw_floats(_dedup_by_spec(df, "top10_floatholders"))
+
+    # ---------- #28 stk_holdertrade ----------
+    def fetch_stk_holdertrade(
+        self,
+        *,
+        ts_code: str | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取重要股东增减持（change_ratio/after_ratio->小数，缺失列强转 Float64）。"""
+        s_dt = start_date or self.config.regime_calendar.market_daily_start
+        e_dt = end_date or date.today()
+        extra = {"ts_code": normalize_ts_code(ts_code)} if ts_code is not None else None
+        df = self.client.query_date_range_safe(
+            "stk_holdertrade", s_dt, e_dt, extra_params=extra
+        )
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "stk_holdertrade")
+        df = parse_date_columns(df, ("ann_date", "begin_date", "close_date"))
+        return _sanitize_raw_floats(_dedup_by_spec(df, "stk_holdertrade"))
+
+    # ---------- #29 pledge_stat ----------
+    def fetch_pledge_stat(
+        self,
+        *,
+        ts_code: str | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取股权质押统计（万股->股，pledge_ratio->小数）。"""
+        params: dict[str, Any] = {}
+        if ts_code is not None:
+            params["ts_code"] = normalize_ts_code(ts_code)
+        if end_date is not None:
+            params["end_date"] = format_ts_date(end_date)
+        if not params:
+            raise ValueError("fetch_pledge_stat 须至少提供 ts_code 或 end_date")
+        df = self.client.query_paginated_safe("pledge_stat", params=params)
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "pledge_stat")
+        df = parse_date_columns(df, ("end_date",))
+        return _sanitize_raw_floats(_dedup_by_spec(df, "pledge_stat"))
+
+    @staticmethod
+    def append_unpledged_zero_rows(
+        latest_week_df: pl.DataFrame,
+        prev_active_codes: Iterable[str],
+        snapshot_end_date: date,
+    ) -> pl.DataFrame:
+        """全市场周快照核齐后，为消失的已解押股显式补 0.0 行，杜绝假红灯延续 10 天。"""
+        present: set[str] = (
+            set(latest_week_df["ts_code"].cast(pl.String).to_list())
+            if (not latest_week_df.is_empty() and "ts_code" in latest_week_df.columns)
+            else set()
+        )
+        disappeared = sorted(
+            {normalize_ts_code(c) for c in prev_active_codes} - present
+        )
+        if not disappeared:
+            return latest_week_df
+        zero_df = pl.DataFrame(
+            {
+                "ts_code": disappeared,
+                "end_date": [snapshot_end_date] * len(disappeared),
+                "pledge_count": [0] * len(disappeared),
+                "unrest_pledge": [0.0] * len(disappeared),
+                "rest_pledge": [0.0] * len(disappeared),
+                "total_share": [None] * len(disappeared),
+                "pledge_ratio": [0.0] * len(disappeared),
+            },
+            schema={
+                "ts_code": pl.String,
+                "end_date": pl.Date,
+                "pledge_count": pl.Int32,
+                "unrest_pledge": pl.Float64,
+                "rest_pledge": pl.Float64,
+                "total_share": pl.Float64,
+                "pledge_ratio": pl.Float64,
+            },
+        )
+        return _concat_frames([latest_week_df, zero_df])
+
+    # ---------- #30 repurchase ----------
+    def fetch_repurchase(
+        self,
+        *,
+        ts_code: str | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取股票回购公告（按季/安全二分或按股拉取）。"""
+        s_dt = start_date or self.config.regime_calendar.market_daily_start
+        e_dt = end_date or date.today()
+        if ts_code is not None:
+            df = self.client.query_date_range_safe(
+                "repurchase",
+                s_dt,
+                e_dt,
+                extra_params={"ts_code": normalize_ts_code(ts_code)},
+            )
+        else:
+            frames: list[pl.DataFrame] = []
+            cursor = s_dt
+            while cursor <= e_dt:
+                chunk_end = min(e_dt, cursor + timedelta(days=90))
+                part = self.client.query_date_range_safe(
+                    "repurchase", cursor, chunk_end
+                )
+                if not part.is_empty():
+                    frames.append(part)
+                cursor = chunk_end + timedelta(days=1)
+            df = _concat_frames(frames)
+        if df.is_empty():
+            return df
+        df = apply_unit_standardization(df, "repurchase")
+        df = parse_date_columns(df, ("ann_date", "end_date", "exp_date"))
+        return _sanitize_raw_floats(_dedup_by_spec(df, "repurchase"))
+
+    # ---------- #31 block_trade ----------
+    def fetch_block_trade(
+        self,
+        *,
+        trade_date: date | None = None,
+        ts_code: str | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> pl.DataFrame:
+        """拉取大宗交易（万股->股, 万元->元；附 row_seq 整日替换，防合法同笔误删）。"""
+        limit = TUSHARE_31_UNIT_SPECS["block_trade"].row_limit
+        if trade_date is not None:
+            td_str = format_ts_date(trade_date)
+            df = self.client.query_paginated_safe(
+                "block_trade",
+                params={"trade_date": td_str},
+                row_limit=limit,
+                page_size=800,
+            )
+        elif ts_code is not None and start_date is not None and end_date is not None:
+            df = self.client.query_date_range_safe(
+                "block_trade",
+                start_date,
+                end_date,
+                extra_params={"ts_code": normalize_ts_code(ts_code)},
+                row_limit=limit,
+            )
+        else:
+            raise ValueError(
+                "fetch_block_trade 须提供 trade_date 或 (ts_code, start_date, end_date)"
+            )
+        return self.clean_block_trade(df)
+
+    @staticmethod
+    def clean_block_trade(raw: pl.DataFrame) -> pl.DataFrame:
+        """标准化大宗交易：单位缩放并按 (ts_code, trade_date) 赋予递增 row_seq 保留全部合法同笔。"""
+        if raw.is_empty():
+            return raw
+        df = apply_unit_standardization(raw, "block_trade")
+        df = parse_date_columns(df, ("trade_date",))
+        df = df.with_columns(
+            (pl.int_range(pl.len()).over(["ts_code", "trade_date"]) + 1)
+            .cast(pl.Int32)
+            .alias("row_seq")
+        )
+        return _sanitize_raw_floats(_dedup_by_spec(df, "block_trade"))
+
+
+__all__ = [
+    "BUCKETED_RAW_DOMAINS",
+    "CHIP_RAW_DOMAINS",
+    "FUNDAMENTAL_RAW_DOMAINS",
+    "NUM_HASH_BUCKETS",
+    "TushareFinChipFetcher",
+    "bucket_dir_name",
+    "bucket_for_ts_code",
+]

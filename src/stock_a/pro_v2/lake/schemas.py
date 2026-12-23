@@ -285,8 +285,8 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         2000,
         {},
         {},
-        ("l1_code", "l2_code", "l3_code", "ts_code", "in_date"),
-        note="Y/N 分拉合并",
+        ("ts_code", "in_date"),
+        note="Y/N 分拉合并，同级唯一",
     ),
     "income": ApiUnitSpec(
         "income",
@@ -294,6 +294,14 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "pit_ann_date", "update_flag"),
+        force_float_cols=(
+            "basic_eps",
+            "diluted_eps",
+            "total_revenue",
+            "revenue",
+            "n_income",
+            "n_income_attr_p",
+        ),
         note="report_type=1",
     ),
     "balancesheet": ApiUnitSpec(
@@ -302,6 +310,14 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "pit_ann_date", "update_flag"),
+        force_float_cols=(
+            "total_assets",
+            "total_liab",
+            "total_hldr_eqy_exc_min_int",
+            "total_cur_assets",
+            "total_cur_liab",
+            "total_share",
+        ),
         note="report_type=1",
     ),
     "cashflow": ApiUnitSpec(
@@ -319,7 +335,8 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {c: 0.01 for c in sorted(FINA_INDICATOR_PERCENT_COLS)},
         {},
         ("ts_code", "end_date", "ann_date"),
-        note="仅白名单百分数列/100",
+        force_float_cols=tuple(sorted(FINA_INDICATOR_KEEP_RAW_COLS)),
+        note="仅白名单百分数列/100，保留原值数值列强转Float64防全Null拼接退化为String",
     ),
     "dividend": ApiUnitSpec(
         "dividend",
@@ -327,6 +344,13 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "end_date", "ann_date", "div_proc"),
+        force_float_cols=(
+            "stk_div",
+            "stk_bo_rate",
+            "stk_co_rate",
+            "cash_div",
+            "cash_div_tax",
+        ),
         note="每股送转/分红",
     ),
     "forecast": ApiUnitSpec(
@@ -341,6 +365,13 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         },
         {},
         ("ts_code", "end_date", "pit_ann_date", "update_flag"),
+        force_float_cols=(
+            "p_change_min",
+            "p_change_max",
+            "net_profit_min",
+            "net_profit_max",
+            "last_parent_net",
+        ),
         note="万元->元",
     ),
     "express": ApiUnitSpec(
@@ -396,6 +427,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code", "ann_date", "proc", "end_date"),
+        force_float_cols=("vol", "amount", "high_limit", "low_limit"),
         note="vol(股)/amount(元)",
     ),
     "block_trade": ApiUnitSpec(
