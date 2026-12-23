@@ -97,7 +97,10 @@ FIXED_ISO_DATE = re.compile(
 FIXED_DATE_CALL = re.compile(
     r"\b(?:date|datetime)\(\s*20[0-9]{2}\s*,\s*(?:[1-9]|1[0-2])\s*,\s*(?:[1-9]|[12][0-9]|3[01])\s*\)"
 )
-FIXED_SYMBOL = re.compile(r"\b(?:SH|SZ)[._ ]?[0-9]{6}\b", re.I)
+FIXED_SYMBOL = re.compile(
+    r"\b(?:(?:SH|SZ|BJ)[._ ]?[0-9]{6}|[0-9]{6}\.(?:SH|SZ|BJ)|T[0-9]{6}\.(?:SH|SZ))\b",
+    re.I,
+)
 BARE_FIXED_SYMBOL = re.compile(
     r"(?i)\b(?:symbol|security|stock|证券|股票|来源代码|证券代码|代码)\b.{0,48}(?<![0-9])[0-9]{6}(?![0-9])"
 )
@@ -553,13 +556,8 @@ def _file_io_path_errors(path: str, text: str) -> list[str]:
                 errors.add(
                     "业务文件I/O引用每日旁路或退役格式：" + ", ".join(sorted(suffixes))
                 )
-            if (
-                not is_pro_v2
-                and re.search(r"\.json(?![A-Za-z0-9])", normalized, re.I)
-                and (
-                    DAILY_FILE.search(normalized)
-                    or BUSINESS_FILE_HINT.search(normalized)
-                )
+            if re.search(r"\.json(?![A-Za-z0-9])", normalized, re.I) and (
+                DAILY_FILE.search(normalized) or BUSINESS_FILE_HINT.search(normalized)
             ):
                 errors.add("业务文件I/O引用每日或响应JSON旁路")
             if FORBIDDEN_EXTERNAL_PART.search(normalized):

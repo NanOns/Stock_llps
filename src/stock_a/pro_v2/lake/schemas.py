@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import uuid
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -105,7 +107,7 @@ def _words(text: str) -> frozenset[str]:
     return frozenset(text.split())
 
 
-# T1 实测 600519.SH 逐列核验：fina_indicator 显式百分数白名单（仅这些列 / 100.0，严禁误除比率/倍数/金额列）
+# T1 实测逐列核验：fina_indicator 显式百分数白名单（仅这些列 / 100.0，严禁误除比率/倍数/金额列）
 FINA_INDICATOR_PERCENT_COLS: frozenset[str] = _words(
     "netprofit_margin grossprofit_margin cogs_of_sales expense_of_sales profit_to_gr saleexp_to_gr "
     "adminexp_of_gr finaexp_of_gr gc_of_gr op_of_gr ebit_of_gr roe roe_waa roe_dt roa npta roic "
@@ -125,7 +127,7 @@ FINA_INDICATOR_KEEP_RAW_COLS: frozenset[str] = _words(
     "retained_earnings diluted2_eps bps ocfps retainedps cfps ebit_ps fcff_ps fcfe_ps "
     "assets_to_eqt dp_assets_to_eqt ocf_to_shortdebt debt_to_eqt eqt_to_debt "
     "eqt_to_interestdebt tangibleasset_to_debt tangasset_to_intdebt tangibleasset_to_netdebt "
-    "ocf_to_debt turn_days fixed_assets"
+    "ocf_to_debt turn_days fixed_assets impai_ttm"
 )
 
 
@@ -163,7 +165,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {},
         {},
         ("ts_code",),
-        note="SSE/SZSE/BSE 分拉合并，兼容 T600018.SH",
+        note="SSE/SZSE/BSE 分拉合并，兼容 T 前缀 7 位退市代码",
     ),
     "namechange": ApiUnitSpec(
         "namechange",
@@ -241,7 +243,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "north_money",
             "south_money",
         ),
-        note="字符串强转Float64",
+        note="单位：百万元，字符串强转Float64",
     ),
     "margin": ApiUnitSpec(
         "margin",
@@ -550,11 +552,21 @@ def create_empty_polars_df(table_name: str) -> pl.DataFrame:
 
 
 def write_empty_placeholder(table_name: str, output_path: Path) -> Path:
-    """原子写出 0 行强类型 Parquet 占位文件（DuckDB 可零错查询）。"""
+    """通过同目录临时文件 + os.replace 原子写出 0 行强类型 Parquet 占位文件（DuckDB 可零错查询）。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(
-        create_empty_arrow_table(table_name), output_path, compression="zstd"
-    )
+    tmp_path = output_path.with_name(f".{output_path.name}.tmp.{uuid.uuid4().hex}")
+    try:
+        pq.write_table(
+            create_empty_arrow_table(table_name), tmp_path, compression="zstd"
+        )
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
     return output_path
 
 
@@ -612,6 +624,17 @@ def sanitize_df(df: pl.DataFrame, table_name: str) -> pl.DataFrame:
                 .otherwise(casted)
                 .alias(field.name)
             )
+        elif isinstance(target, pl.Date):
+            src_dtype = df.schema[field.name]
+            if isinstance(src_dtype, (pl.String, pl.Categorical)):
+                cleaned_str = col_expr.cast(pl.String, strict=False).str.strip_chars()
+                parsed_iso = cleaned_str.str.to_date("%Y-%m-%d", strict=False)
+                parsed_compact = cleaned_str.str.to_date("%Y%m%d", strict=False)
+                exprs.append(
+                    pl.coalesce([parsed_iso, parsed_compact]).alias(field.name)
+                )
+            else:
+                exprs.append(col_expr.cast(pl.Date, strict=False).alias(field.name))
         elif isinstance(target, pl.Categorical):
             exprs.append(
                 col_expr.cast(pl.String, strict=False)

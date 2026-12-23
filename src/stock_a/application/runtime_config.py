@@ -478,6 +478,10 @@ def _validate_config(config: Any) -> None:
             )
     if "pro_v2" in root and root.get("pro_v2") is not None:
         pro_v2 = _require_mapping(root.get("pro_v2"), "pro_v2")
+        if pro_v2.get("contract") != "STOCK-A-PRO-V2-RUNTIME/R1":
+            raise DiagnosticError("CONFIG_INVALID", "pro_v2.contract 合同标识不匹配")
+        if type(pro_v2.get("enabled")) is not bool:
+            raise DiagnosticError("CONFIG_INVALID", "pro_v2.enabled 必须是布尔值")
         for key in ("lake_root", "duckdb_spill_root", "tdx_root"):
             value = pro_v2.get(key)
             if not isinstance(value, str) or not Path(value).is_absolute():

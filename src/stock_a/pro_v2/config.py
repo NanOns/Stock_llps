@@ -212,21 +212,40 @@ def load_tushare_token(private_root: Path | None = None) -> str:
     env_token = os.environ.get(_TOKEN_ENV_NAME, "").strip()
     if env_token:
         return env_token
-    root = (
-        private_root or load_pro_v2_config(validate_volume=False).private_root
-    ).resolve(strict=True)
-    cred_path = (root / "tushare.credentials.json").resolve(strict=True)
     try:
+        root = (
+            private_root or load_pro_v2_config(validate_volume=False).private_root
+        ).resolve(strict=True)
+        cred_path = (root / "tushare.credentials.json").resolve(strict=True)
         cred_path.relative_to(root)
     except ValueError as err:
         raise ProV2ConfigError(
             "TUSHARE_CRED_OUTSIDE_ROOT", "Tushare 凭据文件跳出私密目录"
         ) from err
-    payload = json.loads(cred_path.read_text(encoding="utf-8"))
-    token = str(payload.get("token") or "").strip() if isinstance(payload, dict) else ""
-    if not token:
-        raise ProV2ConfigError("TUSHARE_TOKEN_MISSING", "Tushare Token 缺失或为空")
-    return token
+    except OSError as err:
+        raise ProV2ConfigError(
+            "TUSHARE_CRED_MISSING", f"Tushare 凭据文件无法访问：{err}"
+        ) from err
+    try:
+        payload = json.loads(cred_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as err:
+        raise ProV2ConfigError(
+            "TUSHARE_CRED_INVALID", f"Tushare 凭据 JSON 无法解析：{err}"
+        ) from err
+    raw_token = payload.get("token") if isinstance(payload, dict) else None
+    if not isinstance(raw_token, str) or not raw_token.strip():
+        raise ProV2ConfigError(
+            "TUSHARE_TOKEN_MISSING", "Tushare Token 缺失、非字符串或为空"
+        )
+    return raw_token.strip()
+
+
+def _require_pos_int(raw: Any, label: str, *, min_value: int = 1) -> int:
+    if type(raw) is not int or raw < min_value:
+        raise ProV2ConfigError(
+            "PRO_V2_PARAM_INVALID", f"配置项 {label} 必须是 >= {min_value} 的整数"
+        )
+    return raw
 
 
 def load_pro_v2_config(
@@ -309,19 +328,33 @@ def load_pro_v2_config(
             str(pg_raw["business_login"]),
         ),
         tushare=ProV2TusharePolicy(
-            int(ts["tier_points"]),
-            int(ts["max_calls_per_minute"]),
-            int(ts["daily_quota_limit"]),
-            int(ts["timeout_seconds"]),
-            int(ts["minute_cooldown_seconds"]),
+            _require_pos_int(ts.get("tier_points"), "tushare.tier_points"),
+            _require_pos_int(
+                ts.get("max_calls_per_minute"), "tushare.max_calls_per_minute"
+            ),
+            _require_pos_int(ts.get("daily_quota_limit"), "tushare.daily_quota_limit"),
+            _require_pos_int(ts.get("timeout_seconds"), "tushare.timeout_seconds"),
+            _require_pos_int(
+                ts.get("minute_cooldown_seconds"), "tushare.minute_cooldown_seconds"
+            ),
         ),
         duckdb=ProV2DuckDBPolicy(
-            int(dk["threads"]), str(dk["memory_limit"]), int(dk["lease_ttl_seconds"])
+            _require_pos_int(dk.get("threads"), "duckdb.threads"),
+            str(dk["memory_limit"]),
+            _require_pos_int(dk.get("lease_ttl_seconds"), "duckdb.lease_ttl_seconds"),
         ),
         snapshot_gc=ProV2SnapshotGCPolicy(
-            int(gc["min_keep_generations"]),
-            int(gc["same_day_grace_minutes"]),
-            int(gc["grace_hours"]),
+            _require_pos_int(
+                gc.get("min_keep_generations"), "snapshot_gc.min_keep_generations"
+            ),
+            _require_pos_int(
+                gc.get("same_day_grace_minutes"),
+                "snapshot_gc.same_day_grace_minutes",
+                min_value=0,
+            ),
+            _require_pos_int(
+                gc.get("grace_hours"), "snapshot_gc.grace_hours", min_value=0
+            ),
         ),
         regime_calendar=load_regime_calendar_contract(config_root),
         core_index_codes=tuple(x["ts_code"] for x in enabled_items),

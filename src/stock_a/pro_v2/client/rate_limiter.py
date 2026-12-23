@@ -102,9 +102,18 @@ def classify_tushare_error(message: str, *, code: int | None = None) -> RateLimi
         keyword in text or keyword in lowered for keyword in _NO_PERMISSION_KEYWORDS
     ):
         return RateLimitState.NO_PERMISSION
-    if any(keyword in text or keyword in lowered for keyword in _DAILY_QUOTA_KEYWORDS):
+    hit_daily = any(
+        keyword in text or keyword in lowered for keyword in _DAILY_QUOTA_KEYWORDS
+    )
+    hit_minute = any(
+        keyword in text or keyword in lowered for keyword in _MINUTE_LIMIT_KEYWORDS
+    )
+    # 若同时包含“每分钟最多”与“每天最多”的复合说明文案，优先按分钟频控退避重试，避免误挂起整天。
+    if hit_minute and hit_daily:
+        return RateLimitState.MINUTE_LIMIT
+    if hit_daily:
         return RateLimitState.DAILY_QUOTA_EXHAUSTED
-    if any(keyword in text or keyword in lowered for keyword in _MINUTE_LIMIT_KEYWORDS):
+    if hit_minute:
         return RateLimitState.MINUTE_LIMIT
     if code == 40203 and "每分钟" not in text and "每天" not in text:
         return RateLimitState.NO_PERMISSION
@@ -136,6 +145,8 @@ class DailyQuotaLedger:
         self, api_name: str, count: int = 1, *, today: date | None = None
     ) -> int:
         """事前预扣配额；若超单日总上限立即抛出 TushareDailyQuotaError。"""
+        if type(count) is not int or count <= 0:
+            raise ValueError("count 必须为正整数")
         with self._lock:
             self._roll_if_needed(today)
             if self.total_calls + count > self.daily_limit:
@@ -148,9 +159,10 @@ class DailyQuotaLedger:
             self.by_api[api_name] = self.by_api.get(api_name, 0) + count
             return self.total_calls
 
-    def snapshot(self) -> dict[str, Any]:
-        """返回只读配额账本快照。"""
+    def snapshot(self, *, today: date | None = None) -> dict[str, Any]:
+        """返回只读配额账本快照（跨日自动滚动清零）。"""
         with self._lock:
+            self._roll_if_needed(today)
             return {
                 "ledger_date": self.ledger_date.isoformat(),
                 "daily_limit": self.daily_limit,
@@ -220,8 +232,8 @@ class TokenBucketRateLimiter:
         """执行单次接口调用并按三态规则处置：无权0重试、分控休眠62s重试、日控回调挂起。"""
         attempt = 0
         while True:
-            self.acquire(api_name)
             try:
+                self.acquire(api_name)
                 return fn()
             except TusharePermissionError:
                 raise

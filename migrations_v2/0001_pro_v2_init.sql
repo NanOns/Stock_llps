@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS stock.wave_watermark (
     detail_note TEXT,
     completed_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (trade_date, wave_code)
+    PRIMARY KEY (trade_date, wave_code),
+    CHECK (status <> 'READY' OR completed_at IS NOT NULL)
 );
 
 COMMENT ON TABLE stock.wave_watermark IS 'Tushare Pro V2 逐日五波段就绪水印表，记录每个交易日各波段完成状态与覆盖度，严禁以全局最新日冒充历史日状态。';
@@ -160,8 +161,14 @@ CREATE TABLE IF NOT EXISTS stock.watch_pool (
         entry_source IN ('SYSTEM_SCREEN', 'FACTOR_SIGNAL', 'AGY_V4', 'ASTRA_V4', 'MANUAL', 'LEGACY_IMPORTED')
     ),
     entry_date DATE NOT NULL,
-    entry_raw_close DOUBLE PRECISION CHECK (entry_raw_close IS NULL OR entry_raw_close > 0),
-    entry_hfq_close DOUBLE PRECISION CHECK (entry_hfq_close IS NULL OR entry_hfq_close > 0),
+    entry_raw_close DOUBLE PRECISION CHECK (
+        entry_raw_close IS NULL
+        OR (entry_raw_close > 0 AND entry_raw_close < 'Infinity'::double precision)
+    ),
+    entry_hfq_close DOUBLE PRECISION CHECK (
+        entry_hfq_close IS NULL
+        OR (entry_hfq_close > 0 AND entry_hfq_close < 'Infinity'::double precision)
+    ),
     entry_reason TEXT NOT NULL DEFAULT '',
     user_note TEXT,
     watch_status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (
@@ -170,10 +177,14 @@ CREATE TABLE IF NOT EXISTS stock.watch_pool (
     d2_state TEXT NOT NULL DEFAULT 'NOT_APPLICABLE',
     alert_flags SMALLINT NOT NULL DEFAULT 0 CHECK (alert_flags >= 0),
     exit_date DATE,
-    exit_hfq_close DOUBLE PRECISION CHECK (exit_hfq_close IS NULL OR exit_hfq_close > 0),
+    exit_hfq_close DOUBLE PRECISION CHECK (
+        exit_hfq_close IS NULL
+        OR (exit_hfq_close > 0 AND exit_hfq_close < 'Infinity'::double precision)
+    ),
     exit_reason TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (exit_date IS NULL OR exit_date >= entry_date)
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_watch_pool_biz
@@ -213,7 +224,10 @@ CREATE TABLE IF NOT EXISTS stock.watch_daily_track (
     watch_id BIGINT NOT NULL REFERENCES stock.watch_pool (watch_id) ON DELETE CASCADE,
     trade_date DATE NOT NULL,
     holding_sessions INTEGER NOT NULL CHECK (holding_sessions >= 0),
-    hfq_close DOUBLE PRECISION CHECK (hfq_close IS NULL OR hfq_close > 0),
+    hfq_close DOUBLE PRECISION CHECK (
+        hfq_close IS NULL
+        OR (hfq_close > 0 AND hfq_close < 'Infinity'::double precision)
+    ),
     cum_return_hfq DOUBLE PRECISION,
     max_gain_hfq DOUBLE PRECISION,
     max_drawdown_hfq DOUBLE PRECISION,
@@ -250,7 +264,8 @@ CREATE TABLE IF NOT EXISTS stock.snapshot_leases (
     host TEXT NOT NULL,
     acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     expires_at TIMESTAMPTZ NOT NULL,
-    PRIMARY KEY (snapshot_dir, lease_token)
+    PRIMARY KEY (snapshot_dir, lease_token),
+    CHECK (expires_at > acquired_at)
 );
 
 CREATE INDEX IF NOT EXISTS idx_snapshot_leases_expires_at

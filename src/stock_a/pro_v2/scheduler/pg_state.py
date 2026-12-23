@@ -10,11 +10,12 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from typing import Any
 
 import psycopg
 from psycopg.conninfo import make_conninfo
+from psycopg.pq import TransactionStatus
 
 from stock_a.pro_v2.config import (
     PRO_V2_TARGET_DB,
@@ -123,10 +124,19 @@ def connect_v2(
             cur.execute("SELECT current_database(), current_user")
             row = cur.fetchone()
         actual_db = str(row[0]) if row else ""
+        actual_user = str(row[1]) if row else ""
+        expected_user = (
+            config.postgresql.business_login if config is not None else "stock_a"
+        )
         if actual_db != PRO_V2_TARGET_DB:
             raise ProV2DatabaseError(
                 "WRONG_TARGET_DATABASE",
                 f"禁止连接非目标库：期望 {PRO_V2_TARGET_DB}，实际 {actual_db}",
+            )
+        if actual_user != expected_user:
+            raise ProV2DatabaseError(
+                "WRONG_TARGET_USER",
+                f"禁止使用非业务账号连接：期望 {expected_user}，实际 {actual_user}",
             )
         if not autocommit:
             conn.commit()
@@ -172,7 +182,8 @@ def assert_lock_alive(
         )
     sql = (
         "SELECT current_database(), EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() "
-        "AND locktype = 'advisory' AND granted IS TRUE "
+        "AND locktype = 'advisory' AND objsubid = 1 AND granted IS TRUE "
+        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
         "AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = %s)"
     )
     try:
@@ -211,6 +222,8 @@ def publish_lock_guard(
     finally:
         if not conn.closed:
             try:
+                if conn.info.transaction_status == TransactionStatus.INERROR:
+                    conn.rollback()
                 release_publish_lock(conn, lock_key=lock_key)
             except psycopg.Error:
                 pass
@@ -341,13 +354,12 @@ def upsert_wave_watermark(
     completed_at: datetime | None = None,
 ) -> None:
     """写入或更新指定交易日指定波段的就绪水印。"""
-    done_at = completed_at or (
-        datetime.now(timezone.utc) if status == "READY" else None
-    )
     sql = (
         "INSERT INTO stock.wave_watermark "
         "(trade_date, wave_code, status, row_count, w4_coverage_ratio, elapsed_ms, detail_note, completed_at, updated_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW()) ON CONFLICT (trade_date, wave_code) DO UPDATE SET "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, "
+        "COALESCE(%s::timestamptz, CASE WHEN %s = 'READY' THEN NOW() ELSE NULL END), NOW()) "
+        "ON CONFLICT (trade_date, wave_code) DO UPDATE SET "
         "status = EXCLUDED.status, row_count = EXCLUDED.row_count, w4_coverage_ratio = EXCLUDED.w4_coverage_ratio, "
         "elapsed_ms = EXCLUDED.elapsed_ms, detail_note = EXCLUDED.detail_note, completed_at = EXCLUDED.completed_at, updated_at = NOW()"
     )
@@ -362,7 +374,8 @@ def upsert_wave_watermark(
                 w4_coverage_ratio,
                 elapsed_ms,
                 detail_note,
-                done_at,
+                completed_at,
+                status,
             ),
         )
 
@@ -375,6 +388,8 @@ def acquire_snapshot_lease(
     lease_token: uuid.UUID | None = None,
 ) -> SnapshotLease:
     """为当前读会话登记唯一 UUID 快照读租约。"""
+    if type(ttl_seconds) is not int or ttl_seconds <= 0:
+        raise ValueError("ttl_seconds 必须为正整数")
     token, pid, host = lease_token or uuid.uuid4(), os.getpid(), socket.gethostname()
     sql = (
         "INSERT INTO stock.snapshot_leases (snapshot_dir, lease_token, holder_pid, host, acquired_at, expires_at) "
@@ -393,11 +408,13 @@ def renew_snapshot_lease(
     lease_token: uuid.UUID,
     ttl_seconds: int = 60,
 ) -> bool:
-    """续约指定快照读租约，返回是否续约成功。"""
+    """仅对未过期租约续期，已过期租约禁止复活并返回 False。"""
+    if type(ttl_seconds) is not int or ttl_seconds <= 0:
+        raise ValueError("ttl_seconds 必须为正整数")
     with conn.cursor() as cur:
         cur.execute(
             "UPDATE stock.snapshot_leases SET expires_at = NOW() + (%s * INTERVAL '1 second') "
-            "WHERE snapshot_dir = %s AND lease_token = %s",
+            "WHERE snapshot_dir = %s AND lease_token = %s AND expires_at > NOW()",
             (ttl_seconds, snapshot_dir, lease_token),
         )
         return cur.rowcount > 0
