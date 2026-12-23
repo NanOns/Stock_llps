@@ -5,7 +5,7 @@
 > **目标分支**：`feat/tushare-pro-v2`（完全独立分支，100% 不碰 `dev` / `main` 与老库 `stock_a` 及生产端口 `28765`）  
 > **目标数据库**：独立新库 `127.0.0.1:5432/stock_a_v2`（schema `stock`，属主 `stock_a`，已建库连通，8 张轻量表 `< 60 MB`，迁移独立从 `0001_pro_v2_init.sql` 起算）  
 > **目标数据湖**：`G:/Stock_A_Data/lake/`（由 `config/runtime.defaults.json` `pro_v2.lake_root` 显式配置，稳态 `≤ 8–10 GB`，全量重建峰值 `≤ 13 GB`）  
-> **代码规模预算**：26 个精简核心模块（含 `__init__.py` 共 27 个 `.py` 文件），精确加总预算 **`14,980 行`（严格 `≤ 15,000 行`，单文件最高 `900 行 ≤ 1,000 行`）**；外置测试脚本严守 `A17` 置于 `G:\codex_tmp\test_temp\Stock A\`，不入 Git  
+> **代码规模原则**：遵循 `AGENTS.md` A04（单源码文件 `≤ 3,000 行`），以**职责单一、模块划分清晰、功能完整健壮**为唯一准则，取消僵化的总行数与百行级单文件配额限制，严禁为凑行数精简功能；外置测试脚本严守 `A17` 置于 `G:\codex_tmp\test_temp\Stock A\`，不入 Git  
 > **主路径**：`G:\codex work\Stock A 交付\过程资料\Stock_A_Tushare_Pro_V2_开发实施计划.md`  
 > **同步镜像**：`G:\Google driver sync\Stock_a\Stock_A_Tushare_Pro_V2_开发实施计划.md`
 
@@ -62,7 +62,7 @@ flowchart TD
 | **Phase 3** | 资金筹码五维排雷、PIT 财报（F-Score/SUE/Sloan）、双轨温度计+独立截面物化器、观察池跟踪（含自选/老库只读导入）、Wave 0–4 调度与 **5 年全市场一次性初始化**（3,300 行） | Phase 2 | 2.5 天（含 5.5–6.5h 初始化） | `TODO` | 0% | **【硬门禁 G3】** 50 股全波段演练 PASS → 5,500+ 股 5 年全量初始化闭环（100 股 `_inbox` 追加+1,000 股/单域合桶防写放大）；5 年重算 `≤ 30s`、增量 `≤ 2s`、峰值内存 `≤ 2.5 GB`、稳态磁盘 `≤ 10 GB`；T3/T4/T5 PASS | `RESULT_V2_P3.md` |
 | **Phase 4** | 动态因子注册表（DAG+Barra）、AST 白名单高速回测、`AGY_V4/Astra V4` 7 项契约适配、20 个 `/api/v2/*` 路由、`cli.py`/`preview_http.py` V2 独立启动模式挂载（2,980 行） | Phase 3 | 2.0 天 | `TODO` | 0% | `product-serve --pro-v2` 启动 **0 触碰老库 `stock_a`（跳过 `DataJobCoordinator`）**；20 路由契约+边界反例全 PASS（含 `64KB` 回测/筛选、`2MB` 资产导入、`V4` 7 项契约）；首屏 `≤ 20ms`、筛选 `≤ 100ms`、回测 `1–3s` | `RESULT_V2_P4.md` |
 | **Phase 5** | `web/product/` 全部 10+ 处断点修复（含 `catalyst-evidence.js`/`search.js`/`event-detail.js`/`chart-adapters.js`/`static_assets.py`）、8 主导航页切 V2 + `#/catalysts` 脱钩、**T6 1920×1080 真实浏览器验收** | Phase 4 | 2.0 天 | `TODO` | 0% | **【硬门禁 G1】** 全部断点闭合；1920×1080 浏览器走通黄金闭环（切日→筛选→同尺 K 线→入池→晚到数据零改写 17:20 信号）；前端静态扫描 0 处遗留 `/api/preview/*`、`/api/product/*`、`/api/source-symbol/*` | `RESULT_V2_P5.md` |
-| **Phase 6** | 按「保留清单」剥离 `cli.py`/精简 `preview_http.py`、注销旧路由、22 万行旧泥潭成建制退役、完整灾备恢复演练、50 股跨源对照与终验推送 | Phase 5 (`LOCAL_AUDIT_PASS`) | 1.0 天 | `TODO` | 0% | `pro_v2` 净代码 **`≤ 15,000` 行**且单文件 `≤ 1,000` 行；全仓 AST 0 死链、`python -m stock_a product-serve` 正常启动；`verify_pro_v2.py` T1–T6 一键全 PASS；灾备恢复一致；`ruff`/`prettier`/Git 守卫 0 错并推 `feat/tushare-pro-v2` | `RESULT_V2_P6.md` |
+| **Phase 6** | 按「保留清单」剥离 `cli.py`/精简 `preview_http.py`、注销旧路由、22 万行旧泥潭成建制退役、完整灾备恢复演练、50 股跨源对照与终验推送 | Phase 5 (`LOCAL_AUDIT_PASS`) | 1.0 天 | `TODO` | 0% | 全部新源码满足 `AGENTS.md` A04（单文件 `≤ 3,000 行`）与职责清晰；全仓 AST 0 死链、`python -m stock_a product-serve` 正常启动；`verify_pro_v2.py` T1–T6 一键全 PASS；灾备恢复一致；`ruff`/`prettier`/Git 守卫 0 错并推 `feat/tushare-pro-v2` | `RESULT_V2_P6.md` |
 
 ---
 
@@ -258,7 +258,7 @@ flowchart TD
 #### 核心实现要点与必防坑清单（Phase 6）
 - **`P6-01`（显式退役保留清单，严防误删共享模块导致启动崩溃）**：
   - **必须保留并精简解耦的公共资产**：① `src/stock_a/{__init__.py, __main__.py}`；② `src/stock_a/application/{cli.py, runtime_config.py}`（**`cli.py` 仅保留 `product-serve/preview-serve` 及 V2 子命令，剥离顶部全部旧研究 `cli_commands.*` import 并让 `_parser()` 脱钩旧 `cli_commands/parser_registration/`**）；③ `src/stock_a/service/{static_assets.py, serialization.py}` 与重写精简后的 `preview_http.py`（仅保留 `/api/v2/*` 与 `web/product/` 静态服务）；④ `config/runtime.defaults.json` 与 `config/contracts/{market-reference-indices.json, pro-v2-regime-calendar.json}`；⑤ `devtools/stock_a_git_guard.py`（同步清理已删旧文件条目）；⑥ `stock_a_dev_console.ps1` 与 `启动Stock_A_DEV控制台.bat`；
-  - 删除后立即执行全仓 AST 静态 import 扫描（0 `ModuleNotFoundError`、0 悬挂引用）+ `python -m stock_a product-serve --help` 验活，确认 `pro_v2` 净代码总量 **`≤ 15,000 行`**、单文件 **`≤ 1,000 行`**。
+  - 删除后立即执行全仓 AST 静态 import 扫描（0 `ModuleNotFoundError`、0 悬挂引用）+ `python -m stock_a product-serve --help` 验活，确认全部源码满足 `AGENTS.md` A04 单文件 **`≤ 3,000 行`** 且模块职责清晰。
 - **`P6-02`**：将完整备份包（`lake/raw/` + `lake/derived/w1_core_freeze/` + `stock_a_v2` 8 表 `pg_dump` + `config/private/` + 自定义 `factors/`）恢复至 `G:/codex_tmp/restore_drill/`，重建 `derived/snapshots/` 验证 100% 一致后清理临时目录。
 - **`P6-03`**：严格将换源口径差与算法实现分开归因；验证只读老库导入 Focus 打标 `LEGACY_IMPORTED` 且零写老库。
 - **`P6-04`**：逐文件核查 `git diff --cached`，通过 `ruff format --check src/stock_a`、`ruff check --select E701,E702 src/stock_a`、`prettier --check`、`devtools/stock_a_git_guard.py`，中文提交并 `git push origin feat/tushare-pro-v2`（严禁碰 `main`/`dev`）。
@@ -284,12 +284,13 @@ flowchart TD
 > **策略定版（2026-12-23 用户拍板）**：暂不将 ChatGPT 线上审计作为阶段放行阻断门禁（用户可随时将双目录 `RESULT_V2_P{k}.md` 发给 ChatGPT 线下/线上抽查）；改为**每个小阶段与大阶段自测完成后，由主 Agent 自主发起独立只读子 Agent 外部审计**，全部轮次闭合签发 `LOCAL_AUDIT_PASS` 后直接推进下一阶段。
 
 严格执行以下 **4 条独立审计规则**：
-1. **指定模型与分层轮次**：所有独立只读审计子 Agent（`TypeName: "research"`）固定指定 **`Model: "Gemini Helium (Medium)"`**。
-   - **小阶段结束（如 Phase 0 / Phase 1 / Phase 4）**：执行 **2–4 轮**独立审计（由主 Agent 视本阶段代码量与跨模块复杂度自主分配轮次，每轮聚焦不同审计切面）；
-   - **大阶段结束（如 Phase 2 Parity / Phase 3 全量初始化 / Phase 5 浏览器全页 / Phase 6 退役终验）**：执行 **5–7 轮**独立审计（按复杂度自主分配轮次，覆盖算法数学、数据/并发安全、契约一致性、边界反例与回归完整性）。
-2. **真独立视角优先（拒绝拿单会话替代多轮独立红队）**：不同审计轮次之间**各自启动全新独立子 Agent**，确保每轮具备零历史锚定偏见的独立红队视角；**仅在某轮给出 `REWORK` 且主 Agent 修复完毕后**，才通过 `send_message` 复用**该轮原审计子 Agent**做定点复核（吃缓存省 Token 且精准确认原缺陷闭合），绝不拿同一会话充当下一轮独立审计。
-3. **透传精准索引但不限制自主读取范围**：主 Agent 发起每轮审计时，透传本阶段改动文件清单、关键 Diff/摘要、对应核心门禁条款及测试输出作为**起步索引**（减少无意义的盲目遍历）；**严禁规定死子 Agent 的读取范围**，子 Agent 可根据审计疑点自由读取任意关联源码、合同、迁移或外置测试文件，追查到底。
-4. **精炼结构化裁定输出**：要求子 Agent 输出 `PASS / REWORK` + 按严重度排列的实证缺陷清单（`文件:行号 + 触发反例/依据`），全部轮次无遗留阻断项后置阶段状态为 `LOCAL_AUDIT_PASS`。
+1. **指定模型与三级分层轮次**：所有独立只读审计子 Agent（`TypeName: "research"`）固定指定 **`Model: "Gemini Helium (Medium)"`**，**每轮均开启全新独立子 Agent**（零历史锚定偏见）。
+   - **子步骤完成（如 `P1-01a`、`P2-03` 等）**：非强求，由主 Agent 自行判断；涉及核心算法、复杂场景、并发写入或关键状态机时，按需开启 **1–2 轮**独立审计；
+   - **小阶段结束（如 Phase 0 / Phase 1 / Phase 4）**：执行 **3–4 轮**独立审计（按复杂度自主分配轮次，每轮聚焦不同切面）；
+   - **大阶段结束（如 Phase 2 Parity / Phase 3 全量初始化 / Phase 5 浏览器全页 / Phase 6 退役终验）**：执行 **5–7 轮**独立审计（覆盖算法数学、数据/并发安全、契约一致性、边界反例与回归完整性）。
+2. **真独立视角优先**：每轮审计均启动全新独立子 Agent，绝不拿同一会话充当多轮红队，确保每次都能带来陌生人视角；出现 `REWORK` 由主 Agent 修复并复测后再进入下一轮独立核验，直至全部轮次无遗留阻断项。
+3. **透传精准索引但不限制自主读取范围**：主 Agent 发起每轮审计时，透传本阶段改动文件清单、关键变更摘要、门禁条款及测试输出作为**起步索引**；**严禁规定死子 Agent 的读取范围**，子 Agent 可根据审计疑点自由读取任意关联源码、合同、迁移或外置测试文件追查到底。
+4. **代码行数与精炼裁定原则**：仅以 `AGENTS.md` A04（单源码文件 `≤ 3,000 行`）、职责清晰与功能完整健壮为准绳，**不再考核细粒度百行级文件预算或 15,000 行总上限**；要求子 Agent 输出 `PASS / REWORK` + 按严重度排列的实证缺陷清单（`文件:行号 + 触发反例/依据`），全部轮次闭合后置阶段状态为 `LOCAL_AUDIT_PASS`。
 
 ### 4.2 固定文件命名与双目录同步规则（供用户随时抽查/留档）
 每完成一个 Phase 的线下自测与独立子 Agent 审计（状态置为 `LOCAL_AUDIT_PASS`），生成唯一精炼交付回执并双目录同步：
@@ -301,7 +302,7 @@ flowchart TD
 | 必填章节 | 必须包含的硬证据内容 | 各阶段专属附加硬证据 |
 | :--- | :--- | :--- |
 | **1. 任务与基准锚点** | 阶段编号、任务 ID 清单、本阶段已推送 `feat/tushare-pro-v2` Commit SHA、工作树干净 | **可机器复验物理隔离命令输出**：`git diff --name-only dev..HEAD -- migrations/` 为空、老库 `stock_a` 与新库 `stock_a_v2` 表数/锚点行数前后对照 |
-| **2. 改动文件与行数台账** | 逐文件列出新增/修改路径、实际行数、是否符合 `≤ 1,000 行/文件` 与累计 `≤ 15,000 行` 预算 | **`P0` 必附** `stock_a_git_guard.py` 与 `runtime_config.py` 放行清单；**`P6` 必附** 退役统计与全仓 AST 0 死链扫描 |
+| **2. 改动文件与职责台账** | 逐文件列出新增/修改路径、职责说明与实际行数（确认符合 `AGENTS.md` A04 单文件 `≤ 3,000 行`） | **`P0` 必附** `stock_a_git_guard.py` 与 `runtime_config.py` 放行清单；**`P6` 必附** 退役统计与全仓 AST 0 死链扫描 |
 | **3. 独立预期 vs 实测结果表** | 按测试 ID 逐项列出场景、合同独立预期、实测输出、状态（`PASS/FAIL/BLOCKED/NOT_RUN`）与复核命令 | **`P2` 必附** `400×400` & `20×1500` Parity 逐指标误差表（基准明确来自现役纯核禁自比）及 2 项旧 Bug 成对反例证据 |
 | **4. PG 读回与 Parquet 校验** | 独立只读连接核验 `stock_a_v2` 行数/约束/水印/租约清零；Parquet Schema、`NaN/Inf=0`、分区/分桶核查 | **`P0` 必附** 8 表注释覆盖率 100%；**`P1/P3` 必附** `latest_views.sql` 与 `w1_core_freeze` 防覆写实测 |
 | **5. 性能、内存与磁盘实测** | 披露首次编译、预热纯算、写盘发布、端到端耗时、峰值内存与实际磁盘占用 | **`P3` 必附** 5 年全量初始化分段耗时 + 重算 `≤30s`/增量 `≤2s`/内存 `≤2.5GB`/磁盘 `≤10GB` 实测；**`P4` 必附** 10 并发 P95 压测表 |
