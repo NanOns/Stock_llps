@@ -47,12 +47,12 @@ flowchart TD
     P2 -->|"硬门禁G2: Parity 100% PASS"| P3["Phase 3: 基本面PIT/五维排雷/双轨温度计/五波段调度与5年全量初始化"]
     P3 -->|"硬门禁G3: 全量初始化+T3/T4/T5 PASS"| P4["Phase 4: 动态因子注册表/AST回测/V4适配与20个/api/v2路由(含V2启动模式)"]
     P4 --> P5["Phase 5: web/product 10+断点修复、全页切V2与T6浏览器验收"]
-    P5 -->|"硬门禁G1: T6全页验收+0旧路由引用"| P6["Phase 6: 旧路由注销、保留清单剥离、22万行旧泥潭退役、灾备演练与终验"]
+    P5 -->|"硬门禁G1: T6全页验收+0旧路由引用+独立审计PASS"| P6["Phase 6: 旧路由注销、保留清单剥离、22万行旧泥潭退役、灾备演练与终验"]
 ```
 
 ### 1.2 全局阶段状态总控看板（每次阶段收口必须原地更新）
 
-> **状态枚举**：`TODO`（未开始）｜`IN_PROGRESS`（施工中）｜`SELF_TESTED`（线下自测通过，待线上审计）｜`CHATGPT_AUDIT_PASS`（ChatGPT 独立审计裁定通过，放行下一阶段）｜`BLOCKED`（局部阻断）
+> **状态枚举**：`TODO`（未开始）｜`IN_PROGRESS`（施工中）｜`SELF_TESTED`（线下自测通过，待独立子 Agent 审计）｜`LOCAL_AUDIT_PASS`（独立只读子 Agent 审计通过，自主放行下一阶段；ChatGPT 线上审计改为非阻塞随时抽查）｜`BLOCKED`（局部阻断）
 
 | 阶段 | 核心目标 | 前置依赖 | 预计工时 | 状态 | 完成率 | 放行红线（Hard Gate） | 审计回执文件名 |
 | :---: | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
@@ -62,7 +62,7 @@ flowchart TD
 | **Phase 3** | 资金筹码五维排雷、PIT 财报（F-Score/SUE/Sloan）、双轨温度计+独立截面物化器、观察池跟踪（含自选/老库只读导入）、Wave 0–4 调度与 **5 年全市场一次性初始化**（3,300 行） | Phase 2 | 2.5 天（含 5.5–6.5h 初始化） | `TODO` | 0% | **【硬门禁 G3】** 50 股全波段演练 PASS → 5,500+ 股 5 年全量初始化闭环（100 股 `_inbox` 追加+1,000 股/单域合桶防写放大）；5 年重算 `≤ 30s`、增量 `≤ 2s`、峰值内存 `≤ 2.5 GB`、稳态磁盘 `≤ 10 GB`；T3/T4/T5 PASS | `RESULT_V2_P3.md` |
 | **Phase 4** | 动态因子注册表（DAG+Barra）、AST 白名单高速回测、`AGY_V4/Astra V4` 7 项契约适配、20 个 `/api/v2/*` 路由、`cli.py`/`preview_http.py` V2 独立启动模式挂载（2,980 行） | Phase 3 | 2.0 天 | `TODO` | 0% | `product-serve --pro-v2` 启动 **0 触碰老库 `stock_a`（跳过 `DataJobCoordinator`）**；20 路由契约+边界反例全 PASS（含 `64KB` 回测/筛选、`2MB` 资产导入、`V4` 7 项契约）；首屏 `≤ 20ms`、筛选 `≤ 100ms`、回测 `1–3s` | `RESULT_V2_P4.md` |
 | **Phase 5** | `web/product/` 全部 10+ 处断点修复（含 `catalyst-evidence.js`/`search.js`/`event-detail.js`/`chart-adapters.js`/`static_assets.py`）、8 主导航页切 V2 + `#/catalysts` 脱钩、**T6 1920×1080 真实浏览器验收** | Phase 4 | 2.0 天 | `TODO` | 0% | **【硬门禁 G1】** 全部断点闭合；1920×1080 浏览器走通黄金闭环（切日→筛选→同尺 K 线→入池→晚到数据零改写 17:20 信号）；前端静态扫描 0 处遗留 `/api/preview/*`、`/api/product/*`、`/api/source-symbol/*` | `RESULT_V2_P5.md` |
-| **Phase 6** | 按「保留清单」剥离 `cli.py`/精简 `preview_http.py`、注销旧路由、22 万行旧泥潭成建制退役、完整灾备恢复演练、50 股跨源对照与终验推送 | Phase 5 (`CHATGPT_AUDIT_PASS`) | 1.0 天 | `TODO` | 0% | `pro_v2` 净代码 **`≤ 15,000` 行**且单文件 `≤ 1,000` 行；全仓 AST 0 死链、`python -m stock_a product-serve` 正常启动；`verify_pro_v2.py` T1–T6 一键全 PASS；灾备恢复一致；`ruff`/`prettier`/Git 守卫 0 错并推 `feat/tushare-pro-v2` | `RESULT_V2_P6.md` |
+| **Phase 6** | 按「保留清单」剥离 `cli.py`/精简 `preview_http.py`、注销旧路由、22 万行旧泥潭成建制退役、完整灾备恢复演练、50 股跨源对照与终验推送 | Phase 5 (`LOCAL_AUDIT_PASS`) | 1.0 天 | `TODO` | 0% | `pro_v2` 净代码 **`≤ 15,000` 行**且单文件 `≤ 1,000` 行；全仓 AST 0 死链、`python -m stock_a product-serve` 正常启动；`verify_pro_v2.py` T1–T6 一键全 PASS；灾备恢复一致；`ruff`/`prettier`/Git 守卫 0 错并推 `feat/tushare-pro-v2` | `RESULT_V2_P6.md` |
 
 ---
 
@@ -246,11 +246,11 @@ flowchart TD
 
 ### Phase 6：保留清单剥离、旧路由注销、22 万行旧泥潭退役、灾备演练与终验交付
 
-> **启动铁前提**：必须已取得 `Phase 2 Parity` + `Phase 3 全量初始化` + `Phase 5 T6 浏览器全页验收` 的 **`CHATGPT_AUDIT_PASS`**，此前严禁触碰任何旧路由或删除旧模块！
+> **启动铁前提**：必须已取得 `Phase 2 Parity` + `Phase 3 全量初始化` + `Phase 5 T6 浏览器全页验收` 的 **`LOCAL_AUDIT_PASS`**（并获用户确认执行退役），此前严禁触碰任何旧路由或删除旧模块！
 
 | 任务 ID | 任务名称 | 前置依赖 | 精确操作范围 |
 | :--- | :--- | :---: | :--- |
-| **`P6-01`** | 按保留清单剥离入口、注销旧路由与 22 万行旧泥潭退役 | Phase 5 (`CHATGPT_AUDIT_PASS`) | 清理 TDD §1.4 3 大类旧泥潭（~22 万行），按显式保留清单重构精简 `cli.py` 与 `preview_http.py`（零旧模块 `import`） |
+| **`P6-01`** | 按保留清单剥离入口、注销旧路由与 22 万行旧泥潭退役 | Phase 5 (`LOCAL_AUDIT_PASS`) | 清理 TDD §1.4 3 大类旧泥潭（~22 万行），按显式保留清单重构精简 `cli.py` 与 `preview_http.py`（零旧模块 `import`） |
 | **`P6-02`** | `verify_pro_v2.py` T1–T6 一键全回归与灾备恢复演练 | `P6-01` | 外置总验收脚本 `G:\codex_tmp\test_temp\Stock A\verify_pro_v2.py` + 完整备份/恢复演练 |
 | **`P6-03`** | 50 股 BaoStock vs Tushare 跨源口径对照与老库 Focus 只读导入验真 | `P6-01` | 外置报告 `G:\codex work\Stock A 交付\过程资料\REPORT_V2_CrossSource_Diff_50.md` |
 | **`P6-04`** | 终检、推送 `feat/tushare-pro-v2` 与更新待办清单 §3.5 | `P6-02`, `P6-03` | `ruff` / `prettier` / `stock_a_git_guard.py` / `git push origin feat/tushare-pro-v2` / 更新 `Stock_A_待办与问题追踪_20261206.md` §3.5 |
@@ -270,7 +270,7 @@ flowchart TD
 
 | 门禁编号 | 硬门禁规则 | 触发/放行时机 | 违规后果与阻断动作 |
 | :---: | :--- | :--- | :--- |
-| **G1** | **禁止提前删旧路由与 22 万行旧代码** | **Phase 0 ～ Phase 5 全程严禁删除**旧 `/api/preview/*`、`/api/product/*` 路由及现役算法纯核；仅在 **Phase 5 前端全替换 + T6 浏览器验收获 `CHATGPT_AUDIT_PASS`** 后，方可在 **Phase 6 (`P6-01`)** 一次性退场 | 提前删除将导致 Parity 无法对账、前端页面崩溃；发现违规立即 `git checkout` 恢复 |
+| **G1** | **禁止提前删旧路由与 22 万行旧代码** | **Phase 0 ～ Phase 5 全程严禁删除**旧 `/api/preview/*`、`/api/product/*` 路由及现役算法纯核；仅在 **Phase 5 前端全替换 + T6 浏览器验收获 `LOCAL_AUDIT_PASS`** 后，方可在 **Phase 6 (`P6-01`)** 一次性退场 | 提前删除将导致 Parity 无法对账、前端页面崩溃；发现违规立即 `git checkout` 恢复 |
 | **G2** | **Parity Harness 双集对账门禁** | **Phase 2 (`P2-07`)** 运行 `400×400` 全域密集集 + `20×1500` 长窗专项集（独立预期由现役纯核直接生成，禁自比） | 离散结论有 1 例不符或连续误差 `> 1e-6`（已备案 2 项旧 Bug 除外），**硬阻断进入 Phase 3 与后续退场** |
 | **G3** | **5.5–6.5h 全量初始化分段放行** | **Phase 3 (`P3-06`)**；必须先完成 **50 股全波段小样本演练 PASS**（`P1-05` + `P3-06 Step 1`）并经用户确认，再启动全市场 5,500+ 股一次性断点初始化 | 严禁跳过小样本直接盲跑；强开防休眠、三态限流解析与 100 股 `_inbox` 追加+1,000 股/单域合桶防写放大 |
 | **G4** | **双库与双分支物理隔离铁律** | 全程所有 7 个阶段 | 代码仅操作 `feat/tushare-pro-v2`（禁碰 `dev`/`main`）；PG 仅连 `stock_a_v2`（`--pro-v2` 跳过老库 `DataJobCoordinator` 写入，建连强校验 `current_database()='stock_a_v2'`）；生产 `28765` 禁碰；`D:/new_tdx` 永久只读；Token 仅留 `config/private/` 禁打印入 Git |
@@ -278,14 +278,23 @@ flowchart TD
 
 ---
 
-## 4. 每阶段专属「ChatGPT 线上独立审计交付包规范」
+## 4. 每阶段独立只读子 Agent 审计与交付回执规范（低 Token 复用版）
 
-### 4.1 固定文件命名与双目录同步规则
-每完成一个 Phase 的线下自测（状态置为 `SELF_TESTED`），生成唯一精炼审计交付回执并双目录同步：
+### 4.1 自主独立审计机制（非阻塞开发 + 极低 Token 4 条铁律）
+> **策略变更（2026-12-23 用户拍板）**：暂不将 ChatGPT 线上审计作为阶段放行阻断门禁（用户可随时将双目录 `RESULT_V2_P{k}.md` 发给 ChatGPT 线下/线上抽查）；改为**每个小阶段与大阶段自测完成后，由主 Agent 自主触发独立只读子 Agent 外部审计**，签发 `LOCAL_AUDIT_PASS` 后直接推进下一阶段。
+
+为彻底消除“每次子 Agent 冷启动重读全仓文档和代码”的 Token 浪费，严格执行 **4 条低消耗审计铁律**：
+1. **常驻复用单个审计子 Agent（`send_message` 续聊，禁每阶段重复冷启动）**：同一开发会话内只启动 **1 个**只读审计子 Agent（`TypeName: "research"`，固定 `Model: "flash"`，严禁 `inherit`）；后续所有小阶段/返修复审全部通过 `send_message` 发往同一 `conversationId`，持续命中 Prompt Cache，零重复加载历史背景。
+2. **精准增量喂料（禁让子 Agent 满仓翻 PRD/TDD）**：主 Agent 发起审计时，直接在消息中打包喂入：① 本阶段实际改动的**文件路径清单 + 关键变更摘要/Diff**；② 本阶段对应的 **1–2 KB 核心门禁条款**；③ 本阶段**外置测试脚本的真实运行输出**。子 Agent **仅精读本阶段新增/修改的目标源码与测试文件**，严禁重读整本 PRD/TDD 或无关历史文件。
+3. **精炼结构化裁定输出**：强制子 Agent 只返回 `PASS / REWORK` + 按严重度排序的缺陷清单（精确到 `文件:行号 + 触发反例`），总输出控制在 600 字以内；若为 `REWORK`，主 Agent 修复并复测后继续向同一子 Agent `send_message` 仅复核修复点，直至签发 `LOCAL_AUDIT_PASS`。
+4. **分档审计深度**：常规小阶段（Phase 0 / 1 / 4）执行 1 轮精准 Diff + 反例核查；核心硬门禁大阶段（Phase 2 Parity / Phase 3 全量初始化 / Phase 5 浏览器全页 / Phase 6 退役终验）执行逐条红队深度核查。
+
+### 4.2 固定文件命名与双目录同步规则（供用户随时抽查/留档）
+每完成一个 Phase 的线下自测与独立子 Agent 审计（状态置为 `LOCAL_AUDIT_PASS`），生成唯一精炼交付回执并双目录同步：
 - **主路径**：`G:\codex work\Stock A 交付\过程资料\RESULT_V2_P{0..6}.md`
 - **同步镜像**：`G:\Google driver sync\Stock_a\RESULT_V2_P{0..6}.md`（校验字节数与 SHA-256 100% 一致；严禁入 Git）
 
-### 4.2 每份回执必填硬证据清单（供 ChatGPT 直接裁定 `PASS / REWORK`）
+### 4.3 每份回执必填硬证据清单（含独立子 Agent 审计结论）
 
 | 必填章节 | 必须包含的硬证据内容 | 各阶段专属附加硬证据 |
 | :--- | :--- | :--- |
@@ -303,11 +312,11 @@ flowchart TD
 
 ### 5.1 每次新开开发会话的「开工 3 步固定协议」
 1. **读看板定断点**：首轮并行读取本计划书 §1.2 全局状态看板 + 上一阶段审计回执 `RESULT_V2_P{k-1}.md` + 核对 `git status` / `git branch`（确认处于 `feat/tushare-pro-v2`）。
-2. **核门禁防抢跑**：确认前置阶段状态为 `CHATGPT_AUDIT_PASS`（若尚为 `SELF_TESTED` 或用户发来 ChatGPT `REWORK` 意见，优先按意见返修并更新同阶段回执，严禁跨阶段抢跑）。
+2. **核门禁防抢跑**：确认前置阶段状态为 `LOCAL_AUDIT_PASS`（若尚为 `SELF_TESTED` 或独立审计给出 `REWORK` 意见，优先完成修复并复审闭合后再进下一阶段，严禁跨阶段抢跑）。
 3. **小步闭环施工**：按当前 Phase 任务 ID（如 `P1-01a → P1-01b → ...`）逐项编码、立即跑对应独立反例单测通过再进下一项，严禁一次性盲写数千行再排障。
 
 ### 5.2 每阶段结束的「收口 4 步回写协议」
 1. **提交推送分支**：静态检查（`ruff` / `prettier` / `stock_a_git_guard.py`）全通过后，中文提交并 `git push origin feat/tushare-pro-v2`。
 2. **产出双目录审计回执**：按 §4.2 写出 `RESULT_V2_P{k}.md` 至 `G:\codex work\Stock A 交付\过程资料\`，同步复制到 `G:\Google driver sync\Stock_a\` 并校验字节数与 SHA-256 一致。
-3. **回写本计划书看板**：原地更新本计划书 §1.2 对应阶段状态（`SELF_TESTED` → 获 ChatGPT 裁定后更新为 `CHATGPT_AUDIT_PASS`）与完成率，并再次双目录同步本计划书。
+3. **回写本计划书看板**：原地更新本计划书 §1.2 对应阶段状态（`SELF_TESTED` → 经独立只读子 Agent 审计通过后更新为 `LOCAL_AUDIT_PASS`）与完成率，并再次双目录同步本计划书。
 4. **同步待办清单 §3.5**：在每个关键里程碑（Phase 0 / Phase 2 Parity / Phase 3 全量初始化 / Phase 5 浏览器验收 / Phase 6 终验）收口时，同步精简更新 `G:\Google driver sync\Stock_a\Stock_A_待办与问题追踪_20261206.md` §3.5 当前进展，确保全局唯一待办账本与实施计划书零脱节。
