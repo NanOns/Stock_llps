@@ -330,11 +330,12 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "free_cashflow",
             "n_cashflow_act",
             "n_cashflow_inv_act",
+            "stot_out_inv_act",
             "n_cash_flows_fnc_act",
             "n_incr_cash_cash_equ",
             "c_cash_equ_end_period",
         ),
-        note="保留n_incr_cash_cash_equ供V4 pcfNcfTTM，n_cashflow_act供经营现金流质量",
+        note="保留n_incr_cash_cash_equ供V4 pcfNcfTTM，n_cashflow_act与stot_out_inv_act供现金流质量及fcf_to_market",
     ),
     "fina_indicator": ApiUnitSpec(
         "fina_indicator",
@@ -689,7 +690,13 @@ TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "tdx_gn_today_only": ("observed_date", "gn_code", "ts_code"),
     "market_thermometer": ("trade_date",),
     "symbol_details/moneyflow_margin": ("ts_code", "trade_date"),
-    "symbol_details/top_list_inst": ("ts_code", "trade_date", "seq_no"),
+    "symbol_details/top_list_inst": (
+        "ts_code",
+        "trade_date",
+        "reason",
+        "side",
+        "seq_no",
+    ),
     "symbol_details/block_trade": ("ts_code", "trade_date", "row_seq"),
     "symbol_details/top10": ("ts_code", "end_date", "holder_name"),
     "symbol_details/fundamentals_pit": ("ts_code", "end_date", "pit_ann_date"),
@@ -707,17 +714,29 @@ TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
+VALID_BAR_STATES: frozenset[str] = frozenset(
+    {
+        "ACTUAL",
+        "SUSPENDED",
+        "DATA_MISSING",
+        "PRE_LISTING",
+        "POST_DELISTING",
+        "UNKNOWN",
+    }
+)
+
+
 def sanitize_df(
     df: pl.DataFrame,
     table_name: str,
     *,
     strict_columns: bool = False,
 ) -> pl.DataFrame:
-    """按目标全湖 Schema 校验必选业务键与日期、补齐合法可空列、强转类型并清洗浮点 NaN/±Inf。
+    """按目标全湖 Schema 校验必选业务键、日期、数值与状态枚举、补齐合法可空列、强转类型并清洗浮点 NaN/±Inf。
 
     安全红线：
     - 0 行输入（即便不含目标列）直接返回目标 0 行强类型空表，绝不凭空生成 1 行全 NULL；
-    - 非空输入缺少必选业务键列、必选业务键含 NULL 或日期列解析产生新增 NULL 一律抛 ValueError。
+    - 非空输入缺少必选业务键列、必选业务键含 NULL、日期列或数值列字符串解析产生新增 NULL 一律抛 ValueError。
     """
     schema = get_table_schema(table_name)
     if df.height == 0:
@@ -738,22 +757,60 @@ def sanitize_df(
 
     exprs: list[pl.Expr] = []
     date_checks: list[tuple[str, int]] = []
+    numeric_str_checks: list[tuple[str, int]] = []
     for field in schema:
         target = _pa_to_pl_dtype(field.type)
         if field.name not in df.columns:
             exprs.append(pl.lit(None).cast(target).alias(field.name))
             continue
         col_expr = pl.col(field.name)
+        src_dtype = df.schema[field.name]
         if isinstance(target, pl.Float64):
-            casted = col_expr.cast(pl.Float64, strict=False)
+            if isinstance(src_dtype, (pl.String, pl.Categorical)):
+                cleaned = col_expr.cast(pl.String, strict=False).str.strip_chars()
+                non_empty_valid = int(
+                    df.select(
+                        (
+                            cleaned.is_not_null()
+                            & (cleaned != "")
+                            & ~cleaned.str.to_lowercase().is_in(
+                                ["nan", "inf", "+inf", "-inf", "infinity", "-infinity"]
+                            )
+                        ).sum()
+                    ).item()
+                )
+                numeric_str_checks.append((field.name, non_empty_valid))
+                casted = (
+                    pl.when(cleaned.is_null() | (cleaned == ""))
+                    .then(None)
+                    .otherwise(cleaned)
+                    .cast(pl.Float64, strict=False)
+                )
+            else:
+                casted = col_expr.cast(pl.Float64, strict=False)
             exprs.append(
                 pl.when(casted.is_nan() | casted.is_infinite())
                 .then(None)
                 .otherwise(casted)
                 .alias(field.name)
             )
+        elif isinstance(target, (pl.Int32, pl.Int64, pl.UInt8)):
+            if isinstance(src_dtype, (pl.String, pl.Categorical)):
+                cleaned = col_expr.cast(pl.String, strict=False).str.strip_chars()
+                non_empty_cnt = int(
+                    df.select((cleaned.is_not_null() & (cleaned != "")).sum()).item()
+                )
+                numeric_str_checks.append((field.name, non_empty_cnt))
+                exprs.append(
+                    pl.when(cleaned.is_null() | (cleaned == ""))
+                    .then(None)
+                    .otherwise(cleaned)
+                    .cast(target, strict=False)
+                    .alias(field.name)
+                )
+            else:
+                exprs.append(col_expr.cast(target, strict=False).alias(field.name))
         elif isinstance(target, pl.Date):
-            src_dtype = df.schema[field.name]
             if isinstance(src_dtype, (pl.String, pl.Categorical)):
                 cleaned_str = col_expr.cast(pl.String, strict=False).str.strip_chars()
                 non_empty_cnt = int(
@@ -790,10 +847,32 @@ def sanitize_df(
                 f"表 {table_name} 日期列 {col_name} 含无法解析的非法日期值"
                 f"（有效非空 {actual_non_null}/{expected_non_null}）"
             )
+    for col_name, expected_non_null in numeric_str_checks:
+        actual_non_null = int(
+            result.select(pl.col(col_name).is_not_null().sum()).item()
+        )
+        if actual_non_null < expected_non_null:
+            raise ValueError(
+                f"表 {table_name} 数值列 {col_name} 含无法解析的非法数值字符串"
+                f"（有效非空 {actual_non_null}/{expected_non_null}）"
+            )
     for req_key in required_keys:
         null_cnt = int(result.select(pl.col(req_key).is_null().sum()).item())
         if null_cnt > 0:
             raise ValueError(
                 f"表 {table_name} 必选业务键列 {req_key} 含 {null_cnt} 条 NULL 记录"
             )
+    if "bar_state" in df.columns and "bar_state" in result.columns:
+        bad_states = (
+            result.select(pl.col("bar_state").cast(pl.String))
+            .filter(
+                pl.col("bar_state").is_not_null()
+                & ~pl.col("bar_state").is_in(list(VALID_BAR_STATES))
+            )
+            .to_series()
+            .unique()
+            .to_list()
+        )
+        if bad_states:
+            raise ValueError(f"表 {table_name} 含非法 bar_state 枚举值：{bad_states}")
     return result

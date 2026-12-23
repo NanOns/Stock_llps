@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -442,13 +443,49 @@ class SnapshotManager:
         conn: psycopg.Connection[Any],
         *,
         table_payloads: dict[str, pl.DataFrame | dict[int, pl.DataFrame]] | None = None,
+        write_mode: str = "FULL_PARTITION",
+        clear_ranges: dict[str, Sequence[date]] | None = None,
         latest_trade_date: date | None = None,
         job_run_id: int | None = None,
         now: datetime | None = None,
     ) -> SnapshotPublishResult:
-        """在 PG 发布锁内原子构建、硬链接复用、补 0 行占位并发布新不可变快照。"""
+        """在 PG 发布锁内原子构建、硬链接复用、补 0 行占位并发布新不可变快照。
+
+        write_mode 显式写模式（防止日常日更/断档补日误覆写整年历史）：
+        - FULL_PARTITION：按整表或整年分区替换；
+        - UPSERT_DATES：与父快照未触及日期合并后再写（断档日更/跨年更新/单源缺日补齐默认模式）；
+        - UPSERT_SYMBOL_DAY：按 (ts_code, 日期) 精准合并父快照；
+        - CLEAR_RANGE：配合 clear_ranges 显式清除指定日期，空表不静默删旧日。
+        """
         assert_lock_alive(conn)
         validate_same_volume(self.config.staging_root, self.config.snapshots_root)
+        valid_modes = {
+            "FULL_PARTITION",
+            "UPSERT_DATES",
+            "UPSERT_SYMBOL_DAY",
+            "CLEAR_RANGE",
+        }
+        if write_mode not in valid_modes:
+            raise ValueError(
+                f"非法快照写模式：{write_mode}，允许值：{sorted(valid_modes)}"
+            )
+
+        payloads = table_payloads or {}
+        unknown_tables = sorted(
+            t
+            for t in payloads
+            if t not in LAKE_TABLE_SCHEMAS or t in EXTERNAL_SNAPSHOT_TABLES
+        )
+        if unknown_tables:
+            raise ValueError(f"table_payloads 包含未登记或外部独立表：{unknown_tables}")
+        clear_map = clear_ranges or {}
+        unknown_clear = sorted(
+            t
+            for t in clear_map
+            if t not in LAKE_TABLE_SCHEMAS or t in EXTERNAL_SNAPSHOT_TABLES
+        )
+        if unknown_clear:
+            raise ValueError(f"clear_ranges 包含未登记或外部独立表：{unknown_clear}")
 
         parent = get_active_snapshot(conn)
         next_seq = (parent.snapshot_seq + 1) if parent is not None else 1
@@ -465,7 +502,6 @@ class SnapshotManager:
             if parent is not None
             else None
         )
-        payloads = table_payloads or {}
 
         reused_files = 0
         written_files = 0
@@ -479,6 +515,7 @@ class SnapshotManager:
                     continue
                 is_partitioned = table_name in YEAR_PARTITIONED_SNAPSHOT_TABLES
                 payload = payloads.get(table_name)
+                clear_dates = list(clear_map.get(table_name, ()))
                 sort_cols, rg_size = TABLE_SORT_AND_ROWGROUP.get(
                     table_name, ((), 25_000)
                 )
@@ -486,14 +523,27 @@ class SnapshotManager:
                 if not is_partitioned:
                     rel = _snapshot_table_rel_path(table_name)
                     dst = staging_dir / rel
-                    if isinstance(payload, pl.DataFrame):
-                        df = sanitize_df(payload, table_name)
+                    parent_file = (
+                        parent_root / rel
+                        if (parent_root is not None and (parent_root / rel).is_file())
+                        else None
+                    )
+                    if isinstance(payload, pl.DataFrame) or clear_dates:
+                        df = self._apply_snapshot_write_mode(
+                            table_name=table_name,
+                            parent_file=parent_file,
+                            incoming_df=payload
+                            if isinstance(payload, pl.DataFrame)
+                            else None,
+                            write_mode=write_mode,
+                            clear_dates=clear_dates,
+                        )
                         if sort_cols and not df.is_empty():
                             df = df.sort(list(sort_cols))
                         atomic_write_parquet(df, dst, row_group_size=rg_size)
                         written_files += 1
-                    elif parent_root is not None and (parent_root / rel).is_file():
-                        safe_hardlink_or_copy(parent_root / rel, dst)
+                    elif parent_file is not None:
+                        safe_hardlink_or_copy(parent_file, dst)
                         reused_files += 1
                     else:
                         write_empty_placeholder(table_name, dst)
@@ -520,6 +570,10 @@ class SnapshotManager:
                         ):
                             if yv is not None:
                                 dirty_years[int(yv)] = grp.drop("_part_year")
+                clear_by_year: dict[int, list[date]] = {}
+                for d in clear_dates:
+                    clear_by_year.setdefault(d.year, []).append(d)
+                all_dirty_years = set(dirty_years) | set(clear_by_year)
 
                 has_real_partition = False
                 # 1) 复用父快照未脏年份（跳过 year=0000 占位若本轮已有真实年份）
@@ -532,9 +586,9 @@ class SnapshotManager:
                             yv = int(y_dir.name.split("=", 1)[1])
                         except ValueError:
                             continue
-                        if yv in dirty_years:
+                        if yv in all_dirty_years:
                             continue
-                        if yv == 0 and dirty_years:
+                        if yv == 0 and all_dirty_years:
                             continue
                         dst_file = (
                             staging_dir / table_name / y_dir.name / "part.parquet"
@@ -544,9 +598,22 @@ class SnapshotManager:
                         if yv != 0:
                             has_real_partition = True
 
-                # 2) 写出本轮脏年份
-                for yv, y_df in sorted(dirty_years.items()):
-                    df = sanitize_df(y_df, table_name)
+                # 2) 写出本轮脏年份（UPSERT_DATES / UPSERT_SYMBOL_DAY / CLEAR_RANGE 与父快照合并）
+                for yv in sorted(all_dirty_years):
+                    parent_file = (
+                        parent_root / _snapshot_table_rel_path(table_name, year=yv)
+                        if parent_root is not None
+                        else None
+                    )
+                    if parent_file is not None and not parent_file.is_file():
+                        parent_file = None
+                    df = self._apply_snapshot_write_mode(
+                        table_name=table_name,
+                        parent_file=parent_file,
+                        incoming_df=dirty_years.get(yv),
+                        write_mode=write_mode,
+                        clear_dates=clear_by_year.get(yv, ()),
+                    )
                     if sort_cols and not df.is_empty():
                         df = df.sort(list(sort_cols))
                     dst_file = staging_dir / _snapshot_table_rel_path(
@@ -613,6 +680,78 @@ class SnapshotManager:
             placeholder_files=placeholder_files,
             latest_views_sql=latest_views_path,
         )
+
+    @staticmethod
+    def _apply_snapshot_write_mode(
+        *,
+        table_name: str,
+        parent_file: Path | None,
+        incoming_df: pl.DataFrame | None,
+        write_mode: str,
+        clear_dates: Sequence[date] = (),
+    ) -> pl.DataFrame:
+        """按显式写模式合并父快照与新数据，防止局部增量误覆写整年/整表。"""
+        sanitized_new = (
+            sanitize_df(incoming_df, table_name)
+            if incoming_df is not None
+            else sanitize_df(pl.DataFrame(), table_name)
+        )
+        if write_mode == "FULL_PARTITION" and not clear_dates:
+            return sanitized_new
+
+        if parent_file is not None and parent_file.is_file():
+            old_df = sanitize_df(pl.read_parquet(parent_file), table_name)
+        else:
+            old_df = sanitize_df(pl.DataFrame(), table_name)
+
+        date_col = (
+            "trade_date"
+            if "trade_date" in old_df.columns
+            else ("end_date" if "end_date" in old_df.columns else None)
+        )
+
+        if clear_dates and date_col and not old_df.is_empty():
+            old_df = old_df.filter(~pl.col(date_col).is_in(list(clear_dates)))
+
+        if write_mode == "CLEAR_RANGE":
+            if sanitized_new.is_empty():
+                return old_df
+            return (
+                pl.concat([old_df, sanitized_new], how="diagonal_relaxed")
+                if not old_df.is_empty()
+                else sanitized_new
+            )
+
+        if sanitized_new.is_empty():
+            return old_df
+
+        if write_mode == "UPSERT_DATES":
+            if old_df.is_empty() or date_col is None:
+                return sanitized_new
+            touch_days = sanitized_new[date_col].drop_nulls().unique().to_list()
+            kept_old = (
+                old_df.filter(~pl.col(date_col).is_in(touch_days))
+                if touch_days
+                else old_df
+            )
+            return (
+                pl.concat([kept_old, sanitized_new], how="diagonal_relaxed")
+                if not kept_old.is_empty()
+                else sanitized_new
+            )
+
+        if write_mode == "UPSERT_SYMBOL_DAY":
+            if old_df.is_empty() or date_col is None or "ts_code" not in old_df.columns:
+                return sanitized_new
+            key_df = sanitized_new.select(["ts_code", date_col]).unique()
+            kept_old = old_df.join(key_df, on=["ts_code", date_col], how="anti")
+            return (
+                pl.concat([kept_old, sanitized_new], how="diagonal_relaxed")
+                if not kept_old.is_empty()
+                else sanitized_new
+            )
+
+        return sanitized_new
 
     # ---------- 跨进程读租约保护与 _trash 安全延迟 GC ----------
     def gc_snapshots(

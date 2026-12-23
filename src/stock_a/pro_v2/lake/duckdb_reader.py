@@ -232,23 +232,38 @@ class DuckDBReader:
 
     @contextmanager
     def leased_cursor(self) -> Iterator[LeasedSnapshotCursor]:
-        """锁定当前活跃快照并向 PG 登记唯一 UUID 读租约，派生共享 Buffer Pool 的只读游标。"""
+        """锁定当前活跃快照并向 PG 登记唯一 UUID 读租约（登记后二次复核目录可读性），派生只读游标。"""
         main_con = self._ensure_main_con()
         ttl = self.config.duckdb.lease_ttl_seconds
 
-        def _acquire(pg_conn: psycopg.Connection[Any]) -> tuple[Any, SnapshotLease]:
-            act = get_active_snapshot(pg_conn)
-            if act is None:
-                raise LakeUninitializedError("数据湖尚未发布任何不可变快照")
-            ls = acquire_snapshot_lease(
-                pg_conn,
-                snapshot_dir=act.active_snapshot_dir,
-                ttl_seconds=ttl,
+        def _acquire_and_verify(
+            pg_conn: psycopg.Connection[Any],
+        ) -> tuple[Any, SnapshotLease]:
+            for _ in range(2):
+                act = get_active_snapshot(pg_conn)
+                if act is None:
+                    raise LakeUninitializedError("数据湖尚未发布任何不可变快照")
+                ls = acquire_snapshot_lease(
+                    pg_conn,
+                    snapshot_dir=act.active_snapshot_dir,
+                    ttl_seconds=ttl,
+                )
+                pg_conn.commit()
+                # 二次复核：确保租约登记后快照目录真实存在且未被并发 GC 移走
+                snap_root = self.config.snapshots_root / act.active_snapshot_dir
+                if snap_root.is_dir():
+                    return act, ls
+                release_snapshot_lease(
+                    pg_conn,
+                    snapshot_dir=ls.snapshot_dir,
+                    lease_token=ls.lease_token,
+                )
+                pg_conn.commit()
+            raise LakeUninitializedError(
+                f"当前活跃快照目录不可读或已被回收：{act.active_snapshot_dir}"
             )
-            pg_conn.commit()
-            return act, ls
 
-        active, lease = self._run_pg_op(_acquire)
+        active, lease = self._run_pg_op(_acquire_and_verify)
 
         lease_key = str(lease.lease_token)
         with self._lock:
@@ -378,6 +393,7 @@ class DuckDBReader:
                     raw_vol, raw_amount,
                     CAST(NULL AS DOUBLE), CAST(NULL AS DOUBLE), CAST(NULL AS DOUBLE),
                     CAST(NULL AS DOUBLE), CAST(NULL AS DOUBLE), CAST(NULL AS DOUBLE),
+                    CAST(NULL AS DOUBLE), CAST(NULL AS DOUBLE),
                     CAST(NULL AS DOUBLE) AS anchor_adj
                 FROM {price_src}
                 WHERE ts_code = ? AND trade_date <= ?
@@ -393,6 +409,7 @@ class DuckDBReader:
                     hfq_open, hfq_high, hfq_low, hfq_close,
                     raw_vol, raw_amount,
                     hfq_ma5, hfq_ma10, hfq_ma20, hfq_ma60, hfq_ma120, hfq_ma250,
+                    hfq_atr20, hfq_prior_high20,
                     CAST(NULL AS DOUBLE) AS anchor_adj
                 FROM {price_src}
                 WHERE ts_code = ? AND trade_date <= ?
@@ -408,7 +425,8 @@ class DuckDBReader:
                         trade_date, bar_state, adj_factor,
                         hfq_open, hfq_high, hfq_low, hfq_close,
                         raw_vol, raw_amount,
-                        hfq_ma5, hfq_ma10, hfq_ma20, hfq_ma60, hfq_ma120, hfq_ma250
+                        hfq_ma5, hfq_ma10, hfq_ma20, hfq_ma60, hfq_ma120, hfq_ma250,
+                        hfq_atr20, hfq_prior_high20
                     FROM {price_src}
                     WHERE ts_code = ? AND trade_date <= ?
                 ),
@@ -441,6 +459,8 @@ class DuckDBReader:
                     b.hfq_ma60 * (1.0 / NULLIF(a.anchor_adj, 0.0)),
                     b.hfq_ma120 * (1.0 / NULLIF(a.anchor_adj, 0.0)),
                     b.hfq_ma250 * (1.0 / NULLIF(a.anchor_adj, 0.0)),
+                    b.hfq_atr20 * (1.0 / NULLIF(a.anchor_adj, 0.0)),
+                    b.hfq_prior_high20 * (1.0 / NULLIF(a.anchor_adj, 0.0)),
                     a.anchor_adj
                 FROM base b
                 CROSS JOIN anchor a
@@ -451,7 +471,7 @@ class DuckDBReader:
             ).fetchall()
             if not rows:
                 return [], None, "COORD_SCALE_UNAVAILABLE"
-            anchor_adj = _clean_float(rows[0][14])
+            anchor_adj = _clean_float(rows[0][16])
             if anchor_adj is None or anchor_adj <= 0.0:
                 return [], None, "COORD_SCALE_UNAVAILABLE"
 
@@ -460,7 +480,7 @@ class DuckDBReader:
         bars = [
             {
                 "trade_date": r[0].isoformat() if isinstance(r[0], date) else str(r[0]),
-                "bar_state": str(r[1]) if r[1] is not None else "ACTUAL",
+                "bar_state": str(r[1]) if r[1] is not None else "UNKNOWN",
                 "open": _clean_float(r[2]),
                 "high": _clean_float(r[3]),
                 "low": _clean_float(r[4]),
@@ -473,8 +493,13 @@ class DuckDBReader:
                 "ma60": _clean_float(r[11]),
                 "ma120": _clean_float(r[12]),
                 "ma250": _clean_float(r[13]),
+                "atr20": _clean_float(r[14]),
+                "prior_high20": _clean_float(r[15]),
                 "is_closed": True,
                 "period_status": "CLOSED",
+                "period_integrity": "COMPLETE"
+                if (r[1] is not None and str(r[1]) != "DATA_MISSING")
+                else "INCOMPLETE",
             }
             for r in rows
         ]
@@ -537,6 +562,18 @@ class DuckDBReader:
                     END AS anchor_adj
                 FROM raw_sym
             ),
+            bucket_integrity AS (
+                SELECT
+                    date_trunc('{trunc_unit}', trade_date)::DATE AS bucket_date,
+                    SUM(
+                        CASE
+                            WHEN bar_state IS NULL OR bar_state IN ('DATA_MISSING', 'UNKNOWN') THEN 1
+                            ELSE 0
+                        END
+                    ) AS missing_cnt
+                FROM raw_sym
+                GROUP BY 1
+            ),
             base AS (
                 SELECT
                     date_trunc('{trunc_unit}', r.trade_date)::DATE AS bucket_date,
@@ -550,23 +587,28 @@ class DuckDBReader:
                     a.anchor_adj
                 FROM raw_sym r
                 CROSS JOIN anchor a
-                WHERE COALESCE(r.bar_state, 'ACTUAL') = 'ACTUAL'
+                WHERE r.bar_state = 'ACTUAL'
                   AND r.c_raw IS NOT NULL
             ),
             agg AS (
                 SELECT
-                    bucket_date,
-                    MIN(trade_date) AS period_start,
-                    MAX(trade_date) AS period_end,
-                    ARG_MIN(o_px, trade_date) AS open_px,
-                    MAX(h_px) AS high_px,
-                    MIN(l_px) AS low_px,
-                    ARG_MAX(c_px, trade_date) AS close_px,
-                    SUM(raw_vol) AS vol,
-                    SUM(raw_amount) AS amount,
-                    MAX(anchor_adj) AS anchor_adj
-                FROM base
-                GROUP BY bucket_date
+                    b.bucket_date,
+                    MIN(b.trade_date) AS period_start,
+                    MAX(b.trade_date) AS period_end,
+                    ARG_MIN(b.o_px, b.trade_date) AS open_px,
+                    MAX(b.h_px) AS high_px,
+                    MIN(b.l_px) AS low_px,
+                    ARG_MAX(b.c_px, b.trade_date) AS close_px,
+                    SUM(b.raw_vol) AS vol,
+                    SUM(b.raw_amount) AS amount,
+                    MAX(b.anchor_adj) AS anchor_adj,
+                    COALESCE(MAX(bi.missing_cnt), 0) AS missing_cnt
+                FROM base b
+                LEFT JOIN bucket_integrity bi ON b.bucket_date = bi.bucket_date
+                GROUP BY b.bucket_date
+            ),
+            cal_span AS (
+                SELECT MAX(trade_date) AS cal_max_date FROM {cal_src}
             ),
             cal_bounds AS (
                 SELECT
@@ -588,12 +630,22 @@ class DuckDBReader:
                     a.amount,
                     {ma_select},
                     CASE
-                        WHEN c.cal_period_last_open IS NOT NULL THEN (c.cal_period_last_open <= ?)
-                        ELSE (a.period_end < ?)
+                        WHEN c.cal_period_last_open IS NOT NULL
+                             AND cs.cal_max_date >= (
+                                 CASE
+                                     WHEN '{trunc_unit}' = 'week'
+                                     THEN (a.bucket_date + INTERVAL 6 DAY)::DATE
+                                     ELSE (a.bucket_date + INTERVAL 1 MONTH - INTERVAL 1 DAY)::DATE
+                                 END
+                             )
+                        THEN (c.cal_period_last_open <= ?)
+                        ELSE FALSE
                     END AS is_closed,
+                    CASE WHEN a.missing_cnt > 0 THEN 'INCOMPLETE' ELSE 'COMPLETE' END AS period_integrity,
                     a.anchor_adj
                 FROM agg a
                 LEFT JOIN cal_bounds c ON a.bucket_date = c.bucket_date
+                CROSS JOIN cal_span cs
                 WINDOW
                     w5 AS (ORDER BY a.period_end ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
                     w10 AS (ORDER BY a.period_end ROWS BETWEEN 9 PRECEDING AND CURRENT ROW),
@@ -602,7 +654,7 @@ class DuckDBReader:
             )
             SELECT
                 period_start, period_end, open_px, high_px, low_px, close_px,
-                vol, amount, ma5, ma10, ma20, ma60, is_closed, anchor_adj
+                vol, amount, ma5, ma10, ma20, ma60, is_closed, period_integrity, anchor_adj
             FROM with_ma
             ORDER BY period_end ASC
         """
@@ -615,13 +667,12 @@ class DuckDBReader:
                 as_of_date,
                 as_of_date,
                 as_of_date,
-                as_of_date,
             ],
         ).fetchall()
         if coord == "QFQ":
             if not rows:
                 return [], None, "COORD_SCALE_UNAVAILABLE"
-            anchor_adj = _clean_float(rows[0][13])
+            anchor_adj = _clean_float(rows[0][14])
             if anchor_adj is None or anchor_adj <= 0.0:
                 return [], None, "COORD_SCALE_UNAVAILABLE"
         else:
@@ -647,6 +698,7 @@ class DuckDBReader:
                 "ma60": _clean_float(r[11]),
                 "is_closed": bool(r[12]),
                 "period_status": "CLOSED" if r[12] else "UNFINISHED",
+                "period_integrity": str(r[13]),
             }
             for r in rows
         ]

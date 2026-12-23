@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -26,7 +27,7 @@ from stock_a.pro_v2.config import (
 
 DSN_ENV_NAME = "STOCK_A_V2_PG_DSN"
 PRO_V2_PUBLISH_LOCK_KEY = 2026122301
-EXPECTED_V2_TABLES: tuple[str, ...] = (
+BASELINE_0001_TABLES: tuple[str, ...] = (
     "wave_watermark",
     "active_snapshot",
     "backfill_checkpoint",
@@ -35,6 +36,13 @@ EXPECTED_V2_TABLES: tuple[str, ...] = (
     "watch_pool",
     "watch_daily_track",
     "snapshot_leases",
+)
+EXPECTED_V2_TABLES: tuple[str, ...] = (
+    *BASELINE_0001_TABLES,
+    "schema_migrations",
+    "wave_source_status",
+    "watch_notes",
+    "factor_experiments",
 )
 
 
@@ -229,10 +237,46 @@ def publish_lock_guard(
                 pass
 
 
+def _ensure_schema_migrations_table(cur: psycopg.Cursor[Any]) -> None:
+    """引导创建增量迁移记录表及其中文注释（幂等）。"""
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS stock.schema_migrations (
+            filename TEXT PRIMARY KEY,
+            checksum_sha256 TEXT NOT NULL CHECK (LENGTH(checksum_sha256) = 64),
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        """
+    )
+    cur.execute(
+        "COMMENT ON TABLE stock.schema_migrations IS "
+        "'Tushare Pro V2 独立新库前向迁移应用记录表，用于防止重复执行或追改已应用迁移脚本。'"
+    )
+    cur.execute(
+        "COMMENT ON COLUMN stock.schema_migrations.filename IS "
+        "'已应用的迁移 SQL 文件名（如 0001_pro_v2_init.sql）。'"
+    )
+    cur.execute(
+        "COMMENT ON COLUMN stock.schema_migrations.checksum_sha256 IS "
+        "'迁移脚本 UTF-8 正文的 64 位小写 SHA-256 校验和。'"
+    )
+    cur.execute(
+        "COMMENT ON COLUMN stock.schema_migrations.applied_at IS "
+        "'迁移成功提交落库的带时区时间戳。'"
+    )
+
+
 def apply_migrations(
     *, config: ProV2Config | None = None, dsn: str | None = None
 ) -> list[str]:
-    """按文件名升序执行 migrations_v2/*.sql 前向迁移至独立新库 stock_a_v2。"""
+    """按文件名升序增量执行未应用的 migrations_v2/*.sql 前向迁移至独立新库 stock_a_v2。
+
+    规则：
+    - 维护 stock.schema_migrations 记录已执行文件名与 SHA-256 校验和；
+    - 对已存在 0001 基线表但尚未建立记录表的既有库，核实 8 张基线表齐全后自动登记 0001 基线；
+    - 已应用脚本校验和被追改时立即抛错停止，绝不静默跳过或重放；
+    - 每个新迁移脚本与成功记录在单事务内原子提交。
+    """
     cfg = config or load_pro_v2_config(validate_volume=False)
     mig_dir = cfg.workspace_root / "migrations_v2"
     if not mig_dir.is_dir():
@@ -242,17 +286,63 @@ def apply_migrations(
         raise ProV2DatabaseError(
             "MIGRATIONS_V2_EMPTY", "migrations_v2 目录下无可执行 SQL 迁移"
         )
-    applied: list[str] = []
+    applied_now: list[str] = []
     with (
         connect_v2(config=cfg, dsn=dsn, read_only=False) as conn,
         publish_lock_guard(conn),
     ):
         with conn.cursor() as cur:
-            for sql_file in sql_files:
-                cur.execute(sql_file.read_text(encoding="utf-8"))
-                applied.append(sql_file.name)
+            _ensure_schema_migrations_table(cur)
+            cur.execute("SELECT filename, checksum_sha256 FROM stock.schema_migrations")
+            recorded: dict[str, str] = {str(r[0]): str(r[1]) for r in cur.fetchall()}
+            if not recorded:
+                cur.execute(
+                    "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = %s AND c.relkind = 'r'",
+                    (PRO_V2_TARGET_SCHEMA,),
+                )
+                existing_tables = {str(r[0]) for r in cur.fetchall()}
+                has_any_baseline = any(
+                    t in existing_tables for t in BASELINE_0001_TABLES
+                )
+                if has_any_baseline:
+                    missing_base = [
+                        t for t in BASELINE_0001_TABLES if t not in existing_tables
+                    ]
+                    if missing_base:
+                        raise ProV2DatabaseError(
+                            "MIGRATION_BASELINE_BROKEN",
+                            f"检测到不完整 0001 基线库，缺失表：{missing_base}",
+                        )
+                    first_file = sql_files[0]
+                    if first_file.name == "0001_pro_v2_init.sql":
+                        first_sha = hashlib.sha256(first_file.read_bytes()).hexdigest()
+                        cur.execute(
+                            "INSERT INTO stock.schema_migrations (filename, checksum_sha256) VALUES (%s, %s)",
+                            (first_file.name, first_sha),
+                        )
+                        recorded[first_file.name] = first_sha
         conn.commit()
-    return applied
+
+        for sql_file in sql_files:
+            content_bytes = sql_file.read_bytes()
+            checksum = hashlib.sha256(content_bytes).hexdigest()
+            if sql_file.name in recorded:
+                if recorded[sql_file.name] != checksum:
+                    raise ProV2DatabaseError(
+                        "MIGRATION_CHECKSUM_MISMATCH",
+                        f"已应用迁移 {sql_file.name} 校验和不一致（禁止追改已执行迁移脚本）",
+                    )
+                continue
+            with conn.cursor() as cur:
+                cur.execute(content_bytes.decode("utf-8"))
+                cur.execute(
+                    "INSERT INTO stock.schema_migrations (filename, checksum_sha256) VALUES (%s, %s)",
+                    (sql_file.name, checksum),
+                )
+            conn.commit()
+            applied_now.append(sql_file.name)
+    return applied_now
 
 
 def _has_chinese(text: str | None) -> bool:
@@ -378,6 +468,84 @@ def upsert_wave_watermark(
                 status,
             ),
         )
+
+
+def upsert_wave_source_status(
+    conn: psycopg.Connection[Any],
+    *,
+    trade_date: date,
+    wave_code: str,
+    source_name: str,
+    status: str,
+    expected_count: int = 0,
+    actual_count: int = 0,
+    missing_summary: str | None = None,
+    next_probe_at: datetime | None = None,
+    observed_at: datetime | None = None,
+) -> None:
+    """写入或更新指定交易日指定波段单个数据源的就绪与缺口状态（支撑断档与单源缺日补齐）。"""
+    sql = (
+        "INSERT INTO stock.wave_source_status "
+        "(trade_date, wave_code, source_name, status, expected_count, actual_count, "
+        "missing_summary, next_probe_at, observed_at, updated_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), NOW()) "
+        "ON CONFLICT (trade_date, wave_code, source_name) DO UPDATE SET "
+        "status = EXCLUDED.status, expected_count = EXCLUDED.expected_count, "
+        "actual_count = EXCLUDED.actual_count, missing_summary = EXCLUDED.missing_summary, "
+        "next_probe_at = EXCLUDED.next_probe_at, observed_at = EXCLUDED.observed_at, updated_at = NOW()"
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            sql,
+            (
+                trade_date,
+                wave_code,
+                source_name,
+                status,
+                expected_count,
+                actual_count,
+                missing_summary,
+                next_probe_at,
+                observed_at,
+            ),
+        )
+
+
+def list_missing_wave_sources(
+    conn: psycopg.Connection[Any],
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[dict[str, Any]]:
+    """查询指定日期范围内尚未就绪（需补拉或重试）的逐源缺口记录。"""
+    clauses = ["status IN ('PENDING', 'WAIT_SOURCE_READY', 'FAILED', 'TRUNCATED')"]
+    params: list[Any] = []
+    if start_date is not None:
+        clauses.append("trade_date >= %s")
+        params.append(start_date)
+    if end_date is not None:
+        clauses.append("trade_date <= %s")
+        params.append(end_date)
+    sql = (
+        "SELECT trade_date, wave_code, source_name, status, expected_count, actual_count, "
+        "missing_summary, next_probe_at FROM stock.wave_source_status "
+        f"WHERE {' AND '.join(clauses)} ORDER BY trade_date ASC, wave_code ASC, source_name ASC"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, tuple(params))
+        return [
+            {
+                "trade_date": row[0],
+                "wave_code": str(row[1]),
+                "source_name": str(row[2]),
+                "status": str(row[3]),
+                "expected_count": int(row[4]),
+                "actual_count": int(row[5]),
+                "missing_summary": row[6],
+                "next_probe_at": row[7],
+            }
+            for row in cur.fetchall()
+        ]
 
 
 def acquire_snapshot_lease(

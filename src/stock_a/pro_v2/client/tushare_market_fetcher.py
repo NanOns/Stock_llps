@@ -102,16 +102,40 @@ def parse_date_expr(col_name: str) -> pl.Expr:
     ).alias(col_name)
 
 
-def parse_date_columns(df: pl.DataFrame, cols: Sequence[str]) -> pl.DataFrame:
-    """批量将指定列解析为强类型 pl.Date（兼容已是 pl.Date 的列）。"""
+def parse_date_columns(
+    df: pl.DataFrame, cols: Sequence[str], *, strict: bool = True
+) -> pl.DataFrame:
+    """批量将指定列解析为强类型 pl.Date（兼容已是 pl.Date 的列）。
+
+    strict=True（默认）时，若非空非空串字符串无法解析为合法日期则立即抛 ValueError，
+    严禁静默转 NULL 进而被误填为 9999-12-31 哨兵。
+    """
     exprs: list[pl.Expr] = []
+    checks: list[tuple[str, int]] = []
     for col in cols:
         if col not in df.columns:
             continue
-        if isinstance(df.schema[col], pl.Date):
+        src_dtype = df.schema[col]
+        if isinstance(src_dtype, pl.Date):
             continue
+        if strict and df.height > 0:
+            if isinstance(src_dtype, (pl.String, pl.Categorical)):
+                cleaned = pl.col(col).cast(pl.String, strict=False).str.strip_chars()
+                expected = int(
+                    df.select((cleaned.is_not_null() & (cleaned != "")).sum()).item()
+                )
+            else:
+                expected = int(df.select(pl.col(col).is_not_null().sum()).item())
+            checks.append((col, expected))
         exprs.append(parse_date_expr(col))
-    return df.with_columns(exprs) if exprs else df
+    result = df.with_columns(exprs) if exprs else df
+    for col, expected in checks:
+        actual = int(result.select(pl.col(col).is_not_null().sum()).item())
+        if actual < expected:
+            raise ValueError(
+                f"日期列 {col} 含无法解析的非法日期字符串（有效 {actual}/{expected}）"
+            )
+    return result
 
 
 def atomic_write_parquet(
@@ -258,7 +282,7 @@ class TushareProClient:
         page_size: int | None = None,
         max_pages: int = 30,
     ) -> pl.DataFrame:
-        """带 >=90% 触顶自动 offset/limit 分页与重复页/上限防死循环护栏的安全查询器。"""
+        """带 >=90% 触顶自动 offset/limit 分页与防丢数/防死循环护栏的安全查询器。"""
         limit = row_limit or TUSHARE_31_UNIT_SPECS[api_name].row_limit
         base_params = dict(params or {})
         first = self.query(api_name, fields=fields, params=base_params)
@@ -269,12 +293,18 @@ class TushareProClient:
         frames: list[pl.DataFrame] = []
         offset = 0
         seen_fingerprints: set[tuple[int, str, str]] = set()
+        completed_naturally = False
         for _ in range(max_pages):
             req = dict(base_params)
             req["offset"] = offset
             req["limit"] = step
             page = self.query(api_name, fields=fields, params=req)
             if page.is_empty():
+                if not frames:
+                    raise RuntimeError(
+                        f"{api_name} 首查返回 {first.height} 行但分页第 1 页为空，疑似接口不支持 offset 或静默丢数"
+                    )
+                completed_naturally = True
                 break
             head_sig = str(page.row(0))
             tail_sig = str(page.row(-1))
@@ -286,11 +316,19 @@ class TushareProClient:
             seen_fingerprints.add(fingerprint)
             frames.append(page)
             if page.height < step:
-                return _concat_frames(frames)
+                completed_naturally = True
+                break
             offset += step
-        raise RuntimeError(
-            f"{api_name} 分页超出最大页数上限 {max_pages}（step={step}），中止防配额失控"
-        )
+        if not completed_naturally:
+            raise RuntimeError(
+                f"{api_name} 分页超出最大页数上限 {max_pages}（step={step}），中止防配额失控"
+            )
+        merged = _concat_frames(frames)
+        if merged.height < first.height:
+            raise RuntimeError(
+                f"{api_name} 分页合并后仅 {merged.height} 行，少于首查 {first.height} 行，拒绝静默丢数"
+            )
+        return merged
 
     def query_date_range_safe(
         self,
@@ -906,7 +944,7 @@ class TushareMarketFetcher:
             params["ts_code"] = normalize_ts_code(ts_code)
         if not params:
             raise ValueError("fetch_top_list 须至少提供 trade_date 或 ts_code")
-        df = self.client.query("top_list", params=params)
+        df = self.client.query_paginated_safe("top_list", params=params)
         if df.is_empty():
             return df
         df = apply_unit_standardization(df, "top_list")
@@ -920,7 +958,7 @@ class TushareMarketFetcher:
         trade_date: date | None = None,
         ts_code: str | None = None,
     ) -> pl.DataFrame:
-        """100% Tushare 原生拉取龙虎榜机构明细，标 board_span (1D/3D) 并附 seq_no 完整保留多条机构专用。"""
+        """100% Tushare 原生拉取龙虎榜机构明细，标 board_span (1D/3D/UNKNOWN) 并附 seq_no 完整保留多条机构专用。"""
         params: dict[str, Any] = {}
         if trade_date is not None:
             params["trade_date"] = format_ts_date(trade_date)
@@ -928,21 +966,33 @@ class TushareMarketFetcher:
             params["ts_code"] = normalize_ts_code(ts_code)
         if not params:
             raise ValueError("fetch_top_inst 须至少提供 trade_date 或 ts_code")
-        df = self.client.query("top_inst", fields=TOP_INST_FIELDS, params=params)
+        df = self.client.query_paginated_safe(
+            "top_inst", fields=TOP_INST_FIELDS, params=params
+        )
         return self.clean_top_inst(df)
 
     @staticmethod
     def clean_top_inst(raw: pl.DataFrame) -> pl.DataFrame:
-        """标准化 top_inst：区分 1D/3D 榜并为同 (ts_code, trade_date, reason, side) 赋予递增 seq_no。"""
+        """标准化 top_inst：区分 1D/3D/UNKNOWN 榜并为同 (ts_code, trade_date, reason, side) 赋予递增 seq_no。"""
         if raw.is_empty():
             return raw
         df = apply_unit_standardization(raw, "top_inst")
         df = parse_date_columns(df, ("trade_date",))
-        reason_str = pl.col("reason").cast(pl.String, strict=False).fill_null("")
-        is_3d = reason_str.str.contains("连续三个交易日|三个交易日|3日")
+        reason_str = (
+            pl.col("reason")
+            .cast(pl.String, strict=False)
+            .fill_null("")
+            .str.strip_chars()
+        )
+        is_3d = reason_str.str.contains(
+            r"连续三个交易日|三个交易日|3个交易日|连续三日|三日|3日"
+        )
+        is_empty_reason = reason_str == ""
         df = df.with_columns(
             [
-                pl.when(is_3d)
+                pl.when(is_empty_reason)
+                .then(pl.lit("UNKNOWN"))
+                .when(is_3d)
                 .then(pl.lit("3D"))
                 .otherwise(pl.lit("1D"))
                 .alias("board_span"),
@@ -974,6 +1024,51 @@ class TushareMarketFetcher:
             .alias("seq_no")
         )
         return _sanitize_raw_floats(_dedup_by_spec(df, "top_inst"))
+
+    @staticmethod
+    def aggregate_top_inst_net_buy_1d(cleaned_df: pl.DataFrame) -> pl.DataFrame:
+        """按实用口径汇总 1D 机构净买：仅取 board_span='1D'，按 (ts_code, trade_date, side, exalter, buy, sell) 常规去重后求和。"""
+        if cleaned_df.is_empty():
+            return pl.DataFrame(
+                schema={
+                    "ts_code": pl.String,
+                    "trade_date": pl.Date,
+                    "inst_buy_1d": pl.Float64,
+                    "inst_sell_1d": pl.Float64,
+                    "inst_net_buy_1d": pl.Float64,
+                    "inst_seat_count_1d": pl.Int32,
+                }
+            )
+        only_1d = cleaned_df.filter(pl.col("board_span") == "1D")
+        if only_1d.is_empty():
+            return pl.DataFrame(
+                schema={
+                    "ts_code": pl.String,
+                    "trade_date": pl.Date,
+                    "inst_buy_1d": pl.Float64,
+                    "inst_sell_1d": pl.Float64,
+                    "inst_net_buy_1d": pl.Float64,
+                    "inst_seat_count_1d": pl.Int32,
+                }
+            )
+        dedup_cols = [
+            c
+            for c in ("ts_code", "trade_date", "side", "exalter", "buy", "sell")
+            if c in only_1d.columns
+        ]
+        deduped = only_1d.unique(subset=dedup_cols, keep="first", maintain_order=True)
+        return (
+            deduped.group_by(["ts_code", "trade_date"])
+            .agg(
+                [
+                    pl.col("buy").fill_null(0.0).sum().alias("inst_buy_1d"),
+                    pl.col("sell").fill_null(0.0).sum().alias("inst_sell_1d"),
+                    pl.col("net_buy").fill_null(0.0).sum().alias("inst_net_buy_1d"),
+                    pl.len().cast(pl.Int32).alias("inst_seat_count_1d"),
+                ]
+            )
+            .sort(["trade_date", "ts_code"])
+        )
 
     # ---------- #17 index_classify ----------
     def fetch_sw_industry_classify(self, *, src: str = "SW2021") -> pl.DataFrame:
@@ -1094,14 +1189,45 @@ class TushareMarketFetcher:
         df = df.with_columns(
             pl.col("out_date").fill_null(OPEN_END_DATE_SENTINEL).alias("out_date")
         )
-        # 同 (ts_code, in_date) 若并存多条，优先保留 is_new='Y' 与较晚 out_date，确保同级唯一性
-        df = (
-            df.with_columns((pl.col("is_new") == "Y").alias("_is_new_rank"))
-            .sort(
-                ["ts_code", "in_date", "_is_new_rank", "out_date"],
-                descending=[False, False, True, True],
+        # 同 (ts_code, in_date) 若并存多条，先按确定性排序；若同 (ts_code, in_date, is_new, out_date) 指向不同 L2 行业则显式报冲突
+        df = df.with_columns((pl.col("is_new") == "Y").alias("_is_new_rank")).sort(
+            [
+                c
+                for c in (
+                    "ts_code",
+                    "in_date",
+                    "_is_new_rank",
+                    "out_date",
+                    "l1_code",
+                    "l2_code",
+                    "l3_code",
+                )
+                if c in df.columns
+            ],
+            descending=[
+                False,
+                False,
+                True,
+                True,
+                *(
+                    [False]
+                    * sum(c in df.columns for c in ("l1_code", "l2_code", "l3_code"))
+                ),
+            ],
+        )
+        if "l2_code" in df.columns:
+            conflicts = (
+                df.group_by(["ts_code", "in_date", "is_new", "out_date"])
+                .agg(pl.col("l2_code").n_unique().alias("n_l2"))
+                .filter(pl.col("n_l2") > 1)
             )
-            .unique(subset=["ts_code", "in_date"], keep="first", maintain_order=True)
+            if not conflicts.is_empty():
+                sample = conflicts.head(5).to_dicts()
+                raise ValueError(
+                    f"申万历史成分存在同股同生效日双行业冲突（禁止按输入顺序静默丢弃）：{sample}"
+                )
+        df = (
+            df.unique(subset=["ts_code", "in_date"], keep="first", maintain_order=True)
             .drop("_is_new_rank")
             .sort(["ts_code", "in_date"])
         )

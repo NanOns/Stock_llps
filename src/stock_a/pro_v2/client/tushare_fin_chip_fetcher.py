@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import zlib
-from collections.abc import Iterable
 from datetime import date, timedelta
 from typing import Any
 
@@ -64,7 +63,7 @@ def bucket_dir_name(bucket: int) -> str:
 def _ensure_pit_and_update_flag(
     df: pl.DataFrame, *, use_f_ann_date: bool
 ) -> pl.DataFrame:
-    """补齐 pit_ann_date 与 update_flag 列，保障 PIT 去重键与排序一致。"""
+    """补齐 pit_ann_date 与 update_flag 列（缺失 update_flag 保留 NULL/UNKNOWN，严禁伪造 '0'）。"""
     if df.is_empty():
         return df
     exprs: list[pl.Expr] = []
@@ -80,14 +79,15 @@ def _ensure_pit_and_update_flag(
         exprs.append(pl.lit(None).cast(pl.Date).alias("pit_ann_date"))
 
     if "update_flag" in df.columns:
+        cleaned = pl.col("update_flag").cast(pl.String, strict=False).str.strip_chars()
         exprs.append(
-            pl.col("update_flag")
-            .cast(pl.String, strict=False)
-            .fill_null("0")
+            pl.when(cleaned.is_null() | (cleaned == ""))
+            .then(None)
+            .otherwise(cleaned)
             .alias("update_flag")
         )
     else:
-        exprs.append(pl.lit("0").alias("update_flag"))
+        exprs.append(pl.lit(None).cast(pl.String).alias("update_flag"))
     return df.with_columns(exprs)
 
 
@@ -246,7 +246,7 @@ class TushareFinChipFetcher:
     ) -> pl.DataFrame:
         """拉取业绩预告（百分数->小数，万元->元）。"""
         if ann_date is not None:
-            df = self.client.query(
+            df = self.client.query_paginated_safe(
                 "forecast", params={"ann_date": format_ts_date(ann_date)}
             )
         elif ts_code is not None:
@@ -281,7 +281,7 @@ class TushareFinChipFetcher:
     ) -> pl.DataFrame:
         """拉取业绩快报（按 ann_date 或 ts_code；yoy_net_profit 原值保留元金额绝不 /100）。"""
         if ann_date is not None:
-            df = self.client.query(
+            df = self.client.query_paginated_safe(
                 "express", params={"ann_date": format_ts_date(ann_date)}
             )
         elif ts_code is not None:
@@ -390,45 +390,6 @@ class TushareFinChipFetcher:
         df = apply_unit_standardization(df, "pledge_stat")
         df = parse_date_columns(df, ("end_date",))
         return _sanitize_raw_floats(_dedup_by_spec(df, "pledge_stat"))
-
-    @staticmethod
-    def append_unpledged_zero_rows(
-        latest_week_df: pl.DataFrame,
-        prev_active_codes: Iterable[str],
-        snapshot_end_date: date,
-    ) -> pl.DataFrame:
-        """全市场周快照核齐后，为消失的已解押股显式补 0.0 行，杜绝假红灯延续 10 天。"""
-        present: set[str] = (
-            set(latest_week_df["ts_code"].cast(pl.String).to_list())
-            if (not latest_week_df.is_empty() and "ts_code" in latest_week_df.columns)
-            else set()
-        )
-        disappeared = sorted(
-            {normalize_ts_code(c) for c in prev_active_codes} - present
-        )
-        if not disappeared:
-            return latest_week_df
-        zero_df = pl.DataFrame(
-            {
-                "ts_code": disappeared,
-                "end_date": [snapshot_end_date] * len(disappeared),
-                "pledge_count": [0] * len(disappeared),
-                "unrest_pledge": [0.0] * len(disappeared),
-                "rest_pledge": [0.0] * len(disappeared),
-                "total_share": [None] * len(disappeared),
-                "pledge_ratio": [0.0] * len(disappeared),
-            },
-            schema={
-                "ts_code": pl.String,
-                "end_date": pl.Date,
-                "pledge_count": pl.Int32,
-                "unrest_pledge": pl.Float64,
-                "rest_pledge": pl.Float64,
-                "total_share": pl.Float64,
-                "pledge_ratio": pl.Float64,
-            },
-        )
-        return _concat_frames([latest_week_df, zero_df])
 
     # ---------- #30 repurchase ----------
     def fetch_repurchase(

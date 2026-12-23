@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -160,6 +161,13 @@ def _chunk_list(items: Sequence[str], size: int) -> list[list[str]]:
     return [list(items[i : i + step]) for i in range(0, len(items), step)]
 
 
+def _shard_key_for_batch(idx: int, batch_codes: Sequence[str]) -> str:
+    """将分片键绑定到实际股票成员集合指纹，防止换池或改批大小时盲目跳过旧 b0000。"""
+    canonical = ",".join(sorted(batch_codes))
+    digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()[:8]
+    return f"b{idx:04d}_{digest}"
+
+
 @dataclass
 class DomainRunStats:
     """单域采集与归并统计。"""
@@ -214,10 +222,18 @@ class BackfillRunner:
         pending_shards: list[tuple[str, Path, int]],
         replace_scope: str = "auto",
     ) -> int:
-        """获取发布锁一次性归并 _inbox 分片进 raw/，先提交 PG MERGED 再删除 _inbox 文件防崩溃重拉。"""
+        """获取发布锁一次性归并 _inbox 分片进 raw/；正行数分片物理文件缺失立即硬报错，绝不静默标 MERGED。"""
         if not pending_shards:
             return 0
-        files = [p for _, p, _ in pending_shards if p.is_file()]
+        files: list[Path] = []
+        for shard_key, path, row_count in pending_shards:
+            if not path.is_file():
+                if row_count > 0:
+                    raise FileNotFoundError(
+                        f"分片 {domain}/{batch_window_id}/{shard_key} 预期 {row_count} 行但物理文件缺失：{path}"
+                    )
+                continue
+            files.append(path)
         with publish_lock_guard(conn):
             self.snapshot_manager.merge_inbox_files_into_raw(
                 conn,
@@ -275,7 +291,7 @@ class BackfillRunner:
             accumulated_stocks = 0
 
             for idx, batch_codes in enumerate(batches):
-                shard_key = f"b{idx:04d}"
+                shard_key = _shard_key_for_batch(idx, batch_codes)
                 cp = existing.get(shard_key)
                 if cp is not None and cp.status == "MERGED":
                     stats.batches_skipped_merged += 1
@@ -444,7 +460,7 @@ class BackfillRunner:
             acc_stocks: dict[str, int] = {d: 0 for d in domains}
 
             for idx, batch_codes in enumerate(batches):
-                shard_key = f"b{idx:04d}"
+                shard_key = _shard_key_for_batch(idx, batch_codes)
                 for domain in domains:
                     st = results[domain]
                     if st.status == "SUSPENDED_QUOTA":
