@@ -26,14 +26,14 @@ from stock_a.pro_v2.config import (
 DSN_ENV_NAME = "STOCK_A_V2_PG_DSN"
 PRO_V2_PUBLISH_LOCK_KEY = 2026122301
 EXPECTED_V2_TABLES: tuple[str, ...] = (
-    "pro_v2_wave_watermark",
-    "pro_v2_active_snapshot",
-    "pro_v2_backfill_checkpoint",
-    "pro_v2_job_runs",
-    "pro_v2_user_watchlist",
-    "pro_v2_watch_pool",
-    "pro_v2_watch_daily_track",
-    "pro_v2_snapshot_leases",
+    "wave_watermark",
+    "active_snapshot",
+    "backfill_checkpoint",
+    "job_runs",
+    "user_watchlist",
+    "watch_pool",
+    "watch_daily_track",
+    "snapshot_leases",
 )
 
 
@@ -291,7 +291,7 @@ def get_active_snapshot(conn: psycopg.Connection[Any]) -> ActiveSnapshotRecord |
     with conn.cursor() as cur:
         cur.execute(
             "SELECT active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, updated_by_job_id "
-            "FROM stock.pro_v2_active_snapshot WHERE singleton_id = 1"
+            "FROM stock.active_snapshot WHERE singleton_id = 1"
         )
         row = cur.fetchone()
     if not row:
@@ -315,7 +315,7 @@ def set_active_snapshot(
 ) -> None:
     """在当前事务内原子更新活跃快照单行指针（须在发布锁保护下调用）。"""
     sql = (
-        "INSERT INTO stock.pro_v2_active_snapshot "
+        "INSERT INTO stock.active_snapshot "
         "(singleton_id, active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, updated_by_job_id) "
         "VALUES (1, %s, %s, %s, NOW(), %s) ON CONFLICT (singleton_id) DO UPDATE SET "
         "active_snapshot_dir = EXCLUDED.active_snapshot_dir, snapshot_seq = EXCLUDED.snapshot_seq, "
@@ -345,7 +345,7 @@ def upsert_wave_watermark(
         datetime.now(timezone.utc) if status == "READY" else None
     )
     sql = (
-        "INSERT INTO stock.pro_v2_wave_watermark "
+        "INSERT INTO stock.wave_watermark "
         "(trade_date, wave_code, status, row_count, w4_coverage_ratio, elapsed_ms, detail_note, completed_at, updated_at) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW()) ON CONFLICT (trade_date, wave_code) DO UPDATE SET "
         "status = EXCLUDED.status, row_count = EXCLUDED.row_count, w4_coverage_ratio = EXCLUDED.w4_coverage_ratio, "
@@ -377,7 +377,7 @@ def acquire_snapshot_lease(
     """为当前读会话登记唯一 UUID 快照读租约。"""
     token, pid, host = lease_token or uuid.uuid4(), os.getpid(), socket.gethostname()
     sql = (
-        "INSERT INTO stock.pro_v2_snapshot_leases (snapshot_dir, lease_token, holder_pid, host, acquired_at, expires_at) "
+        "INSERT INTO stock.snapshot_leases (snapshot_dir, lease_token, holder_pid, host, acquired_at, expires_at) "
         "VALUES (%s, %s, %s, %s, NOW(), NOW() + (%s * INTERVAL '1 second')) RETURNING expires_at"
     )
     with conn.cursor() as cur:
@@ -396,7 +396,7 @@ def renew_snapshot_lease(
     """续约指定快照读租约，返回是否续约成功。"""
     with conn.cursor() as cur:
         cur.execute(
-            "UPDATE stock.pro_v2_snapshot_leases SET expires_at = NOW() + (%s * INTERVAL '1 second') "
+            "UPDATE stock.snapshot_leases SET expires_at = NOW() + (%s * INTERVAL '1 second') "
             "WHERE snapshot_dir = %s AND lease_token = %s",
             (ttl_seconds, snapshot_dir, lease_token),
         )
@@ -409,7 +409,7 @@ def release_snapshot_lease(
     """主动释放指定 UUID 的快照读租约（不按 PID 误删其他会话租约）。"""
     with conn.cursor() as cur:
         cur.execute(
-            "DELETE FROM stock.pro_v2_snapshot_leases WHERE snapshot_dir = %s AND lease_token = %s",
+            "DELETE FROM stock.snapshot_leases WHERE snapshot_dir = %s AND lease_token = %s",
             (snapshot_dir, lease_token),
         )
         return cur.rowcount > 0
@@ -419,7 +419,7 @@ def list_active_leased_snapshots(conn: psycopg.Connection[Any]) -> set[str]:
     """返回当前存在未过期 PG 读租约的全部快照目录名集合。"""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT DISTINCT snapshot_dir FROM stock.pro_v2_snapshot_leases WHERE expires_at > NOW()"
+            "SELECT DISTINCT snapshot_dir FROM stock.snapshot_leases WHERE expires_at > NOW()"
         )
         return {str(row[0]) for row in cur.fetchall()}
 
@@ -427,9 +427,7 @@ def list_active_leased_snapshots(conn: psycopg.Connection[Any]) -> set[str]:
 def cleanup_expired_leases(conn: psycopg.Connection[Any]) -> int:
     """清理已过期的历史快照读租约行。"""
     with conn.cursor() as cur:
-        cur.execute(
-            "DELETE FROM stock.pro_v2_snapshot_leases WHERE expires_at <= NOW()"
-        )
+        cur.execute("DELETE FROM stock.snapshot_leases WHERE expires_at <= NOW()")
         return int(cur.rowcount)
 
 

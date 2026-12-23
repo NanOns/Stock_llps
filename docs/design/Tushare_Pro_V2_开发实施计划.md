@@ -262,6 +262,7 @@ flowchart TD
 - **`P6-02`**：将完整备份包（`lake/raw/` + `lake/derived/w1_core_freeze/` + `stock_a_v2` 8 表 `pg_dump` + `config/private/` + 自定义 `factors/`）恢复至 `G:/codex_tmp/restore_drill/`，重建 `derived/snapshots/` 验证 100% 一致后清理临时目录。
 - **`P6-03`**：严格将换源口径差与算法实现分开归因；验证只读老库导入 Focus 打标 `LEGACY_IMPORTED` 且零写老库。
 - **`P6-04`**：逐文件核查 `git diff --cached`，通过 `ruff format --check src/stock_a`、`ruff check --select E701,E702 src/stock_a`、`prettier --check`、`devtools/stock_a_git_guard.py`，中文提交并 `git push origin feat/tushare-pro-v2`（严禁碰 `main`/`dev`）。
+- **Phase 6 收口扶正约定（用户已确认）**：Phase 0 已直接采用无 `pro_v2_` 前缀的 8 张原生表名（`wave_watermark / active_snapshot / backfill_checkpoint / job_runs / user_watchlist / watch_pool / watch_daily_track / snapshot_leases`）；待 Phase 6 旧代码退役完成后，将 `src/stock_a/pro_v2/*` 扁平扶正至 `src/stock_a/*`、`migrations_v2/` 归位 `migrations/`，并在正式切换主线时由超管将 `stock_a` 归档为 `stock_a_legacy`、`stock_a_v2` 扶正改名为 `stock_a` 并同步更新 `config/runtime.defaults.json`。
 
 ---
 
