@@ -711,11 +711,16 @@ def _baostock_universe_from_identity(
             )
         target_symbols.add(symbol)
 
-    missing_basic_symbols = target_symbols - set(basic_by_symbol)
+    missing_basic_symbols = {
+        symbol
+        for symbol in (target_symbols - set(basic_by_symbol))
+        if (classify_baostock_board(symbol) or (None, None))[1]
+        in _BAOSTOCK_SOURCE_BOARDS
+    }
     if missing_basic_symbols:
         raise DataJobError(
             "BAOSTOCK_TARGET_BASIC_MISMATCH",
-            "BaoStock目标日名录中的代码缺少对应基本资料："
+            "BaoStock目标日名录中的A股代码缺少对应基本资料："
             + ",".join(sorted(missing_basic_symbols)[:10]),
             status=503,
         )

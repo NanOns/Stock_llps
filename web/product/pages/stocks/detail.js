@@ -214,11 +214,11 @@ export function mountStockDetailView(
   rangeSelect.className = "select-sm";
   rangeSelect.setAttribute("aria-label", "显示区间");
   rangeSelect.innerHTML =
-    '<option value="80">近80日</option><option value="60">近60日</option><option value="20">近20日</option><option value="200">近200日</option><option value="ALL">全部已存(≤250日)</option>';
+    '<option value="80">近80日</option><option value="60">近60日</option><option value="20">近20日</option><option value="200">近200日</option><option value="250">近1年(250日)</option><option value="750">近3年(750日)</option><option value="ALL">全部5年(≤1250日)</option>';
   rangeSelect.addEventListener("change", () => {
     const val = rangeSelect.value;
     viewState.visibleCount = val === "ALL" ? "ALL" : Number(val);
-    const needSessions = val === "ALL" ? 250 : Math.max(80, Number(val));
+    const needSessions = val === "ALL" ? 1250 : Math.max(80, Number(val));
     if (needSessions > viewState.requestedSessions) {
       viewState.requestedSessions = needSessions;
       viewState.qfqTimeline = null;

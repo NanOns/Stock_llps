@@ -144,6 +144,7 @@ _MIGRATION_FILES = (
     "0130_source_capture_requests_indexes_and_autovacuum.sql",
     "0131_baostock_adjust_factors.sql",
     "0132_limit_board_commonality_day.sql",
+    "0133_source_symbol_period_bars.sql",
 )
 _MIGRATIONS = tuple(
     (migration_id, "STOCK_A_INITIAL_R1", ("migrations", filename))
@@ -251,6 +252,7 @@ _TASK_SCOPE_MIGRATIONS = {
     "T31_CAPTURE_REQUESTS_IDX_AND_AUTOVACUUM_20261214": frozenset({130}),
     "S13_BAOSTOCK_ADJUST_FACTORS_0131_20261216": frozenset({131}),
     "DEV_LIMIT_COMMONALITY_0132_20261218": frozenset({132}),
+    "DEV_PERIOD_BARS_0133_20261222": frozenset({133}),
 }
 _BASE_TABLES = {
     "installation_identity",
@@ -623,6 +625,9 @@ _RELATIONS_BY_MIGRATION_COUNT[131] = _RELATIONS_BY_MIGRATION_COUNT[130] | {
 }
 _RELATIONS_BY_MIGRATION_COUNT[132] = _RELATIONS_BY_MIGRATION_COUNT[131] | {
     "limit_board_commonality_day",
+}
+_RELATIONS_BY_MIGRATION_COUNT[133] = _RELATIONS_BY_MIGRATION_COUNT[132] | {
+    "source_symbol_period_bars",
 }
 
 

@@ -136,7 +136,7 @@ export async function fetchStockTimeline({
     body: {
       symbol,
       target_session: tradeDate,
-      session_count: Math.min(250, Math.max(1, sessionCount)),
+      session_count: Math.min(1500, Math.max(1, sessionCount)),
       price_coordinate: coordinate,
       compact,
     },
@@ -177,6 +177,7 @@ export async function fetchStockPeriods({
   tradeDate,
   symbol,
   coordinate = "FORWARD_ADJUSTED",
+  sessionCount = 1250,
   signal = null,
 }) {
   return requestRead("/api/source-symbol/raw-periods", {
@@ -184,6 +185,7 @@ export async function fetchStockPeriods({
       symbol,
       target_session: tradeDate,
       price_coordinate: coordinate,
+      session_count: Math.min(1500, Math.max(1, sessionCount)),
     },
     priority: "normal",
     domain: "stock-chart",

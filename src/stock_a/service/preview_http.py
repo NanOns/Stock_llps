@@ -10467,14 +10467,27 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 symbol = _symbol(values["symbol"])
                 session_count = _positive_int(
                     _nonnegative_int(
-                        values.get("session_count", "75"), "session_count", 75
+                        values.get("session_count", "75"), "session_count", 1500
                     )
                     or 0,
                     "session_count",
-                    75,
+                    1500,
+                )
+                calendar_sessions_all, _cov_s_all, _cov_e_all = load_period_calendar(
+                    target
+                )
+                avail_through_target = sum(
+                    1 for d in calendar_sessions_all if d <= target
+                )
+                effective_session_count = (
+                    min(session_count, avail_through_target)
+                    if avail_through_target > 0
+                    else session_count
                 )
                 resolved_target, sessions, calendar_revision = (
-                    resolve_pg_history_window(target.isoformat(), session_count)
+                    resolve_pg_history_window(
+                        target.isoformat(), effective_session_count
+                    )
                 )
                 if resolved_target != target:
                     raise PreviewHttpError(
@@ -10482,6 +10495,73 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         "PREVIEW_DATE_INVALID",
                         "目标日期未通过官方交易日历校验",
                     )
+                if requested_capture_id is None and effective_session_count > 75:
+                    from stock_a.storage.postgres.period_bars import (
+                        read_symbol_period_bars_as_payload,
+                    )
+
+                    stored_periods = read_symbol_period_bars_as_payload(
+                        self.preview_server.state.config,
+                        source_symbol=symbol,
+                        price_coordinate=price_coordinate,
+                        start_session=sessions[0],
+                        target_session=target,
+                    )
+                    if stored_periods and (
+                        stored_periods["WEEK"] or stored_periods["MONTH"]
+                    ):
+                        calendar_payload, _metadata, _year_revision, _ = (
+                            research_entry._load_calendar(target)
+                        )
+                        identity = self.preview_server.state.snapshot_identity(
+                            target_session=target.isoformat(),
+                            source_capture_id=None,
+                            price_coordinate=price_coordinate,
+                            session_count=len(sessions),
+                            session_start=sessions[0].isoformat(),
+                            calendar_revision=calendar_revision,
+                        )
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "research_mode": "NON_PIT_RETROSPECTIVE",
+                                "identity_status": "SOURCE_SYMBOL_ONLY",
+                                "stable_security_id_status": "STABLE_SECURITY_ID_UNVERIFIED",
+                                "listing_status": "LISTING_STATUS_UNKNOWN",
+                                "suspension_status": "SUSPENSION_STATUS_UNKNOWN",
+                                "official_listing_universe_status": "UNKNOWN",
+                                "pit_status": "NON_PIT_RETROSPECTIVE",
+                                "price_coordinate": price_coordinate,
+                                "time_role": "NON_PIT_RETROSPECTIVE",
+                                "target_session": target.isoformat(),
+                                "source_symbol": symbol,
+                                "symbol": symbol,
+                                "source_capture_id": None,
+                                "snapshot_identity": identity,
+                                "period_storage_source": "PG_PERSISTED_PERIOD_BARS",
+                                "selection": {
+                                    "source_symbol": symbol,
+                                    "target_session": target.isoformat(),
+                                    "source_capture_id": None,
+                                    "price_coordinate": price_coordinate,
+                                },
+                                "calendar_id": calendar_payload["calendar_id"],
+                                "calendar_revision": calendar_revision,
+                                "history_window": {
+                                    "start_session": sessions[0].isoformat(),
+                                    "end_session": sessions[-1].isoformat(),
+                                    "official_session_count": len(sessions),
+                                },
+                                "periods": {
+                                    "week": stored_periods["WEEK"],
+                                    "month": stored_periods["MONTH"],
+                                },
+                                "database_write": False,
+                                "ddl_executed": False,
+                            },
+                        )
+                        return
                 history = _read_baostock_history(
                     self.preview_server.state.config,
                     source_symbol=symbol,
@@ -11515,7 +11595,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                 if post_path == "/api/preview/stock-timeline"
                 else "FORWARD_ADJUSTED"
             )
-            session_count = _positive_int(body["session_count"], "session_count", 250)
+            max_timeline_sessions = (
+                1500 if post_path == "/api/preview/stock-timeline" else 250
+            )
+            session_count = _positive_int(
+                body["session_count"], "session_count", max_timeline_sessions
+            )
             source_change_opt_in = source_change_required <= set(body)
             if source_change_opt_in and price_coordinate != "FORWARD_ADJUSTED":
                 raise PreviewHttpError(
@@ -11580,8 +11665,14 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                         else None
                     ),
                 }
+            effective_timeline_count = session_count
+            if post_path == "/api/preview/stock-timeline" and session_count > 250:
+                cal_sessions_all, _cs_all, _ce_all = load_period_calendar(target)
+                avail_cnt = sum(1 for d in cal_sessions_all if d <= target)
+                if avail_cnt > 0:
+                    effective_timeline_count = min(session_count, avail_cnt)
             resolved_target, sessions, calendar_revision = resolve_pg_history_window(
-                target.isoformat(), session_count
+                target.isoformat(), effective_timeline_count
             )
             if resolved_target != target:
                 raise PreviewHttpError(
