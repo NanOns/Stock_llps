@@ -1,0 +1,594 @@
+/* 涨停专题 Master-Detail 左右分栏与平铺信息卡片布局 */
+.lu-page-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  padding: 8px 10px;
+}
+
+.lu-page-root > .page-header {
+  flex-shrink: 0;
+}
+
+.lu-top-region {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.lu-top-region:empty {
+  display: none;
+}
+
+.lu-filter-bar {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.lu-main-region {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 顶部紧凑 KPI 条 */
+.lu-kpi-bar {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lu-kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lu-kpi-primary {
+  border-color: var(--accent);
+}
+
+.lu-kpi-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.lu-kpi-value {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.lu-kpi-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 当日聚集方向 / 快捷筛选胶囊条 */
+.lu-direction-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 6px 10px;
+  min-height: 36px;
+}
+
+.lu-direction-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.lu-direction-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.lu-direction-more {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.lu-chip {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.lu-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.lu-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.lu-chip-clear {
+  border-style: dashed;
+}
+
+.lu-status-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 4px 2px;
+}
+
+/* 主从左右分栏（桌面端一屏独立滚动，告别上下翻页与底部留白） */
+.lu-split {
+  flex: 1 1 0%;
+  display: grid;
+  grid-template-columns: minmax(420px, 46%) minmax(480px, 54%);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+  min-width: 0;
+  min-height: 0;
+}
+
+.lu-pane-left,
+.lu-pane-right {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.lu-pane-left > .pager-bar,
+.lu-pane-right > .pager-bar {
+  flex-shrink: 0;
+}
+
+.data-table td.lu-wrap-cell {
+  white-space: normal;
+  word-break: break-word;
+  line-height: 1.35;
+  min-width: 140px;
+}
+
+.lu-pane-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  flex-shrink: 0;
+}
+
+.lu-pane-scroll {
+  flex: 1 1 0%;
+  overflow-y: auto;
+  overflow-x: auto;
+  min-height: 0;
+}
+
+.lu-detail-pad {
+  padding: 12px;
+}
+
+/* 市场共性工作区 */
+.lu-workspace {
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.lu-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.lu-stage {
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 平铺式 T0 样本详情 */
+.lu-detail-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lu-detail-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lu-detail-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lu-detail-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.lu-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.lu-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.lu-badge-accent {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.lu-badge-danger {
+  border-color: #ef4444;
+  color: #f87171;
+}
+
+.lu-badge-warn {
+  border-color: #f59e0b;
+  color: #fbbf24;
+}
+
+.lu-badge-ok {
+  border-color: #10b981;
+  color: #34d399;
+}
+
+.lu-highlight-banner {
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border-left: 3px solid var(--accent);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.lu-chart-box {
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px;
+}
+
+.lu-chart-canvas {
+  width: 100%;
+  height: 316px;
+}
+
+.lu-modal-wide .lu-chart-canvas {
+  height: 380px;
+}
+
+/* 平铺信息卡片 */
+.lu-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.lu-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.lu-card-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.lu-card-body {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lu-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lu-mini-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+.lu-metric-tile {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lu-metric-k {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lu-metric-v {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.lu-prose {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.lu-inline-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.lu-quiet-strip {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 6px 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.lu-evidence-links {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lu-evidence-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.lu-compact-table th,
+.lu-compact-table td {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.lu-row-muted td {
+  color: var(--muted);
+}
+
+.lu-up {
+  color: #f87171;
+}
+
+.lu-down {
+  color: #34d399;
+}
+
+.lu-t0-switcher {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* 历史研究左侧分组卡片 */
+.lu-history-groups {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lu-history-card {
+  width: 100%;
+  text-align: left;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: inherit;
+}
+
+.lu-history-card:hover {
+  border-color: var(--border-strong);
+}
+
+.lu-history-card.selected {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.lu-history-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lu-history-card-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.lu-history-card-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.lu-history-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+}
+
+.lu-history-card-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+/* 弹窗尺寸 */
+.lu-modal-wide {
+  max-width: 1040px;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.lu-modal-medium {
+  max-width: 720px;
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.lu-modal-body {
+  overflow-y: auto;
+  max-height: calc(88vh - 48px);
+}
+
+.limit-up-age-input {
+  width: 72px;
+}
+
+.limit-up-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 窄屏或超矮窗口自动回退单列/外层滚动 */
+@media (max-width: 1180px), (max-height: 620px) {
+  .lu-page-root {
+    height: auto;
+    overflow-y: auto;
+  }
+
+  .lu-main-region,
+  .lu-workspace,
+  .lu-stage {
+    flex: none;
+  }
+
+  .lu-kpi-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .lu-split {
+    flex: none;
+    grid-template-columns: 1fr;
+    grid-template-rows: auto;
+  }
+
+  .lu-pane-left,
+  .lu-pane-right {
+    height: auto;
+    min-height: 360px;
+    max-height: 70vh;
+  }
+
+  .lu-metric-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

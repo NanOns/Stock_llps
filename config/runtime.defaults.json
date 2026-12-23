@@ -1,5 +1,5 @@
 {
-  "contract": "STOCK-A-RUNTIME-DEFAULTS/R8",
+  "contract": "STOCK-A-RUNTIME-DEFAULTS/R10",
   "paths": {
     "workspace_root": "G:/codex work/Stock A",
     "delivery_root": "G:/codex work/Stock A 交付",
@@ -23,28 +23,52 @@
     "host": "127.0.0.1",
     "port": 5432,
     "database": "stock_a",
-    "business_schema": "stock_a",
+    "business_schema": "stock",
     "data_directory": "G:/Postgres/data",
     "wal_directory": "G:/Postgres/data/pg_wal",
     "log_directory": "G:/Postgres/log",
     "manual_export_and_backup_directory": "G:/Postgres/backups",
     "temp_tablespaces": ""
   },
+  "fundamental_source": {
+    "network_authorized": false,
+    "valuation_network_authorized": false,
+    "first_report_end": null,
+    "active_check_days": 3,
+    "regular_check_days": 14
+  },
   "source_policy": {
-    "configured_tdx_source_roots": [],
+    "configured_tdx_source_roots": [
+      "D:/new_tdx"
+    ],
     "all_source_roots_read_only": true,
-    "require_phase0_before_dependent_operations": true
+    "baostock_primary": {
+      "contract": "STOCK-A-BAOSTOCK-PRIMARY-PRICE-SOURCE/R1",
+      "request_policy": "MANUAL_BOUNDED_JOB",
+      "required_for_core": true,
+      "request_budget": {
+        "max_login_batches": 200,
+        "max_api_calls_per_batch": 100,
+        "query_timeout_seconds": 30,
+        "max_identity_total_seconds": 120,
+        "max_history_session_count": 250,
+        "max_retry_attempts": 2,
+        "retry_backoff_seconds": 2
+      }
+    }
   },
   "startup_policy": {
     "require_explicit_validated_configuration": true,
     "require_pg_data_directory_match": true,
     "allow_legacy_postgres_writes": false,
     "allow_automatic_pg_initialization": false,
+    "allow_database_creation": false,
+    "allow_schema_creation": false,
     "allow_automatic_old_data_migration": false,
     "allow_port_takeover": false,
     "require_database_schema_application_instance_and_migration_match": true,
-    "require_role_namespace_match": true,
-    "allow_automatic_identity_bootstrap": false
+    "allow_automatic_identity_bootstrap": false,
+    "require_business_login_match": true
   },
   "git_content_policy": {
     "business_and_normative_documents_only": true,
@@ -56,29 +80,82 @@
     "contract": "STOCK-A-CONFIGURATION-POLICY/R1",
     "root": "G:/codex work/Stock A/config",
     "root_only": true,
+    "test_configuration_or_fixture_allowed": false,
+    "unknown_files": "REJECT",
     "public_files": [
       {
         "path": "runtime.defaults.json",
         "role": "BUSINESS_RUNTIME_CONFIGURATION",
-        "contract": "STOCK-A-RUNTIME-DEFAULTS/R8",
-        "consumer": "application startup / configuration resolver"
+        "contract": "STOCK-A-RUNTIME-DEFAULTS/R10",
+        "consumer": "application startup / configuration resolver and BaoStock price source request budget"
       },
       {
-        "path": "contracts/day-chain.contract.json",
-        "role": "BUSINESS_PIPELINE_DESIGN_CONTRACT",
-        "contract": "STOCK-A-DAY-CHAIN/R10",
-        "consumer": "application day plan / declared producer bindings"
+        "path": "research-auto/antigravity.template.json",
+        "role": "RESEARCH_AUTO_TEMPLATE",
+        "contract": "STOCK-A-RESEARCH-AUTO/R1",
+        "consumer": "Antigravity /automation 本机研究配置草案"
+      },
+      {
+        "path": "contracts/price-profile.contract.json",
+        "role": "PRICE_PROFILE_SEMANTICS_CONTRACT",
+        "contract": "STOCK-A-PRICE-PROFILE-SEMANTICS/R2",
+        "consumer": "stock_a.contracts.load_price_profile_contract（唯一入口清单）"
+      },
+      {
+        "path": "contracts/price-profile/fields-source.json",
+        "role": "PRICE_PROFILE_SEMANTICS_MODULE",
+        "contract": "STOCK-A-PRICE-PROFILE-SEMANTICS/R2",
+        "consumer": "stock_a.contracts.load_price_profile_contract（fields-source）"
+      },
+      {
+        "path": "contracts/price-profile/fields-core.json",
+        "role": "PRICE_PROFILE_SEMANTICS_MODULE",
+        "contract": "STOCK-A-PRICE-PROFILE-SEMANTICS/R2",
+        "consumer": "stock_a.contracts.load_price_profile_contract（fields-core）"
+      },
+      {
+        "path": "contracts/price-profile/fields-profile.json",
+        "role": "PRICE_PROFILE_SEMANTICS_MODULE",
+        "contract": "STOCK-A-PRICE-PROFILE-SEMANTICS/R2",
+        "consumer": "stock_a.contracts.load_price_profile_contract（fields-profile）"
+      },
+      {
+        "path": "contracts/market-reference-indices.json",
+        "role": "BUSINESS_SOURCE_CONTRACT",
+        "contract": "STOCK-A-MARKET-REFERENCE-INDICES/R1",
+        "consumer": "stock_a.contracts.loader.load_market_reference_indices_contract"
       }
     ],
     "private_files": {
       "root": "private",
       "git_allowed": false,
-      "allowed_role": "SECRET_CONNECTION_KEYS_ONLY_NOT_BUSINESS_TEST_OR_RESULT_DATA"
+      "allowed_role": "SECRET_CONNECTION_KEYS_ONLY_NOT_BUSINESS_TEST_OR_RESULT_DATA",
+      "registered_files": [
+        {
+          "path": "private/postgresql.credentials.json",
+          "schema": "STOCK-A-PG-CREDENTIALS/R1",
+          "allowed_keys": [
+            "schema",
+            "host",
+            "port",
+            "database",
+            "username",
+            "password"
+          ],
+          "consumer": "stock_a.storage.postgres.identity.inspect_postgres（仅pg-identity）",
+          "lifecycle": "STOCK_A_PG_DSN优先；仅在其缺失时由pg-identity进程内存读取；不得输出、摘要、记录、复制或传入子进程参数"
+        }
+      ]
     },
-    "unknown_files": "REJECT",
+    "deployment_connection_environment": {
+      "name": "STOCK_A_PG_DEPLOYMENT_DSN",
+      "consumer": "stock_a.storage.postgres.identity._deployment_storage_checks",
+      "role": "EXISTING_SUPERUSER_DEPLOYMENT_VERIFICATION_ONLY",
+      "target": "127.0.0.1:5432/stock_a",
+      "lifecycle": "可选安全环境变量；与stock_a业务连接分离；仅作只读实际簇、存储路径和业务后端绑定核验；缺失时拒绝写入、发布和迁移；不得输出、记录或复制秘密"
+    },
     "outside_root_or_link_escape": "REJECT",
     "recursive_autoload": false,
-    "test_configuration_or_fixture_allowed": false,
     "daily_job_configuration_writes_allowed": false,
     "secrets_via_secure_store_or_secret_environment_allowed": true,
     "environment_or_cli_config_path_outside_root_allowed": false,
@@ -100,20 +177,23 @@
     "original_source_locator_is_runtime_dependency": false,
     "default_daily_source_archive_enabled": false
   },
+  "research_auto_budget": {
+    "market_overview_max": 1,
+    "themes_max": 8,
+    "stocks_per_theme_max": 3,
+    "independent_catalyst_stocks_max": 6,
+    "total_deep_research_stocks_max": 30,
+    "historical_review_max": 5,
+    "note": "单研究自然日（北京时间）默认AI深研运行预算硬上限，可按需调整；不构成选股条件或算法公式"
+  },
   "application_identity": {
     "application_id": "STOCK_A",
-    "project_uuid": "bb03f819-ad77-4912-a4c1-d8fb015c03c0",
     "migration_lineage": "STOCK_A_INITIAL_R1",
-    "deployment_instance_uuid": "BIND_DURING_EXPLICIT_ENABLEMENT",
-    "cluster_system_identifier": "BIND_DURING_EXPLICIT_ENABLEMENT",
-    "deployment_applied": false,
-    "roles": [
-      "stock_a_reader",
-      "stock_a_dev_writer",
-      "stock_a_prod_writer",
-      "stock_a_test_writer",
-      "stock_a_migrator"
-    ],
-    "runtime_role_must_match_namespace": true
+    "cluster_system_identifier": "7688198230782699460",
+    "deployment_applied": true,
+    "business_login": "stock_a",
+    "migration_version": 133,
+    "project_id": 1,
+    "deployment_instance_id": 1
   }
 }

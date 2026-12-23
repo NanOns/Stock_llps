@@ -1,0 +1,805 @@
+{
+  "fields": [
+    {
+      "order": 0,
+      "definition": {
+        "field_id": "identity.source_symbol",
+        "value_type": "string",
+        "unit": "identity",
+        "expression_ref": "BAOSTOCK_SOURCE_CODE_ONLY_NON_PIT",
+        "input_fields": [],
+        "window_contract": "NONE",
+        "coordinate_role": "NONE",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "string",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE",
+        "producer_symbol": "stock_a.sources.baostock.identity:normalize_baostock_symbol",
+        "identity_semantics": "SOURCE_SYMBOL_ONLY_NOT_STABLE_SECURITY_ID"
+      }
+    },
+    {
+      "order": 1,
+      "definition": {
+        "field_id": "identity.session",
+        "value_type": "date",
+        "unit": "market_session",
+        "expression_ref": "ALG-01",
+        "input_fields": [],
+        "window_contract": "NONE",
+        "coordinate_role": "NONE",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "date",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 2,
+      "definition": {
+        "field_id": "raw.open",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_3_RAW_UNADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "ACTUAL_FIELD_VALUES_PLUS_SELECTED_PROVENANCE"
+      }
+    },
+    {
+      "order": 3,
+      "definition": {
+        "field_id": "raw.high",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_3_RAW_UNADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "ACTUAL_FIELD_VALUES_PLUS_SELECTED_PROVENANCE"
+      }
+    },
+    {
+      "order": 4,
+      "definition": {
+        "field_id": "raw.low",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_3_RAW_UNADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "ACTUAL_FIELD_VALUES_PLUS_SELECTED_PROVENANCE"
+      }
+    },
+    {
+      "order": 5,
+      "definition": {
+        "field_id": "raw.close",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_3_RAW_UNADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "ACTUAL_FIELD_VALUES_PLUS_SELECTED_PROVENANCE"
+      }
+    },
+    {
+      "order": 6,
+      "definition": {
+        "field_id": "raw.amount",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_3_RAW_UNADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "ACTUAL_FIELD_VALUES_PLUS_SELECTED_PROVENANCE"
+      }
+    },
+    {
+      "order": 7,
+      "definition": {
+        "field_id": "raw.volume",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "shares",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_3_RAW_UNADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "ACTUAL_FIELD_VALUES_PLUS_SELECTED_PROVENANCE"
+      }
+    },
+    {
+      "order": 8,
+      "definition": {
+        "field_id": "raw.session_state",
+        "value_type": "enum",
+        "unit": "state",
+        "expression_ref": "BAOSTOCK_RAW_TRADESTATUS_AND_IST",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "enum",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row"
+      }
+    },
+    {
+      "order": 9,
+      "definition": {
+        "field_id": "coordinate.id",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "string",
+        "unit": "identity",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED_COORDINATE",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "string",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "target_session",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 10,
+      "definition": {
+        "field_id": "adjusted.open",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 11,
+      "definition": {
+        "field_id": "adjusted.high",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 12,
+      "definition": {
+        "field_id": "adjusted.low",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 13,
+      "definition": {
+        "field_id": "adjusted.close",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 80,
+      "definition": {
+        "field_id": "raw.preclose",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_3_RAW_UNADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "ACTUAL_FIELD_VALUES_PLUS_SELECTED_PROVENANCE"
+      }
+    },
+    {
+      "order": 81,
+      "definition": {
+        "field_id": "raw.turn",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "percent",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_3_RAW_UNADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "RAW_UNADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff"
+        ],
+        "dependency_identity_policy": "ACTUAL_FIELD_VALUES_PLUS_SELECTED_PROVENANCE"
+      }
+    },
+    {
+      "order": 82,
+      "definition": {
+        "field_id": "adjusted.preclose",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 83,
+      "definition": {
+        "field_id": "adjusted.amount",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "CNY",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 84,
+      "definition": {
+        "field_id": "adjusted.volume",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "shares",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 85,
+      "definition": {
+        "field_id": "adjusted.turn",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "decimal",
+        "unit": "percent",
+        "expression_ref": "BAOSTOCK_ADJUSTFLAG_2_FORWARD_ADJUSTED",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "decimal",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 86,
+      "definition": {
+        "field_id": "adjusted.session_state",
+        "producer_symbol": "stock_a.sources.baostock.daily:normalize_daily_row",
+        "value_type": "enum",
+        "unit": "state",
+        "expression_ref": "BAOSTOCK_QFQ_TRADESTATUS_AND_IST",
+        "input_fields": [
+          "identity.source_symbol",
+          "identity.session",
+          "coordinate.id"
+        ],
+        "window_contract": "NONE",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "enum",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "session_date",
+          "price_coordinate"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.price_coordinate"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE"
+      }
+    },
+    {
+      "order": 76,
+      "definition": {
+        "field_id": "period.closed_week",
+        "producer_symbol": "stock_a.research.raw_periods:build_source_symbol_raw_periods",
+        "value_type": "typed_bar_set_reference",
+        "unit": "OHLC",
+        "expression_ref": "ALG-03",
+        "input_fields": [
+          "adjusted.open",
+          "adjusted.high",
+          "adjusted.low",
+          "adjusted.close",
+          "coordinate.id",
+          "raw.session_state"
+        ],
+        "window_contract": "CLOSED_PERIOD_R1",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "typed_bar_set_reference",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "period_kind",
+          "period_end",
+          "price_coordinate",
+          "closed_asof_variant"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.calendar_ref",
+          "context.price_coordinate_contract"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE",
+        "window_identity_ref": "profile_price_history_policy",
+        "period_selection": {
+          "calendar": "EXACT_VERSIONED_OFFICIAL_CALENDAR",
+          "closed_at_or_before": "context.target_session_and_source_cutoff",
+          "prices": "DAILY_BAOSTOCK_ADJUSTFLAG_2_QFQ_DIRECT_PERIOD_AGGREGATION",
+          "missing_session": "UNKNOWN_GAP_BLOCKS_PRICE_TREND_CONFIRMED_SUSPENSION_NO_SYNTHETIC_CLOSE",
+          "fully_suspended_period": "KEEP_CALENDAR_SLOT_NO_CARRY_FORWARD_NO_PERIOD_SKIP",
+          "partial_ipo_period": "NOT_COMPLETE_PERIOD_FOR_TREND",
+          "component_quality": "PRICE_TREND_DOES_NOT_REQUIRE_KNOWN_AMOUNT_OR_VOLUME"
+        }
+      }
+    },
+    {
+      "order": 78,
+      "definition": {
+        "field_id": "period.closed_month",
+        "producer_symbol": "stock_a.research.raw_periods:build_source_symbol_raw_periods",
+        "value_type": "typed_bar_set_reference",
+        "unit": "OHLC",
+        "expression_ref": "ALG-03",
+        "input_fields": [
+          "adjusted.open",
+          "adjusted.high",
+          "adjusted.low",
+          "adjusted.close",
+          "coordinate.id",
+          "raw.session_state"
+        ],
+        "window_contract": "CLOSED_PERIOD_R1",
+        "coordinate_role": "FORWARD_ADJUSTED",
+        "persistence_policy": "TYPED_REQUIRED_VALUE_OR_REFERENCE_NO_WINDOW_COPY",
+        "value_schema": {
+          "type": "typed_bar_set_reference",
+          "nullable_only_with_quality": true,
+          "reject_bool_for_number": true,
+          "finite_numeric_only": true
+        },
+        "business_key": [
+          "source_symbol",
+          "period_kind",
+          "period_end",
+          "price_coordinate",
+          "closed_asof_variant"
+        ],
+        "context_dependencies": [
+          "context.target_session",
+          "context.source_cutoff",
+          "context.calendar_ref",
+          "context.price_coordinate_contract"
+        ],
+        "dependency_identity_policy": "TRANSITIVE_INPUT_CONTEXT_AND_WINDOW_CLOSURE",
+        "window_identity_ref": "profile_price_history_policy",
+        "period_selection": {
+          "calendar": "EXACT_VERSIONED_OFFICIAL_CALENDAR",
+          "closed_at_or_before": "context.target_session_and_source_cutoff",
+          "prices": "DAILY_BAOSTOCK_ADJUSTFLAG_2_QFQ_DIRECT_PERIOD_AGGREGATION",
+          "missing_session": "UNKNOWN_GAP_BLOCKS_PRICE_TREND_CONFIRMED_SUSPENSION_NO_SYNTHETIC_CLOSE",
+          "fully_suspended_period": "KEEP_CALENDAR_SLOT_NO_CARRY_FORWARD_NO_PERIOD_SKIP",
+          "partial_ipo_period": "NOT_COMPLETE_PERIOD_FOR_TREND",
+          "component_quality": "PRICE_TREND_DOES_NOT_REQUIRE_KNOWN_AMOUNT_OR_VOLUME"
+        }
+      }
+    }
+  ],
+  "defaults": {
+    "parameter_policy": "EXPLICIT_NORMATIVE_RULE_REFERENCES_NO_IMPLEMENTATION_DEFAULTS",
+    "parameter_version": "STOCK_A_FOUNDATION_PARAMETERS_R1",
+    "quality_policy": "FIELD_LOCAL_UNKNOWN_OR_NA_WITH_REASON_NOT_UNIMPLEMENTED",
+    "temporal_binding": "CURRENT_OR_EXACT_WINDOW_ENDPOINTS_PER_REGISTERED_FORMULA"
+  }
+}
