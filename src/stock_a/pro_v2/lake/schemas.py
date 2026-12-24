@@ -525,7 +525,7 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "birth_date:date birth_price_source:cat suspend_quote_age:i32 "
         "weight:f64 b_price:f64 p_price:f64 in_s0_seed:bool in_u0_up:bool in_h0_strong:bool "
         "seed_benchmark_ret:f64 basket_benchmark_ret:f64 is_event_active:bool "
-        "rotation_state:cat eval_age:i32 market_age:i32 accepted_once:bool "
+        "rotation_state:cat last_known_state:cat eval_age:i32 market_age:i32 accepted_once:bool "
         "out_neg_streak:i32 prev_mature_true:bool rearm_ready:bool last_dq5:f64"
     ),
     "limit_events": _s(

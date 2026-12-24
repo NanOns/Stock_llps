@@ -144,8 +144,8 @@ def resolve_regime_limit_pct(
         return "UNKNOWN", None, None, "UNSUPPORTED_BOARD_GROUP"
 
     if is_delisting_period:
-        # 退市整理期首日无涨跌幅限制（有权威 stk_limit 时可由上层对照，缺权威价时保守标 NO_LIMIT_REGIME）
-        return "NO_LIMIT_REGIME", None, None, "DELISTING_PERIOD_SPECIAL_REGIME"
+        # 退市整理期首日无涨跌幅限制、次日起 ±10%；缺权威 stk_limit 且无法证明为首日时保守标 UNKNOWN
+        return "UNKNOWN", None, None, "DELISTING_PERIOD_AUTH_STK_LIMIT_MISSING"
 
     # 上市新股特殊期判定
     if list_date is not None:
@@ -364,30 +364,30 @@ def evaluate_limit_state_row(
         is_delisting_period=is_delisting_period,
         regime_calendar=cal,
     )
-    # 退市整理期：若权威 stk_limit 提供了有效上下限价（如整理期第 2 日起 ±10%），优先按权威限价判定 ASSESSABLE
+    # 退市整理期：若权威 stk_limit 提供了有效上下限价（如整理期第 2 日起 ±10%），优先按权威限价判定 ASSESSABLE；
+    # 缺失权威 stk_limit 时因无法证明当日是否为首日，保守维持 UNKNOWN（不擅自断言 NO_LIMIT_REGIME）
     auth_up_d = _to_pos_decimal(auth_up_limit)
     auth_down_d = _to_pos_decimal(auth_down_limit)
+    if is_delisting_period and auth_up_d is not None and auth_down_d is not None:
+        mode = "LIMIT"
+        rule_id = "DELISTING_PERIOD_AUTH_STK_LIMIT"
     if mode == "NO_LIMIT_REGIME":
-        if is_delisting_period and auth_up_d is not None and auth_down_d is not None:
-            mode = "LIMIT"
-            rule_id = "DELISTING_PERIOD_AUTH_STK_LIMIT"
-        else:
-            return LimitStateEvaluation(
-                ts_code=ts_code,
-                trade_date=trade_date,
-                board_group=board_group,
-                is_st=is_st,
-                limit_regime_status="NO_LIMIT_REGIME",
-                limit_reason=rule_id,
-                up_limit=None,
-                down_limit=None,
-                raw_close=close_f,
-                is_limit_up=None,
-                is_limit_down=None,
-                touched_limit_up=None,
-                is_broken_limit_up=None,
-                is_one_word_up=None,
-            )
+        return LimitStateEvaluation(
+            ts_code=ts_code,
+            trade_date=trade_date,
+            board_group=board_group,
+            is_st=is_st,
+            limit_regime_status="NO_LIMIT_REGIME",
+            limit_reason=rule_id,
+            up_limit=None,
+            down_limit=None,
+            raw_close=close_f,
+            is_limit_up=None,
+            is_limit_down=None,
+            touched_limit_up=None,
+            is_broken_limit_up=None,
+            is_one_word_up=None,
+        )
     if mode != "LIMIT":
         return LimitStateEvaluation(
             ts_code=ts_code,
@@ -1121,6 +1121,10 @@ def build_limit_events_and_coverage(
         )
         streaks_by_sym[sym] = streaks
 
+        # 名录外股票已计入覆盖表 unknown_outside_roster，严格隔离不写入正式 limit_events（与覆盖表/共性口径一致）
+        if not in_roster:
+            continue
+
         # 生成 limit_events 行（保留所有涨停、跌停、炸板及越界异常事件）
         for td, ev in sym_evals.items():
             is_event = bool(
@@ -1560,14 +1564,20 @@ def compute_sector_limit_commonality_and_evolution(
                 evo_left: int | None = len(left_set)
                 evo_mig_in: int | None = len(mig_in)
                 evo_mig_out: int | None = len(mig_out)
-                streak = (prev_streak + 1) if k_total > 0 else 0
+                if k_total == 0:
+                    streak: int | None = 0
+                elif prev_streak is not None:
+                    streak = prev_streak + 1
+                else:
+                    streak = None
             else:
                 evo_cont = None
                 evo_add = None
                 evo_left = None
                 evo_mig_in = None
                 evo_mig_out = None
-                streak = 1 if k_total > 0 else 0
+                # 上一官方会话缺失：k_total==0 确定归零；k_total>0 受左截尾影响诚实置 None
+                streak = 0 if k_total == 0 else None
 
             prev_day_lu_members[(lvl, sc)] = (td, curr_lu_fset, roster_members, streak)
 

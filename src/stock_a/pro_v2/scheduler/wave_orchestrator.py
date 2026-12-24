@@ -30,10 +30,13 @@ from stock_a.pro_v2.client.tushare_market_fetcher import (
 )
 from stock_a.pro_v2.compute.core_profile import build_daily_cross_section
 from stock_a.pro_v2.compute.limit_commonality_engine import (
+    OUTCOME_HORIZONS,
     build_limit_events_and_coverage,
     compute_sector_limit_commonality_and_evolution,
     refresh_limit_events_maturity,
 )
+
+_ALL_MATURED_MASK = (1 << len(OUTCOME_HORIZONS)) - 1
 from stock_a.pro_v2.compute.price_features import (
     DEFAULT_INCREMENTAL_WARMUP_SESSIONS,
     build_price_panel,
@@ -748,7 +751,7 @@ class WaveOrchestrator:
                                 .filter(
                                     (pl.col("trade_date") < earliest_dirty)
                                     & (pl.col("is_limit_up") == True)  # noqa: E712
-                                    & (pl.col("fwd_maturity_mask") < 63)
+                                    & (pl.col("fwd_maturity_mask") < _ALL_MATURED_MASK)
                                 )
                                 .collect()
                             )

@@ -219,6 +219,7 @@ COLUMN_COMMENTS_CN: dict[str, str] = {
     "wilson_lower": "Wilson置信区间下界（z=1.96）",
     "qual_tier": "行业资格档位（NONE/PREWATCH/WARM/CONFIRMED）",
     "rotation_state": "行业轮动状态机状态",
+    "last_known_state": "行业轮动状态机最近有效已知状态（用于UNKNOWN后断点续算恢复）",
     "has_suspended_birth_member": "是否含停牌估值出生样本",
     "overlap_score": "板块成员重叠/冲突度评分（互斥L2正常为0）",
     "overlap_conflict_count": "行业成员冲突重叠股票数（审计诊断）",

@@ -1182,19 +1182,27 @@ def _restore_prior_baskets(
     steps: dict[tuple[str, str], RotationStepState] = {}
     last_td_by_key: dict[tuple[str, str], date] = {}
 
-    # 按 (sector_level, sector_code) 找各自最新日期及对应 event_id 行集合
+    # 按 (sector_level, sector_code) 找各自最新日期及对应 event_id 行集合，同时记录最近非 UNKNOWN/REJECTED 有效状态供旧表回溯
     latest_date_by_key: dict[tuple[str, str], date] = {}
     rows_by_key_dt: dict[tuple[str, str, date], list[dict[str, Any]]] = defaultdict(
         list
     )
+    last_valid_state_by_key_eid: dict[tuple[str, str, str], tuple[date, str]] = {}
     for row in prior_baskets_df.iter_rows(named=True):
         lvl = str(row["sector_level"])
         sc = str(row["sector_code"])
         td = row["trade_date"]
+        eid_r = str(row["event_id"])
+        rs_r = str(row.get("rotation_state") or "NONE")
         k = (lvl, sc)
         if k not in latest_date_by_key or td > latest_date_by_key[k]:
             latest_date_by_key[k] = td
         rows_by_key_dt[(lvl, sc, td)].append(row)
+        if rs_r not in {"UNKNOWN", "REJECTED"}:
+            ke = (lvl, sc, eid_r)
+            prev_v = last_valid_state_by_key_eid.get(ke)
+            if prev_v is None or td >= prev_v[0]:
+                last_valid_state_by_key_eid[ke] = (td, rs_r)
 
     for (lvl, sc), sec_max_dt in latest_date_by_key.items():
         rows = rows_by_key_dt[(lvl, sc, sec_max_dt)]
@@ -1204,10 +1212,18 @@ def _restore_prior_baskets(
             bool(r0.get("is_event_active", False)) and sec_max_dt == global_max_dt
         )
         rot_state = str(r0.get("rotation_state") or "NONE")
+        persisted_lks = r0.get("last_known_state")
+        if persisted_lks is not None and str(persisted_lks):
+            last_known_st: str | None = str(persisted_lks)
+        elif rot_state in {"UNKNOWN", "REJECTED"}:
+            fb = last_valid_state_by_key_eid.get((lvl, sc, eid))
+            last_known_st = fb[1] if fb is not None else rot_state
+        else:
+            last_known_st = rot_state
         last_td_by_key[(lvl, sc)] = sec_max_dt
         steps[(lvl, sc)] = RotationStepState(
             state=rot_state,
-            last_known_state=rot_state,
+            last_known_state=last_known_st,
             eval_age=int(r0.get("eval_age") or 0),
             market_age=int(r0.get("market_age") or 0),
             accepted_once=bool(r0.get("accepted_once") or False),
@@ -1566,8 +1582,45 @@ def build_sector_r03_and_loo(
                 qual_tier = qual["qual_tier"]
                 qual_tier_history[(td, lvl, sc)] = qual_tier
 
-                # 断点续算保护：<= prior_max_dt 的预热日仅回填 qual_tier_history，严禁重复推进已恢复的 Rotation 状态机
+                # 断点续算保护：<= prior_max_dt 的预热日仅回填 qual_tier_history，严禁重复推进已恢复的活跃篮子状态机；
+                # 例外：对于在 sec_max_dt < td <= prior_max_dt 已终态非活跃（FAILED/OUT 且 rearm_ready=False）的板块，
+                # 精确回放 pulse_raw==FALSE 导致的 rearm_ready 翻转，保证断点续算与全量连续跑 100% 等价。
                 if prior_max_dt is not None and td <= prior_max_dt:
+                    key_pre = (lvl, sc)
+                    prev_st_pre = rot_steps.get(key_pre)
+                    last_td_pre = last_td_by_key.get(key_pre)
+                    if (
+                        key_pre not in active_baskets
+                        and prev_st_pre is not None
+                        and prev_st_pre.state in {"FAILED", "OUT"}
+                        and not prev_st_pre.rearm_ready
+                        and last_td_pre is not None
+                        and td > last_td_pre
+                    ):
+                        prev_idx_pre = last_idx_by_key.get(key_pre)
+                        gap_pre = (
+                            max(1, td_idx - prev_idx_pre)
+                            if (td_idx is not None and prev_idx_pre is not None)
+                            else 1
+                        )
+                        t_m1_pre = (
+                            qual_tier_history.get((prev1_td, lvl, sc))
+                            if prev1_td is not None
+                            else None
+                        )
+                        replayed = step_r03_rotation_10step(
+                            prev_step=prev_st_pre,
+                            has_active_basket=False,
+                            t_minus_1_qual_tier=t_m1_pre,
+                            dq5=dq5,
+                            breadth_delta1=bd1,
+                            basket_metrics=None,
+                            session_gap=gap_pre,
+                        )
+                        rot_steps[key_pre] = replayed
+                        last_td_by_key[key_pre] = td
+                        if td_idx is not None:
+                            last_idx_by_key[key_pre] = td_idx
                     continue
 
                 # R03 10 步 Rotation（精确计算真实 session_gap，防止跨缺口误判 OUT / REACCELERATING）
@@ -1700,6 +1753,7 @@ def build_sector_r03_and_loo(
                                     "basket_benchmark_ret": next_step.post_r,
                                     "is_event_active": emit_active,
                                     "rotation_state": next_step.state,
+                                    "last_known_state": next_step.last_known_state,
                                     "eval_age": next_step.eval_age,
                                     "market_age": next_step.market_age,
                                     "accepted_once": next_step.accepted_once,
