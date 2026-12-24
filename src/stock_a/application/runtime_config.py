@@ -482,7 +482,7 @@ def _validate_config(config: Any) -> None:
             raise DiagnosticError("CONFIG_INVALID", "pro_v2.contract 合同标识不匹配")
         if type(pro_v2.get("enabled")) is not bool:
             raise DiagnosticError("CONFIG_INVALID", "pro_v2.enabled 必须是布尔值")
-        for key in ("lake_root", "duckdb_spill_root", "tdx_root"):
+        for key in ("lake_root", "work_root", "duckdb_spill_root", "tdx_root"):
             value = pro_v2.get(key)
             if not isinstance(value, str) or not Path(value).is_absolute():
                 raise DiagnosticError(

@@ -246,6 +246,7 @@ class SnapshotManager:
             ensure_lake_dirs=True, validate_volume=True
         )
         validate_same_volume(self.config.staging_root, self.config.snapshots_root)
+        validate_same_volume(self.config.trash_root, self.config.snapshots_root)
         for directory in (
             self.config.raw_root,
             self.config.snapshots_root,
@@ -459,6 +460,7 @@ class SnapshotManager:
         """
         assert_lock_alive(conn)
         validate_same_volume(self.config.staging_root, self.config.snapshots_root)
+        validate_same_volume(self.config.trash_root, self.config.snapshots_root)
         valid_modes = {
             "FULL_PARTITION",
             "UPSERT_DATES",

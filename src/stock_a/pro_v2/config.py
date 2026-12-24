@@ -93,6 +93,7 @@ class ProV2Config:
     config_root: Path
     private_root: Path
     lake_root: Path
+    work_root: Path
     raw_root: Path
     derived_root: Path
     snapshots_root: Path
@@ -141,13 +142,13 @@ def _nearest_existing_ancestor(path: Path) -> Path:
 
 
 def validate_same_volume(staging_root: Path, snapshots_root: Path) -> tuple[int, int]:
-    """强校验 _staging 与 snapshots 位于同一磁盘卷（st_dev 一致），保障原子 rename。"""
+    """强校验临时目录（_staging/_trash）与 snapshots 位于同一磁盘卷（st_dev 一致），保障原子 rename。"""
     s_dev = os.stat(_nearest_existing_ancestor(staging_root)).st_dev
     t_dev = os.stat(_nearest_existing_ancestor(snapshots_root)).st_dev
     if s_dev != t_dev:
         raise ProV2ConfigError(
             "CROSS_VOLUME_FORBIDDEN",
-            f"_staging ({staging_root}) 与 snapshots ({snapshots_root}) 不在同一磁盘卷",
+            f"{staging_root.name} ({staging_root}) 与 {snapshots_root.name} ({snapshots_root}) 不在同一磁盘卷",
         )
     return s_dev, t_dev
 
@@ -268,17 +269,24 @@ def load_pro_v2_config(
     )
     private_root = (config_root / str(private_rel)).resolve(strict=True)
     lake_root = Path(v2["lake_root"])
+    work_root = (
+        Path(v2["work_root"]) if v2.get("work_root") else lake_root.parent / "work_tmp"
+    )
     derived = lake_root / "derived"
-    snapshots_root, staging_root = derived / "snapshots", derived / "_staging"
+    snapshots_root = derived / "snapshots"
+    staging_root = work_root / "_staging"
+    inbox_root = work_root / "_inbox"
+    trash_root = work_root / "_trash"
     if validate_volume:
         validate_same_volume(staging_root, snapshots_root)
+        validate_same_volume(trash_root, snapshots_root)
     if ensure_lake_dirs:
         for d in (
             lake_root / "raw",
             snapshots_root,
             staging_root,
-            derived / "_inbox",
-            derived / "_trash",
+            inbox_root,
+            trash_root,
             derived / "w1_core_freeze",
             Path(v2["duckdb_spill_root"]),
         ):
@@ -311,12 +319,13 @@ def load_pro_v2_config(
         config_root=config_root,
         private_root=private_root,
         lake_root=lake_root,
+        work_root=work_root,
         raw_root=lake_root / "raw",
         derived_root=derived,
         snapshots_root=snapshots_root,
         staging_root=staging_root,
-        inbox_root=derived / "_inbox",
-        trash_root=derived / "_trash",
+        inbox_root=inbox_root,
+        trash_root=trash_root,
         w1_freeze_root=derived / "w1_core_freeze",
         duckdb_spill_root=Path(v2["duckdb_spill_root"]),
         tdx_root=Path(v2["tdx_root"]),

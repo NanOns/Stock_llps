@@ -305,6 +305,7 @@ CONFIG_PATH_FIELDS = {
     "source_policy.configured_tdx_source_roots.0": "D:/new_tdx",
     "configuration_policy.root": "G:/codex work/Stock A/config",
     "pro_v2.lake_root": "G:/Stock_A_Data/lake",
+    "pro_v2.work_root": "G:/Stock_A_Data/work_tmp",
     "pro_v2.duckdb_spill_root": "G:/codex_tmp/duckdb_spill",
     "pro_v2.tdx_root": "D:/new_tdx",
 }

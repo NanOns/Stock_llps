@@ -11,7 +11,7 @@
 ### 1.1 双引擎职责与物理隔离原则
 - **Parquet 原始层（`lake/raw/`，ZSTD）**：仅由唯一写者在发布锁内合并写入、Polars 计算引擎只读（`fundamentals/` 与 `chips/` 按 `ts_code` 哈希拆 16 分桶）；**HTTP API / DuckDB 严禁直读 `raw/`**。
 - **Parquet 不可变派生快照层（`lake/derived/snapshots/v_<ts>_<seq6>_<rand6>/`）**：包含基础维表镜像 `dims/`、派生特征表、窄事件表（`d1_structure_anchors` 等）与按年分区 API 明细 `symbol_details/`；未受影响年份走 `safe_hardlink_or_copy`（防 NTFS `WinError 1142`）。磁盘容量按真实分配块计量（不以硬链接逻辑容量当实占），稳态目标 ≤ 8–10 GB，全量重建峰值 ≤ 13 GB。
-- **配置与冷启动解耦**：数据湖路径由 `config/runtime.defaults.json` 的 `pro_v2.lake_root` 显式读取，强校验 `_staging` 与 `snapshots` 同盘；`pro_v2/config.py` 须支持在退役旧链后以最小配置独立冷启动，不强依赖旧 BaoStock 凭据或旧 profile 约束。
+- **配置与冷启动解耦**：数据湖正式路径由 `config/runtime.defaults.json` 的 `pro_v2.lake_root`（`G:/Stock_A_Data/lake`，仅含正式数据可直接整目录备份）显式读取，运行临时工作区由同盘平级的 `pro_v2.work_root`（`G:/Stock_A_Data/work_tmp`，存放 `_staging/_inbox/_trash`）读取，强校验 `_staging`、`_trash` 与 `snapshots` 同盘；`pro_v2/config.py` 须支持在退役旧链后以最小配置独立冷启动，不强依赖旧 BaoStock 凭据或旧 profile 约束。
 - **进程唯一纯内存 DuckDB + 游标池与租约二次复核**：
   - 严禁创建持久化 `.duckdb` 文件；HTTP 进程维护全局唯一 `main_con = duckdb.connect(':memory:')`（`PRAGMA threads=4; SET memory_limit='6GB'; SET temp_directory='G:/codex_tmp/duckdb_spill/<pid>'`，禁设失效参数 `enable_object_cache`），并发请求经 `main_con.cursor()` 共享 Buffer Pool；
   - **消除读与回收交错竞态**：读者向 PG `snapshot_leases` 登记 `lease_token UUID` 后，**必须二次复核当前 `active_snapshot_dir` 与目录可读性**；回收前复查租约；长查询支持自动续期或受控时间上界；外部查看器（DataGrip/DBeaver）不登记租约，`latest_views.sql` 提示有效期并在 GC 遇 `PermissionError` 时跳过下轮重试。

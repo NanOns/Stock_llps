@@ -219,6 +219,7 @@
     "contract": "STOCK-A-PRO-V2-RUNTIME/R1",
     "enabled": false,
     "lake_root": "G:/Stock_A_Data/lake",
+    "work_root": "G:/Stock_A_Data/work_tmp",
     "duckdb_spill_root": "G:/codex_tmp/duckdb_spill",
     "tdx_root": "D:/new_tdx",
     "postgresql": {
