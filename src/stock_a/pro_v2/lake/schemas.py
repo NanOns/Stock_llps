@@ -582,7 +582,16 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
     ),
     "tdx_gn_today_only": _s("observed_date:date gn_code:cat gn_name:str ts_code:cat"),
     "market_thermometer": _s(
-        "trade_date:date thermometer_eod:f64 thermometer_full:f64 mkt02_breadth_delta3:f64 market_env_label:cat hsgt_channel_closed:bool eod_ready:bool full_ready:bool"
+        "trade_date:date regime_period:cat thermometer_eod:f64 thermometer_full:f64 "
+        "eod_dim_coverage:str full_dim_coverage:str mkt02_breadth_delta3:f64 "
+        "market_env_label:cat raw_env_label:cat env_display_status:cat "
+        "trend_axis:cat breadth_axis:cat participation_axis:cat pressure_axis:cat "
+        "hsgt_channel_closed:bool hsgt_status:cat eod_ready:bool full_ready:bool "
+        "raw_hs300_trend:f64 raw_style_scissor:f64 raw_amount_ma20_yuan:f64 "
+        "raw_advance_ratio:f64 raw_seal_rate:f64 raw_max_streak:f64 "
+        "max_streak_is_lower_bound:bool raw_hsgt_net_m:f64 raw_margin_delta_rzye:f64 "
+        "pct_trend_scissor:f64 pct_amount_ma20:f64 pct_advance_ratio:f64 "
+        "pct_limit_heat:f64 pct_hsgt_net:f64 pct_margin_delta:f64 change_summary:str"
     ),
     "symbol_details/moneyflow_margin": _s(
         "ts_code:cat trade_date:date moneyflow_net_yuan:f64 moneyflow_net_ratio:f64 rzye:f64 rzmre:f64 rzche:f64 rqye:f64 rzrqye:f64"

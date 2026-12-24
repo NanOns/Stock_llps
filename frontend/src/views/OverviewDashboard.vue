@@ -15,6 +15,9 @@ const loading = ref(false);
 const radarStocks = ref([]);
 const radarSectors = ref([]);
 const nearMissTop = ref([]);
+const thermometer = ref(null);
+const instTop10 = ref([]);
+const highGrowthList = ref([]);
 const overviewLoading = ref(false);
 let topCtrl = null;
 let overviewCtrl = null;
@@ -271,11 +274,86 @@ const nearMissColumns = [
   },
 ];
 
+const instTop10Columns = [
+  {
+    title: "证券",
+    key: "ts_code",
+    width: 150,
+    render: (row) =>
+      h("div", [
+        h("b", null, row.name || row.ts_code),
+        h("span", { class: "mono c-muted", style: { marginLeft: "6px", fontSize: "11px" } }, row.ts_code),
+      ]),
+  },
+  {
+    title: "1D 机构净买入",
+    key: "inst_net_buy_1d",
+    width: 130,
+    align: "right",
+    render: (row) =>
+      row.inst_net_buy_1d == null
+        ? h("span", { class: "num c-muted" }, "—")
+        : h("span", { class: "num c-up" }, `${fmtNum(row.inst_net_buy_1d / 1e4, 2)} 万`),
+  },
+  {
+    title: "买入 / 卖出(万)",
+    key: "bs",
+    width: 160,
+    align: "right",
+    render: (row) =>
+      h(
+        "span",
+        { class: "num" },
+        `${row.inst_buy_1d == null ? "—" : fmtNum(row.inst_buy_1d / 1e4, 1)} / ${row.inst_sell_1d == null ? "—" : fmtNum(row.inst_sell_1d / 1e4, 1)}`,
+      ),
+  },
+  { title: "席位数", key: "dedup_seat_count", width: 76, align: "right" },
+];
+
+const highGrowthColumns = [
+  {
+    title: "证券",
+    key: "ts_code",
+    width: 150,
+    render: (row) =>
+      h("div", [
+        h("b", null, row.name || row.ts_code),
+        h("span", { class: "mono c-muted", style: { marginLeft: "6px", fontSize: "11px" } }, row.ts_code),
+      ]),
+  },
+  {
+    title: "来源",
+    key: "source_kind",
+    width: 90,
+    render: (row) =>
+      h(
+        NTag,
+        { size: "tiny", type: row.source_kind === "EXPRESS" ? "success" : "info" },
+        () => (row.source_kind === "EXPRESS" ? "快报" : "预告"),
+      ),
+  },
+  { title: "报告期", key: "end_date", width: 100 },
+  {
+    title: "重算增速 / 扭亏",
+    key: "recomputed_yoy",
+    width: 130,
+    align: "right",
+    render: (row) =>
+      row.is_turnaround
+        ? h(NTag, { size: "tiny", type: "warning" }, () => "扭亏")
+        : h("span", { class: "num c-up" }, fmtPct(row.recomputed_yoy)),
+  },
+  { title: "类型", key: "forecast_type", width: 100 },
+];
+
 async function loadOverview() {
   if (!store.initialized || !store.tradeDate) {
     radarStocks.value = [];
     radarSectors.value = [];
     nearMissTop.value = [];
+    thermometer.value = null;
+    instTop10.value = [];
+    highGrowthList.value = [];
     return;
   }
   if (overviewCtrl) overviewCtrl.abort();
@@ -283,17 +361,26 @@ async function loadOverview() {
   overviewCtrl = ctrl;
   overviewLoading.value = true;
   try {
-    const res = await apiGet("/api/v2/market/overview", {
-      query: { trade_date: store.tradeDate },
-      signal: ctrl.signal,
-    });
+    const res = await apiGet(
+      "/api/v2/market/overview",
+      { trade_date: store.tradeDate },
+      { signal: ctrl.signal },
+    );
     if (overviewCtrl !== ctrl) return;
     store.reconcileSnapshotSeq(res?.snapshot_seq);
+    thermometer.value = res?.thermometer || null;
+    instTop10.value = Array.isArray(res?.inst_net_buy_top10) ? res.inst_net_buy_top10 : [];
+    highGrowthList.value = Array.isArray(res?.high_growth_turnaround)
+      ? res.high_growth_turnaround
+      : [];
     radarStocks.value = Array.isArray(res?.radar_stocks) ? res.radar_stocks : [];
     radarSectors.value = Array.isArray(res?.radar_sectors) ? res.radar_sectors : [];
     nearMissTop.value = Array.isArray(res?.near_miss_top) ? res.near_miss_top : [];
   } catch (err) {
     if (err?.name === "AbortError" || overviewCtrl !== ctrl) return;
+    thermometer.value = null;
+    instTop10.value = [];
+    highGrowthList.value = [];
     radarStocks.value = [];
     radarSectors.value = [];
     nearMissTop.value = [];
@@ -362,6 +449,65 @@ onBeforeUnmount(() => {
       </NGi>
     </NGrid>
 
+    <NCard v-if="thermometer" size="small" title="双轨市场温度计与四轴环境（沪深三板 · 6 维冻结禁重权）">
+      <template #header-extra>
+        <NTag size="tiny" round type="info">{{ thermometer.regime_period }}</NTag>
+        <NTag
+          size="tiny"
+          round
+          style="margin-left: 6px"
+          :type="
+            thermometer.market_env_label === 'DEFENSIVE'
+              ? 'error'
+              : thermometer.market_env_label === 'EXPANSIVE'
+                ? 'success'
+                : 'warning'
+          "
+        >
+          环境 {{ thermometer.market_env_label || "UNKNOWN" }}
+        </NTag>
+      </template>
+      <NGrid :cols="4" :x-gap="10" :y-gap="8">
+        <NGi>
+          <NStatistic
+            label="盘后基础温度计 (EOD)"
+            :value="thermometer.thermometer_eod != null ? fmtNum(thermometer.thermometer_eod, 1) : 'UNKNOWN'"
+          />
+          <span class="kpi-sub">覆盖 {{ thermometer.eod_dim_coverage }}</span>
+        </NGi>
+        <NGi>
+          <NStatistic
+            label="完全温度计 (FULL·含两融)"
+            :value="thermometer.thermometer_full != null ? fmtNum(thermometer.thermometer_full, 1) : 'UNKNOWN'"
+          />
+          <span class="kpi-sub">覆盖 {{ thermometer.full_dim_coverage }}</span>
+        </NGi>
+        <NGi>
+          <NStatistic
+            label="MKT-02 宽度 3 日变化"
+            :value="fmtPct(thermometer.mkt02_breadth_delta3)"
+          />
+          <span class="kpi-sub">
+            趋势 {{ thermometer.axes?.trend || "UNKNOWN" }} · 参与 {{ thermometer.axes?.participation || "UNKNOWN" }} · 压力 {{ thermometer.axes?.pressure || "UNKNOWN" }}
+          </span>
+        </NGi>
+        <NGi>
+          <div style="font-size: 12px; color: var(--text-sub); margin-bottom: 4px">昨日变化解释</div>
+          <div style="font-size: 12.5px; line-height: 1.45">{{ thermometer.change_summary || "—" }}</div>
+        </NGi>
+      </NGrid>
+      <div class="wave-pills" style="margin-top: 8px">
+        <NTag size="tiny" round>趋势&剪刀差 {{ fmtNum(thermometer.dimensions?.trend_scissor?.pct250, 1) }}</NTag>
+        <NTag size="tiny" round>三板20日均额 {{ fmtNum(thermometer.dimensions?.amount_ma20?.pct250, 1) }}</NTag>
+        <NTag size="tiny" round>涨跌家数比 {{ fmtNum(thermometer.dimensions?.advance_ratio?.pct250, 1) }}</NTag>
+        <NTag size="tiny" round>封板与高度 {{ fmtNum(thermometer.dimensions?.limit_heat?.pct250, 1) }}</NTag>
+        <NTag size="tiny" round>
+          北向净流入 {{ thermometer.hsgt_status === "POLICY_DISCONTINUED" ? "已停披" : fmtNum(thermometer.dimensions?.hsgt_net?.pct250, 1) }}
+        </NTag>
+        <NTag size="tiny" round>两融Δrzye {{ fmtNum(thermometer.dimensions?.margin_delta?.pct250, 1) }}</NTag>
+      </div>
+    </NCard>
+
     <NCard v-if="topItems.length" size="small" title="当日 Top 15 截面 RPS20 动量分布（点击柱子直达 K 线）">
       <EChartPanel :option="rpsChartOption" height="175px" @chart-click="onBarClick" />
     </NCard>
@@ -390,6 +536,30 @@ onBeforeUnmount(() => {
             :row-key="(row) => `${row.ts_code}-${row.scenario}-${row.failed_predicate_id}`"
             :row-props="stockRowProps"
             :scroll-x="640"
+          />
+        </NTabPane>
+        <NTabPane name="inst_top10" :tab="`机构净买 Top 10 (${instTop10.length})`">
+          <NDataTable
+            size="small"
+            :max-height="260"
+            :loading="overviewLoading"
+            :columns="instTop10Columns"
+            :data="instTop10"
+            :row-key="(row) => row.ts_code"
+            :row-props="stockRowProps"
+            :scroll-x="540"
+          />
+        </NTabPane>
+        <NTabPane name="high_growth" :tab="`业绩高增长/扭亏 (${highGrowthList.length})`">
+          <NDataTable
+            size="small"
+            :max-height="260"
+            :loading="overviewLoading"
+            :columns="highGrowthColumns"
+            :data="highGrowthList"
+            :row-key="(row) => `${row.ts_code}-${row.end_date}-${row.source_kind}`"
+            :row-props="stockRowProps"
+            :scroll-x="580"
           />
         </NTabPane>
         <NTabPane name="radar_sectors" :tab="`板块轮动雷达 (${radarSectors.length}/15)`">

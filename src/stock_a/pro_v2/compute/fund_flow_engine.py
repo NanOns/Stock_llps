@@ -1,0 +1,557 @@
+"""工作项 22：主力资金、北向双轨、两融、龙虎榜 1D/3D 与大宗交易全链引擎。
+
+严格遵守：
+1. 主力资金：元单位（raw 层已标准化一次），当日占比 = 主力净额 / daily.amount（vol==0 或 amount<=0 置 NULL）；
+   滚动 5/10/20 日占比 = 区间总净额 / 区间总成交额（严禁对日占比求均值）。
+2. 北向双轨：区分政策停披切换日、港股休市停通、真实零与数据缺失四态；仅展示净流入不展示占比。
+3. 两融：市场总表强过滤 SSE+SZSE 两所齐备后汇总再差分 Δrzye；个股明细半连接 stock_basic 剔 ETF/.BJ，
+   净买 = rzmre - rzche，余额差仅作交叉核验。
+4. 龙虎榜：原始层保留全部重复匿名席位 (ts_code, trade_date, reason, side, seq_no)；
+   1D 汇总层仅取 board_span='1D' 且 exalter=='机构专用' 按 6 键 (ts_code, trade_date, side, exalter, buy, sell)
+   常规去重汇总；支持单项失权降级；首页 Top 10 与单股 60 日明细同源精确对账。
+5. 大宗交易：保留合法同值两笔；整数分精确比较 10 * price_cents <= 9 * close_cents 判 >=10% 深折价。
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
+
+import polars as pl
+
+from stock_a.pro_v2.config import load_pro_v2_config
+from stock_a.pro_v2.lake.schemas import create_empty_polars_df
+
+
+def get_hsgt_disclosure_cutoff() -> date:
+    """从制度日历合同读取北向日频净买入停披生效日（零硬编码日期）。"""
+    return load_pro_v2_config().regime_calendar.hsgt_net_buy_discontinued_effective
+
+
+_VALID_EXCHANGES_MARGIN = frozenset({"SSE", "SZSE"})
+_MAIN_RESEARCH_EXCHANGES = frozenset({"SSE", "SZSE"})
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return f
+
+
+def _to_cents(val: float | None) -> int | None:
+    if val is None or val <= 0:
+        return None
+    return int(
+        (Decimal(str(val)) * Decimal("100")).quantize(
+            Decimal("1"), rounding=ROUND_HALF_UP
+        )
+    )
+
+
+def is_deep_discount_exact(price: float | None, raw_close: float | None) -> bool | None:
+    """用整数分精确比较 10 * price <= 9 * raw_close（恰 10% 折价命中，避开浮点误差）。"""
+    p_c = _to_cents(price)
+    c_c = _to_cents(raw_close)
+    if p_c is None or c_c is None:
+        return None
+    return p_c * 10 <= c_c * 9
+
+
+def compute_moneyflow_and_margin_panel(
+    *,
+    daily_df: pl.DataFrame | None,
+    moneyflow_df: pl.DataFrame | None,
+    margin_detail_df: pl.DataFrame | None,
+    stock_basic_df: pl.DataFrame | None,
+    as_of_date: date,
+) -> pl.DataFrame:
+    """构建 symbol_details/moneyflow_margin 投影表（主力资金元单位 + 两融剔 ETF/.BJ + 净买=买-还）。"""
+    valid_codes: set[str] | None = None
+    if stock_basic_df is not None and not stock_basic_df.is_empty():
+        valid_codes = set()
+        for row in stock_basic_df.to_dicts():
+            code = str(row.get("ts_code") or "")
+            is_bj = bool(row.get("is_bj")) or code.endswith(".BJ")
+            exch = str(row.get("exchange") or "")
+            if code and not is_bj and (not exch or exch in _MAIN_RESEARCH_EXCHANGES):
+                valid_codes.add(code)
+
+    # 索引 daily (raw_amount, raw_vol)
+    daily_map: dict[tuple[str, date], tuple[float | None, float | None]] = {}
+    if daily_df is not None and not daily_df.is_empty():
+        for row in daily_df.to_dicts():
+            code = row.get("ts_code")
+            td = row.get("trade_date")
+            if not code or not isinstance(td, date) or td > as_of_date:
+                continue
+            amt = _safe_float(
+                row.get("raw_amount") if "raw_amount" in row else row.get("amount")
+            )
+            vol = _safe_float(
+                row.get("raw_vol") if "raw_vol" in row else row.get("vol")
+            )
+            daily_map[(str(code), td)] = (amt, vol)
+
+    # 索引 moneyflow 主力净额（大单 + 特大单买减卖，元单位）
+    mf_map: dict[tuple[str, date], tuple[float | None, float | None]] = {}
+    if moneyflow_df is not None and not moneyflow_df.is_empty():
+        for row in moneyflow_df.to_dicts():
+            code = str(row.get("ts_code") or "")
+            td = row.get("trade_date")
+            if not code or not isinstance(td, date) or td > as_of_date:
+                continue
+            if valid_codes is not None and code not in valid_codes:
+                continue
+            b_lg = _safe_float(row.get("buy_lg_amount"))
+            b_elg = _safe_float(row.get("buy_elg_amount"))
+            s_lg = _safe_float(row.get("sell_lg_amount"))
+            s_elg = _safe_float(row.get("sell_elg_amount"))
+            if None in (b_lg, b_elg, s_lg, s_elg):
+                net_yuan = None
+            else:
+                net_yuan = (b_lg + b_elg) - (s_lg + s_elg)  # type: ignore[operator]
+            amt, vol = daily_map.get((code, td), (None, None))
+            if (
+                net_yuan is not None
+                and amt is not None
+                and amt > 0
+                and (vol is None or vol > 0)
+            ):
+                ratio = net_yuan / amt
+            else:
+                ratio = None
+            mf_map[(code, td)] = (net_yuan, ratio)
+
+    # 索引 margin_detail（半连接 stock_basic 剔 ETF/.BJ）
+    mg_map: dict[tuple[str, date], dict[str, float | None]] = {}
+    if margin_detail_df is not None and not margin_detail_df.is_empty():
+        for row in margin_detail_df.to_dicts():
+            code = str(row.get("ts_code") or "")
+            td = row.get("trade_date")
+            if not code or not isinstance(td, date) or td > as_of_date:
+                continue
+            if valid_codes is not None and code not in valid_codes:
+                continue
+            mg_map[(code, td)] = {
+                "rzye": _safe_float(row.get("rzye")),
+                "rzmre": _safe_float(row.get("rzmre")),
+                "rzche": _safe_float(row.get("rzche")),
+                "rqye": _safe_float(row.get("rqye")),
+                "rzrqye": _safe_float(row.get("rzrqye")),
+            }
+
+    all_keys = sorted(set(mf_map) | set(mg_map))
+    if not all_keys:
+        return create_empty_polars_df("symbol_details/moneyflow_margin")
+
+    out_rows: list[dict[str, Any]] = []
+    for code, td in all_keys:
+        net_y, net_r = mf_map.get((code, td), (None, None))
+        mg = mg_map.get((code, td), {})
+        out_rows.append(
+            {
+                "ts_code": code,
+                "trade_date": td,
+                "moneyflow_net_yuan": net_y,
+                "moneyflow_net_ratio": net_r,
+                "rzye": mg.get("rzye"),
+                "rzmre": mg.get("rzmre"),
+                "rzche": mg.get("rzche"),
+                "rqye": mg.get("rqye"),
+                "rzrqye": mg.get("rzrqye"),
+            }
+        )
+    return pl.DataFrame(out_rows)
+
+
+def compute_rolling_moneyflow_summary(
+    rows: list[dict[str, Any]],
+    *,
+    windows: tuple[int, ...] = (5, 10, 20),
+) -> dict[str, Any]:
+    """计算单股滚动 N 日主力资金汇总：严格按「区间总净额 / 区间总成交额」（严禁对日占比求均值）。
+
+    rows 需按 trade_date 升序排列，每项包含 trade_date, moneyflow_net_yuan, raw_amount。
+    """
+    ordered = sorted(rows, key=lambda x: x["trade_date"])
+    result: dict[str, Any] = {}
+    for w in windows:
+        tail = ordered[-w:] if len(ordered) >= w else ordered
+        valid = [
+            r
+            for r in tail
+            if _safe_float(r.get("moneyflow_net_yuan")) is not None
+            and _safe_float(r.get("raw_amount")) is not None
+            and float(r["raw_amount"]) > 0
+        ]
+        covered = len(valid)
+        if covered == 0:
+            result[f"w{w}"] = {
+                "window_days": w,
+                "covered_days": 0,
+                "is_full_coverage": False,
+                "net_yuan_sum": None,
+                "amount_yuan_sum": None,
+                "net_ratio": None,
+            }
+            continue
+        net_sum = sum(float(r["moneyflow_net_yuan"]) for r in valid)
+        amt_sum = sum(float(r["raw_amount"]) for r in valid)
+        result[f"w{w}"] = {
+            "window_days": w,
+            "covered_days": covered,
+            "is_full_coverage": covered == w,
+            "net_yuan_sum": net_sum,
+            "amount_yuan_sum": amt_sum,
+            "net_ratio": (net_sum / amt_sum) if amt_sum > 0 else None,
+        }
+    return result
+
+
+def evaluate_hsgt_series(
+    hsgt_df: pl.DataFrame | None,
+    *,
+    open_trade_dates: list[date],
+    hk_closed_dates: set[date] | None = None,
+    hsgt_cutoff: date | None = None,
+) -> list[dict[str, Any]]:
+    """北向资金双轨评估：四态分离（政策停披 / 港股停通 / 真实零 / 数据缺失），严禁输出北向成交占比。"""
+    cutoff = hsgt_cutoff or get_hsgt_disclosure_cutoff()
+    hk_closed = hk_closed_dates or set()
+    by_date: dict[date, dict[str, Any]] = {}
+    if hsgt_df is not None and not hsgt_df.is_empty():
+        for row in hsgt_df.to_dicts():
+            td = row.get("trade_date")
+            if isinstance(td, date):
+                by_date[td] = row
+
+    out: list[dict[str, Any]] = []
+    for td in sorted(open_trade_dates):
+        if td >= cutoff:
+            out.append(
+                {
+                    "trade_date": td,
+                    "status": "POLICY_DISCONTINUED",
+                    "hsgt_channel_closed": True,
+                    "north_money_m": None,
+                    "hgt_m": None,
+                    "sgt_m": None,
+                    "note": f"{cutoff.isoformat()} 起北向日频净买入停止披露，制度剔除出温度计",
+                }
+            )
+            continue
+
+        row = by_date.get(td)
+        if td in hk_closed:
+            out.append(
+                {
+                    "trade_date": td,
+                    "status": "CHANNEL_CLOSED",
+                    "hsgt_channel_closed": True,
+                    "north_money_m": None,
+                    "hgt_m": None,
+                    "sgt_m": None,
+                    "note": "港股休市或沪深股通关闭",
+                }
+            )
+            continue
+
+        if row is None:
+            out.append(
+                {
+                    "trade_date": td,
+                    "status": "DATA_MISSING",
+                    "hsgt_channel_closed": False,
+                    "north_money_m": None,
+                    "hgt_m": None,
+                    "sgt_m": None,
+                    "note": "北向资金数据缺失",
+                }
+            )
+            continue
+
+        north = _safe_float(row.get("north_money"))
+        hgt = _safe_float(row.get("hgt"))
+        sgt = _safe_float(row.get("sgt"))
+        if north is None:
+            if hgt is not None and sgt is not None:
+                north = hgt + sgt
+            else:
+                out.append(
+                    {
+                        "trade_date": td,
+                        "status": "DATA_MISSING",
+                        "hsgt_channel_closed": False,
+                        "north_money_m": None,
+                        "hgt_m": hgt,
+                        "sgt_m": sgt,
+                        "note": "north_money 缺失",
+                    }
+                )
+                continue
+
+        status = "ACTIVE_ZERO" if north == 0.0 else "ACTIVE"
+        out.append(
+            {
+                "trade_date": td,
+                "status": status,
+                "hsgt_channel_closed": False,
+                "north_money_m": north,
+                "hgt_m": hgt,
+                "sgt_m": sgt,
+                "note": "真实零流入" if status == "ACTIVE_ZERO" else "OK",
+            }
+        )
+    return out
+
+
+def compute_market_margin_delta(
+    margin_df: pl.DataFrame | None,
+    *,
+    open_trade_dates: list[date],
+) -> list[dict[str, Any]]:
+    """计算市场融资余额日变动 Δrzye（强过滤 SSE+SZSE 两所齐备后先汇总再与前官方交易日差分）。"""
+    by_day_ex: dict[date, dict[str, float]] = {}
+    if margin_df is not None and not margin_df.is_empty():
+        for row in margin_df.to_dicts():
+            td = row.get("trade_date")
+            ex = str(row.get("exchange_id") or "").strip().upper()
+            rzye = _safe_float(row.get("rzye"))
+            if (
+                isinstance(td, date)
+                and ex in _VALID_EXCHANGES_MARGIN
+                and rzye is not None
+            ):
+                by_day_ex.setdefault(td, {})[ex] = rzye
+
+    out: list[dict[str, Any]] = []
+    prev_total: float | None = None
+    for td in sorted(open_trade_dates):
+        ex_map = by_day_ex.get(td, {})
+        if _VALID_EXCHANGES_MARGIN.issubset(ex_map.keys()):
+            total = ex_map["SSE"] + ex_map["SZSE"]
+            delta = (total - prev_total) if prev_total is not None else None
+            out.append(
+                {
+                    "trade_date": td,
+                    "sse_rzye": ex_map["SSE"],
+                    "szse_rzye": ex_map["SZSE"],
+                    "total_rzye": total,
+                    "delta_rzye": delta,
+                    "status": "READY" if delta is not None else "NO_PREV_DAY",
+                }
+            )
+            prev_total = total
+        else:
+            missing = sorted(_VALID_EXCHANGES_MARGIN - set(ex_map.keys()))
+            out.append(
+                {
+                    "trade_date": td,
+                    "sse_rzye": ex_map.get("SSE"),
+                    "szse_rzye": ex_map.get("SZSE"),
+                    "total_rzye": None,
+                    "delta_rzye": None,
+                    "status": f"MISSING_EXCHANGE({','.join(missing)})",
+                }
+            )
+            prev_total = None
+    return out
+
+
+def build_top_inst_raw_and_1d_summary(
+    top_inst_df: pl.DataFrame | None,
+    *,
+    as_of_date: date,
+    stock_basic_df: pl.DataFrame | None = None,
+    tier_status: str = "READY",
+) -> tuple[pl.DataFrame, dict[tuple[str, date], dict[str, Any]]]:
+    """构建龙虎榜席位明细投影表（保留重复匿名席位）与 1D 机构净买入汇总字典。
+
+    - 原始明细层：保留全部记录（主键 (ts_code, trade_date, reason, side, seq_no)），不合并同额匿名席位；
+    - 1D 汇总层：仅取 board_span == '1D' 且 exalter == '机构专用'，按 6 键
+      (ts_code, trade_date, side, exalter, buy, sell) 常规去重后再汇总净买额；
+      未知 board_span 绝不混入当日机构净买；
+    - 若 tier_status == 'UNSUPPORTED_TIER'，优雅降级返回空表与失权标记。
+    """
+    if (
+        tier_status == "UNSUPPORTED_TIER"
+        or top_inst_df is None
+        or top_inst_df.is_empty()
+    ):
+        return create_empty_polars_df("symbol_details/top_list_inst"), {}
+
+    valid_codes: set[str] | None = None
+    if stock_basic_df is not None and not stock_basic_df.is_empty():
+        valid_codes = {
+            str(r["ts_code"])
+            for r in stock_basic_df.to_dicts()
+            if r.get("ts_code")
+            and not bool(r.get("is_bj"))
+            and not str(r["ts_code"]).endswith(".BJ")
+        }
+
+    detail_rows: list[dict[str, Any]] = []
+    # 1D 机构专用 6 键常规去重集合
+    seen_6key: set[tuple[str, date, str, str, float, float]] = set()
+    inst_1d_agg: dict[tuple[str, date], dict[str, Any]] = {}
+
+    for row in top_inst_df.to_dicts():
+        code = str(row.get("ts_code") or "")
+        td = row.get("trade_date")
+        if not code or not isinstance(td, date) or td > as_of_date:
+            continue
+        if valid_codes is not None and code not in valid_codes:
+            continue
+        if code.endswith(".BJ"):
+            continue
+
+        board_span = str(row.get("board_span") or "UNKNOWN").strip().upper()
+        if board_span not in ("1D", "3D"):
+            board_span = "UNKNOWN"
+        exalter = str(row.get("exalter") or "").strip()
+        side = str(row.get("side") or "").strip()
+        reason = str(row.get("reason") or "").strip()
+        seq_no = int(row.get("seq_no") or 0)
+        buy_v = _safe_float(row.get("buy")) or 0.0
+        sell_v = _safe_float(row.get("sell")) or 0.0
+        net_v = _safe_float(row.get("net_buy"))
+        if net_v is None:
+            net_v = buy_v - sell_v
+
+        detail_rows.append(
+            {
+                "ts_code": code,
+                "trade_date": td,
+                "board_span": board_span,
+                "seq_no": seq_no,
+                "exalter": exalter,
+                "side": side,
+                "buy": buy_v,
+                "sell": sell_v,
+                "net_buy": net_v,
+                "reason": reason,
+            }
+        )
+
+        # 仅 1D 榜单且 exalter == '机构专用' 纳入当日机构净买汇总（6 键去重）
+        if board_span == "1D" and exalter == "机构专用":
+            dedup_key = (code, td, side, exalter, round(buy_v, 4), round(sell_v, 4))
+            if dedup_key in seen_6key:
+                continue
+            seen_6key.add(dedup_key)
+            agg = inst_1d_agg.setdefault(
+                (code, td),
+                {
+                    "ts_code": code,
+                    "trade_date": td,
+                    "inst_buy_1d": 0.0,
+                    "inst_sell_1d": 0.0,
+                    "inst_net_buy_1d": 0.0,
+                    "dedup_seat_count": 0,
+                },
+            )
+            agg["inst_buy_1d"] += buy_v
+            agg["inst_sell_1d"] += sell_v
+            agg["inst_net_buy_1d"] += buy_v - sell_v
+            agg["dedup_seat_count"] += 1
+
+    if not detail_rows:
+        return create_empty_polars_df("symbol_details/top_list_inst"), {}
+    return pl.DataFrame(detail_rows), inst_1d_agg
+
+
+def compute_inst_net_buy_top_n(
+    inst_1d_agg: dict[tuple[str, date], dict[str, Any]],
+    *,
+    trade_date: date,
+    name_map: dict[str, str] | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """生成首页当日龙虎榜 1D 机构净买入 Top N（与单股 60 日明细同源精确对账）。"""
+    names = name_map or {}
+    day_items = [
+        {
+            "ts_code": rec["ts_code"],
+            "name": names.get(rec["ts_code"], rec["ts_code"]),
+            "trade_date": rec["trade_date"],
+            "inst_buy_1d": rec["inst_buy_1d"],
+            "inst_sell_1d": rec["inst_sell_1d"],
+            "inst_net_buy_1d": rec["inst_net_buy_1d"],
+            "dedup_seat_count": rec["dedup_seat_count"],
+        }
+        for (_, td), rec in inst_1d_agg.items()
+        if td == trade_date and rec["inst_net_buy_1d"] > 0
+    ]
+    day_items.sort(key=lambda x: (-x["inst_net_buy_1d"], x["ts_code"]))
+    return day_items[:limit]
+
+
+def build_block_trade_panel(
+    block_trade_df: pl.DataFrame | None,
+    daily_df: pl.DataFrame | None,
+    *,
+    as_of_date: date,
+) -> pl.DataFrame:
+    """构建 symbol_details/block_trade 投影表（保留合法同值两笔，精确计算折价率）。"""
+    if block_trade_df is None or block_trade_df.is_empty():
+        return create_empty_polars_df("symbol_details/block_trade")
+
+    close_map: dict[tuple[str, date], float] = {}
+    if daily_df is not None and not daily_df.is_empty():
+        for row in daily_df.to_dicts():
+            code = row.get("ts_code")
+            td = row.get("trade_date")
+            c = _safe_float(
+                row.get("raw_close") if "raw_close" in row else row.get("close")
+            )
+            if (
+                code
+                and isinstance(td, date)
+                and td <= as_of_date
+                and c is not None
+                and c > 0
+            ):
+                close_map[(str(code), td)] = c
+
+    out_rows: list[dict[str, Any]] = []
+    for idx, row in enumerate(block_trade_df.to_dicts()):
+        code = str(row.get("ts_code") or "")
+        td = row.get("trade_date")
+        if not code or not isinstance(td, date) or td > as_of_date:
+            continue
+        price = _safe_float(row.get("price"))
+        vol = _safe_float(row.get("vol"))
+        amt = _safe_float(row.get("amount"))
+        raw_c = close_map.get((code, td))
+        disc = (
+            (raw_c - price) / raw_c
+            if (price is not None and raw_c is not None and raw_c > 0)
+            else None
+        )
+        out_rows.append(
+            {
+                "ts_code": code,
+                "trade_date": td,
+                "row_seq": int(
+                    row.get("row_seq") if row.get("row_seq") is not None else idx
+                ),
+                "price": price,
+                "vol": vol,
+                "amount": amt,
+                "discount_ratio": disc,
+                "buyer": str(row.get("buyer") or ""),
+                "seller": str(row.get("seller") or ""),
+            }
+        )
+
+    if not out_rows:
+        return create_empty_polars_df("symbol_details/block_trade")
+    return pl.DataFrame(out_rows)

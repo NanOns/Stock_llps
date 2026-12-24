@@ -1,0 +1,1658 @@
+"""工作项 20–21：三时点多期 PIT 财报面板、年内流量拆季与 TTM、预告/快报、分红分阶段可见、
+改造 F-Score 9 分项、SUE（单一利润口径）、Sloan 应计与 FUND_CHANGE 变化发现引擎。
+
+严格遵守：
+1. 三时点 PIT 隔离：仅可见 pit_ann_date <= as_of_date 的合并报表（report_type='1'），
+   更正绝不改写过去；同日同报告期多条不同数值且无明确修订序时显式标冲突，不靠字符串排序猜次序。
+2. 流量拆季与 TTM：Q1 用累计，Q2-Q4 减同年上一期（缺中报严禁把 Q3 累计当单季）；
+   资产负债表存量严禁求和。
+3. 预告/快报：正基数预告下限 >= 30% 命中高增长；快报用 n_income / yoy_net_profit - 1 重算增速，
+   负基数/扭亏单列，零基数不可定义；移除 yoy_dedu_np 主筛依赖；同报告期快报优先。
+4. 分红送转：按预案/实施/除权阶段时刻过滤 <= as_of_date，后发实施行严禁提前泄露。
+5. F-Score / SUE / Sloan：银行与非银金融按 T 日 PIT 申万 L1 标 NOT_APPLICABLE_FINANCIAL_SECTOR
+   （行业不明不默认工业）；SUE 固定单一利润口径（严禁扣非与归母混拼）、8 差全零必置 UNKNOWN；
+   Sloan 质量因子方向为负。
+"""
+
+from __future__ import annotations
+
+import math
+import statistics
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import Any
+
+import polars as pl
+
+from stock_a.research.fundamental import compare_reports
+
+# 申万 2021 一级行业金融类代码（银行、非银金融）
+SW_FINANCIAL_L1_CODES: frozenset[str] = frozenset({"801780.SI", "801790.SI"})
+
+# 标准会计报告期月日 -> 季度序号
+_QUARTER_MONTH_DAY: dict[tuple[int, int], int] = {
+    (3, 31): 1,
+    (6, 30): 2,
+    (9, 30): 3,
+    (12, 31): 4,
+}
+_QUARTER_TO_MD: dict[int, tuple[int, int]] = {
+    1: (3, 31),
+    2: (6, 30),
+    3: (9, 30),
+    4: (12, 31),
+}
+
+# 分红阶段优先级（仅用于同报告期预案与实施同时可见时的去重）
+_DIV_STAGE_PRIORITY: dict[str, int] = {
+    "实施": 3,
+    "股东大会通过": 2,
+    "预案": 1,
+}
+_DIV_CANCELLED_KEYWORDS: tuple[str, ...] = ("未通过", "取消", "终止", "撤回", "不分配")
+_FORECAST_UNCERTAIN_KEYWORDS: tuple[str, ...] = ("不确定", "撤回", "取消")
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return f
+
+
+def _to_decimal(val: float | None) -> Decimal | None:
+    if val is None:
+        return None
+    return Decimal(str(val))
+
+
+def _quarter_index(d: date) -> int | None:
+    q = _QUARTER_MONTH_DAY.get((d.month, d.day))
+    if q is None:
+        return None
+    return d.year * 4 + (q - 1)
+
+
+def _index_to_end_date(q_idx: int) -> date:
+    year, rem = divmod(q_idx, 4)
+    m, day = _QUARTER_TO_MD[rem + 1]
+    return date(year, m, day)
+
+
+def _quarter_num(d: date) -> int | None:
+    return _QUARTER_MONTH_DAY.get((d.month, d.day))
+
+
+def _resolve_pit_ann_date(row: dict[str, Any]) -> date | None:
+    for key in ("pit_ann_date", "f_ann_date", "ann_date"):
+        val = row.get(key)
+        if isinstance(val, date):
+            return val
+    return None
+
+
+@dataclass(frozen=True)
+class PitPeriodRecord:
+    """单股单个报告期在 as_of_date 下的 PIT 可见记录。"""
+
+    ts_code: str
+    end_date: date
+    pit_ann_date: date
+    update_flag: str | None
+    values: dict[str, float | None]
+    pit_conflict: bool = False
+    pit_conflict_reason: str | None = None
+
+
+def select_pit_statement_periods(
+    df: pl.DataFrame | None,
+    *,
+    as_of_date: date,
+    value_cols: tuple[str, ...],
+    require_consolidated: bool = True,
+) -> dict[tuple[str, date], PitPeriodRecord]:
+    """按 (ts_code, end_date) 提取在 as_of_date 下严格可见的最新报表版本。
+
+    同日同报告期存在多条记录时：
+    - 若存在唯一 update_flag == '1' 且其余均为 '0'，选修订版 '1'；
+    - 若所有候选在 value_cols 上完全一致（误差 <= 1e-12），无实质冲突；
+    - 否则标记 pit_conflict=True，严禁靠字符串排序或输入顺序猜测。
+    """
+    if df is None or df.is_empty():
+        return {}
+
+    rows = df.to_dicts()
+    grouped: dict[tuple[str, date], list[dict[str, Any]]] = {}
+    for row in rows:
+        ts_code = row.get("ts_code")
+        end_dt = row.get("end_date")
+        if not ts_code or not isinstance(end_dt, date):
+            continue
+        if require_consolidated and "report_type" in row:
+            rt = row.get("report_type")
+            if rt is not None and str(rt).strip() not in ("", "1"):
+                continue
+        pit_dt = _resolve_pit_ann_date(row)
+        if pit_dt is None or pit_dt > as_of_date:
+            continue
+        grouped.setdefault((str(ts_code), end_dt), []).append({**row, "_pit": pit_dt})
+
+    result: dict[tuple[str, date], PitPeriodRecord] = {}
+    for (ts_code, end_dt), candidates in grouped.items():
+        max_pit = max(c["_pit"] for c in candidates)
+        latest = [c for c in candidates if c["_pit"] == max_pit]
+        chosen, conflict, reason = _resolve_same_day_candidates(latest, value_cols)
+        vals = {col: _safe_float(chosen.get(col)) for col in value_cols}
+        uf = chosen.get("update_flag")
+        uf_str = str(uf).strip() if uf is not None and str(uf).strip() != "" else None
+        result[(ts_code, end_dt)] = PitPeriodRecord(
+            ts_code=ts_code,
+            end_date=end_dt,
+            pit_ann_date=max_pit,
+            update_flag=uf_str,
+            values=vals,
+            pit_conflict=conflict,
+            pit_conflict_reason=reason,
+        )
+    return result
+
+
+def _values_equal(
+    a: dict[str, Any], b: dict[str, Any], value_cols: tuple[str, ...]
+) -> bool:
+    for col in value_cols:
+        va = _safe_float(a.get(col))
+        vb = _safe_float(b.get(col))
+        if va is None and vb is None:
+            continue
+        if va is None or vb is None:
+            return False
+        if abs(va - vb) > 1e-12 * max(1.0, abs(va), abs(vb)):
+            return False
+    return True
+
+
+def _resolve_same_day_candidates(
+    latest: list[dict[str, Any]], value_cols: tuple[str, ...]
+) -> tuple[dict[str, Any], bool, str | None]:
+    if len(latest) == 1:
+        return latest[0], False, None
+
+    # 若全部候选在关键数值列完全一致，则无实质冲突
+    first = latest[0]
+    if all(_values_equal(first, other, value_cols) for other in latest[1:]):
+        return first, False, None
+
+    # 仅在明确存在唯一修订版 ('1') 且其余全为初版 ('0') 时采用修订版
+    flags = [
+        str(r.get("update_flag")).strip()
+        if r.get("update_flag") is not None and str(r.get("update_flag")).strip() != ""
+        else None
+        for r in latest
+    ]
+    ones = [r for r, f in zip(latest, flags, strict=True) if f == "1"]
+    zeros = [r for r, f in zip(latest, flags, strict=True) if f == "0"]
+    if len(ones) == 1 and len(ones) + len(zeros) == len(latest):
+        return ones[0], False, None
+
+    # 其余多条数值不等均判定为同日冲突（不靠顺序或字符串排序盲猜）
+    return (
+        first,
+        True,
+        f"SAME_DAY_CONFLICT(count={len(latest)},flags={flags})",
+    )
+
+
+def compute_quarterly_series(
+    periods: dict[date, PitPeriodRecord],
+    field: str,
+) -> dict[date, float | None]:
+    """将年内累计流量拆分为严格单季值。
+
+    - Q1 = 累计值
+    - Q2 = Q2 累计 - 同年 Q1 累计
+    - Q3 = Q3 累计 - 同年 Q2 累计（缺中报 Q2 绝不把 Q3 累计当单季）
+    - Q4 = Q4 累计 - 同年 Q3 累计
+    - 任一所需报告期缺失或 pit_conflict=True，则该单季为 None。
+    """
+    out: dict[date, float | None] = {}
+    for end_dt, rec in periods.items():
+        q = _quarter_num(end_dt)
+        if q is None or rec.pit_conflict:
+            out[end_dt] = None
+            continue
+        cur_val = rec.values.get(field)
+        if cur_val is None:
+            out[end_dt] = None
+            continue
+        if q == 1:
+            out[end_dt] = cur_val
+            continue
+        pm, pd_day = _QUARTER_TO_MD[q - 1]
+        prev_dt = date(end_dt.year, pm, pd_day)
+        prev_rec = periods.get(prev_dt)
+        if prev_rec is None or prev_rec.pit_conflict:
+            out[end_dt] = None
+            continue
+        prev_val = prev_rec.values.get(field)
+        if prev_val is None:
+            out[end_dt] = None
+            continue
+        out[end_dt] = cur_val - prev_val
+    return out
+
+
+def compute_ttm_value(
+    periods: dict[date, PitPeriodRecord],
+    quarterly: dict[date, float | None],
+    end_dt: date,
+    field: str,
+) -> float | None:
+    """计算指定报告期的严格 TTM 流量值。
+
+    优先路径 A：4 个连续已知单季之和（t, t-1, t-2, t-3）。
+    备用路径 B：Q4 直接取当年 Q4 累计；Q1/Q2/Q3 取 cum(t) + cum(prev_Q4) - cum(prev_same_q)。
+    """
+    q_idx = _quarter_index(end_dt)
+    if q_idx is None:
+        return None
+    rec = periods.get(end_dt)
+    if rec is None or rec.pit_conflict:
+        return None
+
+    # 路径 A：4 个连续单季之和
+    q_vals = [quarterly.get(_index_to_end_date(q_idx - k)) for k in range(4)]
+    if all(v is not None for v in q_vals):
+        return float(sum(v for v in q_vals if v is not None))
+
+    # 路径 B：同口径累计差
+    q = _quarter_num(end_dt)
+    cur_cum = rec.values.get(field)
+    if cur_cum is None:
+        return None
+    if q == 4:
+        return cur_cum
+    prev_q4_dt = date(end_dt.year - 1, 12, 31)
+    prev_same_dt = date(end_dt.year - 1, end_dt.month, end_dt.day)
+    prev_q4 = periods.get(prev_q4_dt)
+    prev_same = periods.get(prev_same_dt)
+    if (
+        prev_q4 is None
+        or prev_same is None
+        or prev_q4.pit_conflict
+        or prev_same.pit_conflict
+    ):
+        return None
+    v_q4 = prev_q4.values.get(field)
+    v_same = prev_same.values.get(field)
+    if v_q4 is None or v_same is None:
+        return None
+    return cur_cum + v_q4 - v_same
+
+
+def filter_pit_dividends(
+    dividend_df: pl.DataFrame | None,
+    *,
+    as_of_date: date,
+) -> list[dict[str, Any]]:
+    """分红送转分阶段严格 PIT 可见过滤。
+
+    阶段可见规则：
+    - 预案可见：ann_date <= as_of_date
+    - 实施公告可见：imp_ann_date <= as_of_date（若为实施行且 imp_ann_date > as_of_date，严禁泄露）
+    - 除权生效可见：ex_date <= as_of_date 才标 ex_effective=True
+    - 同报告期同股若同时可见预案与实施，优先保留实施阶段防重复；不同 ex_date 的独立多次实施并存。
+    """
+    if dividend_df is None or dividend_df.is_empty():
+        return []
+
+    visible: list[dict[str, Any]] = []
+    for row in dividend_df.to_dicts():
+        ts_code = row.get("ts_code")
+        if not ts_code:
+            continue
+        ann_dt = row.get("ann_date")
+        imp_dt = row.get("imp_ann_date")
+        ex_dt = row.get("ex_date")
+        end_dt = row.get("end_date")
+        div_proc = str(row.get("div_proc") or "").strip()
+
+        is_cancelled = any(k in div_proc for k in _DIV_CANCELLED_KEYWORDS)
+        # 判断当前行在 as_of_date 是否已披露
+        if div_proc == "实施":
+            # 实施行必须由 imp_ann_date（缺时由 ann_date）证明在 as_of_date 已公开
+            effective_ann = imp_dt if isinstance(imp_dt, date) else ann_dt
+            if not isinstance(effective_ann, date) or effective_ann > as_of_date:
+                continue
+        else:
+            if not isinstance(ann_dt, date) or ann_dt > as_of_date:
+                continue
+
+        # 未来阶段字段脱敏（防预案行携带未来实施日/除权日泄露）
+        vis_imp_dt = (
+            imp_dt if isinstance(imp_dt, date) and imp_dt <= as_of_date else None
+        )
+        vis_ex_dt = ex_dt if isinstance(ex_dt, date) and ex_dt <= as_of_date else None
+
+        visible.append(
+            {
+                "ts_code": str(ts_code),
+                "end_date": end_dt if isinstance(end_dt, date) else None,
+                "ann_date": ann_dt if isinstance(ann_dt, date) else None,
+                "imp_ann_date": vis_imp_dt,
+                "ex_date": vis_ex_dt,
+                "div_proc": div_proc,
+                "is_cancelled": is_cancelled,
+                "ex_effective": vis_ex_dt is not None and not is_cancelled,
+                "stk_div": _safe_float(row.get("stk_div")),
+                "cash_div_tax": _safe_float(row.get("cash_div_tax")),
+                "_stage_prio": _DIV_STAGE_PRIORITY.get(div_proc, 0),
+            }
+        )
+
+    # 同 (ts_code, end_date) 去重：若有已实施行，压掉同报告期未带独立 ex_date 的旧预案行
+    by_key: dict[tuple[str, date | None], list[dict[str, Any]]] = {}
+    for item in visible:
+        by_key.setdefault((item["ts_code"], item["end_date"]), []).append(item)
+
+    deduped: list[dict[str, Any]] = []
+    for _, items in by_key.items():
+        has_impl = any(it["div_proc"] == "实施" for it in items)
+        if has_impl:
+            impl_items = [it for it in items if it["div_proc"] == "实施"]
+            # 按 ex_date 去重，保留不同除权日的多次实施
+            seen_ex: dict[date | None, dict[str, Any]] = {}
+            for it in impl_items:
+                prev = seen_ex.get(it["ex_date"])
+                if prev is None or (
+                    it["imp_ann_date"] is not None
+                    and (
+                        prev["imp_ann_date"] is None
+                        or it["imp_ann_date"] > prev["imp_ann_date"]
+                    )
+                ):
+                    seen_ex[it["ex_date"]] = it
+            deduped.extend(seen_ex.values())
+        else:
+            # 尚无实施行，取优先级最高、公告日最新的记录
+            best = max(
+                items,
+                key=lambda x: (
+                    x["_stage_prio"],
+                    x["ann_date"] or date(1900, 1, 1),
+                ),
+            )
+            deduped.append(best)
+
+    for it in deduped:
+        it.pop("_stage_prio", None)
+    deduped.sort(
+        key=lambda x: (
+            x["ts_code"],
+            x["end_date"] or date(1900, 1, 1),
+            x["ann_date"] or date(1900, 1, 1),
+        ),
+        reverse=True,
+    )
+    return deduped
+
+
+def compute_split_adjustment_factor(
+    pit_dividends: list[dict[str, Any]],
+    *,
+    ts_code: str,
+    start_date_excl: date,
+    end_date_incl: date,
+    as_of_date: date,
+    dividend_data_available: bool = True,
+) -> tuple[float | None, bool, str]:
+    """计算区间 (start_date_excl, end_date_incl] 内已生效送转的连乘还原因子。
+
+    返回 (factor, is_verifiable, note)：
+    - 无送转返回 (1.0, True, "NO_SPLIT")
+    - 若分红数据源不可用或区间内有实施记录缺 stk_div，返回 (None, False, reason)
+    """
+    if not dividend_data_available:
+        return None, False, "DIVIDEND_SOURCE_UNAVAILABLE"
+
+    factor = 1.0
+    applied_count = 0
+    for row in pit_dividends:
+        if row.get("ts_code") != ts_code:
+            continue
+        if row.get("is_cancelled") or row.get("div_proc") != "实施":
+            continue
+        ex_dt = row.get("ex_date")
+        if not isinstance(ex_dt, date):
+            continue
+        if ex_dt <= as_of_date and start_date_excl < ex_dt <= end_date_incl:
+            stk_div = row.get("stk_div")
+            if stk_div is None:
+                return None, False, f"MISSING_STK_DIV_ON_{ex_dt.isoformat()}"
+            if stk_div < 0:
+                return None, False, f"INVALID_NEG_STK_DIV_ON_{ex_dt.isoformat()}"
+            if stk_div > 0:
+                factor *= 1.0 + stk_div
+                applied_count += 1
+    note = f"APPLIED_{applied_count}_SPLITS" if applied_count > 0 else "NO_SPLIT"
+    return factor, True, note
+
+
+def build_forecast_express_panel(
+    forecast_df: pl.DataFrame | None,
+    express_df: pl.DataFrame | None,
+    *,
+    as_of_date: date,
+    high_growth_threshold: float = 0.30,
+) -> list[dict[str, Any]]:
+    """构建严格 PIT 预告与快报统一视图（同公司同报告期快报优先，移除 yoy_dedu_np 依赖）。
+
+    规则：
+    - 正基数预告：区间下限 p_change_min >= 0.30 命中高增长（0.29..0.50 不命中，0.30..0.50 恰命中）；
+    - 快报：yoy_net_profit 为上年净利金额（元），可比正基数重算 n_income / yoy_net_profit - 1；
+    - 负基数转正单列 is_turnaround=True，不给误导性负基数增速；零基数 recomputed_yoy=None；
+    - 同 (ts_code, end_date) 同时可见预告与快报时，输出明细并标 is_preferred_for_summary（快报优先）。
+    """
+    records: list[dict[str, Any]] = []
+
+    if forecast_df is not None and not forecast_df.is_empty():
+        # 按 (ts_code, end_date) 仅保留在 as_of_date 可见的最新预告
+        by_fc: dict[tuple[str, date], list[dict[str, Any]]] = {}
+        for row in forecast_df.to_dicts():
+            ts_code = row.get("ts_code")
+            end_dt = row.get("end_date")
+            pit_dt = _resolve_pit_ann_date(row)
+            if (
+                not ts_code
+                or not isinstance(end_dt, date)
+                or pit_dt is None
+                or pit_dt > as_of_date
+            ):
+                continue
+            by_fc.setdefault((str(ts_code), end_dt), []).append({**row, "_pit": pit_dt})
+
+        for (ts_code, end_dt), cands in by_fc.items():
+            latest_pit = max(c["_pit"] for c in cands)
+            latest_rows = [c for c in cands if c["_pit"] == latest_pit]
+            chosen, conflict, _ = _resolve_same_day_candidates(
+                latest_rows,
+                ("p_change_min", "p_change_max", "net_profit_min", "last_parent_net"),
+            )
+            fc_type = str(
+                chosen.get("type") or chosen.get("forecast_type") or ""
+            ).strip()
+            p_min = _safe_float(chosen.get("p_change_min"))
+            p_max = _safe_float(chosen.get("p_change_max"))
+            np_min = _safe_float(chosen.get("net_profit_min"))
+            last_np = _safe_float(chosen.get("last_parent_net"))
+
+            is_uncertain = any(k in fc_type for k in _FORECAST_UNCERTAIN_KEYWORDS)
+            is_turnaround = False
+            recomputed_yoy: float | None = None
+            is_high_growth = False
+            basis_status = "OK"
+
+            if conflict:
+                basis_status = "SAME_DAY_CONFLICT"
+            elif is_uncertain:
+                basis_status = "UNCERTAIN_OR_WITHDRAWN"
+            elif last_np is not None and last_np < 0:
+                basis_status = "NEGATIVE_BASE"
+                if fc_type == "扭亏" or (np_min is not None and np_min > 0):
+                    is_turnaround = True
+            elif last_np is not None and last_np == 0:
+                basis_status = "ZERO_BASE"
+                if fc_type == "扭亏" or (np_min is not None and np_min > 0):
+                    is_turnaround = True
+            else:
+                # 正基数（或未提供 last_parent_net 但显式非扭亏/负基数）
+                if fc_type == "扭亏":
+                    is_turnaround = True
+                    basis_status = "TURNAROUND_DECLARED"
+                else:
+                    if p_min is not None:
+                        recomputed_yoy = p_min
+                    elif last_np is not None and last_np > 0 and np_min is not None:
+                        recomputed_yoy = np_min / last_np - 1.0
+                    if recomputed_yoy is not None:
+                        is_high_growth = recomputed_yoy >= high_growth_threshold
+                    else:
+                        basis_status = "MISSING_GROWTH_LOWER_BOUND"
+
+            records.append(
+                {
+                    "ts_code": ts_code,
+                    "source_kind": "FORECAST",
+                    "end_date": end_dt,
+                    "pit_ann_date": latest_pit,
+                    "forecast_type": fc_type,
+                    "p_change_min": p_min,
+                    "p_change_max": p_max,
+                    "revenue": None,
+                    "n_income": np_min,
+                    "prior_net_profit": last_np,
+                    "recomputed_yoy": recomputed_yoy,
+                    "is_turnaround": is_turnaround,
+                    "is_high_growth": is_high_growth,
+                    "basis_status": basis_status,
+                    "dedu_status": "NOT_APPLICABLE",
+                }
+            )
+
+    if express_df is not None and not express_df.is_empty():
+        by_ex: dict[tuple[str, date], list[dict[str, Any]]] = {}
+        for row in express_df.to_dicts():
+            ts_code = row.get("ts_code")
+            end_dt = row.get("end_date")
+            pit_dt = _resolve_pit_ann_date(row)
+            if (
+                not ts_code
+                or not isinstance(end_dt, date)
+                or pit_dt is None
+                or pit_dt > as_of_date
+            ):
+                continue
+            by_ex.setdefault((str(ts_code), end_dt), []).append({**row, "_pit": pit_dt})
+
+        for (ts_code, end_dt), cands in by_ex.items():
+            latest_pit = max(c["_pit"] for c in cands)
+            latest_rows = [c for c in cands if c["_pit"] == latest_pit]
+            chosen, conflict, _ = _resolve_same_day_candidates(
+                latest_rows, ("revenue", "n_income", "yoy_net_profit")
+            )
+            rev = _safe_float(chosen.get("revenue"))
+            n_inc = _safe_float(chosen.get("n_income"))
+            # Tushare express.yoy_net_profit 为上年同期净利润金额（元）
+            prior_np = _safe_float(chosen.get("yoy_net_profit"))
+            dedu_val = _safe_float(chosen.get("yoy_dedu_np"))
+
+            is_turnaround = False
+            recomputed_yoy = None
+            is_high_growth = False
+            basis_status = "OK"
+
+            if conflict:
+                basis_status = "SAME_DAY_CONFLICT"
+            elif prior_np is None or n_inc is None:
+                basis_status = "MISSING_PROFIT_OR_BASE"
+            elif prior_np == 0:
+                basis_status = "ZERO_BASE"
+                if n_inc > 0:
+                    is_turnaround = True
+            elif prior_np < 0:
+                basis_status = "NEGATIVE_BASE"
+                if n_inc > 0:
+                    is_turnaround = True
+            else:
+                recomputed_yoy = n_inc / prior_np - 1.0
+                is_high_growth = recomputed_yoy >= high_growth_threshold
+
+            records.append(
+                {
+                    "ts_code": ts_code,
+                    "source_kind": "EXPRESS",
+                    "end_date": end_dt,
+                    "pit_ann_date": latest_pit,
+                    "forecast_type": "业绩快报",
+                    "p_change_min": recomputed_yoy,
+                    "p_change_max": recomputed_yoy,
+                    "revenue": rev,
+                    "n_income": n_inc,
+                    "prior_net_profit": prior_np,
+                    "recomputed_yoy": recomputed_yoy,
+                    "is_turnaround": is_turnaround,
+                    "is_high_growth": is_high_growth,
+                    "basis_status": basis_status,
+                    "dedu_status": "AVAILABLE"
+                    if dedu_val is not None
+                    else "NOT_PROVIDED",
+                }
+            )
+
+    # 标记同公司同报告期「快报优先」标志，防止首页清单重复计股
+    express_keys = {
+        (r["ts_code"], r["end_date"]) for r in records if r["source_kind"] == "EXPRESS"
+    }
+    for r in records:
+        if r["source_kind"] == "EXPRESS":
+            r["is_preferred_for_summary"] = True
+        else:
+            r["is_preferred_for_summary"] = (
+                r["ts_code"],
+                r["end_date"],
+            ) not in express_keys
+
+    records.sort(
+        key=lambda x: (
+            x["pit_ann_date"],
+            1 if x["source_kind"] == "EXPRESS" else 0,
+            x["ts_code"],
+        ),
+        reverse=True,
+    )
+    return records
+
+
+def compute_f_score_for_symbol(
+    *,
+    ts_code: str,
+    as_of_date: date,
+    sw_l1_code: str | None,
+    income_periods: dict[date, PitPeriodRecord],
+    bs_periods: dict[date, PitPeriodRecord],
+    cf_periods: dict[date, PitPeriodRecord],
+    fi_periods: dict[date, PitPeriodRecord],
+    pit_dividends: list[dict[str, Any]],
+    dividend_data_available: bool = True,
+) -> dict[str, Any]:
+    """计算改造 F-Score 9 分项及总分（银行/非银金融排除；行业不明不默认工业；缺任一项总分置 None）。"""
+    if sw_l1_code is None or str(sw_l1_code).strip() == "":
+        return {
+            "ts_code": ts_code,
+            "status": "UNKNOWN_INDUSTRY",
+            "f_score": None,
+            "report_end_date": None,
+            "items": [],
+            "reason": "PIT 申万一级行业不明，严禁默认按工业企业计算 F-Score",
+        }
+    if str(sw_l1_code).strip() in SW_FINANCIAL_L1_CODES:
+        return {
+            "ts_code": ts_code,
+            "status": "NOT_APPLICABLE_FINANCIAL_SECTOR",
+            "f_score": None,
+            "report_end_date": None,
+            "items": [],
+            "reason": f"申万一级行业 {sw_l1_code} 属银行/非银金融，不适用工业 F-Score",
+        }
+
+    # 寻找最新三表均已可见且无冲突的标准报告期
+    common_dates = sorted(
+        (
+            d
+            for d in set(income_periods) & set(bs_periods) & set(cf_periods)
+            if _quarter_num(d) is not None
+            and not income_periods[d].pit_conflict
+            and not bs_periods[d].pit_conflict
+            and not cf_periods[d].pit_conflict
+        ),
+        reverse=True,
+    )
+    if not common_dates:
+        return {
+            "ts_code": ts_code,
+            "status": "NO_COMPLETE_REPORT",
+            "f_score": None,
+            "report_end_date": None,
+            "items": [],
+            "reason": "当前观测日尚无三表齐备且无冲突的合并报表",
+        }
+
+    t_end = common_dates[0]
+    t_prev_y = date(t_end.year - 1, t_end.month, t_end.day)
+    t_prev_2y = date(t_end.year - 2, t_end.month, t_end.day)
+
+    inc_np_q = compute_quarterly_series(income_periods, "n_income_attr_p")
+    inc_rev_q = compute_quarterly_series(income_periods, "revenue")
+    inc_cost_q = compute_quarterly_series(income_periods, "oper_cost")
+    cf_act_q = compute_quarterly_series(cf_periods, "n_cashflow_act")
+
+    def _avg_assets(end_d: date) -> float | None:
+        prev_d = date(end_d.year - 1, end_d.month, end_d.day)
+        r_cur = bs_periods.get(end_d)
+        r_prev = bs_periods.get(prev_d)
+        if r_cur is None or r_prev is None or r_cur.pit_conflict or r_prev.pit_conflict:
+            return None
+        a_cur = r_cur.values.get("total_assets")
+        a_prev = r_prev.values.get("total_assets")
+        if a_cur is None or a_prev is None or a_cur <= 0 or a_prev <= 0:
+            return None
+        return 0.5 * (a_cur + a_prev)
+
+    def _debt_ratio(end_d: date) -> float | None:
+        r = bs_periods.get(end_d)
+        if r is None or r.pit_conflict:
+            return None
+        liab = r.values.get("total_liab")
+        assets = r.values.get("total_assets")
+        if liab is None or assets is None or assets <= 0:
+            return None
+        return liab / assets
+
+    def _current_ratio(end_d: date) -> float | None:
+        r = bs_periods.get(end_d)
+        if r is None or r.pit_conflict:
+            return None
+        ca = r.values.get("total_cur_assets")
+        cl = r.values.get("total_cur_liab")
+        if ca is None or cl is None or cl <= 0:
+            return None
+        return ca / cl
+
+    def _gross_margin_ttm_only(end_d: date) -> float | None:
+        rev_ttm = compute_ttm_value(income_periods, inc_rev_q, end_d, "revenue")
+        cost_ttm = compute_ttm_value(income_periods, inc_cost_q, end_d, "oper_cost")
+        if rev_ttm is not None and rev_ttm > 0 and cost_ttm is not None:
+            return (rev_ttm - cost_ttm) / rev_ttm
+        return None
+
+    def _gross_margin_ytd(end_d: date) -> float | None:
+        fi = fi_periods.get(end_d)
+        if fi is not None and not fi.pit_conflict:
+            return fi.values.get("grossprofit_margin")
+        return None
+
+    np_ttm_t = compute_ttm_value(income_periods, inc_np_q, t_end, "n_income_attr_p")
+    np_ttm_prev = compute_ttm_value(
+        income_periods, inc_np_q, t_prev_y, "n_income_attr_p"
+    )
+    cfo_ttm_t = compute_ttm_value(cf_periods, cf_act_q, t_end, "n_cashflow_act")
+    rev_ttm_t = compute_ttm_value(income_periods, inc_rev_q, t_end, "revenue")
+    rev_ttm_prev = compute_ttm_value(income_periods, inc_rev_q, t_prev_y, "revenue")
+    avg_a_t = _avg_assets(t_end)
+    avg_a_prev = _avg_assets(t_prev_y)
+
+    roa_t = (
+        (np_ttm_t / avg_a_t) if (np_ttm_t is not None and avg_a_t is not None) else None
+    )
+    roa_prev = (
+        (np_ttm_prev / avg_a_prev)
+        if (np_ttm_prev is not None and avg_a_prev is not None)
+        else None
+    )
+
+    items: list[dict[str, Any]] = []
+
+    # 1. ROA_TTM > 0
+    items.append(
+        {
+            "key": "roa_positive",
+            "label": "ROA_TTM > 0",
+            "passed": (roa_t > 0.0) if roa_t is not None else None,
+            "value": roa_t,
+            "prev_value": None,
+            "reason": "平均总资产非正或 TTM 归母净利缺失" if roa_t is None else "OK",
+        }
+    )
+
+    # 2. CFO_TTM > 0
+    items.append(
+        {
+            "key": "cfo_positive",
+            "label": "经营现金流_TTM > 0",
+            "passed": (cfo_ttm_t > 0.0) if cfo_ttm_t is not None else None,
+            "value": cfo_ttm_t,
+            "prev_value": None,
+            "reason": "经营现金流 TTM 缺失" if cfo_ttm_t is None else "OK",
+        }
+    )
+
+    # 3. ΔROA > 0
+    items.append(
+        {
+            "key": "delta_roa_positive",
+            "label": "ΔROA_TTM > 0",
+            "passed": (
+                (roa_t > roa_prev)
+                if (roa_t is not None and roa_prev is not None)
+                else None
+            ),
+            "value": roa_t,
+            "prev_value": roa_prev,
+            "reason": "当期或上年同期 ROA_TTM 缺失"
+            if (roa_t is None or roa_prev is None)
+            else "OK",
+        }
+    )
+
+    # 4. CFO_TTM > 归母净利_TTM
+    if cfo_ttm_t is not None and np_ttm_t is not None:
+        both_neg = cfo_ttm_t < 0.0 and np_ttm_t < 0.0
+        cfo_note = (
+            "合并经营现金流与归母净利口径差异；双负情形（亏损收窄于现金流出）"
+            if both_neg
+            else "合并经营现金流与归母净利口径差异已披露"
+        )
+        items.append(
+            {
+                "key": "cfo_gt_net_income",
+                "label": "CFO_TTM > 归母净利_TTM",
+                "passed": cfo_ttm_t > np_ttm_t,
+                "value": cfo_ttm_t,
+                "prev_value": np_ttm_t,
+                "reason": cfo_note,
+            }
+        )
+    else:
+        items.append(
+            {
+                "key": "cfo_gt_net_income",
+                "label": "CFO_TTM > 归母净利_TTM",
+                "passed": None,
+                "value": cfo_ttm_t,
+                "prev_value": np_ttm_t,
+                "reason": "CFO_TTM 或归母净利 TTM 缺失",
+            }
+        )
+
+    # 5. 资产负债率下降
+    lev_t = _debt_ratio(t_end)
+    lev_prev = _debt_ratio(t_prev_y)
+    items.append(
+        {
+            "key": "delta_leverage_down",
+            "label": "资产负债率下降",
+            "passed": (
+                (lev_t < lev_prev)
+                if (lev_t is not None and lev_prev is not None)
+                else None
+            ),
+            "value": lev_t,
+            "prev_value": lev_prev,
+            "reason": "当期或上年同期资产负债率缺失"
+            if (lev_t is None or lev_prev is None)
+            else "OK",
+        }
+    )
+
+    # 6. 流动比率上升
+    cr_t = _current_ratio(t_end)
+    cr_prev = _current_ratio(t_prev_y)
+    items.append(
+        {
+            "key": "delta_current_ratio_up",
+            "label": "流动比率上升",
+            "passed": (
+                (cr_t > cr_prev) if (cr_t is not None and cr_prev is not None) else None
+            ),
+            "value": cr_t,
+            "prev_value": cr_prev,
+            "reason": "流动资产或正流动负债缺失"
+            if (cr_t is None or cr_prev is None)
+            else "OK",
+        }
+    )
+
+    # 7. 送转连乘还原后总股本 <= 上年同期 * 1.005
+    bs_t = bs_periods.get(t_end)
+    bs_prev = bs_periods.get(t_prev_y)
+    sh_t = bs_t.values.get("total_share") if bs_t and not bs_t.pit_conflict else None
+    sh_prev = (
+        bs_prev.values.get("total_share")
+        if bs_prev and not bs_prev.pit_conflict
+        else None
+    )
+    split_factor, split_ok, split_note = compute_split_adjustment_factor(
+        pit_dividends,
+        ts_code=ts_code,
+        start_date_excl=t_prev_y,
+        end_date_incl=t_end,
+        as_of_date=as_of_date,
+        dividend_data_available=dividend_data_available,
+    )
+    if (
+        sh_t is not None
+        and sh_prev is not None
+        and sh_prev > 0
+        and split_ok
+        and split_factor is not None
+    ):
+        adj_prev_share = sh_prev * split_factor
+        items.append(
+            {
+                "key": "no_equity_dilution",
+                "label": "未显著稀释股本(<=1.005x)",
+                "passed": sh_t <= adj_prev_share * 1.005,
+                "value": sh_t,
+                "prev_value": adj_prev_share,
+                "reason": f"送转还原系数={split_factor:.6f} ({split_note}); 回购抵消增发不解释为未融资",
+            }
+        )
+    else:
+        items.append(
+            {
+                "key": "no_equity_dilution",
+                "label": "未显著稀释股本(<=1.005x)",
+                "passed": None,
+                "value": sh_t,
+                "prev_value": sh_prev,
+                "reason": f"总股本或送转证据不可用({split_note})",
+            }
+        )
+
+    # 8. Δ毛利率_TTM > 0（严禁一期 TTM 与一期 YTD 跨口径混拼；仅双方均缺 TTM 时成对回退同季度 YTD）
+    gm_t = _gross_margin_ttm_only(t_end)
+    gm_prev = _gross_margin_ttm_only(t_prev_y)
+    gm_basis_note = "OK"
+    if gm_t is None or gm_prev is None:
+        ytd_t = _gross_margin_ytd(t_end)
+        ytd_prev = _gross_margin_ytd(t_prev_y)
+        if ytd_t is not None and ytd_prev is not None:
+            gm_t, gm_prev = ytd_t, ytd_prev
+            gm_basis_note = "YTD_FALLBACK_PAIRED"
+        else:
+            gm_t, gm_prev = None, None
+            gm_basis_note = "当期或上年同期同口径毛利率缺失"
+    items.append(
+        {
+            "key": "delta_gross_margin_up",
+            "label": "Δ毛利率_TTM > 0",
+            "passed": (
+                (gm_t > gm_prev) if (gm_t is not None and gm_prev is not None) else None
+            ),
+            "value": gm_t,
+            "prev_value": gm_prev,
+            "reason": gm_basis_note,
+        }
+    )
+
+    # 9. Δ资产周转率_TTM > 0
+    at_t = (
+        (rev_ttm_t / avg_a_t)
+        if (rev_ttm_t is not None and avg_a_t is not None)
+        else None
+    )
+    at_prev = (
+        (rev_ttm_prev / avg_a_prev)
+        if (rev_ttm_prev is not None and avg_a_prev is not None)
+        else None
+    )
+    items.append(
+        {
+            "key": "delta_asset_turnover_up",
+            "label": "Δ资产周转率_TTM > 0",
+            "passed": (
+                (at_t > at_prev) if (at_t is not None and at_prev is not None) else None
+            ),
+            "value": at_t,
+            "prev_value": at_prev,
+            "reason": "当期或上年同期资产周转率缺失"
+            if (at_t is None or at_prev is None)
+            else "OK",
+        }
+    )
+
+    all_known = all(it["passed"] is not None for it in items)
+    f_score = sum(1 for it in items if it["passed"] is True) if all_known else None
+    missing_keys = [it["key"] for it in items if it["passed"] is None]
+    _ = t_prev_2y  # 显式留痕：前年同期用于平均总资产验证
+    return {
+        "ts_code": ts_code,
+        "status": "COMPUTED" if all_known else "INCOMPLETE",
+        "f_score": f_score,
+        "report_end_date": t_end,
+        "pit_ann_date": max(
+            income_periods[t_end].pit_ann_date,
+            bs_periods[t_end].pit_ann_date,
+            cf_periods[t_end].pit_ann_date,
+        ),
+        "items": items,
+        "reason": "OK" if all_known else f"缺少分项：{','.join(missing_keys)}",
+    }
+
+
+def compute_sue_for_symbol(
+    *,
+    ts_code: str,
+    as_of_date: date,
+    income_periods: dict[date, PitPeriodRecord],
+    fi_periods: dict[date, PitPeriodRecord],
+) -> dict[str, Any]:
+    """计算标准化未预期盈利 SUE（严格单一利润口径、8 历史同比差、不含当期、全零置 UNKNOWN）。"""
+    # 候选最新报告期按 end_date 降序
+    candidate_dates = sorted(
+        (
+            d
+            for d in (set(income_periods) | set(fi_periods))
+            if _quarter_num(d) is not None
+        ),
+        reverse=True,
+    )
+    if not candidate_dates:
+        return {
+            "ts_code": ts_code,
+            "status": "NO_REPORT",
+            "sue_raw": None,
+            "sue": None,
+            "profit_basis": None,
+            "report_end_date": None,
+            "pit_ann_date": None,
+            "stale_days": None,
+            "reason": "当前观测日无可用季报",
+        }
+
+    latest_end = candidate_dates[0]
+    latest_q_idx = _quarter_index(latest_end)
+    assert latest_q_idx is not None
+
+    # 拆季两套独立口径（严禁混拼！）
+    dedt_q = compute_quarterly_series(fi_periods, "profit_dedt")
+    np_q = compute_quarterly_series(income_periods, "n_income_attr_p")
+
+    def _try_basis(
+        q_map: dict[date, float | None],
+        src_periods: dict[date, PitPeriodRecord],
+        basis_name: str,
+    ) -> dict[str, Any] | None:
+        needed_dates = [_index_to_end_date(latest_q_idx - k) for k in range(13)]
+        q_vals = [q_map.get(d) for d in needed_dates]
+        if any(v is None for v in q_vals):
+            return None
+        # dQ[k] = Q(t-k) - Q(t-k-4) for k = 0..8
+        dq = [float(q_vals[k]) - float(q_vals[k + 4]) for k in range(9)]  # type: ignore[arg-type]
+        dq_cur = dq[0]
+        hist_8 = dq[1:9]
+        std_hist = statistics.stdev(hist_8)  # ddof=1
+        med_abs = statistics.median(abs(x) for x in hist_8)
+        denom = max(std_hist, 0.05 * med_abs)
+        pit_dt = src_periods[latest_end].pit_ann_date
+        stale_days = (as_of_date - pit_dt).days
+        if denom <= 1e-18:
+            return {
+                "ts_code": ts_code,
+                "status": "UNKNOWN_ZERO_DENOM",
+                "sue_raw": None,
+                "sue": None,
+                "profit_basis": basis_name,
+                "report_end_date": latest_end,
+                "pit_ann_date": pit_dt,
+                "stale_days": stale_days,
+                "reason": "历史8个季度同比差全零，分母为0不可定义",
+            }
+        sue_raw = dq_cur / denom
+        return {
+            "ts_code": ts_code,
+            "status": "COMPUTED",
+            "sue_raw": sue_raw,
+            "sue": sue_raw,
+            "profit_basis": basis_name,
+            "report_end_date": latest_end,
+            "pit_ann_date": pit_dt,
+            "stale_days": stale_days,
+            "reason": "OK",
+        }
+
+    # 优先全程扣非归母，其次全程归母净利（绝不混拼）
+    res = _try_basis(dedt_q, fi_periods, "PROFIT_DEDT")
+    if res is not None:
+        return res
+    res = _try_basis(np_q, income_periods, "N_INCOME_ATTR_P")
+    if res is not None:
+        return res
+
+    return {
+        "ts_code": ts_code,
+        "status": "INSUFFICIENT_HISTORY",
+        "sue_raw": None,
+        "sue": None,
+        "profit_basis": None,
+        "report_end_date": latest_end,
+        "pit_ann_date": (
+            income_periods[latest_end].pit_ann_date
+            if latest_end in income_periods
+            else fi_periods[latest_end].pit_ann_date
+        ),
+        "stale_days": None,
+        "reason": "单一利润口径连续13季（t-12..t）不完整，拒绝跨口径混拼",
+    }
+
+
+def winsorize_sue_cross_section(
+    sue_records: list[dict[str, Any]],
+    *,
+    lower_q: float = 0.01,
+    upper_q: float = 0.99,
+) -> list[dict[str, Any]]:
+    """仅在同一可见截面内对 SUE 原值做 1%/99% 截尾，保留 sue_raw 与 sue。"""
+    valid_vals = sorted(
+        r["sue_raw"] for r in sue_records if r.get("sue_raw") is not None
+    )
+    if len(valid_vals) < 5:
+        for r in sue_records:
+            r["sue"] = r.get("sue_raw")
+        return sue_records
+
+    def _quantile(sorted_vals: list[float], q: float) -> float:
+        pos = (len(sorted_vals) - 1) * q
+        lo = int(math.floor(pos))
+        hi = int(math.ceil(pos))
+        if lo == hi:
+            return sorted_vals[lo]
+        return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo)
+
+    lo_bound = _quantile(valid_vals, lower_q)
+    hi_bound = _quantile(valid_vals, upper_q)
+    for r in sue_records:
+        raw = r.get("sue_raw")
+        if raw is None:
+            r["sue"] = None
+        else:
+            r["sue"] = min(max(raw, lo_bound), hi_bound)
+    return sue_records
+
+
+def compute_sloan_accrual_for_symbol(
+    *,
+    ts_code: str,
+    sw_l1_code: str | None,
+    income_periods: dict[date, PitPeriodRecord],
+    bs_periods: dict[date, PitPeriodRecord],
+    cf_periods: dict[date, PitPeriodRecord],
+) -> dict[str, Any]:
+    """计算 Sloan 应计 = (TTM 归母净利 - TTM 经营净现金流) / 平均总资产（方向为负，金融业排除）。"""
+    if sw_l1_code is None or str(sw_l1_code).strip() == "":
+        return {
+            "ts_code": ts_code,
+            "status": "UNKNOWN_INDUSTRY",
+            "sloan_accrual": None,
+            "factor_direction": "NEGATIVE",
+            "reason": "PIT 申万一级行业不明",
+        }
+    if str(sw_l1_code).strip() in SW_FINANCIAL_L1_CODES:
+        return {
+            "ts_code": ts_code,
+            "status": "NOT_APPLICABLE_FINANCIAL_SECTOR",
+            "sloan_accrual": None,
+            "factor_direction": "NEGATIVE",
+            "reason": f"金融行业 {sw_l1_code} 不适用 Sloan 应计",
+        }
+
+    common_dates = sorted(
+        (
+            d
+            for d in set(income_periods) & set(bs_periods) & set(cf_periods)
+            if _quarter_num(d) is not None
+            and not income_periods[d].pit_conflict
+            and not bs_periods[d].pit_conflict
+            and not cf_periods[d].pit_conflict
+        ),
+        reverse=True,
+    )
+    if not common_dates:
+        return {
+            "ts_code": ts_code,
+            "status": "NO_COMPLETE_REPORT",
+            "sloan_accrual": None,
+            "factor_direction": "NEGATIVE",
+            "reason": "三表不完整",
+        }
+    t_end = common_dates[0]
+    t_prev_y = date(t_end.year - 1, t_end.month, t_end.day)
+
+    np_ttm = compute_ttm_value(
+        income_periods,
+        compute_quarterly_series(income_periods, "n_income_attr_p"),
+        t_end,
+        "n_income_attr_p",
+    )
+    cfo_ttm = compute_ttm_value(
+        cf_periods,
+        compute_quarterly_series(cf_periods, "n_cashflow_act"),
+        t_end,
+        "n_cashflow_act",
+    )
+    bs_cur = bs_periods.get(t_end)
+    bs_prev = bs_periods.get(t_prev_y)
+    a_cur = bs_cur.values.get("total_assets") if bs_cur else None
+    a_prev = (
+        bs_prev.values.get("total_assets")
+        if bs_prev and not bs_prev.pit_conflict
+        else None
+    )
+    if (
+        np_ttm is None
+        or cfo_ttm is None
+        or a_cur is None
+        or a_prev is None
+        or a_cur <= 0
+        or a_prev <= 0
+    ):
+        return {
+            "ts_code": ts_code,
+            "status": "INCOMPLETE",
+            "sloan_accrual": None,
+            "factor_direction": "NEGATIVE",
+            "report_end_date": t_end,
+            "reason": "TTM 归母净利、TTM 经营净现金流或平均总资产缺失",
+        }
+    avg_assets = 0.5 * (a_cur + a_prev)
+    sloan = (np_ttm - cfo_ttm) / avg_assets
+    return {
+        "ts_code": ts_code,
+        "status": "COMPUTED",
+        "sloan_accrual": sloan,
+        "factor_direction": "NEGATIVE",
+        "report_end_date": t_end,
+        "reason": "质量因子方向为负（值越大表示利润相对现金偏高）；已披露归母净利与合并现金流口径边界",
+    }
+
+
+def compute_fund_change_for_symbol(
+    *,
+    ts_code: str,
+    income_periods: dict[date, PitPeriodRecord],
+    bs_periods: dict[date, PitPeriodRecord],
+    cf_periods: dict[date, PitPeriodRecord],
+    fi_periods: dict[date, PitPeriodRecord],
+) -> dict[str, Any]:
+    """FUND_CHANGE 财务变化发现：区分最新可见期与最近三表完整期，逐项对比上年同期。"""
+    all_seen_dates = sorted(
+        (
+            d
+            for d in (set(income_periods) | set(bs_periods) | set(cf_periods))
+            if _quarter_num(d) is not None
+        ),
+        reverse=True,
+    )
+    complete_dates = sorted(
+        (
+            d
+            for d in set(income_periods) & set(bs_periods) & set(cf_periods)
+            if _quarter_num(d) is not None
+            and not income_periods[d].pit_conflict
+            and not bs_periods[d].pit_conflict
+            and not cf_periods[d].pit_conflict
+        ),
+        reverse=True,
+    )
+    latest_seen = all_seen_dates[0] if all_seen_dates else None
+    latest_complete = complete_dates[0] if complete_dates else None
+
+    if latest_complete is None:
+        return {
+            "ts_code": ts_code,
+            "status": "NO_COMPLETE_PERIOD",
+            "latest_seen_period": latest_seen,
+            "latest_complete_period": None,
+            "comparable_prior_period": None,
+            "latest_period_incomplete": latest_seen is not None,
+            "metrics": [],
+            "anomaly_reasons": ["当前观测日无三表齐备报告期"],
+        }
+
+    prior_period = date(
+        latest_complete.year - 1, latest_complete.month, latest_complete.day
+    )
+    anomaly_reasons: list[str] = []
+    latest_incomplete = latest_seen is not None and latest_seen > latest_complete
+    if latest_incomplete:
+        missing_tables = [
+            name
+            for name, mp in (
+                ("利润表", income_periods),
+                ("资产负债表", bs_periods),
+                ("现金流量表", cf_periods),
+            )
+            if latest_seen not in mp or mp[latest_seen].pit_conflict
+        ]
+        anomaly_reasons.append(
+            f"最新可见期 {latest_seen.isoformat()} 尚未齐备（缺/冲突：{'、'.join(missing_tables)}），变化分析锚定最近完整期 {latest_complete.isoformat()}"
+        )
+
+    def _get(mp: dict[date, PitPeriodRecord], d: date, col: str) -> float | None:
+        rec = mp.get(d)
+        if rec is None or rec.pit_conflict:
+            return None
+        return rec.values.get(col)
+
+    def _lev(d: date) -> float | None:
+        l_val = _get(bs_periods, d, "total_liab")
+        a_val = _get(bs_periods, d, "total_assets")
+        if l_val is None or a_val is None or a_val <= 0:
+            return None
+        return l_val / a_val
+
+    specs: list[tuple[str, str, float | None, float | None, bool, bool]] = [
+        (
+            "revenue",
+            "营业收入(累计)",
+            _get(income_periods, latest_complete, "revenue"),
+            _get(income_periods, prior_period, "revenue"),
+            False,
+            False,
+        ),
+        (
+            "n_income_attr_p",
+            "归母净利润(累计)",
+            _get(income_periods, latest_complete, "n_income_attr_p"),
+            _get(income_periods, prior_period, "n_income_attr_p"),
+            False,
+            True,
+        ),
+        (
+            "profit_dedt",
+            "扣非净利润(累计)",
+            _get(fi_periods, latest_complete, "profit_dedt"),
+            _get(fi_periods, prior_period, "profit_dedt"),
+            False,
+            True,
+        ),
+        (
+            "n_cashflow_act",
+            "经营现金流净额(累计)",
+            _get(cf_periods, latest_complete, "n_cashflow_act"),
+            _get(cf_periods, prior_period, "n_cashflow_act"),
+            False,
+            True,
+        ),
+        (
+            "roe",
+            "ROE",
+            _get(fi_periods, latest_complete, "roe"),
+            _get(fi_periods, prior_period, "roe"),
+            True,
+            False,
+        ),
+        (
+            "grossprofit_margin",
+            "毛利率",
+            _get(fi_periods, latest_complete, "grossprofit_margin"),
+            _get(fi_periods, prior_period, "grossprofit_margin"),
+            True,
+            False,
+        ),
+        (
+            "debt_to_assets",
+            "资产负债率",
+            _lev(latest_complete),
+            _lev(prior_period),
+            True,
+            False,
+        ),
+    ]
+
+    metrics: list[dict[str, Any]] = []
+    for key, label, cur_v, prev_v, is_ratio, is_profit in specs:
+        chg = compare_reports(
+            _to_decimal(cur_v),
+            _to_decimal(prev_v),
+            ratio=is_ratio,
+            profit=is_profit,
+        )
+        if chg.difference is None:
+            direction = "UNKNOWN"
+        elif chg.difference > 0:
+            direction = "UP"
+        elif chg.difference < 0:
+            direction = "DOWN"
+        else:
+            direction = "FLAT"
+        metrics.append(
+            {
+                "key": key,
+                "label": label,
+                "current": cur_v,
+                "previous": prev_v,
+                "difference": float(chg.difference)
+                if chg.difference is not None
+                else None,
+                "relative_change": (
+                    float(chg.relative_change)
+                    if chg.relative_change is not None
+                    else None
+                ),
+                "percentage_points": (
+                    float(chg.percentage_points)
+                    if chg.percentage_points is not None
+                    else None
+                ),
+                "profit_transition": chg.profit_transition,
+                "direction": direction,
+            }
+        )
+        if chg.profit_transition in ("TURN_LOSS", "TURN_PROFIT"):
+            anomaly_reasons.append(f"{label}发生{chg.profit_transition}")
+
+    return {
+        "ts_code": ts_code,
+        "status": "COMPUTED",
+        "latest_seen_period": latest_seen,
+        "latest_complete_period": latest_complete,
+        "comparable_prior_period": prior_period,
+        "latest_period_incomplete": latest_incomplete,
+        "metrics": metrics,
+        "anomaly_reasons": anomaly_reasons,
+    }
+
+
+def build_fundamentals_pit_table(
+    *,
+    as_of_date: date,
+    income_df: pl.DataFrame | None,
+    balancesheet_df: pl.DataFrame | None,
+    cashflow_df: pl.DataFrame | None,
+    fina_indicator_df: pl.DataFrame | None,
+    dividend_df: pl.DataFrame | None,
+    sw_l1_by_symbol: dict[str, str | None],
+    dividend_data_available: bool = True,
+) -> tuple[pl.DataFrame, dict[str, dict[str, Any]]]:
+    """批量构建 symbol_details/fundamentals_pit 投影表及单股 F-Score/SUE/Sloan/FUND_CHANGE 明细。"""
+    inc_all = select_pit_statement_periods(
+        income_df,
+        as_of_date=as_of_date,
+        value_cols=("revenue", "oper_cost", "n_income", "n_income_attr_p"),
+    )
+    bs_all = select_pit_statement_periods(
+        balancesheet_df,
+        as_of_date=as_of_date,
+        value_cols=(
+            "total_assets",
+            "total_liab",
+            "total_cur_assets",
+            "total_cur_liab",
+            "total_share",
+        ),
+    )
+    cf_all = select_pit_statement_periods(
+        cashflow_df,
+        as_of_date=as_of_date,
+        value_cols=("n_cashflow_act", "stot_out_inv_act", "n_incr_cash_cash_equ"),
+    )
+    fi_all = select_pit_statement_periods(
+        fina_indicator_df,
+        as_of_date=as_of_date,
+        value_cols=(
+            "roe",
+            "debt_to_assets",
+            "current_ratio",
+            "grossprofit_margin",
+            "profit_dedt",
+        ),
+        require_consolidated=False,
+    )
+    pit_divs = filter_pit_dividends(dividend_df, as_of_date=as_of_date)
+
+    symbols = sorted(
+        {k[0] for k in inc_all}
+        | {k[0] for k in bs_all}
+        | {k[0] for k in cf_all}
+        | {k[0] for k in fi_all}
+    )
+
+    by_sym_inc: dict[str, dict[date, PitPeriodRecord]] = {}
+    for (sym, ed), rec in inc_all.items():
+        by_sym_inc.setdefault(sym, {})[ed] = rec
+    by_sym_bs: dict[str, dict[date, PitPeriodRecord]] = {}
+    for (sym, ed), rec in bs_all.items():
+        by_sym_bs.setdefault(sym, {})[ed] = rec
+    by_sym_cf: dict[str, dict[date, PitPeriodRecord]] = {}
+    for (sym, ed), rec in cf_all.items():
+        by_sym_cf.setdefault(sym, {})[ed] = rec
+    by_sym_fi: dict[str, dict[date, PitPeriodRecord]] = {}
+    for (sym, ed), rec in fi_all.items():
+        by_sym_fi.setdefault(sym, {})[ed] = rec
+
+    sue_list: list[dict[str, Any]] = []
+    details_by_sym: dict[str, dict[str, Any]] = {}
+    for sym in symbols:
+        inc_p = by_sym_inc.get(sym, {})
+        bs_p = by_sym_bs.get(sym, {})
+        cf_p = by_sym_cf.get(sym, {})
+        fi_p = by_sym_fi.get(sym, {})
+        sw_l1 = sw_l1_by_symbol.get(sym)
+
+        f_res = compute_f_score_for_symbol(
+            ts_code=sym,
+            as_of_date=as_of_date,
+            sw_l1_code=sw_l1,
+            income_periods=inc_p,
+            bs_periods=bs_p,
+            cf_periods=cf_p,
+            fi_periods=fi_p,
+            pit_dividends=pit_divs,
+            dividend_data_available=dividend_data_available,
+        )
+        sue_res = compute_sue_for_symbol(
+            ts_code=sym,
+            as_of_date=as_of_date,
+            income_periods=inc_p,
+            fi_periods=fi_p,
+        )
+        sloan_res = compute_sloan_accrual_for_symbol(
+            ts_code=sym,
+            sw_l1_code=sw_l1,
+            income_periods=inc_p,
+            bs_periods=bs_p,
+            cf_periods=cf_p,
+        )
+        chg_res = compute_fund_change_for_symbol(
+            ts_code=sym,
+            income_periods=inc_p,
+            bs_periods=bs_p,
+            cf_periods=cf_p,
+            fi_periods=fi_p,
+        )
+        sue_list.append(sue_res)
+        details_by_sym[sym] = {
+            "f_score_detail": f_res,
+            "sue_detail": sue_res,
+            "sloan_detail": sloan_res,
+            "fund_change": chg_res,
+        }
+
+    winsorize_sue_cross_section(sue_list)
+
+    # 组装 symbol_details/fundamentals_pit 行
+    out_rows: list[dict[str, Any]] = []
+    for sym in symbols:
+        inc_p = by_sym_inc.get(sym, {})
+        bs_p = by_sym_bs.get(sym, {})
+        cf_p = by_sym_cf.get(sym, {})
+        fi_p = by_sym_fi.get(sym, {})
+        det = details_by_sym[sym]
+        f_score_val = det["f_score_detail"]["f_score"]
+        f_end = det["f_score_detail"].get("report_end_date")
+        sue_val = det["sue_detail"]["sue"]
+        sue_end = det["sue_detail"].get("report_end_date")
+        sloan_val = det["sloan_detail"]["sloan_accrual"]
+        sloan_end = det["sloan_detail"].get("report_end_date")
+
+        all_dates = sorted(set(inc_p) | set(bs_p) | set(cf_p) | set(fi_p))
+        for ed in all_dates:
+            r_inc = inc_p.get(ed)
+            r_bs = bs_p.get(ed)
+            r_cf = cf_p.get(ed)
+            r_fi = fi_p.get(ed)
+            pit_dates = [
+                r.pit_ann_date for r in (r_inc, r_bs, r_cf, r_fi) if r is not None
+            ]
+            if not pit_dates:
+                continue
+            pit_dt = max(pit_dates)
+            uf = next(
+                (
+                    r.update_flag
+                    for r in (r_inc, r_bs, r_cf, r_fi)
+                    if r and r.update_flag
+                ),
+                None,
+            )
+            liab = (
+                r_bs.values.get("total_liab")
+                if r_bs and not r_bs.pit_conflict
+                else None
+            )
+            assets = (
+                r_bs.values.get("total_assets")
+                if r_bs and not r_bs.pit_conflict
+                else None
+            )
+            ca = (
+                r_bs.values.get("total_cur_assets")
+                if r_bs and not r_bs.pit_conflict
+                else None
+            )
+            cl = (
+                r_bs.values.get("total_cur_liab")
+                if r_bs and not r_bs.pit_conflict
+                else None
+            )
+            debt_ratio = (
+                (liab / assets)
+                if (liab is not None and assets is not None and assets > 0)
+                else (
+                    r_fi.values.get("debt_to_assets")
+                    if r_fi and not r_fi.pit_conflict
+                    else None
+                )
+            )
+            cur_ratio = (
+                (ca / cl)
+                if (ca is not None and cl is not None and cl > 0)
+                else (
+                    r_fi.values.get("current_ratio")
+                    if r_fi and not r_fi.pit_conflict
+                    else None
+                )
+            )
+            out_rows.append(
+                {
+                    "ts_code": sym,
+                    "end_date": ed,
+                    "pit_ann_date": pit_dt,
+                    "update_flag": uf,
+                    "revenue": (
+                        r_inc.values.get("revenue")
+                        if r_inc and not r_inc.pit_conflict
+                        else None
+                    ),
+                    "n_income_attr_p": (
+                        r_inc.values.get("n_income_attr_p")
+                        if r_inc and not r_inc.pit_conflict
+                        else None
+                    ),
+                    "n_cashflow_act": (
+                        r_cf.values.get("n_cashflow_act")
+                        if r_cf and not r_cf.pit_conflict
+                        else None
+                    ),
+                    "total_assets": assets,
+                    "roe": (
+                        r_fi.values.get("roe")
+                        if r_fi and not r_fi.pit_conflict
+                        else None
+                    ),
+                    "debt_to_assets": debt_ratio,
+                    "current_ratio": cur_ratio,
+                    "grossprofit_margin": (
+                        r_fi.values.get("grossprofit_margin")
+                        if r_fi and not r_fi.pit_conflict
+                        else None
+                    ),
+                    "f_score": f_score_val if ed == f_end else None,
+                    "sue": sue_val if ed == sue_end else None,
+                    "sloan_accrual": sloan_val if ed == sloan_end else None,
+                }
+            )
+
+    if not out_rows:
+        from stock_a.pro_v2.lake.schemas import create_empty_polars_df
+
+        return create_empty_polars_df("symbol_details/fundamentals_pit"), details_by_sym
+
+    return pl.DataFrame(out_rows), details_by_sym

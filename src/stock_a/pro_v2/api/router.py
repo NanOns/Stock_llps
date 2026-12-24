@@ -30,7 +30,11 @@ from stock_a.pro_v2.api.serializers import (
     sanitize_json_value,
 )
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
+from stock_a.pro_v2.compute.chips_lights_engine import decode_bitmask_summary
+from stock_a.pro_v2.compute.financial_pit_engine import filter_pit_dividends
+from stock_a.pro_v2.compute.fund_flow_engine import compute_rolling_moneyflow_summary
 from stock_a.pro_v2.config import PRO_V2_TARGET_DB, ProV2Config, load_pro_v2_config
+from stock_a.research.fundamental import compare_reports
 from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader, LakeUninitializedError
 from stock_a.pro_v2.scheduler.pg_state import (
     connect_v2,
@@ -463,7 +467,9 @@ class ProV2ApiRouter:
                     rps60, rps120, ma_bull, exclusion_reason,
                     d0_signal, d1_structure, d2_state, active_d2_episode_count,
                     risk_lower_bound, risk_upper_bound,
-                    improvement_age_status, improvement_age_sessions, priority_v1_rank
+                    improvement_age_status, improvement_age_sessions, priority_v1_rank,
+                    risk_flags, risk_valid_mask, positive_flags, positive_valid_mask,
+                    f_score, sue, sloan_accrual, moneyflow_net_yuan, moneyflow_net_ratio
                 FROM {cs_src}
                 WHERE ts_code = ? AND trade_date = ?
                 LIMIT 1
@@ -566,6 +572,25 @@ class ProV2ApiRouter:
                     "priority_v1_rank": int(cs_row[40])
                     if cs_row[40] is not None
                     else None,
+                    "risk_flags": int(cs_row[41]) if cs_row[41] is not None else 0,
+                    "risk_valid_mask": int(cs_row[42]) if cs_row[42] is not None else 0,
+                    "positive_flags": int(cs_row[43]) if cs_row[43] is not None else 0,
+                    "positive_valid_mask": int(cs_row[44])
+                    if cs_row[44] is not None
+                    else 0,
+                    "f_score": int(cs_row[45]) if cs_row[45] is not None else None,
+                    "sue": _clean_num(cs_row[46]),
+                    "sloan_accrual": _clean_num(cs_row[47]),
+                    "moneyflow_net_yuan": _clean_num(cs_row[48]),
+                    "moneyflow_net_ratio": _clean_num(cs_row[49]),
+                    "five_lights": decode_bitmask_summary(
+                        risk_flags=cs_row[41],
+                        risk_valid_mask=cs_row[42],
+                        positive_flags=cs_row[43],
+                        positive_valid_mask=cs_row[44],
+                        is_bj=bool(cs_row[2]),
+                        sw_l1_code=cs_row[4],
+                    ),
                 }
 
             technical = None
@@ -718,6 +743,518 @@ class ProV2ApiRouter:
                         "radar_events": radar_events,
                         "near_miss": near_miss_items,
                     },
+                },
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=eff_date,
+            )
+
+    def _get_stock_tab(self, query: dict[str, str]) -> dict[str, Any]:
+        """工作项 23：个股 3 个按需懒加载深度详情 Tab（name=fund|finance|chips），严格防未来穿越。"""
+        raw_code = (query.get("ts_code") or query.get("symbol") or "").strip()
+        if not raw_code:
+            raise ValueError("缺少必需参数 ts_code")
+        ts_code = normalize_ts_code(raw_code)
+        tab_name = (query.get("name") or "").strip().lower()
+        if tab_name not in ("fund", "finance", "chips"):
+            raise ValueError("参数 name 仅支持 fund / finance / chips")
+        as_of = _parse_date_param(query.get("trade_date"), "trade_date")
+        limit = _parse_int_param(query.get("limit"), 60, min_value=1, max_value=250)
+
+        with self.reader.leased_cursor() as leased:
+            eff_date = as_of or leased.latest_trade_date
+            if eff_date is None:
+                raise LakeUninitializedError("当前快照暂无交易日数据")
+
+            if tab_name == "fund":
+                mf_rows: list[dict[str, Any]] = []
+                if leased.has_table("symbol_details/moneyflow_margin"):
+                    mf_src = leased.read_parquet_sql("symbol_details/moneyflow_margin")
+                    cs_join = ""
+                    amt_sel = "NULL::DOUBLE"
+                    if leased.has_table("daily_cross_section"):
+                        cs_src = leased.read_parquet_sql("daily_cross_section")
+                        cs_join = f"LEFT JOIN {cs_src} cs ON cs.ts_code = m.ts_code AND cs.trade_date = m.trade_date"
+                        amt_sel = "cs.raw_amount"
+                    raw_rows = leased.cursor.execute(
+                        f"""
+                        SELECT m.trade_date, m.moneyflow_net_yuan, m.moneyflow_net_ratio,
+                               {amt_sel} AS raw_amount,
+                               m.rzye, m.rzmre, m.rzche, m.rqye, m.rzrqye
+                        FROM {mf_src} m
+                        {cs_join}
+                        WHERE m.ts_code = ? AND m.trade_date <= ?
+                        ORDER BY m.trade_date DESC
+                        LIMIT ?
+                        """,
+                        [ts_code, eff_date, limit],
+                    ).fetchall()
+                    # 按升序补算余额差交叉核验列
+                    asc_rows = list(reversed(raw_rows))
+                    prev_rzye: float | None = None
+                    enriched: list[dict[str, Any]] = []
+                    for r in asc_rows:
+                        rzye = _clean_num(r[4])
+                        rzmre = _clean_num(r[5])
+                        rzche = _clean_num(r[6])
+                        net_buy = (
+                            (rzmre - rzche)
+                            if (rzmre is not None and rzche is not None)
+                            else None
+                        )
+                        rzye_diff = (
+                            (rzye - prev_rzye)
+                            if (rzye is not None and prev_rzye is not None)
+                            else None
+                        )
+                        prev_rzye = rzye
+                        enriched.append(
+                            {
+                                "trade_date": r[0].isoformat() if r[0] else None,
+                                "moneyflow_net_yuan": _clean_num(r[1]),
+                                "moneyflow_net_ratio": _clean_num(r[2]),
+                                "raw_amount": _clean_num(r[3]),
+                                "rzye": rzye,
+                                "rzmre": rzmre,
+                                "rzche": rzche,
+                                "margin_net_buy": net_buy,
+                                "rzye_diff": rzye_diff,
+                                "rqye": _clean_num(r[7]),
+                                "rzrqye": _clean_num(r[8]),
+                            }
+                        )
+                    rolling_summary = compute_rolling_moneyflow_summary(
+                        [
+                            {
+                                "trade_date": x["trade_date"],
+                                "moneyflow_net_yuan": x["moneyflow_net_yuan"],
+                                "raw_amount": x["raw_amount"],
+                            }
+                            for x in enriched
+                            if x["trade_date"] is not None
+                        ]
+                    )
+                    mf_rows = list(reversed(enriched))
+                else:
+                    rolling_summary = compute_rolling_moneyflow_summary([])
+
+                top_inst_rows: list[dict[str, Any]] = []
+                if leased.has_table("symbol_details/top_list_inst"):
+                    ti_src = leased.read_parquet_sql("symbol_details/top_list_inst")
+                    start_60 = eff_date - timedelta(days=95)
+                    for tr in leased.cursor.execute(
+                        f"""
+                        SELECT trade_date, board_span, seq_no, exalter, side, buy, sell, net_buy, reason
+                        FROM {ti_src}
+                        WHERE ts_code = ? AND trade_date <= ? AND trade_date >= ?
+                        ORDER BY trade_date DESC, board_span ASC, seq_no ASC
+                        LIMIT ?
+                        """,
+                        [ts_code, eff_date, start_60, min(limit * 5, 500)],
+                    ).fetchall():
+                        top_inst_rows.append(
+                            {
+                                "trade_date": tr[0].isoformat() if tr[0] else None,
+                                "board_span": tr[1],
+                                "seq_no": int(tr[2]) if tr[2] is not None else 0,
+                                "exalter": tr[3],
+                                "side": tr[4],
+                                "buy": _clean_num(tr[5]),
+                                "sell": _clean_num(tr[6]),
+                                "net_buy": _clean_num(tr[7]),
+                                "reason": tr[8],
+                            }
+                        )
+
+                return build_v2_envelope(
+                    {
+                        "ts_code": ts_code,
+                        "tab": "fund",
+                        "moneyflow_note": "主力资金为大单+特大单买减卖（元单位，按订单规模统计，不冒充机构身份）；滚动占比为区间总净额/区间总成交额",
+                        "margin_note": "融资净买入 = 买入额 - 偿还额；融券余额受标的股价波动影响",
+                        "rolling_moneyflow": rolling_summary,
+                        "moneyflow_margin": mf_rows,
+                        "top_list_inst": top_inst_rows,
+                    },
+                    snapshot_seq=leased.snapshot_seq,
+                    trade_date=eff_date,
+                )
+
+            if tab_name == "finance":
+                periods: list[dict[str, Any]] = []
+                if leased.has_table("symbol_details/fundamentals_pit"):
+                    fp_src = leased.read_parquet_sql("symbol_details/fundamentals_pit")
+                    for fr in leased.cursor.execute(
+                        f"""
+                        SELECT end_date, pit_ann_date, update_flag, revenue, n_income_attr_p,
+                               n_cashflow_act, total_assets, roe, debt_to_assets,
+                               current_ratio, grossprofit_margin, f_score, sue, sloan_accrual
+                        FROM {fp_src}
+                        WHERE ts_code = ? AND pit_ann_date <= ?
+                        QUALIFY ROW_NUMBER() OVER (
+                            PARTITION BY end_date
+                            ORDER BY pit_ann_date DESC,
+                                     CASE WHEN update_flag = '1' THEN 1 WHEN update_flag = '0' THEN 0 ELSE -1 END DESC
+                        ) = 1
+                        ORDER BY end_date DESC
+                        LIMIT ?
+                        """,
+                        [ts_code, eff_date, min(limit, 40)],
+                    ).fetchall():
+                        periods.append(
+                            {
+                                "end_date": fr[0].isoformat() if fr[0] else None,
+                                "pit_ann_date": fr[1].isoformat() if fr[1] else None,
+                                "update_flag": fr[2],
+                                "revenue": _clean_num(fr[3]),
+                                "n_income_attr_p": _clean_num(fr[4]),
+                                "n_cashflow_act": _clean_num(fr[5]),
+                                "total_assets": _clean_num(fr[6]),
+                                "roe": _clean_num(fr[7]),
+                                "debt_to_assets": _clean_num(fr[8]),
+                                "current_ratio": _clean_num(fr[9]),
+                                "grossprofit_margin": _clean_num(fr[10]),
+                                "f_score": int(fr[11]) if fr[11] is not None else None,
+                                "sue": _clean_num(fr[12]),
+                                "sloan_accrual": _clean_num(fr[13]),
+                            }
+                        )
+
+                # 计算 FUND_CHANGE 摘要（最新可见完整期 vs 上年同期）
+                fund_change: dict[str, Any] = {
+                    "status": "NO_COMPARABLE_PERIOD",
+                    "metrics": [],
+                }
+                by_end = {p["end_date"]: p for p in periods if p["end_date"]}
+                complete = [
+                    p
+                    for p in periods
+                    if p["revenue"] is not None
+                    and p["n_income_attr_p"] is not None
+                    and p["n_cashflow_act"] is not None
+                    and p["total_assets"] is not None
+                ]
+                if complete:
+                    cur = complete[0]
+                    cur_ed = date.fromisoformat(cur["end_date"])
+                    prior_ed = date(
+                        cur_ed.year - 1, cur_ed.month, cur_ed.day
+                    ).isoformat()
+                    prev = by_end.get(prior_ed)
+                    if prev:
+                        from decimal import Decimal
+
+                        metrics_out: list[dict[str, Any]] = []
+                        for k, lbl, is_ratio, is_profit in (
+                            ("revenue", "营业收入", False, False),
+                            ("n_income_attr_p", "归母净利润", False, True),
+                            ("n_cashflow_act", "经营现金流", False, True),
+                            ("roe", "ROE", True, False),
+                            ("grossprofit_margin", "毛利率", True, False),
+                            ("debt_to_assets", "资产负债率", True, False),
+                        ):
+                            cv, pv = cur.get(k), prev.get(k)
+                            chg = compare_reports(
+                                Decimal(str(cv)) if cv is not None else None,
+                                Decimal(str(pv)) if pv is not None else None,
+                                ratio=is_ratio,
+                                profit=is_profit,
+                            )
+                            metrics_out.append(
+                                {
+                                    "key": k,
+                                    "label": lbl,
+                                    "current": cv,
+                                    "previous": pv,
+                                    "difference": float(chg.difference)
+                                    if chg.difference is not None
+                                    else None,
+                                    "relative_change": float(chg.relative_change)
+                                    if chg.relative_change is not None
+                                    else None,
+                                    "percentage_points": float(chg.percentage_points)
+                                    if chg.percentage_points is not None
+                                    else None,
+                                    "profit_transition": chg.profit_transition,
+                                }
+                            )
+                        fund_change = {
+                            "status": "COMPUTED",
+                            "latest_complete_period": cur["end_date"],
+                            "comparable_prior_period": prior_ed,
+                            "latest_seen_period": periods[0]["end_date"],
+                            "latest_period_incomplete": periods[0]["end_date"]
+                            != cur["end_date"],
+                            "metrics": metrics_out,
+                        }
+
+                fc_rows: list[dict[str, Any]] = []
+                if leased.has_table("symbol_details/forecast_express"):
+                    fe_src = leased.read_parquet_sql("symbol_details/forecast_express")
+                    for er in leased.cursor.execute(
+                        f"""
+                        SELECT source_kind, end_date, pit_ann_date, forecast_type,
+                               p_change_min, p_change_max, revenue, n_income,
+                               prior_net_profit, recomputed_yoy, is_turnaround, dedu_status
+                        FROM {fe_src}
+                        WHERE ts_code = ? AND pit_ann_date <= ?
+                        ORDER BY pit_ann_date DESC, end_date DESC
+                        LIMIT 20
+                        """,
+                        [ts_code, eff_date],
+                    ).fetchall():
+                        fc_rows.append(
+                            {
+                                "source_kind": er[0],
+                                "end_date": er[1].isoformat() if er[1] else None,
+                                "pit_ann_date": er[2].isoformat() if er[2] else None,
+                                "forecast_type": er[3],
+                                "p_change_min": _clean_num(er[4]),
+                                "p_change_max": _clean_num(er[5]),
+                                "revenue": _clean_num(er[6]),
+                                "n_income": _clean_num(er[7]),
+                                "prior_net_profit": _clean_num(er[8]),
+                                "recomputed_yoy": _clean_num(er[9]),
+                                "is_turnaround": bool(er[10]),
+                                "dedu_status": er[11],
+                            }
+                        )
+
+                div_rows: list[dict[str, Any]] = []
+                if leased.has_table("symbol_details/dividend"):
+                    dv_src = leased.read_parquet_sql("symbol_details/dividend")
+                    raw_div = leased.cursor.execute(
+                        f"""
+                        SELECT ts_code, end_date, ann_date, imp_ann_date, ex_date, div_proc, stk_div, cash_div_tax
+                        FROM {dv_src}
+                        WHERE ts_code = ?
+                          AND (
+                              (COALESCE(div_proc, '') = '实施' AND COALESCE(imp_ann_date, ann_date) <= ?)
+                              OR (COALESCE(div_proc, '') <> '实施' AND ann_date <= ?)
+                          )
+                        """,
+                        [ts_code, eff_date, eff_date],
+                    ).fetchall()
+                    if raw_div:
+                        import polars as pl
+
+                        div_df = pl.DataFrame(
+                            [
+                                {
+                                    "ts_code": dr[0],
+                                    "end_date": dr[1],
+                                    "ann_date": dr[2],
+                                    "imp_ann_date": dr[3],
+                                    "ex_date": dr[4],
+                                    "div_proc": dr[5],
+                                    "stk_div": dr[6],
+                                    "cash_div_tax": dr[7],
+                                }
+                                for dr in raw_div
+                            ]
+                        )
+                        for d_item in filter_pit_dividends(div_df, as_of_date=eff_date)[
+                            :20
+                        ]:
+                            div_rows.append(
+                                {
+                                    "end_date": d_item["end_date"].isoformat()
+                                    if d_item["end_date"]
+                                    else None,
+                                    "ann_date": d_item["ann_date"].isoformat()
+                                    if d_item["ann_date"]
+                                    else None,
+                                    "imp_ann_date": d_item["imp_ann_date"].isoformat()
+                                    if d_item["imp_ann_date"]
+                                    else None,
+                                    "ex_date": d_item["ex_date"].isoformat()
+                                    if d_item["ex_date"]
+                                    else None,
+                                    "div_proc": d_item["div_proc"],
+                                    "ex_effective": bool(d_item["ex_effective"]),
+                                    "stk_div": _clean_num(d_item["stk_div"]),
+                                    "cash_div_tax": _clean_num(d_item["cash_div_tax"]),
+                                }
+                            )
+
+                return build_v2_envelope(
+                    {
+                        "ts_code": ts_code,
+                        "tab": "finance",
+                        "fundamentals_pit": periods,
+                        "fund_change": fund_change,
+                        "forecast_express": fc_rows,
+                        "dividends": div_rows,
+                    },
+                    snapshot_seq=leased.snapshot_seq,
+                    trade_date=eff_date,
+                )
+
+            # tab_name == "chips"
+            is_hist = (
+                leased.latest_trade_date is not None
+                and eff_date < leased.latest_trade_date
+            )
+            hn_rows: list[dict[str, Any]] = []
+            if leased.has_table("symbol_details/holdernumber"):
+                hn_src = leased.read_parquet_sql("symbol_details/holdernumber")
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT end_date, ann_date, holder_num
+                    FROM {hn_src}
+                    WHERE ts_code = ? AND ann_date <= ?
+                    ORDER BY end_date DESC, ann_date DESC
+                    LIMIT 20
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    hn_rows.append(
+                        {
+                            "end_date": r[0].isoformat() if r[0] else None,
+                            "ann_date": r[1].isoformat() if r[1] else None,
+                            "holder_num": int(r[2]) if r[2] is not None else None,
+                        }
+                    )
+
+            top10_rows: list[dict[str, Any]] = []
+            if leased.has_table("symbol_details/top10"):
+                t10_src = leased.read_parquet_sql("symbol_details/top10")
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT end_date, ann_date, holder_name, hold_amount, hold_ratio,
+                           hold_float_ratio, hold_change, holder_type
+                    FROM {t10_src}
+                    WHERE ts_code = ? AND ann_date <= ?
+                    ORDER BY end_date DESC, hold_amount DESC NULLS LAST
+                    LIMIT 20
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    top10_rows.append(
+                        {
+                            "end_date": r[0].isoformat() if r[0] else None,
+                            "ann_date": r[1].isoformat() if r[1] else None,
+                            "holder_name": r[2],
+                            "hold_amount": _clean_num(r[3]),
+                            "hold_ratio": _clean_num(r[4]),
+                            "hold_float_ratio": _clean_num(r[5]),
+                            "hold_change": _clean_num(r[6]),
+                            "holder_type": r[7],
+                        }
+                    )
+
+            ht_rows: list[dict[str, Any]] = []
+            if leased.has_table("symbol_details/holdertrade"):
+                ht_src = leased.read_parquet_sql("symbol_details/holdertrade")
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT ann_date, holder_name, holder_type, in_de, change_vol, change_ratio, total_share
+                    FROM {ht_src}
+                    WHERE ts_code = ? AND ann_date <= ?
+                    ORDER BY ann_date DESC
+                    LIMIT 30
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    ht_rows.append(
+                        {
+                            "ann_date": r[0].isoformat() if r[0] else None,
+                            "holder_name": r[1],
+                            "holder_type": r[2],
+                            "in_de": r[3],
+                            "change_vol": _clean_num(r[4]),
+                            "change_ratio": _clean_num(r[5]),
+                            "total_share": _clean_num(r[6]),
+                        }
+                    )
+
+            pl_rows: list[dict[str, Any]] = []
+            if leased.has_table("symbol_details/pledge"):
+                pl_src = leased.read_parquet_sql("symbol_details/pledge")
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT end_date, pledge_count, unrest_pledge, rest_pledge, total_share, pledge_ratio
+                    FROM {pl_src}
+                    WHERE ts_code = ? AND end_date <= ?
+                    ORDER BY end_date DESC
+                    LIMIT 20
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    pl_rows.append(
+                        {
+                            "end_date": r[0].isoformat() if r[0] else None,
+                            "pledge_count": int(r[1]) if r[1] is not None else None,
+                            "unrest_pledge": _clean_num(r[2]),
+                            "rest_pledge": _clean_num(r[3]),
+                            "total_share": _clean_num(r[4]),
+                            "pledge_ratio": _clean_num(r[5]),
+                            "pit_caveat": "NON_PIT_END_DATE" if is_hist else None,
+                        }
+                    )
+
+            rp_rows: list[dict[str, Any]] = []
+            if leased.has_table("symbol_details/repurchase"):
+                rp_src = leased.read_parquet_sql("symbol_details/repurchase")
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT ann_date, end_date, proc, vol, amount, high_limit, low_limit
+                    FROM {rp_src}
+                    WHERE ts_code = ? AND ann_date <= ?
+                    ORDER BY ann_date DESC
+                    LIMIT 20
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    rp_rows.append(
+                        {
+                            "ann_date": r[0].isoformat() if r[0] else None,
+                            "end_date": r[1].isoformat() if r[1] else None,
+                            "proc": r[2],
+                            "vol": _clean_num(r[3]),
+                            "amount": _clean_num(r[4]),
+                            "high_limit": _clean_num(r[5]),
+                            "low_limit": _clean_num(r[6]),
+                        }
+                    )
+
+            bt_rows: list[dict[str, Any]] = []
+            if leased.has_table("symbol_details/block_trade"):
+                bt_src = leased.read_parquet_sql("symbol_details/block_trade")
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT trade_date, row_seq, price, vol, amount, discount_ratio, buyer, seller
+                    FROM {bt_src}
+                    WHERE ts_code = ? AND trade_date <= ?
+                    ORDER BY trade_date DESC, row_seq ASC
+                    LIMIT 30
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    bt_rows.append(
+                        {
+                            "trade_date": r[0].isoformat() if r[0] else None,
+                            "row_seq": int(r[1]) if r[1] is not None else 0,
+                            "price": _clean_num(r[2]),
+                            "vol": _clean_num(r[3]),
+                            "amount": _clean_num(r[4]),
+                            "discount_ratio": _clean_num(r[5]),
+                            "buyer": r[6],
+                            "seller": r[7],
+                        }
+                    )
+
+            return build_v2_envelope(
+                {
+                    "ts_code": ts_code,
+                    "tab": "chips",
+                    "top10_note": "十大流通股东榜外不等于清仓",
+                    "pledge_pit_caveat": "NON_PIT_END_DATE" if is_hist else None,
+                    "holdernumber": hn_rows,
+                    "top10_floatholders": top10_rows,
+                    "holdertrade": ht_rows,
+                    "pledge": pl_rows,
+                    "repurchase": rp_rows,
+                    "block_trade": bt_rows,
                 },
                 snapshot_seq=leased.snapshot_seq,
                 trade_date=eff_date,
@@ -894,9 +1431,175 @@ class ProV2ApiRouter:
                         }
                     )
 
+            thermometer: dict[str, Any] | None = None
+            if leased.has_table("market_thermometer"):
+                th_src = leased.read_parquet_sql("market_thermometer")
+                th_row = leased.cursor.execute(
+                    f"""
+                    SELECT regime_period, thermometer_eod, thermometer_full,
+                           eod_dim_coverage, full_dim_coverage, mkt02_breadth_delta3,
+                           market_env_label, raw_env_label, env_display_status,
+                           trend_axis, breadth_axis, participation_axis, pressure_axis,
+                           hsgt_channel_closed, hsgt_status, eod_ready, full_ready,
+                           raw_hs300_trend, raw_style_scissor, raw_amount_ma20_yuan,
+                           raw_advance_ratio, raw_seal_rate, raw_max_streak,
+                           max_streak_is_lower_bound, raw_hsgt_net_m, raw_margin_delta_rzye,
+                           pct_trend_scissor, pct_amount_ma20, pct_advance_ratio,
+                           pct_limit_heat, pct_hsgt_net, pct_margin_delta, change_summary
+                    FROM {th_src}
+                    WHERE trade_date = ?
+                    LIMIT 1
+                    """,
+                    [eff_date],
+                ).fetchone()
+                if th_row is not None:
+                    thermometer = {
+                        "regime_period": th_row[0],
+                        "thermometer_eod": _clean_num(th_row[1]),
+                        "thermometer_full": _clean_num(th_row[2]),
+                        "eod_dim_coverage": th_row[3],
+                        "full_dim_coverage": th_row[4],
+                        "mkt02_breadth_delta3": _clean_num(th_row[5]),
+                        "market_env_label": th_row[6],
+                        "raw_env_label": th_row[7],
+                        "env_display_status": th_row[8],
+                        "axes": {
+                            "trend": th_row[9],
+                            "breadth": th_row[10],
+                            "participation": th_row[11],
+                            "pressure": th_row[12],
+                        },
+                        "hsgt_channel_closed": bool(th_row[13]),
+                        "hsgt_status": th_row[14],
+                        "eod_ready": bool(th_row[15]),
+                        "full_ready": bool(th_row[16]),
+                        "dimensions": {
+                            "trend_scissor": {
+                                "pct250": _clean_num(th_row[26]),
+                                "raw_hs300_trend": _clean_num(th_row[17]),
+                                "raw_style_scissor": _clean_num(th_row[18]),
+                            },
+                            "amount_ma20": {
+                                "pct250": _clean_num(th_row[27]),
+                                "raw_amount_ma20_yuan": _clean_num(th_row[19]),
+                            },
+                            "advance_ratio": {
+                                "pct250": _clean_num(th_row[28]),
+                                "raw_advance_ratio": _clean_num(th_row[20]),
+                            },
+                            "limit_heat": {
+                                "pct250": _clean_num(th_row[29]),
+                                "raw_seal_rate": _clean_num(th_row[21]),
+                                "raw_max_streak": _clean_num(th_row[22]),
+                                "max_streak_is_lower_bound": bool(th_row[23]),
+                            },
+                            "hsgt_net": {
+                                "pct250": _clean_num(th_row[30]),
+                                "raw_hsgt_net_m": _clean_num(th_row[24]),
+                            },
+                            "margin_delta": {
+                                "pct250": _clean_num(th_row[31]),
+                                "raw_margin_delta_rzye": _clean_num(th_row[25]),
+                            },
+                        },
+                        "change_summary": th_row[32],
+                    }
+
+            inst_net_buy_top10: list[dict[str, Any]] = []
+            if leased.has_table("symbol_details/top_list_inst") and leased.has_table(
+                "dims/stock_basic"
+            ):
+                ti_src = leased.read_parquet_sql("symbol_details/top_list_inst")
+                sb_src = leased.read_parquet_sql("dims/stock_basic")
+                for ir in leased.cursor.execute(
+                    f"""
+                    WITH dedup_1d AS (
+                        SELECT DISTINCT ts_code, trade_date, side, exalter,
+                               ROUND(COALESCE(buy, 0), 4) AS buy_r,
+                               ROUND(COALESCE(sell, 0), 4) AS sell_r
+                        FROM {ti_src}
+                        WHERE trade_date = ? AND board_span = '1D' AND exalter = '机构专用'
+                    )
+                    SELECT d.ts_code, sb.name,
+                           SUM(d.buy_r) AS inst_buy_1d,
+                           SUM(d.sell_r) AS inst_sell_1d,
+                           SUM(d.buy_r - d.sell_r) AS inst_net_buy_1d,
+                           COUNT(*) AS seat_count
+                    FROM dedup_1d d
+                    JOIN {sb_src} sb ON sb.ts_code = d.ts_code
+                    WHERE COALESCE(sb.is_bj, FALSE) = FALSE
+                    GROUP BY d.ts_code, sb.name
+                    HAVING SUM(d.buy_r - d.sell_r) > 0
+                    ORDER BY inst_net_buy_1d DESC, d.ts_code ASC
+                    LIMIT 10
+                    """,
+                    [eff_date],
+                ).fetchall():
+                    inst_net_buy_top10.append(
+                        {
+                            "ts_code": str(ir[0]),
+                            "name": str(ir[1] or ir[0]),
+                            "inst_buy_1d": _clean_num(ir[2]),
+                            "inst_sell_1d": _clean_num(ir[3]),
+                            "inst_net_buy_1d": _clean_num(ir[4]),
+                            "dedup_seat_count": int(ir[5] or 0),
+                        }
+                    )
+
+            high_growth_turnaround: list[dict[str, Any]] = []
+            if leased.has_table("symbol_details/forecast_express") and leased.has_table(
+                "dims/stock_basic"
+            ):
+                fe_src = leased.read_parquet_sql("symbol_details/forecast_express")
+                sb_src = leased.read_parquet_sql("dims/stock_basic")
+                for gr in leased.cursor.execute(
+                    f"""
+                    WITH pref AS (
+                        SELECT ts_code, source_kind, end_date, pit_ann_date,
+                               forecast_type, recomputed_yoy, is_turnaround,
+                               n_income, prior_net_profit,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY ts_code, end_date
+                                   ORDER BY CASE WHEN source_kind = 'EXPRESS' THEN 0 ELSE 1 END ASC,
+                                            pit_ann_date DESC
+                               ) AS rn
+                        FROM {fe_src}
+                        WHERE pit_ann_date <= ?
+                    )
+                    SELECT p.ts_code, sb.name, p.source_kind, p.end_date, p.pit_ann_date,
+                           p.forecast_type, p.recomputed_yoy, p.is_turnaround
+                    FROM pref p
+                    JOIN {sb_src} sb ON sb.ts_code = p.ts_code
+                    WHERE p.rn = 1
+                      AND p.pit_ann_date = ?
+                      AND COALESCE(sb.is_bj, FALSE) = FALSE
+                      AND (COALESCE(p.is_turnaround, FALSE) = TRUE OR COALESCE(p.recomputed_yoy, -999) >= 0.30)
+                    ORDER BY COALESCE(p.is_turnaround, FALSE) DESC,
+                             COALESCE(p.recomputed_yoy, -999) DESC,
+                             p.ts_code ASC
+                    LIMIT 30
+                    """,
+                    [eff_date, eff_date],
+                ).fetchall():
+                    high_growth_turnaround.append(
+                        {
+                            "ts_code": str(gr[0]),
+                            "name": str(gr[1] or gr[0]),
+                            "source_kind": gr[2],
+                            "end_date": gr[3].isoformat() if gr[3] else None,
+                            "pit_ann_date": gr[4].isoformat() if gr[4] else None,
+                            "forecast_type": gr[5],
+                            "recomputed_yoy": _clean_num(gr[6]),
+                            "is_turnaround": bool(gr[7]),
+                        }
+                    )
+
             return build_v2_envelope(
                 {
                     "limits": {"max_sectors": 15, "max_stocks": 30},
+                    "thermometer": thermometer,
+                    "inst_net_buy_top10": inst_net_buy_top10,
+                    "high_growth_turnaround": high_growth_turnaround,
                     "radar_sectors": radar_sectors,
                     "radar_stocks": radar_stocks,
                     "priority_top": priority_top,
@@ -1705,6 +2408,32 @@ def build_fastapi_router(
         return _strict_json(
             get_router()._get_stock_profile(
                 _q(ts_code=ts_code, symbol=symbol, trade_date=trade_date)
+            )
+        )
+
+    @api.get(
+        "/stock/tab",
+        tags=["个股研究"],
+        summary="个股深度详情懒加载 Tab（fund / finance / chips）",
+    )
+    def stock_tab(
+        ts_code: str | None = Query(default=None, description="Tushare 规范代码"),
+        symbol: str | None = Query(default=None, description="ts_code 兼容别名"),
+        name: str = Query(..., description="Tab 名称：fund | finance | chips"),
+        trade_date: str | None = Query(
+            default=None, description="研究交易日 YYYY-MM-DD"
+        ),
+        limit: str | None = Query(default=None, description="明细条数上限（1..250）"),
+    ) -> Response:
+        return _strict_json(
+            get_router()._get_stock_tab(
+                _q(
+                    ts_code=ts_code,
+                    symbol=symbol,
+                    name=name,
+                    trade_date=trade_date,
+                    limit=limit,
+                )
             )
         )
 
