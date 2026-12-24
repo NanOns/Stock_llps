@@ -12,7 +12,9 @@ import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-OPEN_END_DATE_SENTINEL = date(9999, 12, 31)
+from stock_a.pro_v2.config import get_default_regime_calendar
+
+OPEN_END_DATE_SENTINEL = get_default_regime_calendar().open_end_date
 
 _TYPE_MAP: dict[str, pa.DataType] = {
     "cat": pa.dictionary(pa.int32(), pa.string()),

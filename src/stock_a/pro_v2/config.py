@@ -6,6 +6,7 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -390,3 +391,49 @@ def load_pro_v2_config(
         core_index_codes=tuple(x["ts_code"] for x in enabled_items),
         primary_index_code=primary_code,
     )
+
+
+@lru_cache(maxsize=1)
+def get_default_regime_calendar() -> RegimeCalendarContract:
+    """从官方合同文件读取默认制度变更日历（零硬编码日期）。"""
+    runtime_cfg, _ = load_runtime_config()
+    config_root = Path(runtime_cfg["paths"]["configuration_root"]).resolve(strict=True)
+    return load_regime_calendar_contract(config_root)
+
+
+@lru_cache(maxsize=1)
+def get_style_scissor_index_codes() -> tuple[str, str]:
+    """从官方市场参考指数合同读取大盘/小盘风格剪刀差指数对 (HS300, CSI1000)。"""
+    runtime_cfg, _ = load_runtime_config()
+    config_root = Path(runtime_cfg["paths"]["configuration_root"]).resolve(strict=True)
+    idx_contract = load_market_reference_indices_contract(config_root)
+    by_official = {
+        str(item["official_code"]): str(item["ts_code"])
+        for item in idx_contract.get("indices", [])
+        if item.get("official_code") and item.get("ts_code")
+    }
+    for pair in idx_contract.get("style_spread_pairs", []):
+        if pair.get("pair_id") == "LARGE_VS_SMALL_300_1000":
+            left = by_official.get(str(pair["left_official_code"]))
+            right = by_official.get(str(pair["right_official_code"]))
+            if left and right:
+                return left, right
+    raise ProV2ConfigError(
+        "PRO_V2_STYLE_SCISSOR_CONTRACT_MISSING",
+        "market-reference-indices.json 缺少 LARGE_VS_SMALL_300_1000 风格剪刀差指数对",
+    )
+
+
+@lru_cache(maxsize=1)
+def load_dev_server_binding() -> tuple[str, int]:
+    """从 runtime.defaults.json 读取 DEV 本地服务绑定地址与端口（零硬编码端口）。"""
+    runtime_cfg, _ = load_runtime_config()
+    dev_srv = runtime_cfg.get("services", {}).get("development", {})
+    host = str(dev_srv.get("host") or "").strip()
+    port = dev_srv.get("port")
+    if not host or type(port) is not int or port <= 0:
+        raise ProV2ConfigError(
+            "PRO_V2_DEV_SERVICE_CONFIG_INVALID",
+            "runtime.defaults.json 缺少合法的 services.development.host/port",
+        )
+    return host, port

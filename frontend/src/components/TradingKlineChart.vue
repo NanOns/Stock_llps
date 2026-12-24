@@ -2,6 +2,7 @@
 import { ColorType, createChart, CrosshairMode } from "lightweight-charts";
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useTerminalStore } from "../stores/terminal.js";
+import { fmtAmt, fmtNum as fmt } from "../utils/format.js";
 
 const store = useTerminalStore();
 
@@ -295,18 +296,6 @@ function applyVisibleRange(barsCount) {
     from: Math.max(0, renderedCount - barsCount),
     to: renderedCount + 4,
   });
-}
-
-function fmt(v, d = 2) {
-  if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
-  return Number(v).toFixed(d);
-}
-function fmtAmt(v) {
-  if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
-  const n = Number(v);
-  if (n >= 1e8) return `${(n / 1e8).toFixed(2)}亿`;
-  if (n >= 1e4) return `${(n / 1e4).toFixed(1)}万`;
-  return n.toFixed(0);
 }
 
 let lastPeriod = props.period;

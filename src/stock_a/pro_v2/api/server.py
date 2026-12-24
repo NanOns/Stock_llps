@@ -20,12 +20,15 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from stock_a.pro_v2.api.router import ProV2ApiRouter, build_fastapi_router
 from stock_a.pro_v2.api.serializers import dumps_strict_json
-from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
+from stock_a.pro_v2.config import (
+    ProV2Config,
+    load_dev_server_binding,
+    load_pro_v2_config,
+)
 from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
 from stock_a.pro_v2.scheduler.pg_state import apply_migrations
 
-_HOST = "127.0.0.1"
-_PORT = 28766
+_HOST, _PORT = load_dev_server_binding()
 
 _FRONTEND_MIME: dict[str, str] = {
     ".html": "text/html; charset=utf-8",

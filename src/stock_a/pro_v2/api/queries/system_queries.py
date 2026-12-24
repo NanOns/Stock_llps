@@ -1,0 +1,284 @@
+"""目录、波段状态、初始化、任务审计与诊断查询模块。"""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+from typing import Any
+
+from stock_a.pro_v2.api.common import (
+    _clean_num,
+    _parse_bool_param,
+    _parse_date_param,
+    _parse_int_param,
+    _pure_code,
+)
+from stock_a.pro_v2.api.serializers import build_v2_envelope, sanitize_json_value
+from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
+from stock_a.pro_v2.config import PRO_V2_TARGET_DB
+from stock_a.pro_v2.scheduler.pg_state import (
+    connect_v2,
+    get_active_snapshot,
+    list_job_runs,
+    list_missing_wave_sources,
+    list_wave_source_statuses_for_date,
+    list_wave_watermarks_for_date,
+)
+
+
+def get_catalog(ctx: Any) -> dict[str, Any]:
+    try:
+        with ctx.reader.leased_cursor() as leased:
+            cs_src = leased.read_parquet_sql("daily_cross_section")
+            rows = leased.cursor.execute(
+                f"""
+                SELECT
+                    trade_date,
+                    COUNT(*) AS total_count,
+                    SUM(CASE WHEN bar_state = 'ACTUAL' THEN 1 ELSE 0 END) AS actual_count,
+                    SUM(CASE WHEN is_research_universe THEN 1 ELSE 0 END) AS universe_count
+                FROM {cs_src}
+                WHERE (? IS NULL OR trade_date <= ?)
+                GROUP BY trade_date
+                HAVING SUM(CASE WHEN bar_state = 'ACTUAL' THEN 1 ELSE 0 END) > 0
+                ORDER BY trade_date ASC
+                """,
+                [leased.latest_trade_date, leased.latest_trade_date],
+            ).fetchall()
+            dates = [
+                r[0].isoformat() if isinstance(r[0], date) else str(r[0]) for r in rows
+            ]
+            versions = [
+                {
+                    "session_date": d,
+                    "total_count": int(r[1]),
+                    "actual_count": int(r[2]),
+                    "universe_count": int(r[3]),
+                    "raw_coverage_status": "COMPLETE" if int(r[2]) > 0 else "EMPTY",
+                    "qfq_coverage_status": "COMPLETE" if int(r[2]) > 0 else "EMPTY",
+                }
+                for d, r in zip(dates, rows, strict=True)
+            ]
+            latest_td = (
+                dates[-1]
+                if dates
+                else (
+                    leased.latest_trade_date.isoformat()
+                    if leased.latest_trade_date
+                    else None
+                )
+            )
+            return build_v2_envelope(
+                {
+                    "initialized": True,
+                    "state": "READY" if dates else "EMPTY_SNAPSHOT",
+                    "engine": "PRO_V2",
+                    "database": PRO_V2_TARGET_DB,
+                    "latest_trade_date": latest_td,
+                    "dates": dates,
+                    "core_ready_dates": dates,
+                    "versions": versions,
+                    "snapshot_dir": leased.snapshot_dir,
+                },
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=latest_td,
+            )
+    except LakeUninitializedError:
+        return build_v2_envelope(
+            {
+                "initialized": False,
+                "state": "LAKE_UNINITIALIZED",
+                "engine": "PRO_V2",
+                "database": PRO_V2_TARGET_DB,
+                "latest_trade_date": None,
+                "dates": [],
+                "core_ready_dates": [],
+                "versions": [],
+                "message": "数据湖尚未初始化，请前往「数据初始化」完成首次冷启动。",
+            },
+            snapshot_seq=0,
+            trade_date=None,
+        )
+
+
+def get_status(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
+    req_date = _parse_date_param(query.get("trade_date"), "trade_date")
+    with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
+        active = get_active_snapshot(conn)
+        if active is None:
+            return build_v2_envelope(
+                {
+                    "initialized": False,
+                    "state": "LAKE_UNINITIALIZED",
+                    "day_status": "LAKE_UNINITIALIZED",
+                    "waves": [],
+                    "sources": [],
+                    "running_async": ctx.orchestrator.is_running_async(),
+                },
+                snapshot_seq=0,
+                trade_date=None,
+            )
+        eff_date = req_date or active.latest_trade_date
+        if eff_date is None:
+            return build_v2_envelope(
+                {
+                    "initialized": True,
+                    "state": "EMPTY_SNAPSHOT",
+                    "day_status": "EMPTY_SNAPSHOT",
+                    "waves": [],
+                    "sources": [],
+                    "running_async": ctx.orchestrator.is_running_async(),
+                },
+                snapshot_seq=active.snapshot_seq,
+                trade_date=None,
+            )
+        # 严格按所请求的历史日/目标日查询，绝不拿今日状态冒充历史日
+        waves = list_wave_watermarks_for_date(conn, trade_date=eff_date)
+        sources = list_wave_source_statuses_for_date(conn, trade_date=eff_date)
+        w1_row = next((w for w in waves if w["wave_code"] == "W1"), None)
+        if w1_row is None:
+            day_status = "NOT_COMPUTED"
+        elif w1_row["status"] == "READY":
+            day_status = "CORE_READY"
+        else:
+            day_status = w1_row["status"]
+        return build_v2_envelope(
+            {
+                "initialized": True,
+                "state": "READY",
+                "day_status": day_status,
+                "is_historical_view": (
+                    active.latest_trade_date is not None
+                    and eff_date < active.latest_trade_date
+                ),
+                "latest_trade_date": (
+                    active.latest_trade_date.isoformat()
+                    if active.latest_trade_date
+                    else None
+                ),
+                "waves": waves,
+                "sources": sources,
+                "running_async": ctx.orchestrator.is_running_async(),
+            },
+            snapshot_seq=active.snapshot_seq,
+            trade_date=eff_date,
+        )
+
+
+def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
+    today = date.today()
+    end_d = _parse_date_param(body.get("end_date"), "end_date") or today
+    start_d = _parse_date_param(body.get("start_date"), "start_date") or (
+        end_d - timedelta(days=90)
+    )
+    raw_codes = body.get("ts_codes")
+    ts_codes = (
+        [str(c).strip() for c in raw_codes if str(c).strip()]
+        if isinstance(raw_codes, list) and raw_codes
+        else None
+    )
+    sync = _parse_bool_param(body.get("sync"), False)
+    kwargs = {
+        "start_date": start_d,
+        "end_date": end_d,
+        "ts_codes": ts_codes,
+        "fetch_sw_industry": _parse_bool_param(body.get("fetch_sw_industry"), False),
+    }
+    if sync:
+        res = ctx.orchestrator.run_minimal_init(**kwargs)
+        return build_v2_envelope(
+            {
+                "job_run_id": res.job_run_id,
+                "status": res.status,
+                "processed_dates": [d.isoformat() for d in res.processed_dates],
+                "snapshot_dir": res.snapshot_dir,
+                "missing_sources": list(res.missing_sources),
+                "elapsed_ms": res.elapsed_ms,
+                "summary": res.summary,
+            },
+            snapshot_seq=res.snapshot_seq or 0,
+            trade_date=res.processed_dates[-1] if res.processed_dates else end_d,
+        )
+    return ctx.orchestrator.start_async(mode="INITIALIZE", kwargs=kwargs)
+
+
+def get_jobs_runs(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
+    limit = _parse_int_param(query.get("limit"), 30, min_value=1, max_value=200)
+    with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
+        active = get_active_snapshot(conn)
+        runs = list_job_runs(conn, limit=limit)
+    return build_v2_envelope(
+        {
+            "runs": runs,
+            "running_async": ctx.orchestrator.is_running_async(),
+        },
+        snapshot_seq=active.snapshot_seq if active else 0,
+        trade_date=active.latest_trade_date if active else None,
+    )
+
+
+def post_jobs_trigger(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
+    end_d = (
+        _parse_date_param(
+            body.get("target_end_date") or body.get("end_date"), "target_end_date"
+        )
+        or date.today()
+    )
+    raw_codes = body.get("ts_codes")
+    ts_codes = (
+        [str(c).strip() for c in raw_codes if str(c).strip()]
+        if isinstance(raw_codes, list) and raw_codes
+        else None
+    )
+    sync = _parse_bool_param(body.get("sync"), False)
+    kwargs = {"target_end_date": end_d, "ts_codes": ts_codes}
+    if sync:
+        res = ctx.orchestrator.run_daily_catchup(**kwargs)
+        return build_v2_envelope(
+            {
+                "job_run_id": res.job_run_id,
+                "status": res.status,
+                "processed_dates": [d.isoformat() for d in res.processed_dates],
+                "snapshot_dir": res.snapshot_dir,
+                "missing_sources": list(res.missing_sources),
+                "elapsed_ms": res.elapsed_ms,
+                "summary": res.summary,
+            },
+            snapshot_seq=res.snapshot_seq or 0,
+            trade_date=res.processed_dates[-1] if res.processed_dates else end_d,
+        )
+    return ctx.orchestrator.start_async(mode="DAILY_CATCHUP", kwargs=kwargs)
+
+
+def get_diagnostics(ctx: Any) -> dict[str, Any]:
+    with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
+        active = get_active_snapshot(conn)
+        missing = list_missing_wave_sources(conn)
+        runs = list_job_runs(conn, limit=5)
+    return build_v2_envelope(
+        {
+            "database": PRO_V2_TARGET_DB,
+            "lake_root": str(ctx.config.lake_root),
+            "work_root": str(ctx.config.work_root),
+            "initialized": active is not None,
+            "active_snapshot_dir": active.active_snapshot_dir if active else None,
+            "latest_trade_date": (
+                active.latest_trade_date.isoformat()
+                if active and active.latest_trade_date
+                else None
+            ),
+            "missing_source_count": len(missing),
+            "missing_sources": [
+                {
+                    "trade_date": m["trade_date"].isoformat(),
+                    "wave_code": m["wave_code"],
+                    "source_name": m["source_name"],
+                    "status": m["status"],
+                    "missing_summary": m["missing_summary"],
+                }
+                for m in missing[:30]
+            ],
+            "recent_runs": runs,
+        },
+        snapshot_seq=active.snapshot_seq if active else 0,
+        trade_date=active.latest_trade_date if active else None,
+    )

@@ -25,10 +25,12 @@ from typing import Any
 
 import polars as pl
 
+from stock_a.pro_v2.compute._common import (
+    SW_FINANCIAL_L1_CODES,
+    safe_float as _safe_float,
+    to_decimal as _to_decimal,
+)
 from stock_a.research.fundamental import compare_reports
-
-# 申万 2021 一级行业金融类代码（银行、非银金融）
-SW_FINANCIAL_L1_CODES: frozenset[str] = frozenset({"801780.SI", "801790.SI"})
 
 # 标准会计报告期月日 -> 季度序号
 _QUARTER_MONTH_DAY: dict[tuple[int, int], int] = {
@@ -52,24 +54,6 @@ _DIV_STAGE_PRIORITY: dict[str, int] = {
 }
 _DIV_CANCELLED_KEYWORDS: tuple[str, ...] = ("未通过", "取消", "终止", "撤回", "不分配")
 _FORECAST_UNCERTAIN_KEYWORDS: tuple[str, ...] = ("不确定", "撤回", "取消")
-
-
-def _safe_float(val: Any) -> float | None:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(f) or math.isinf(f):
-        return None
-    return f
-
-
-def _to_decimal(val: float | None) -> Decimal | None:
-    if val is None:
-        return None
-    return Decimal(str(val))
 
 
 def _quarter_index(d: date) -> int | None:

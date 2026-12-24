@@ -17,6 +17,7 @@ import { useRouter } from "vue-router";
 import { apiGet } from "../api/client.js";
 import EChartPanel from "../components/EChartPanel.vue";
 import { useTerminalStore } from "../stores/terminal.js";
+import { fmtNum, fmtPct } from "../utils/format.js";
 
 const store = useTerminalStore();
 const router = useRouter();
@@ -29,16 +30,6 @@ const events = ref([]);
 const commonality = ref([]);
 
 let ctrlRef = null;
-
-function fmtPct(v) {
-  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
-  return `${(Number(v) * 100).toFixed(2)}%`;
-}
-
-function fmtNum(v, digits = 2) {
-  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
-  return Number(v).toFixed(digits);
-}
 
 const chartOption = computed(() => {
   const ex = store.excludeSt;

@@ -5,6 +5,10 @@ import { useRouter } from "vue-router";
 import { apiGet } from "../api/client.js";
 import EChartPanel from "../components/EChartPanel.vue";
 import { useTerminalStore } from "../stores/terminal.js";
+import { fmtNum as _fmtNum, fmtPct as _fmtPct } from "../utils/format.js";
+
+const fmtNum = (v, digits = 1) => _fmtNum(v, digits);
+const fmtPct = (v) => _fmtPct(v, 1);
 
 const store = useTerminalStore();
 const router = useRouter();
@@ -19,16 +23,6 @@ const basketLoading = ref(false);
 
 let boardCtrl = null;
 let basketCtrl = null;
-
-function fmtPct(v) {
-  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
-  return `${(Number(v) * 100).toFixed(1)}%`;
-}
-
-function fmtNum(v, digits = 1) {
-  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
-  return Number(v).toFixed(digits);
-}
 
 const chartOption = computed(() => {
   const top = [...sectors.value]

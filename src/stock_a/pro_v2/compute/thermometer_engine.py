@@ -29,6 +29,7 @@ from stock_a.domain.market_presentation import (
     market_environment_label,
     reduce_market_environment_display_series,
 )
+from stock_a.pro_v2.compute._common import safe_float as _safe_float
 from stock_a.pro_v2.compute.fund_flow_engine import (
     compute_market_margin_delta,
     evaluate_hsgt_series,
@@ -37,41 +38,13 @@ from stock_a.pro_v2.compute.fund_flow_engine import (
 from stock_a.pro_v2.compute.rolling_percentiles import (
     compute_thermometer_pct250_series,
 )
-from stock_a.pro_v2.config import load_pro_v2_config
+from stock_a.pro_v2.config import get_style_scissor_index_codes
 from stock_a.pro_v2.lake.schemas import create_empty_polars_df
 
 
 def _resolve_style_index_codes() -> tuple[str, str]:
     """从正式指数目录合同 market-reference-indices.json 读取大盘/小盘风格基准代码（零硬编码代码）。"""
-    import json
-
-    cfg = load_pro_v2_config()
-    idx_path = cfg.config_root / "contracts" / "market-reference-indices.json"
-    data = json.loads(idx_path.read_text(encoding="utf-8"))
-    large_code = ""
-    small_code = ""
-    for item in data.get("indices", []):
-        cat = str(item.get("category") or "")
-        code = str(item.get("ts_code") or "")
-        if cat == "SIZE_LARGE" and code:
-            large_code = code
-        elif cat == "SIZE_SMALL" and code:
-            small_code = code
-    if not large_code or not small_code:
-        raise ValueError("正式指数目录缺少 SIZE_LARGE 或 SIZE_SMALL 基准配置")
-    return large_code, small_code
-
-
-def _safe_float(val: Any) -> float | None:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(f) or math.isinf(f):
-        return None
-    return f
+    return get_style_scissor_index_codes()
 
 
 def _to_nan_array(values: list[float | None]) -> np.ndarray:

@@ -1,0 +1,126 @@
+"""Pro V2 API 公共参数解析、严格 JSON 响应封装与 Pydantic 请求模型。"""
+
+from __future__ import annotations
+
+import math
+from datetime import date
+from typing import Any
+
+from fastapi import Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from stock_a.pro_v2.api.serializers import dumps_strict_json
+
+
+def _parse_date_param(raw: Any, label: str, *, required: bool = False) -> date | None:
+    if raw is None or str(raw).strip() == "":
+        if required:
+            raise ValueError(f"缺少必填日期参数：{label}")
+        return None
+    text = str(raw).strip()
+    try:
+        parsed = date.fromisoformat(text)
+    except ValueError as err:
+        raise ValueError(f"日期参数 {label} 格式非法（需 YYYY-MM-DD）：{text}") from err
+    if parsed.isoformat() != text:
+        raise ValueError(f"日期参数 {label} 须为 YYYY-MM-DD：{text}")
+    return parsed
+
+
+def _parse_int_param(
+    raw: Any, default: int, *, min_value: int = 0, max_value: int = 5000
+) -> int:
+    if raw is None or str(raw).strip() == "":
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"整数参数不接受布尔值：{raw}")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"整数参数非法：{raw}") from err
+    if val < min_value or val > max_value:
+        raise ValueError(f"参数超出允许范围 [{min_value}, {max_value}]：{val}")
+    return val
+
+
+def _parse_bool_param(raw: Any, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"true", "1"}:
+            return True
+        if low in {"false", "0", ""}:
+            return False
+    raise ValueError(f"布尔参数非法：{raw}")
+
+
+def _clean_num(val: Any) -> float | None:
+    if val is None:
+        return None
+    f = float(val)
+    return None if (math.isnan(f) or math.isinf(f)) else f
+
+
+def _pure_code(ts_code: str) -> str:
+    return ts_code.split(".", 1)[0] if "." in ts_code else ts_code
+
+
+def q_dict(**raw: str | None) -> dict[str, str]:
+    """过滤 None 查询参数，构造紧凑字符串字典。"""
+    return {k: v for k, v in raw.items() if v is not None}
+
+
+def strict_json(payload: Any, status_code: int = 200) -> Response:
+    """严格 JSON 响应（拒绝 NaN/Inf，禁用缓存）。"""
+    return Response(
+        content=dumps_strict_json(payload),
+        status_code=status_code,
+        media_type="application/json; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+class StocksScreenRequest(BaseModel):
+    """POST /api/v2/stocks/screen 请求体。"""
+
+    model_config = ConfigDict(extra="allow")
+    trade_date: str | None = Field(default=None, description="交易日 YYYY-MM-DD")
+    q: str | None = Field(default=None, description="代码或简称模糊过滤")
+    page: int | str | None = Field(default=1, description="页码（>=1）")
+    page_size: int | str | None = Field(default=50, description="每页条数（1..200）")
+    only_research_universe: bool | str | None = Field(
+        default=False, description="仅看沪深正式研究池"
+    )
+    only_ma_bull: bool | str | None = Field(default=False, description="仅看多头排列")
+    sort_by: str | None = Field(default="rps20", description="排序字段")
+    sort_dir: str | None = Field(default="desc", description="排序方向 asc/desc")
+
+
+class InitializeRunRequest(BaseModel):
+    """POST /api/v2/initialize/run 请求体。"""
+
+    model_config = ConfigDict(extra="allow")
+    start_date: str | None = Field(default=None, description="起始日 YYYY-MM-DD")
+    end_date: str | None = Field(default=None, description="结束日 YYYY-MM-DD")
+    ts_codes: list[str] | None = Field(
+        default=None, description="可选股票代码列表，空表示全市场"
+    )
+    fetch_sw_industry: bool | str | None = Field(
+        default=False, description="是否同步拉取申万行业"
+    )
+    sync: bool | str | None = Field(default=False, description="是否同步执行")
+
+
+class JobsTriggerRequest(BaseModel):
+    """POST /api/v2/jobs/trigger 请求体。"""
+
+    model_config = ConfigDict(extra="allow")
+    target_end_date: str | None = Field(
+        default=None, description="补齐截止交易日 YYYY-MM-DD"
+    )
+    end_date: str | None = Field(default=None, description="target_end_date 兼容别名")
+    ts_codes: list[str] | None = Field(default=None, description="可选股票代码列表")
+    sync: bool | str | None = Field(default=False, description="是否同步执行")

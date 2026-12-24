@@ -22,10 +22,12 @@ from typing import Any
 
 import polars as pl
 
-from stock_a.pro_v2.compute.financial_pit_engine import (
+from stock_a.pro_v2.compute._common import (
     SW_FINANCIAL_L1_CODES,
-    PitPeriodRecord,
+    safe_float as _safe_float,
+    safe_int as _safe_int,
 )
+from stock_a.pro_v2.compute.financial_pit_engine import PitPeriodRecord
 from stock_a.pro_v2.compute.fund_flow_engine import is_deep_discount_exact
 from stock_a.pro_v2.lake.schemas import POSITIVE_BIT_SPEC, RISK_BIT_SPEC
 
@@ -37,25 +39,6 @@ _REPURCHASE_TERMINATED_KEYWORDS: tuple[str, ...] = (
     "撤回",
     "失败",
 )
-
-
-def _safe_float(val: Any) -> float | None:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(f) or math.isinf(f):
-        return None
-    return f
-
-
-def _safe_int(val: Any) -> int | None:
-    f = _safe_float(val)
-    if f is None:
-        return None
-    return int(round(f))
 
 
 def _light_entry(

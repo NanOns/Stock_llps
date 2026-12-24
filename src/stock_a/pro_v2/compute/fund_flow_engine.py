@@ -21,29 +21,18 @@ from typing import Any
 
 import polars as pl
 
-from stock_a.pro_v2.config import load_pro_v2_config
+from stock_a.pro_v2.compute._common import safe_float as _safe_float
+from stock_a.pro_v2.config import get_default_regime_calendar
 from stock_a.pro_v2.lake.schemas import create_empty_polars_df
 
 
 def get_hsgt_disclosure_cutoff() -> date:
     """从制度日历合同读取北向日频净买入停披生效日（零硬编码日期）。"""
-    return load_pro_v2_config().regime_calendar.hsgt_net_buy_discontinued_effective
+    return get_default_regime_calendar().hsgt_net_buy_discontinued_effective
 
 
 _VALID_EXCHANGES_MARGIN = frozenset({"SSE", "SZSE"})
 _MAIN_RESEARCH_EXCHANGES = frozenset({"SSE", "SZSE"})
-
-
-def _safe_float(val: Any) -> float | None:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-    except (TypeError, ValueError):
-        return None
-    if math.isnan(f) or math.isinf(f):
-        return None
-    return f
 
 
 def _to_cents(val: float | None) -> int | None:
