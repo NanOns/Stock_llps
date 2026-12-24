@@ -1461,21 +1461,37 @@ def run_d0_d1_d2_risk_priority_pipeline(
 
     first_run_dt = run_dates[0]
     first_run_ord = date_to_ord[first_run_dt]
+    prior_anchor_last_obs_ord: dict[str, int] = {}
+    if prior_d1_anchors_df is not None and not prior_d1_anchors_df.is_empty():
+        if (
+            "anchor_id" in prior_d1_anchors_df.columns
+            and "last_obs_date" in prior_d1_anchors_df.columns
+        ):
+            for a_r in prior_d1_anchors_df.select(
+                ["anchor_id", "last_obs_date"]
+            ).iter_rows(named=True):
+                lod = a_r.get("last_obs_date")
+                if lod is not None and lod in date_to_ord:
+                    prior_anchor_last_obs_ord[str(a_r["anchor_id"])] = date_to_ord[lod]
     for sym_k, a_list in anchors_by_sym.items():
         for a_item in sorted(a_list, key=lambda x: x.created_ordinal):
             if a_item.anchor_type in {"RANGE_FLOOR", "RANGE_CEILING"}:
                 prior_range_anchor_by_sym[(sym_k, a_item.anchor_type)] = a_item
-                # 仅当前一会话确有该 RANGE 锚创建/达标时才置 True，避免跨多日误复用
+                # 前一会话确有创建或经 RANGE_DEDUP_REUSED 延续观测均置 True
+                last_ord = prior_anchor_last_obs_ord.get(
+                    a_item.anchor_id, a_item.created_ordinal
+                )
                 prior_range_qual_by_sym[(sym_k, a_item.anchor_type)] = (
                     a_item.created_ordinal == first_run_ord - 1
+                    or last_ord == first_run_ord - 1
                 )
 
     prior_primary_has_anchor_by_sym: dict[str, bool] = {}
     if prior_d2_states_df is not None and not prior_d2_states_df.is_empty():
-        max_d2_dt = prior_d2_states_df["trade_date"].max()
-        for d2_r in prior_d2_states_df.filter(
-            pl.col("trade_date") == max_d2_dt
-        ).iter_rows(named=True):
+        latest_prior_d2 = prior_d2_states_df.filter(
+            pl.col("trade_date") == pl.col("trade_date").max().over("ts_code")
+        )
+        for d2_r in latest_prior_d2.iter_rows(named=True):
             if d2_r.get("is_primary"):
                 p_sym = str(d2_r["ts_code"])
                 prior_primary_id_by_sym[p_sym] = str(d2_r["episode_id"])
@@ -1485,10 +1501,10 @@ def run_d0_d1_d2_risk_priority_pipeline(
 
     prior_cs_slice = cross_section_df.filter(pl.col("trade_date") < first_run_dt)
     if not prior_cs_slice.is_empty():
-        prev_cs_max_dt = prior_cs_slice["trade_date"].max()
-        for pcs_r in prior_cs_slice.filter(
-            pl.col("trade_date") == prev_cs_max_dt
-        ).iter_rows(named=True):
+        latest_prior_cs = prior_cs_slice.filter(
+            pl.col("trade_date") == pl.col("trade_date").max().over("ts_code")
+        )
+        for pcs_r in latest_prior_cs.iter_rows(named=True):
             p_code = str(pcs_r["ts_code"])
             rlb = pcs_r.get("risk_lower_bound")
             rub = pcs_r.get("risk_upper_bound")
@@ -1662,6 +1678,13 @@ def run_d0_d1_d2_risk_priority_pipeline(
             # 2. 构造 t-1 合法 FORMAL 父上下文（供 STRONG_PULLBACK 与 TREND_CONTINUE）
             prior_eps = d2_by_sym.get(code, [])
             formal_parents: list[FormalParentContext] = []
+            has_unknown_formal_parent = any(
+                bool(pep.episode_id)
+                and pep.episode_class == "FORMAL"
+                and pep.exit_ordinal is None
+                and pep.validity != "VALID"
+                for pep in prior_eps
+            )
             for pep in prior_eps:
                 if (
                     pep.episode_id
@@ -1724,7 +1747,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 target_date=td,
                 bars=win_bars,
                 parents=formal_parents,
-                prior_lineage_unknown=False,
+                prior_lineage_unknown=has_unknown_formal_parent,
                 common_gates=common_gates,
             )
             tc_res = evaluate_trend_continue(
@@ -1732,7 +1755,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 target_date=td,
                 bars=win_bars,
                 parents=formal_parents,
-                prior_lineage_unknown=False,
+                prior_lineage_unknown=has_unknown_formal_parent,
                 common_gates=common_gates,
                 core_ma_slope20_atr=ma_slope20_atr,
                 core_prior_high20=core_ph20,
@@ -2074,13 +2097,15 @@ def run_d0_d1_d2_risk_priority_pipeline(
             )
 
             # --- Step F: Priority V1 + ImprovementAge + Near-Miss ---
+            support_anchors = [a for a in sym_anchors if a.relation == "SUPPORT"]
             active_support_obs = [
                 obs_by_id[a.anchor_id]
-                for a in sym_anchors
-                if a.relation == "SUPPORT" and a.anchor_id in obs_by_id
+                for a in support_anchors
+                if a.anchor_id in obs_by_id
             ]
+            support_scope_complete = len(active_support_obs) == len(support_anchors)
             struct_rk, struct_lbl = resolve_structure_rank(
-                active_support_obs, scope_complete=True
+                active_support_obs, scope_complete=support_scope_complete
             )
 
             # 检测已存在锚 rank 上升
@@ -2130,7 +2155,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
             )
             day_priority_results[code] = prio_res
 
-            # Near-Miss 路径（LAUNCH_CONFIRM & RECOVERY_TURN）
+            # Near-Miss 路径（覆盖四场景：LAUNCH_CONFIRM / RECOVERY_TURN / STRONG_PULLBACK / TREND_CONTINUE）
             nm_paths: list[NearMissPathInput] = []
             for sc_res in (lc_res, rt_res):
                 if sc_res.raw_state != "FALSE":
@@ -2166,6 +2191,49 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         rps5_delta3_pp=rps5_d3,
                     )
                 )
+            for sc_res in (pb_res, tc_res):
+                for p_det in sc_res.parent_details:
+                    if p_det.get("raw_state") != "FALSE":
+                        continue
+                    p_preds = p_det.get("predicates") or {}
+                    hard_g = tuple(
+                        p.state for p in p_preds.values() if p.soft_kind is None
+                    )
+                    soft_p = tuple(
+                        SoftPredicateCheck(
+                            predicate_id=k,
+                            soft_kind=p.soft_kind,
+                            actual=p.value,
+                            threshold=p.threshold,
+                            operator=p.operator or ">=",
+                            atr_today=atr_today,
+                        )
+                        for k, p in p_preds.items()
+                        if p.soft_kind is not None
+                    )
+                    if not soft_p:
+                        continue
+                    pe_id = p_det.get("parent_episode_id")
+                    pk_id = p_det.get("peak_event_id")
+                    path_suffix = (
+                        f"{pe_id}:{pk_id}" if pk_id else str(pe_id or "DEFAULT")
+                    )
+                    nm_paths.append(
+                        NearMissPathInput(
+                            trade_date=td,
+                            ts_code=code,
+                            scenario=sc_res.scenario,
+                            path_id=f"{sc_res.scenario}:{path_suffix}",
+                            parent_episode_id=str(pe_id) if pe_id is not None else None,
+                            peak_id=str(pk_id) if pk_id is not None else None,
+                            common_safety_gates=common_gates,
+                            hard_gates=hard_g,
+                            raw_matched="FALSE",
+                            soft_predicates=soft_p,
+                            emergence_rank=prio_res.emergence_rank,
+                            rps5_delta3_pp=rps5_d3,
+                        )
+                    )
             if nm_paths:
                 all_near_miss_records.extend(evaluate_near_miss_paths(nm_paths))
 
@@ -2250,7 +2318,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         "entity_type": r.entity_type,
                         "entity_id": r.entity_id,
                         "event_type": r.event_type,
-                        "episode_id": r.episode_id,
+                        "episode_id": r.episode_id or "",
                         "event_id": r.event_id,
                         "scenario": r.scenario,
                         "is_primary_event": r.is_primary_event,
@@ -2310,56 +2378,57 @@ def run_d0_d1_d2_risk_priority_pipeline(
     updated_cs = sanitize_df(cross_section_df, "daily_cross_section")
     if cs_patch_rows:
         patch_df = pl.DataFrame(cs_patch_rows).with_columns(
-            pl.col("ts_code").cast(pl.String)
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.lit(True).alias("_cs_patched"),
+            ]
         )
         updated_cs = (
             updated_cs.with_columns(pl.col("ts_code").cast(pl.String))
             .join(patch_df, on=["trade_date", "ts_code"], how="left")
             .with_columns(
                 [
-                    pl.coalesce(
-                        [
-                            pl.col("_d0_signal").cast(pl.String),
-                            pl.col("d0_signal").cast(pl.String),
-                        ]
-                    ).alias("d0_signal"),
-                    pl.coalesce(
-                        [
-                            pl.col("_d1_structure").cast(pl.String),
-                            pl.col("d1_structure").cast(pl.String),
-                        ]
-                    ).alias("d1_structure"),
-                    pl.coalesce(
-                        [
-                            pl.col("_d2_state").cast(pl.String),
-                            pl.col("d2_state").cast(pl.String),
-                        ]
-                    ).alias("d2_state"),
-                    pl.coalesce(
-                        ["_active_d2_episode_count", "active_d2_episode_count"]
-                    ).alias("active_d2_episode_count"),
-                    pl.coalesce(["_risk_lower_bound", "risk_lower_bound"]).alias(
-                        "risk_lower_bound"
-                    ),
-                    pl.coalesce(["_risk_upper_bound", "risk_upper_bound"]).alias(
-                        "risk_upper_bound"
-                    ),
-                    pl.coalesce(
-                        [
-                            pl.col("_improvement_age_status").cast(pl.String),
-                            pl.col("improvement_age_status").cast(pl.String),
-                        ]
-                    ).alias("improvement_age_status"),
-                    pl.coalesce(
-                        ["_improvement_age_sessions", "improvement_age_sessions"]
-                    ).alias("improvement_age_sessions"),
-                    pl.coalesce(["_priority_v1_rank", "priority_v1_rank"]).alias(
-                        "priority_v1_rank"
-                    ),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_d0_signal").cast(pl.String))
+                    .otherwise(pl.col("d0_signal").cast(pl.String))
+                    .alias("d0_signal"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_d1_structure").cast(pl.String))
+                    .otherwise(pl.col("d1_structure").cast(pl.String))
+                    .alias("d1_structure"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_d2_state").cast(pl.String))
+                    .otherwise(pl.col("d2_state").cast(pl.String))
+                    .alias("d2_state"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_active_d2_episode_count"))
+                    .otherwise(pl.col("active_d2_episode_count"))
+                    .alias("active_d2_episode_count"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_risk_lower_bound"))
+                    .otherwise(pl.col("risk_lower_bound"))
+                    .alias("risk_lower_bound"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_risk_upper_bound"))
+                    .otherwise(pl.col("risk_upper_bound"))
+                    .alias("risk_upper_bound"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_improvement_age_status").cast(pl.String))
+                    .otherwise(pl.col("improvement_age_status").cast(pl.String))
+                    .alias("improvement_age_status"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_improvement_age_sessions"))
+                    .otherwise(pl.col("improvement_age_sessions"))
+                    .alias("improvement_age_sessions"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_priority_v1_rank"))
+                    .otherwise(pl.col("priority_v1_rank"))
+                    .alias("priority_v1_rank"),
                 ]
             )
             .drop(
                 [
+                    "_cs_patched",
                     "_d0_signal",
                     "_d1_structure",
                     "_d2_state",

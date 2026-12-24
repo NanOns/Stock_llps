@@ -542,6 +542,7 @@ def list_missing_wave_sources(
     *,
     start_date: date | None = None,
     end_date: date | None = None,
+    wave_codes: tuple[str, ...] | list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """查询指定日期范围内尚未就绪（需补拉或重试）的逐源缺口记录。"""
     clauses = ["status IN ('PENDING', 'WAIT_SOURCE_READY', 'FAILED', 'TRUNCATED')"]
@@ -552,6 +553,9 @@ def list_missing_wave_sources(
     if end_date is not None:
         clauses.append("trade_date <= %s")
         params.append(end_date)
+    if wave_codes:
+        clauses.append("wave_code = ANY(%s)")
+        params.append(list(wave_codes))
     sql = (
         "SELECT trade_date, wave_code, source_name, status, expected_count, actual_count, "
         "missing_summary, next_probe_at FROM stock.wave_source_status "

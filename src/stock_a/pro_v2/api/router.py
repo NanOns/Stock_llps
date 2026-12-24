@@ -750,7 +750,22 @@ class ProV2ApiRouter:
                     FROM {rd_src} r
                     LEFT JOIN {sb_src} sb ON sb.ts_code = r.entity_id
                     WHERE r.trade_date = ? AND r.entity_type = 'STOCK' AND r.is_primary_event = TRUE
-                    ORDER BY r.priority_group ASC, COALESCE(r.priority_rank, 999999) ASC, r.entity_id ASC
+                    ORDER BY
+                        CASE r.event_type
+                            WHEN 'INVALIDATED' THEN 0
+                            WHEN 'EXPIRED' THEN 1
+                            WHEN 'EXITED' THEN 2
+                            WHEN 'WEAKENED' THEN 3
+                            WHEN 'UPGRADED' THEN 4
+                            WHEN 'REENTERED' THEN 5
+                            WHEN 'FIRST_ENROLLED' THEN 6
+                            WHEN 'RISK_WORSENED' THEN 7
+                            WHEN 'RISK_IMPROVED' THEN 8
+                            ELSE 9
+                        END ASC,
+                        r.priority_group ASC,
+                        COALESCE(r.priority_rank, 999999) ASC,
+                        r.entity_id ASC
                     LIMIT 30
                     """,
                     [eff_date],
@@ -1201,6 +1216,7 @@ class ProV2ApiRouter:
                 )
 
             lift_col = "commonality_lift_ex_st" if exclude_st else "commonality_lift"
+            count_col = "limit_up_count_ex_st" if exclude_st else "limit_up_count"
             comm_rows = leased.cursor.execute(
                 f"""
                 SELECT sector_code, sector_name, member_count,
@@ -1212,8 +1228,8 @@ class ProV2ApiRouter:
                        evolution_migrated_in, evolution_migrated_out, evolution_streak_days
                 FROM {sec_src}
                 WHERE trade_date = ? AND CAST(sector_level AS VARCHAR) = 'L2'
-                  AND COALESCE(limit_up_count, 0) > 0
-                ORDER BY {lift_col} DESC NULLS LAST, limit_up_count DESC NULLS LAST, sector_code ASC
+                  AND COALESCE({count_col}, 0) > 0
+                ORDER BY {lift_col} DESC NULLS LAST, {count_col} DESC NULLS LAST, sector_code ASC
                 LIMIT 100
                 """,
                 [eff_date],

@@ -547,9 +547,10 @@ def build_daily_cross_section(
             ]
         )
     else:
+        # namechange_df 缺失或为空时，严禁静默把 is_st 填成 False（否则击穿下游涨停引擎 IS_ST_UNKNOWN 防护）
         df = df.with_columns(
             [
-                pl.lit(False).alias("is_st"),
+                pl.lit(None, dtype=pl.Boolean).alias("is_st"),
                 pl.lit(False).alias("is_delisting_period"),
             ]
         )

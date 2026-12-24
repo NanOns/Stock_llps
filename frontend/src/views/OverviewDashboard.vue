@@ -1,8 +1,8 @@
 <script setup>
-import { NButton, NCard, NDataTable, NGi, NGrid, NStatistic, NTag } from "naive-ui";
+import { NButton, NCard, NDataTable, NGi, NGrid, NStatistic, NTabPane, NTabs, NTag } from "naive-ui";
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { apiPost } from "../api/client.js";
+import { apiGet, apiPost } from "../api/client.js";
 import EChartPanel from "../components/EChartPanel.vue";
 import { useTerminalStore } from "../stores/terminal.js";
 
@@ -12,7 +12,12 @@ const router = useRouter();
 const topItems = ref([]);
 const totalStocks = ref(0);
 const loading = ref(false);
+const radarStocks = ref([]);
+const radarSectors = ref([]);
+const nearMissTop = ref([]);
+const overviewLoading = ref(false);
 let topCtrl = null;
+let overviewCtrl = null;
 
 function fmtNum(v, d = 2) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
@@ -48,7 +53,7 @@ const rpsChartOption = computed(() => {
         type: "bar",
         barMaxWidth: 22,
         data: rows.map((it) => ({
-          value: it.rps20 != null ? Number(Number(it.rps20).toFixed(1)) : 0,
+          value: it.rps20 != null ? Number(Number(it.rps20).toFixed(1)) : null,
           tsCode: it.ts_code,
           itemStyle: {
             borderRadius: [4, 4, 0, 0],
@@ -194,9 +199,124 @@ async function loadTop() {
   }
 }
 
-watch(() => [store.initialized, store.tradeDate, store.snapshotVersion], loadTop);
-onMounted(loadTop);
-onBeforeUnmount(() => topCtrl?.abort());
+const radarStockColumns = [
+  {
+    title: "标的",
+    key: "ts_code",
+    width: 140,
+    render: (row) =>
+      h("div", [
+        h("b", null, row.name || row.ts_code),
+        h("span", { class: "mono c-muted", style: { marginLeft: "6px", fontSize: "11px" } }, row.ts_code),
+      ]),
+  },
+  {
+    title: "变化事件",
+    key: "event_type",
+    width: 120,
+    render: (row) =>
+      h(
+        NTag,
+        {
+          size: "tiny",
+          round: true,
+          type:
+            row.event_type === "INVALIDATED" || row.event_type === "EXPIRED" || row.event_type === "RISK_WORSENED"
+              ? "error"
+              : row.event_type === "UPGRADED" || row.event_type === "FIRST_ENROLLED"
+                ? "success"
+                : "info",
+        },
+        () => row.event_type || "—",
+      ),
+  },
+  { title: "场景", key: "scenario", width: 126, render: (row) => row.scenario || "—" },
+  {
+    title: "Priority",
+    key: "priority_rank",
+    width: 72,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, row.priority_rank != null ? `#${row.priority_rank}` : "—"),
+  },
+  { title: "风险", key: "risk_level", width: 84, render: (row) => row.risk_level || "—" },
+  { title: "为何上榜", key: "why_now", ellipsis: { tooltip: true }, render: (row) => row.why_now || "—" },
+];
+
+const nearMissColumns = [
+  {
+    title: "标的",
+    key: "ts_code",
+    width: 140,
+    render: (row) =>
+      h("div", [
+        h("b", null, row.name || row.ts_code),
+        h("span", { class: "mono c-muted", style: { marginLeft: "6px", fontSize: "11px" } }, row.ts_code),
+      ]),
+  },
+  { title: "场景", key: "scenario", width: 132, render: (row) => row.scenario || "—" },
+  { title: "差一项谓词", key: "failed_predicate_id", width: 138, render: (row) => row.failed_predicate_id || "—" },
+  {
+    title: "实际 / 阈值",
+    key: "val",
+    width: 124,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, `${fmtNum(row.actual_value, 2)} / ${fmtNum(row.threshold_value, 2)}`),
+  },
+  {
+    title: "归一化距离",
+    key: "normalized_distance",
+    width: 92,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, fmtNum(row.normalized_distance, 3)),
+  },
+];
+
+async function loadOverview() {
+  if (!store.initialized || !store.tradeDate) {
+    radarStocks.value = [];
+    radarSectors.value = [];
+    nearMissTop.value = [];
+    return;
+  }
+  if (overviewCtrl) overviewCtrl.abort();
+  const ctrl = new AbortController();
+  overviewCtrl = ctrl;
+  overviewLoading.value = true;
+  try {
+    const res = await apiGet("/api/v2/market/overview", {
+      query: { trade_date: store.tradeDate },
+      signal: ctrl.signal,
+    });
+    if (overviewCtrl !== ctrl) return;
+    store.reconcileSnapshotSeq(res?.snapshot_seq);
+    radarStocks.value = Array.isArray(res?.radar_stocks) ? res.radar_stocks : [];
+    radarSectors.value = Array.isArray(res?.radar_sectors) ? res.radar_sectors : [];
+    nearMissTop.value = Array.isArray(res?.near_miss_top) ? res.near_miss_top : [];
+  } catch (err) {
+    if (err?.name === "AbortError" || overviewCtrl !== ctrl) return;
+    radarStocks.value = [];
+    radarSectors.value = [];
+    nearMissTop.value = [];
+  } finally {
+    if (overviewCtrl === ctrl) overviewLoading.value = false;
+  }
+}
+
+watch(
+  () => [store.initialized, store.tradeDate, store.snapshotVersion],
+  () => {
+    loadTop();
+    loadOverview();
+  },
+);
+onMounted(() => {
+  loadTop();
+  loadOverview();
+});
+onBeforeUnmount(() => {
+  topCtrl?.abort();
+  overviewCtrl?.abort();
+});
 </script>
 
 <template>
@@ -244,6 +364,51 @@ onBeforeUnmount(() => topCtrl?.abort());
 
     <NCard v-if="topItems.length" size="small" title="当日 Top 15 截面 RPS20 动量分布（点击柱子直达 K 线）">
       <EChartPanel :option="rpsChartOption" height="175px" @chart-click="onBarClick" />
+    </NCard>
+
+    <NCard size="small" title="盘后研究雷达与近阈值候选（/api/v2/market/overview）">
+      <NTabs type="line" size="small" animated>
+        <NTabPane name="radar_stocks" :tab="`个股变化雷达 (${radarStocks.length}/30)`">
+          <NDataTable
+            size="small"
+            :max-height="260"
+            :loading="overviewLoading"
+            :columns="radarStockColumns"
+            :data="radarStocks"
+            :row-key="(row) => `${row.ts_code}-${row.event_type}`"
+            :row-props="stockRowProps"
+            :scroll-x="720"
+          />
+        </NTabPane>
+        <NTabPane name="near_miss" :tab="`Near-Miss 差一步 (${nearMissTop.length})`">
+          <NDataTable
+            size="small"
+            :max-height="260"
+            :loading="overviewLoading"
+            :columns="nearMissColumns"
+            :data="nearMissTop"
+            :row-key="(row) => `${row.ts_code}-${row.scenario}-${row.failed_predicate_id}`"
+            :row-props="stockRowProps"
+            :scroll-x="640"
+          />
+        </NTabPane>
+        <NTabPane name="radar_sectors" :tab="`板块轮动雷达 (${radarSectors.length}/15)`">
+          <div v-if="radarSectors.length" class="wave-pills">
+            <NTag
+              v-for="s in radarSectors"
+              :key="s.sector_code"
+              size="small"
+              round
+              type="info"
+              style="cursor: pointer"
+              @click="router.push('/sectors')"
+            >
+              {{ s.sector_name || s.sector_code }} · {{ s.rotation_state || s.qual_tier || "—" }}
+            </NTag>
+          </div>
+          <div v-else class="kpi-sub">当日暂无活跃板块轮动雷达事件</div>
+        </NTabPane>
+      </NTabs>
     </NCard>
 
     <div class="ov-cols">

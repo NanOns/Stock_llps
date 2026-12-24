@@ -1032,6 +1032,8 @@ def d2_states_to_polars_df(
                 "is_left_censored": bool(s.is_left_censored),
                 "is_active": bool(is_active),
                 "is_primary": bool(is_primary),
+                "effective_eligibility": s.effective_eligibility,
+                "preserved_episode_ids": ",".join(s.preserved_episode_ids),
                 "transitions": ",".join(s.transitions),
                 "peak_date": s.peak.peak_date if s.peak is not None else None,
                 "peak_high": float(s.peak.peak_high) if s.peak is not None else None,
@@ -1050,12 +1052,13 @@ def restore_d2_states_from_polars_df(
     *,
     rules: D2Rules = DEFAULT_D2_RULES,
 ) -> dict[str, list[D2EpisodeState]]:
-    """从 d2_episode_state 最新交易日切片无损恢复每只股票的前态 Episode 列表。"""
+    """从 d2_episode_state 按股最新交易日切片无损恢复每只股票的前态 Episode 列表。"""
     out: dict[str, list[D2EpisodeState]] = {}
     if df is None or df.is_empty():
         return out
-    max_dt = df["trade_date"].max()
-    latest_df = df.filter(pl.col("trade_date") == max_dt)
+    latest_df = df.filter(
+        pl.col("trade_date") == pl.col("trade_date").max().over("ts_code")
+    )
     for row in latest_df.iter_rows(named=True):
         td = row.get("trade_date")
         if td is None or td not in date_to_ordinal:
@@ -1098,18 +1101,28 @@ def restore_d2_states_from_polars_df(
             )
         tr_raw = str(row.get("transitions") or "")
         transitions = tuple(x for x in tr_raw.split(",") if x)
+        pres_raw = str(row.get("preserved_episode_ids") or "")
+        preserved_ids = tuple(x for x in pres_raw.split(",") if x)
         disp = str(row.get("state") or "NONE")
-        elig = (
-            "TRUE"
-            if (
-                e_ord is None
-                and disp != "NONE"
-                and str(row.get("tracking") or "") == "ACTIVE"
+        persisted_elig = row.get("effective_eligibility")
+        if persisted_elig is not None and str(persisted_elig) in {
+            "TRUE",
+            "FALSE",
+            "UNKNOWN",
+        }:
+            elig = str(persisted_elig)
+        else:
+            elig = (
+                "TRUE"
+                if (
+                    e_ord is None
+                    and disp != "NONE"
+                    and str(row.get("tracking") or "") == "ACTIVE"
+                )
+                else "FALSE"
+                if (e_ord is not None or disp == "NONE")
+                else "UNKNOWN"
             )
-            else "FALSE"
-            if (e_ord is not None or disp == "NONE")
-            else "UNKNOWN"
-        )
         st = D2EpisodeState(
             ts_code=ts_code,
             entity_type="STOCK",
@@ -1151,6 +1164,7 @@ def restore_d2_states_from_polars_df(
             reentry_count=int(row.get("reentry_count") or 0),
             reentry_armed=bool(row.get("reentry_armed") or False),
             is_left_censored=bool(row.get("is_left_censored") or False),
+            preserved_episode_ids=preserved_ids,
             transitions=transitions,
             peak=pk,
         )

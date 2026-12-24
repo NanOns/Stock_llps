@@ -539,7 +539,9 @@ class WaveOrchestrator:
                         target_end_date,
                     )
                     missing_rows = list_missing_wave_sources(
-                        conn, end_date=target_end_date
+                        conn,
+                        end_date=target_end_date,
+                        wave_codes=("W0_EOD_VERIFY", "W1"),
                     )
                     missing_by_date: dict[date, set[str]] = {}
                     for m in missing_rows:
@@ -626,8 +628,9 @@ class WaveOrchestrator:
                             elapsed_ms=elapsed_ms,
                             summary=summary,
                         )
-                    compute_end_date = max(
-                        all_target_dates[-1], latest_td or all_target_dates[-1]
+                    # 严格将计算与发布截止日限制在 latest_td，绝不把核心源未双 READY 的末日半成品写入正式快照
+                    compute_end_date = (
+                        latest_td if latest_td is not None else all_target_dates[-1]
                     )
 
                     warmup_start = earliest_dirty - timedelta(days=2300)
@@ -747,8 +750,10 @@ class WaveOrchestrator:
                                 .filter(pl.col("trade_date") < earliest_dirty)
                                 .collect()
                             )
-                    # 读取上一快照中未全成熟的历史涨停事件（跨年支持），随本次补日自动刷新远期成熟收益
+                    # 读取上一快照中未全成熟的历史涨停事件（跨年支持），同时保留同日全部事件（跌停/炸板/已成熟），
+                    # 防止 UPSERT_DATES 按 trade_date 覆盖时误抹除同日其他事件（P0 防护）
                     prior_unmatured_events: pl.DataFrame | None = None
+                    prior_touched_full_events: pl.DataFrame | None = None
                     prev_ev_root = (
                         self.config.snapshots_root
                         / active.active_snapshot_dir
@@ -766,6 +771,22 @@ class WaveOrchestrator:
                                 )
                                 .collect()
                             )
+                            if (
+                                prior_unmatured_events is not None
+                                and not prior_unmatured_events.is_empty()
+                            ):
+                                touched_hist_dates = (
+                                    prior_unmatured_events["trade_date"]
+                                    .unique()
+                                    .to_list()
+                                )
+                                prior_touched_full_events = (
+                                    pl.scan_parquet([str(p) for p in ev_files])
+                                    .filter(
+                                        pl.col("trade_date").is_in(touched_hist_dates)
+                                    )
+                                    .collect()
+                                )
                     # 读取上一快照的 D1 锚点与 D2 完整前态，保证跨年/断档续算无损
                     prior_d1_anchors: pl.DataFrame | None = None
                     prev_d1_root = (
@@ -816,6 +837,7 @@ class WaveOrchestrator:
                         as_of_date=compute_end_date,
                         prior_baskets_df=prior_baskets,
                         prior_unmatured_events_df=prior_unmatured_events,
+                        prior_touched_full_events_df=prior_touched_full_events,
                         prior_d1_anchors_df=prior_d1_anchors,
                         prior_d2_states_df=prior_d2_states,
                         target_dates=dirty_dates_list,
@@ -837,6 +859,7 @@ class WaveOrchestrator:
                             "stock_near_miss": dirty_near_miss,
                         },
                         write_mode="UPSERT_DATES",
+                        clear_ranges={"d1_structure_anchors": dirty_dates_list},
                         latest_trade_date=latest_td,
                         job_run_id=job_id,
                     )
@@ -962,6 +985,7 @@ class WaveOrchestrator:
         as_of_date: date,
         prior_baskets_df: pl.DataFrame | None,
         prior_unmatured_events_df: pl.DataFrame | None = None,
+        prior_touched_full_events_df: pl.DataFrame | None = None,
         prior_d1_anchors_df: pl.DataFrame | None = None,
         prior_d2_states_df: pl.DataFrame | None = None,
         target_dates: list[date] | None,
@@ -1110,7 +1134,8 @@ class WaveOrchestrator:
                     limit_events.filter(pl.col("trade_date").is_in(t_list)),
                     "limit_events",
                 )
-            # 合并刷新后的历史未成熟涨停事件（仅补写新成熟期限，冻结出生事实）
+            # 合并刷新后的历史未成熟涨停事件（仅补写新成熟期限，冻结出生事实），
+            # 并用同日完整历史事件底表兜底保留跌停/炸板/已成熟事件，避免 UPSERT_DATES 整日抹除
             if (
                 prior_unmatured_events_df is not None
                 and not prior_unmatured_events_df.is_empty()
@@ -1121,11 +1146,18 @@ class WaveOrchestrator:
                     trade_cal_df=trade_cal_df,
                     as_of_date=as_of_date,
                 )
+                hist_parts: list[pl.DataFrame] = []
+                if (
+                    prior_touched_full_events_df is not None
+                    and not prior_touched_full_events_df.is_empty()
+                ):
+                    hist_parts.append(prior_touched_full_events_df)
                 if not refreshed_hist.is_empty():
+                    hist_parts.append(refreshed_hist)
+                if hist_parts:
+                    hist_parts.append(limit_events)
                     limit_events = sanitize_df(
-                        pl.concat(
-                            [refreshed_hist, limit_events], how="vertical_relaxed"
-                        ).unique(
+                        pl.concat(hist_parts, how="vertical_relaxed").unique(
                             subset=["trade_date", "ts_code"],
                             keep="last",
                             maintain_order=True,
@@ -1166,7 +1198,7 @@ class WaveOrchestrator:
         target_sources = (
             only_sources
             if only_sources is not None
-            else {"daily", "suspend_d", "adj_factor", "daily_basic"}
+            else {"daily", "suspend_d", "adj_factor", "daily_basic", "stk_limit"}
         )
 
         def _filter_codes(df: pl.DataFrame) -> pl.DataFrame:
@@ -1364,6 +1396,44 @@ class WaveOrchestrator:
                         "source_name": src_name,
                         "status": "FAILED",
                     }
+                )
+
+        # Step 4: 增量拉取官方涨跌停价 stk_limit（可选增强源，不阻断 W1_CORE_SOURCES，但异常/缺失如实落库）
+        if "stk_limit" in target_sources and hasattr(fetcher, "fetch_stk_limit"):
+            try:
+                sl_df = _filter_codes(fetcher.fetch_stk_limit(trade_date=trade_date))
+                if not sl_df.is_empty():
+                    self.snapshot_manager.merge_df_into_raw(conn, "stk_limit", sl_df)
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W1",
+                        source_name="stk_limit",
+                        status="READY",
+                        expected_count=expected_pool,
+                        actual_count=sl_df.height,
+                    )
+                else:
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W1",
+                        source_name="stk_limit",
+                        status="WAIT_SOURCE_READY",
+                        expected_count=expected_pool,
+                        actual_count=0,
+                        missing_summary="当日 stk_limit 尚未就绪（返回 0 行）",
+                    )
+            except Exception as err:
+                upsert_wave_source_status(
+                    conn,
+                    trade_date=trade_date,
+                    wave_code="W1",
+                    source_name="stk_limit",
+                    status="FAILED",
+                    expected_count=expected_pool,
+                    actual_count=0,
+                    missing_summary=str(err)[:300],
                 )
 
         # 汇总当日 W1 水印：查询当日 W1 核心三源真实状态，绝不虚标 READY

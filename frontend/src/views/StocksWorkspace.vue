@@ -483,6 +483,49 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+
+      <!-- Phase 2 研究上下文（D2 周期 / 雷达变化 / Near-Miss） -->
+      <div
+        v-if="
+          (profileData?.research_context?.d2_episodes?.length || 0) > 0 ||
+          (profileData?.research_context?.radar_events?.length || 0) > 0 ||
+          (profileData?.research_context?.near_miss?.length || 0) > 0
+        "
+        class="bento f-card"
+        style="margin-top: 10px"
+      >
+        <div class="f-head">
+          <span>Phase 2 研究状态上下文（D2 / Radar / Near-Miss）</span>
+          <span class="c-muted mono" style="font-size: 10.5px">
+            D2: {{ profileData?.research_context?.d2_episodes?.length || 0 }} ·
+            Radar: {{ profileData?.research_context?.radar_events?.length || 0 }} ·
+            Near-Miss: {{ profileData?.research_context?.near_miss?.length || 0 }}
+          </span>
+        </div>
+        <div class="core-kv num">
+          <div
+            v-for="ep in (profileData?.research_context?.d2_episodes || []).slice(0, 3)"
+            :key="ep.episode_id"
+          >
+            <span>D2 {{ ep.scenario }} ({{ ep.episode_class }})</span>
+            <b>{{ ep.state }} · {{ ep.validity }} / {{ ep.tracking }}</b>
+          </div>
+          <div
+            v-for="rd in (profileData?.research_context?.radar_events || []).slice(0, 2)"
+            :key="`${rd.event_type}-${rd.episode_id || ''}`"
+          >
+            <span>Radar {{ rd.event_type }}</span>
+            <b>{{ rd.why_now || rd.risk_level || "—" }}</b>
+          </div>
+          <div
+            v-for="nm in (profileData?.research_context?.near_miss || []).slice(0, 2)"
+            :key="`${nm.scenario}-${nm.failed_predicate_id}`"
+          >
+            <span>Near-Miss {{ nm.scenario }}</span>
+            <b>{{ nm.failed_predicate_id }} (距 {{ fmtNum(nm.distance, 2) }})</b>
+          </div>
+        </div>
+      </div>
     </section>
   </div>
 </template>

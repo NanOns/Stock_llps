@@ -1126,6 +1126,8 @@ def _reduce_parent_raws(
     unk = next(((st, rc) for st, rc in raw_pairs if st == "UNKNOWN"), None)
     if unk is not None:
         return "UNKNOWN", unk[1]
+    if prior_lineage_unknown:
+        return "UNKNOWN", "PRIOR_PARENT_LINEAGE_UNKNOWN"
     return "FALSE", raw_pairs[0][1]
 
 

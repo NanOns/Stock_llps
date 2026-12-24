@@ -69,16 +69,20 @@ const chartOption = computed(() => {
         type: "bar",
         barMaxWidth: 18,
         itemStyle: { color: "#ff4d6d", borderRadius: [4, 4, 0, 0] },
-        data: rows.map((r) => (ex ? r.limit_up_count_ex_st : r.limit_up_count) ?? 0),
+        data: rows.map((r) => {
+          const v = ex ? r.limit_up_count_ex_st : r.limit_up_count;
+          return v != null ? Number(v) : null;
+        }),
       },
       {
         name: ex ? "超额(剔ST)" : "超额",
         type: "bar",
         barMaxWidth: 18,
         itemStyle: { color: "#6366f1", borderRadius: [4, 4, 0, 0] },
-        data: rows.map((r) =>
-          Number(Number((ex ? r.excess_limit_up_ex_st : r.excess_limit_up) ?? 0).toFixed(2)),
-        ),
+        data: rows.map((r) => {
+          const v = ex ? r.excess_limit_up_ex_st : r.excess_limit_up;
+          return v != null ? Number(Number(v).toFixed(2)) : null;
+        }),
       },
       {
         name: "共性倍",
@@ -87,9 +91,10 @@ const chartOption = computed(() => {
         smooth: true,
         itemStyle: { color: "#fbbf24" },
         lineStyle: { color: "#fbbf24", width: 2 },
-        data: rows.map((r) =>
-          Number(Number((ex ? r.commonality_lift_ex_st : r.commonality_lift) ?? 0).toFixed(2)),
-        ),
+        data: rows.map((r) => {
+          const v = ex ? r.commonality_lift_ex_st : r.commonality_lift;
+          return v != null ? Number(Number(v).toFixed(2)) : null;
+        }),
       },
     ],
   };
@@ -173,7 +178,10 @@ const commonalityColumns = computed(() => {
       key: "lu",
       width: 60,
       align: "right",
-      render: (row) => h("span", { class: "num" }, String((ex ? row.limit_up_count_ex_st : row.limit_up_count) ?? 0)),
+      render: (row) => {
+        const v = ex ? row.limit_up_count_ex_st : row.limit_up_count;
+        return h("span", { class: "num" }, v != null ? String(v) : "—");
+      },
     },
     {
       title: "期望",

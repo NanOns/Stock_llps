@@ -1478,14 +1478,19 @@ def compute_sector_limit_commonality_and_evolution(
 
     for td in dates_sorted:
         day_assess = assessable_by_day[td]
-        # 解析当日 PIT 行业成员（仅收名录内股票，严格按 in_date <= td <= out_date）
-        sec_members_by_lvl: dict[tuple[str, str], set[str]] = defaultdict(set)
+        # 解析当日 PIT 行业成员（仅收名录内股票，严格按 in_date <= td <= out_date，且隔离同股同日同级双行业冲突）
+        sym_lvl_codes: dict[tuple[str, str], set[str]] = defaultdict(set)
         for sym, in_d, out_d, codes in sw_intervals:
             if in_d <= td <= out_d:
                 for lvl in sector_levels:
                     sc = codes.get(lvl)
                     if sc:
-                        sec_members_by_lvl[(lvl, sc)].add(sym)
+                        sym_lvl_codes[(lvl, sym)].add(sc)
+        sec_members_by_lvl: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for (lvl, sym), sc_set in sym_lvl_codes.items():
+            if len(sc_set) == 1:
+                only_sc = next(iter(sc_set))
+                sec_members_by_lvl[(lvl, only_sc)].add(sym)
 
         prev_official = prev_session_map.get(td)
         for (lvl, sc), raw_members in sorted(sec_members_by_lvl.items()):

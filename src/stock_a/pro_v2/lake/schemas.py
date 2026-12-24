@@ -532,6 +532,7 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "frozen_improve_baseline:f64 last_improve_date:date last_valid_session:date "
         "interrupted_kind:cat termination_reason:cat exit_date:date track_until_date:date "
         "reentry_count:i32 reentry_armed:bool is_left_censored:bool is_active:bool is_primary:bool "
+        "effective_eligibility:cat preserved_episode_ids:str "
         "transitions:str peak_date:date peak_high:f64 peak_close:f64 peak_seq:i32"
     ),
     "stock_radar_events": _s(
@@ -785,7 +786,13 @@ TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "w1_core_freeze": ("trade_date", "ts_code"),
     "d1_structure_anchors": ("ts_code", "anchor_id"),
     "d2_episode_state": ("trade_date", "ts_code", "episode_id"),
-    "stock_radar_events": ("trade_date", "entity_type", "entity_id", "event_type"),
+    "stock_radar_events": (
+        "trade_date",
+        "entity_type",
+        "entity_id",
+        "event_type",
+        "episode_id",
+    ),
     "stock_near_miss": ("trade_date", "ts_code", "scenario", "path_id"),
     "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
     "limit_events": ("trade_date", "ts_code"),

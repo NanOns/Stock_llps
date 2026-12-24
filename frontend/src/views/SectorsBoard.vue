@@ -55,7 +55,7 @@ const chartOption = computed(() => {
         type: "bar",
         barMaxWidth: 20,
         data: top.map((s) => ({
-          value: s.rs20_pct != null ? Number(Number(s.rs20_pct).toFixed(1)) : 0,
+          value: s.rs20_pct != null ? Number(Number(s.rs20_pct).toFixed(1)) : null,
           sectorCode: s.sector_code,
           itemStyle: {
             borderRadius: [4, 4, 0, 0],
@@ -75,7 +75,7 @@ const chartOption = computed(() => {
         lineStyle: { color: "#06b6d4", width: 2 },
         itemStyle: { color: "#06b6d4" },
         data: top.map((s) =>
-          s.commonality_lift != null ? Number(Number(s.commonality_lift).toFixed(2)) : 0,
+          s.commonality_lift != null ? Number(Number(s.commonality_lift).toFixed(2)) : null,
         ),
       },
     ],
@@ -165,7 +165,7 @@ const sectorColumns = [
     width: 96,
     align: "right",
     render: (row) =>
-      h("span", { class: "num" }, `${row.limit_up_count ?? 0} / ${fmtNum(row.commonality_lift, 2)}x`),
+      h("span", { class: "num" }, `${row.limit_up_count ?? "—"} / ${fmtNum(row.commonality_lift, 2)}x`),
   },
   {
     title: "演化(续/增/离)",

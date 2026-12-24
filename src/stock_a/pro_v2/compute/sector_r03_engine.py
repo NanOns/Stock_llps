@@ -705,7 +705,7 @@ def evaluate_r03_basket_followup(
         ret_or = _tri_or(sr_branch, br_branch)
 
     early = _tri_and(
-        _tri(form_r > 0.0, "FORM_R_NOT_POS")
+        _tri(form_r > 1e-12, "FORM_R_NOT_POS")
         if form_r is not None
         else _tri(None, "FORM_R_UNKNOWN"),
         ret_or,
@@ -1208,10 +1208,11 @@ def _restore_prior_baskets(
         rows = rows_by_key_dt[(lvl, sc, sec_max_dt)]
         r0 = rows[0]
         eid = str(r0["event_id"])
-        is_active = (
-            bool(r0.get("is_event_active", False)) and sec_max_dt == global_max_dt
-        )
         rot_state = str(r0.get("rotation_state") or "NONE")
+        is_active = bool(r0.get("is_event_active", False)) and rot_state not in {
+            "FAILED",
+            "OUT",
+        }
         persisted_lks = r0.get("last_known_state")
         if persisted_lks is not None and str(persisted_lks):
             last_known_st: str | None = str(persisted_lks)
@@ -1415,8 +1416,6 @@ def build_sector_r03_and_loo(
         slot["pe_ttm_pct5y"] = row.get("pe_ttm_pct5y")
         if "is_seed" in row and row["is_seed"] is not None:
             slot["is_seed"] = bool(row["is_seed"])
-        elif "exclusion_reason" in row and row["exclusion_reason"] is not None:
-            slot["is_seed"] = str(row["exclusion_reason"]) == "PASS_CORE_SEED"
 
     # 解析申万 PIT 区间表
     sw_intervals: list[
