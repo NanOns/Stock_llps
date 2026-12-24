@@ -289,12 +289,21 @@ async function fetchBoard() {
     if (boardCtrl !== ctrl) return;
     store.reconcileSnapshotSeq(res?.snapshot_seq);
     sectors.value = Array.isArray(res?.sectors) ? res.sectors : [];
-    if (
-      selectedSector.value &&
-      !sectors.value.some((s) => s.sector_code === selectedSector.value.sector_code)
-    ) {
-      selectedSector.value = null;
-      frozenBasket.value = [];
+    if (selectedSector.value) {
+      const matched = sectors.value.find(
+        (s) => s.sector_code === selectedSector.value.sector_code,
+      );
+      if (matched) {
+        // 切日/切层级后同步刷新右侧冻结篮子，杜绝跨日未来成员与收益残留
+        await openSectorDetail(matched);
+      } else {
+        if (basketCtrl) {
+          basketCtrl.abort();
+          basketCtrl = null;
+        }
+        selectedSector.value = null;
+        frozenBasket.value = [];
+      }
     }
   } catch (err) {
     if (err?.name === "AbortError") return;

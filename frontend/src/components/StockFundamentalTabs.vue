@@ -58,9 +58,13 @@ function onDetailTabChange(name) {
 watch(
   () => [props.tsCode, props.tradeDate, props.snapshotVersion],
   () => {
+    tabCtrl?.abort();
+    tabCtrl = null;
     tabData.value = { fund: null, finance: null, chips: null };
     tabError.value = "";
-    if (activeDetailTab.value) loadDetailTab(activeDetailTab.value);
+    if (props.tsCode && props.tradeDate && activeDetailTab.value) {
+      loadDetailTab(activeDetailTab.value);
+    }
   },
 );
 

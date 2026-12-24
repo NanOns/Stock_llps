@@ -470,6 +470,7 @@ def _s(spec: str) -> pa.Schema:
 
 LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
     "dims/trade_cal": _s("exchange:cat trade_date:date is_open:u8 pretrade_date:date"),
+    "dims/index_daily": _s("ts_code:cat trade_date:date close:f64"),
     "dims/stock_basic": _s(
         "ts_code:cat symbol:str name:str area:str industry:str market:cat exchange:cat list_status:cat list_date:date delist_date:date is_bj:bool"
     ),
@@ -787,6 +788,7 @@ def apply_unit_standardization(df: pl.DataFrame, api_name: str) -> pl.DataFrame:
 # 每张全湖表的非空必选业务键（非空批次绝不允许缺失或转为 NULL）
 TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "dims/trade_cal": ("exchange", "trade_date"),
+    "dims/index_daily": ("ts_code", "trade_date"),
     "dims/stock_basic": ("ts_code",),
     "dims/security_alias_map": ("canonical_security_id", "ts_code"),
     "dims/namechange": ("ts_code", "start_date"),

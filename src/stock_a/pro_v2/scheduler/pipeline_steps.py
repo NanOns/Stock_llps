@@ -43,6 +43,7 @@ def run_limit_and_sector_pipeline(
     include_empty_m4: bool = False,
     top_inst_tier_status: str = "READY",
     source_ready_flags: dict[str, bool] | None = None,
+    top_inst_missing_dates: set[date] | None = None,
 ) -> tuple[
     pl.DataFrame,
     pl.DataFrame,
@@ -254,6 +255,7 @@ def run_limit_and_sector_pipeline(
         include_empty_tables=include_empty_m4,
         top_inst_tier_status=top_inst_tier_status,
         source_ready_flags=source_ready_flags,
+        top_inst_missing_dates=top_inst_missing_dates,
     )
 
     return (

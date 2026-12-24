@@ -297,12 +297,12 @@ def run_pro_v2_server(
 ) -> int:
     """独立启动 Stock A 本地 FastAPI/Uvicorn 服务（127.0.0.1:28766）。"""
     if host != _HOST or type(port) is not int or port != _PORT:
-        print("拒绝启动：DEV 服务只允许绑定 127.0.0.1:28766。", file=sys.stderr)
+        print(f"拒绝启动：DEV 服务只允许绑定 {_HOST}:{_PORT}。", file=sys.stderr)
         return 2
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.2)
         if probe.connect_ex((host, port)) == 0:
-            print("拒绝启动：127.0.0.1:28766 已有监听者。", file=sys.stderr)
+            print(f"拒绝启动：{_HOST}:{_PORT} 已有监听者。", file=sys.stderr)
             return 3
     if reload:
         os.environ["STOCK_A_V2_SKIP_MIGRATIONS"] = "0" if ensure_migrations else "1"

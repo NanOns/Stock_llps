@@ -42,6 +42,7 @@ from stock_a.pro_v2.compute.price_features import (
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
 from stock_a.pro_v2.lake.snapshot_manager import SnapshotManager
 from stock_a.pro_v2.scheduler.pg_state import (
+    PRO_V2_PUBLISH_LOCK_KEY,
     connect_v2,
     create_job_run,
     finish_job_run,
@@ -168,11 +169,17 @@ class WaveOrchestrator:
             "message": "已发出取消请求，当前任务将在安全边界中止并保留已提交分片",
         }
 
-    def recover_interrupted_jobs(self) -> int:
-        """跨重启恢复：将在库中残留为 RUNNING 的僵尸任务安全收敛为 FAILED。"""
-        if self.is_running_async():
+    def recover_interrupted_jobs(
+        self, conn: psycopg.Connection[Any] | None = None
+    ) -> int:
+        """跨重启恢复：将在库中残留为 RUNNING 的僵尸任务安全收敛为 FAILED。
+
+        安全隔离：外部调用（未持有发布锁）时先非阻塞探测 PRO_V2_PUBLISH_LOCK_KEY，
+        若其他进程正持有发布锁运行合法任务，立即返回 0 绝不误杀。
+        """
+        if conn is None and self.is_running_async():
             return 0
-        with connect_v2(config=self.config, dsn=self.dsn, read_only=False) as conn:
+        if conn is not None:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -184,9 +191,109 @@ class WaveOrchestrator:
                     WHERE status = 'RUNNING'
                     """
                 )
+                return int(cur.rowcount)
+
+        with connect_v2(config=self.config, dsn=self.dsn, read_only=False) as own_conn:
+            with own_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_try_advisory_xact_lock(%s)",
+                    (PRO_V2_PUBLISH_LOCK_KEY,),
+                )
+                got_lock = bool(cur.fetchone()[0])
+                if not got_lock:
+                    own_conn.rollback()
+                    return 0
+                cur.execute(
+                    """
+                    UPDATE stock.job_runs
+                    SET status = 'FAILED',
+                        finished_at = NOW(),
+                        error_code = 'INTERRUPTED_BY_RESTART',
+                        error_message = '进程重启或异常中断，已自动收敛为可重试状态'
+                    WHERE status = 'RUNNING'
+                    """
+                )
                 recovered = cur.rowcount
-            conn.commit()
+            own_conn.commit()
         return int(recovered)
+
+    @staticmethod
+    def _resolve_m4_source_readiness(
+        conn: psycopg.Connection[Any],
+        *,
+        as_of_date: date,
+        open_dates: list[date],
+    ) -> tuple[str, dict[str, bool], set[date]]:
+        """从 stock.wave_source_status 汇总 M4 各源真实就绪态，严禁把失败/失权源误判为 CLEAR。"""
+        tracked_m4 = (
+            "pledge_stat",
+            "stk_holdertrade",
+            "block_trade",
+            "repurchase",
+            "stk_holdernumber",
+            "dividend",
+            "top_inst",
+        )
+        recent_5 = [d for d in sorted(open_dates) if d <= as_of_date][-5:]
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT ON (source_name) source_name, status, trade_date
+                FROM stock.wave_source_status
+                WHERE source_name = ANY(%s)
+                  AND trade_date <= %s
+                ORDER BY source_name, trade_date DESC
+                """,
+                (list(tracked_m4), as_of_date),
+            )
+            latest_by_src = {str(r[0]): str(r[1]).upper() for r in cur.fetchall()}
+
+            top_inst_statuses: dict[date, str] = {}
+            if recent_5:
+                cur.execute(
+                    """
+                    SELECT trade_date, status
+                    FROM stock.wave_source_status
+                    WHERE source_name = 'top_inst'
+                      AND trade_date = ANY(%s)
+                    """,
+                    (recent_5,),
+                )
+                top_inst_statuses = {r[0]: str(r[1]).upper() for r in cur.fetchall()}
+
+        ready_ok = {"READY", "LEGALLY_EMPTY"}
+        source_ready_flags: dict[str, bool] = {}
+        for src in (
+            "pledge_stat",
+            "stk_holdertrade",
+            "block_trade",
+            "repurchase",
+            "stk_holdernumber",
+            "dividend",
+        ):
+            st = latest_by_src.get(src)
+            if st is not None:
+                source_ready_flags[src] = st in ready_ok
+
+        top_inst_missing: set[date] = set()
+        if any(st == "UNSUPPORTED_TIER" for st in top_inst_statuses.values()) or (
+            latest_by_src.get("top_inst") == "UNSUPPORTED_TIER"
+        ):
+            top_inst_tier_status = "UNSUPPORTED_TIER"
+        else:
+            top_inst_tier_status = "READY"
+            for d in recent_5:
+                st = top_inst_statuses.get(d)
+                if st is not None and st not in ready_ok:
+                    top_inst_missing.add(d)
+            if (
+                not top_inst_statuses
+                and latest_by_src.get("top_inst") is not None
+                and latest_by_src["top_inst"] not in ready_ok
+            ):
+                top_inst_missing.update(recent_5)
+
+        return top_inst_tier_status, source_ready_flags, top_inst_missing
 
     def plan_daily_catchup(self, *, target_end_date: date) -> dict[str, Any]:
         """纯只读日更计划预览（不发网络请求、不改库）：展示断档日、跨年标记与单源缺口清单。"""
@@ -469,6 +576,13 @@ class WaveOrchestrator:
                         raw_root, "stk_limit", start_date=start_date, end_date=end_date
                     )
                     (
+                        m4_top_inst_tier,
+                        m4_ready_flags,
+                        m4_top_inst_missing,
+                    ) = self._resolve_m4_source_readiness(
+                        conn, as_of_date=end_date, open_dates=open_dates
+                    )
+                    (
                         cross_section,
                         limit_events_df,
                         limit_cov_df,
@@ -494,6 +608,9 @@ class WaveOrchestrator:
                         daily_basic_df=basic_all,
                         warmup_start=start_date,
                         include_empty_m4=True,
+                        top_inst_tier_status=m4_top_inst_tier,
+                        source_ready_flags=m4_ready_flags or None,
+                        top_inst_missing_dates=m4_top_inst_missing or None,
                     )
 
                     latest_td = self._resolve_latest_ready_date(
@@ -595,7 +712,6 @@ class WaveOrchestrator:
         )
 
         self._cancel_event.clear()
-        self.recover_interrupted_jobs()
         t0 = time.perf_counter()
         norm_codes = (
             sorted({normalize_ts_code(c) for c in ts_codes}) if ts_codes else None
@@ -607,6 +723,8 @@ class WaveOrchestrator:
             job_id: int | None = None
             try:
                 with publish_lock_guard(conn):
+                    # 必须在发布锁内先收敛上次异常残留的僵尸 RUNNING 记录，杜绝跨进程误杀
+                    self.recover_interrupted_jobs(conn)
                     # 必须在发布锁内读取 active_snapshot，彻底消除跨进程 TOCTOU 竞态
                     active = get_active_snapshot(conn)
                     if active is None or active.latest_trade_date is None:
@@ -793,14 +911,22 @@ class WaveOrchestrator:
                                         else None,
                                     )
                                 )
-                            # W4 公告域按自然日扫过周末与长假
+                            # W4 公告域按自然日扫过周末与长假（历史缺口重扫同样需回溯至上一开市日+1，防漏周末/长假公告）
                             w4_miss = missing_by_date_wave.get((td, "W4"), set())
                             if is_new_day or w4_miss:
-                                ann_start = (
-                                    prev_cal_anchor + timedelta(days=1)
-                                    if is_new_day and prev_cal_anchor < td
-                                    else td
-                                )
+                                if is_new_day and prev_cal_anchor < td:
+                                    ann_start = prev_cal_anchor + timedelta(days=1)
+                                else:
+                                    prior_cal_days = self._extract_open_dates(
+                                        cal_df,
+                                        td - timedelta(days=30),
+                                        td - timedelta(days=1),
+                                    )
+                                    ann_start = (
+                                        prior_cal_days[-1] + timedelta(days=1)
+                                        if prior_cal_days
+                                        else td
+                                    )
                                 still_missing.extend(
                                     fetch_w4_for_date_range(
                                         self,
@@ -1062,6 +1188,18 @@ class WaveOrchestrator:
                                 .filter(pl.col("trade_date") < earliest_dirty)
                                 .collect()
                             )
+                    cal_open_for_m4 = self._extract_open_dates(
+                        cal_df, warmup_start, compute_end_date
+                    )
+                    (
+                        m4_top_inst_tier,
+                        m4_ready_flags,
+                        m4_top_inst_missing,
+                    ) = self._resolve_m4_source_readiness(
+                        conn,
+                        as_of_date=compute_end_date,
+                        open_dates=cal_open_for_m4,
+                    )
                     (
                         dirty_cs,
                         dirty_limit_events,
@@ -1092,6 +1230,9 @@ class WaveOrchestrator:
                         daily_basic_df=basic_win,
                         warmup_start=warmup_start,
                         include_empty_m4=False,
+                        top_inst_tier_status=m4_top_inst_tier,
+                        source_ready_flags=m4_ready_flags or None,
+                        top_inst_missing_dates=m4_top_inst_missing or None,
                     )
 
                     catchup_payloads: dict[str, pl.DataFrame] = {

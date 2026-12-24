@@ -11,6 +11,7 @@ from stock_a.pro_v2.api.common import (
     _parse_int_param,
 )
 from stock_a.pro_v2.api.serializers import build_v2_envelope
+from stock_a.pro_v2.client.rate_limiter import today_shanghai
 from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
 from stock_a.pro_v2.config import PRO_V2_TARGET_DB
 from stock_a.pro_v2.scheduler.pg_state import (
@@ -170,7 +171,7 @@ def get_status(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
 
 def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
-    today = date.today()
+    today = today_shanghai()
     end_d = _parse_date_param(body.get("end_date"), "end_date") or today
     start_d = _parse_date_param(body.get("start_date"), "start_date") or (
         end_d - timedelta(days=90)
@@ -226,7 +227,7 @@ def post_jobs_trigger(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         _parse_date_param(
             body.get("target_end_date") or body.get("end_date"), "target_end_date"
         )
-        or date.today()
+        or today_shanghai()
     )
     raw_codes = body.get("ts_codes")
     ts_codes = (
@@ -259,7 +260,7 @@ def get_jobs_plan(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         _parse_date_param(
             query.get("target_end_date") or query.get("end_date"), "target_end_date"
         )
-        or date.today()
+        or today_shanghai()
     )
     plan = ctx.orchestrator.plan_daily_catchup(target_end_date=end_d)
     with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:

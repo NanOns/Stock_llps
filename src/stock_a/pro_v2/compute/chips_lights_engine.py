@@ -204,8 +204,10 @@ def evaluate_heavy_reduction(
             extra={"event_count": 0},
         )
 
-    # 防区间累计公告重复叠加：同一 (holder_name, in_de, begin_date, close_date) 若有多个公告日，仅保留最新可见一条
-    dedup_interval: dict[tuple[str, str, date | None, date | None], dict[str, Any]] = {}
+    # 防区间累计进展公告重复叠加，同时保留同日同区间多笔独立交易：
+    # 同一 (holder_name, in_de, begin_date)（若 begin_date 缺失则按 close_date）仅取最新 ann_date 的记录；
+    # 同一最新 ann_date 下不同 (close_date, change_vol, avg_price) 视为独立多笔并累加，仅对完全同键去重。
+    interval_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     standalone_rows: list[dict[str, Any]] = []
     for row in in_win:
         h_name = str(row.get("holder_name") or "").strip()
@@ -216,15 +218,30 @@ def evaluate_heavy_reduction(
         c_dt = (
             row.get("close_date") if isinstance(row.get("close_date"), date) else None
         )
-        if b_dt is not None or c_dt is not None:
-            k = (h_name, in_de, b_dt, c_dt)
-            prev = dedup_interval.get(k)
-            if prev is None or row["ann_date"] > prev["ann_date"]:
-                dedup_interval[k] = row
+        if b_dt is not None:
+            interval_groups.setdefault(("BEGIN", h_name, in_de, b_dt), []).append(row)
+        elif c_dt is not None:
+            interval_groups.setdefault(("CLOSE", h_name, in_de, c_dt), []).append(row)
         else:
             standalone_rows.append(row)
 
-    effective_rows = list(dedup_interval.values()) + standalone_rows
+    effective_rows: list[dict[str, Any]] = []
+    for g_rows in interval_groups.values():
+        max_ann = max(r["ann_date"] for r in g_rows)
+        seen_exact: set[tuple[Any, ...]] = set()
+        for r in g_rows:
+            if r["ann_date"] != max_ann:
+                continue
+            exact_k = (
+                r.get("close_date") if isinstance(r.get("close_date"), date) else None,
+                _safe_float(r.get("change_vol")),
+                _safe_float(r.get("avg_price")),
+            )
+            if exact_k in seen_exact:
+                continue
+            seen_exact.add(exact_k)
+            effective_rows.append(r)
+    effective_rows.extend(standalone_rows)
     fs_map = float_share_by_date or {}
 
     def _lookup_float_share(ref_date: date) -> float | None:
@@ -529,26 +546,27 @@ def evaluate_active_repurchase(
             reason="无回购公告记录",
         )
 
-    # 按方案归组：有显式 plan_id 时严格按 plan_id 分组；
-    # 无 plan_id 时，若存在终止/撤销公告且其 end_date 缺失或变更，必须按时间序覆盖早于它的未结方案，绝不复活旧阶段。
-    has_explicit_plan_id = any(row.get("plan_id") for row in visible)
-    plans: dict[Any, list[dict[str, Any]]] = {}
+    # 按方案归组：有显式 plan_id 的记录按 ("PID", plan_id) 独立分组；
+    # 无 plan_id 的记录按 ("NO_PID", end_date or "DEFAULT_PLAN") 分组，且同股无 plan_id 的终止/撤销公告
+    # 按时间序覆盖早于它的所有无 plan_id 未结方案，绝不受同股其他有 plan_id 方案的干扰而复活旧阶段。
+    plans: dict[tuple[str, Any], list[dict[str, Any]]] = {}
     orphan_terminations: list[date] = []
     for row in visible:
-        if has_explicit_plan_id and row.get("plan_id"):
-            plans.setdefault(row["plan_id"], []).append(row)
+        pid = row.get("plan_id")
+        if pid:
+            plans.setdefault(("PID", pid), []).append(row)
         else:
             proc_s = str(row.get("proc") or "").strip()
             is_term_row = any(k in proc_s for k in _REPURCHASE_TERMINATED_KEYWORDS)
             if is_term_row:
                 orphan_terminations.append(row["ann_date"])
-            plan_key = row.get("end_date") or "DEFAULT_PLAN"
+            plan_key = ("NO_PID", row.get("end_date") or "DEFAULT_PLAN")
             plans.setdefault(plan_key, []).append(row)
 
     latest_orphan_term = max(orphan_terminations) if orphan_terminations else None
     window_start = as_of_date - timedelta(days=REPURCHASE_WINDOW_DAYS - 1)
     active_plans: list[dict[str, Any]] = []
-    for _, p_rows in plans.items():
+    for (key_kind, _), p_rows in plans.items():
         # 按 ann_date 升序演进，同日若有终止关键词则终止优先防复活
         p_rows_sorted = sorted(
             p_rows,
@@ -567,9 +585,9 @@ def evaluate_active_repurchase(
         is_terminated = any(k in proc for k in _REPURCHASE_TERMINATED_KEYWORDS)
         if is_terminated:
             continue
-        # 无显式 plan_id 时，若后续（同日或更晚）同股披露了终止/停止实施公告，视为该前置方案已被终止，绝不复活
+        # 无显式 plan_id 的方案组：若同日或更晚披露了无 plan_id 的终止/停止实施公告，视为该前置方案已被终止，绝不复活
         if (
-            not has_explicit_plan_id
+            key_kind == "NO_PID"
             and latest_orphan_term is not None
             and latest_orphan_term >= latest_stage["ann_date"]
         ):

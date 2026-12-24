@@ -24,6 +24,7 @@ YEAR_PARTITIONED_SNAPSHOT_TABLES: frozenset[str] = frozenset(
 # 派生表显式主日期列注册表（严禁猜测或退化为全表/整分区覆写）
 TABLE_DATE_COL: dict[str, str] = {
     "dims/trade_cal": "trade_date",
+    "dims/index_daily": "trade_date",
     "dims/security_alias_map": "effective_start",
     "dims/namechange": "start_date",
     "dims/sw_industry_members": "in_date",

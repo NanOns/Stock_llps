@@ -175,6 +175,7 @@ def materialize_m4_domain(
     include_empty_tables: bool = False,
     top_inst_tier_status: str = "READY",
     source_ready_flags: dict[str, bool] | None = None,
+    top_inst_missing_dates: set[date] | None = None,
 ) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
     """统一物化工作项 20–24 全域表，并逐日严格 PIT 回填 target_cross_section_df。
 
@@ -343,6 +344,16 @@ def materialize_m4_domain(
     if not thermo_out.is_empty() or include_empty_tables:
         payloads["market_thermometer"] = sanitize_df(thermo_out, "market_thermometer")
 
+    # 同步将指数收盘价投影至不可变快照 dims/index_daily，供观察池等只读消费端在统一快照租约内读取
+    if not index_daily_df.is_empty() and {"ts_code", "trade_date", "close"}.issubset(
+        set(index_daily_df.columns)
+    ):
+        payloads["dims/index_daily"] = (
+            index_daily_df.select(["ts_code", "trade_date", "close"])
+            .unique(subset=["ts_code", "trade_date"], keep="last")
+            .sort(["ts_code", "trade_date"])
+        )
+
     # 6. 财报与筹码明细表（按 as_of_date 落盘，API 读时再按请求日 T 严防穿越）
     latest_sw_l1_map: dict[str, str | None] = {}
     if not full_cross_section_df.is_empty():
@@ -431,7 +442,9 @@ def materialize_m4_domain(
         repurchase_df=repurchase_df,
         block_trade_df=block_full_df,
         inst_1d_agg=inst_1d_agg,
+        as_of_date=as_of_date,
         top_inst_tier_status=top_inst_tier_status,
+        top_inst_missing_dates=top_inst_missing_dates,
         ready_map=ready_map,
     )
     return cs_out, payloads
@@ -456,7 +469,9 @@ def _backfill_cross_section_m4_columns(
     repurchase_df: pl.DataFrame,
     block_trade_df: pl.DataFrame,
     inst_1d_agg: dict[tuple[str, date], dict[str, Any]],
+    as_of_date: date,
     top_inst_tier_status: str,
+    top_inst_missing_dates: set[date] | None,
     ready_map: dict[str, bool],
 ) -> pl.DataFrame:
     """逐日严格 PIT 回填 daily_cross_section 的资金流、财务三维与五灯三正向掩码。"""
@@ -668,7 +683,7 @@ def _backfill_cross_section_m4_columns(
                 is_st=bool(is_st) if is_st is not None else None,
                 is_delisting_period=delist_map.get((td, sym)),
                 effective_name=None,
-                latest_trade_date=td,
+                latest_trade_date=as_of_date,
                 pledge_rows=pledge_by_sym.get(sym, []),
                 holdertrade_rows=ht_by_sym.get(sym, []),
                 float_share_by_date=sym_fs_pit,
@@ -699,6 +714,7 @@ def _backfill_cross_section_m4_columns(
                     ),
                 },
                 top_inst_tier_status=top_inst_tier_status,
+                top_inst_missing_dates=top_inst_missing_dates,
             )
             backfill_rows.append(
                 {

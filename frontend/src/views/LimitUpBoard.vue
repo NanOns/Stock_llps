@@ -193,7 +193,11 @@ const commonalityColumns = computed(() => {
       key: "lift",
       width: 72,
       align: "right",
-      render: (row) => h("span", { class: "num" }, `${fmtNum(ex ? row.commonality_lift_ex_st : row.commonality_lift)}x`),
+      render: (row) => {
+        const val = ex ? row.commonality_lift_ex_st : row.commonality_lift;
+        const txt = fmtNum(val);
+        return h("span", { class: "num" }, txt === "—" ? "—" : `${txt}x`);
+      },
     },
     {
       title: "续/增/离",

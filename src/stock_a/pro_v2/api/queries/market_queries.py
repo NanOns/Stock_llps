@@ -66,9 +66,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     r.priority_group ASC,
                     COALESCE(r.priority_rank, 999999) ASC,
                     r.entity_id ASC
-                LIMIT 30
+                LIMIT ?
                 """,
-                [eff_date],
+                [eff_date, OVERVIEW_MAX_RADAR_STOCKS],
             ).fetchall():
                 radar_stocks.append(
                     {
@@ -104,9 +104,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     END ASC,
                     COALESCE(rs20_pct, -1) DESC,
                     sector_code ASC
-                LIMIT 15
+                LIMIT ?
                 """,
-                [eff_date],
+                [eff_date, OVERVIEW_MAX_RADAR_SECTORS],
             ).fetchall():
                 radar_sectors.append(
                     {
@@ -138,9 +138,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     ORDER BY nm.normalized_distance ASC, nm.scenario ASC
                 ) = 1
                 ORDER BY nm.normalized_distance ASC, nm.ts_code ASC
-                LIMIT 30
+                LIMIT ?
                 """,
-                [eff_date],
+                [eff_date, OVERVIEW_MAX_RADAR_STOCKS],
             ).fetchall():
                 near_miss_top.append(
                     {
@@ -171,9 +171,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 LEFT JOIN {sb_src} sb ON sb.ts_code = cs.ts_code
                 WHERE cs.trade_date = ? AND cs.priority_v1_rank IS NOT NULL
                 ORDER BY cs.priority_v1_rank ASC
-                LIMIT 30
+                LIMIT ?
                 """,
-                [eff_date],
+                [eff_date, OVERVIEW_MAX_RADAR_STOCKS],
             ).fetchall():
                 priority_top.append(
                     {
@@ -290,9 +290,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 GROUP BY d.ts_code, sb.name
                 HAVING SUM(d.buy_r - d.sell_r) > 0
                 ORDER BY inst_net_buy_1d DESC, d.ts_code ASC
-                LIMIT 10
+                LIMIT ?
                 """,
-                [eff_date],
+                [eff_date, OVERVIEW_MAX_INST_TOP],
             ).fetchall():
                 inst_net_buy_top10.append(
                     {
@@ -404,9 +404,33 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 trade_date=None,
             )
 
+        if not (
+            leased.has_table("limit_board_coverage_day")
+            and leased.has_table("limit_events")
+            and leased.has_table("dims/stock_basic")
+            and leased.has_table("dims/trade_cal")
+        ):
+            return build_v2_envelope(
+                {
+                    "state": "NOT_COMPUTED",
+                    "horizon": horizon,
+                    "exclude_st": exclude_st,
+                    "as_of_date": eff_as_of.isoformat() if eff_as_of else None,
+                    "coverage": [],
+                    "events": [],
+                    "commonality": [],
+                },
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=eff_date,
+            )
+
         cov_src = leased.read_parquet_sql("limit_board_coverage_day")
         ev_src = leased.read_parquet_sql("limit_events")
-        sec_src = leased.read_parquet_sql("sector_daily_metrics")
+        sec_src = (
+            leased.read_parquet_sql("sector_daily_metrics")
+            if leased.has_table("sector_daily_metrics")
+            else None
+        )
         sb_src = leased.read_parquet_sql("dims/stock_basic")
         cal_src = leased.read_parquet_sql("dims/trade_cal")
 
@@ -551,23 +575,27 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
         lift_col = "commonality_lift_ex_st" if exclude_st else "commonality_lift"
         count_col = "limit_up_count_ex_st" if exclude_st else "limit_up_count"
-        comm_rows = leased.cursor.execute(
-            f"""
-            SELECT sector_code, sector_name, member_count,
-                   limit_up_count, limit_up_count_ex_st,
-                   expected_limit_up, excess_limit_up,
-                   expected_limit_up_ex_st, excess_limit_up_ex_st,
-                   commonality_lift, commonality_lift_ex_st,
-                   evolution_continued, evolution_added, evolution_left,
-                   evolution_migrated_in, evolution_migrated_out, evolution_streak_days
-            FROM {sec_src}
-            WHERE trade_date = ? AND CAST(sector_level AS VARCHAR) = 'L2'
-              AND COALESCE({count_col}, 0) > 0
-            ORDER BY {lift_col} DESC NULLS LAST, {count_col} DESC NULLS LAST, sector_code ASC
-            LIMIT 100
-            """,
-            [eff_date],
-        ).fetchall()
+        comm_rows = (
+            leased.cursor.execute(
+                f"""
+                SELECT sector_code, sector_name, member_count,
+                       limit_up_count, limit_up_count_ex_st,
+                       expected_limit_up, excess_limit_up,
+                       expected_limit_up_ex_st, excess_limit_up_ex_st,
+                       commonality_lift, commonality_lift_ex_st,
+                       evolution_continued, evolution_added, evolution_left,
+                       evolution_migrated_in, evolution_migrated_out, evolution_streak_days
+                FROM {sec_src}
+                WHERE trade_date = ? AND CAST(sector_level AS VARCHAR) = 'L2'
+                  AND COALESCE({count_col}, 0) > 0
+                ORDER BY {lift_col} DESC NULLS LAST, {count_col} DESC NULLS LAST, sector_code ASC
+                LIMIT 100
+                """,
+                [eff_date],
+            ).fetchall()
+            if sec_src is not None
+            else []
+        )
         commonality = [
             {
                 "sector_code": str(r[0]),
@@ -633,10 +661,35 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 trade_date=None,
             )
 
+        if not leased.has_table("sector_daily_metrics"):
+            return build_v2_envelope(
+                {
+                    "state": "NOT_COMPUTED",
+                    "sector_level": level,
+                    "sectors": [],
+                    "frozen_basket": [],
+                    "stock_loo": None,
+                },
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=eff_date,
+            )
+
         sec_src = leased.read_parquet_sql("sector_daily_metrics")
-        bk_src = leased.read_parquet_sql("r03_frozen_baskets")
-        cs_src = leased.read_parquet_sql("daily_cross_section")
-        sb_src = leased.read_parquet_sql("dims/stock_basic")
+        bk_src = (
+            leased.read_parquet_sql("r03_frozen_baskets")
+            if leased.has_table("r03_frozen_baskets")
+            else None
+        )
+        cs_src = (
+            leased.read_parquet_sql("daily_cross_section")
+            if leased.has_table("daily_cross_section")
+            else None
+        )
+        sb_src = (
+            leased.read_parquet_sql("dims/stock_basic")
+            if leased.has_table("dims/stock_basic")
+            else None
+        )
 
         sec_where = ["trade_date = ?", "CAST(sector_level AS VARCHAR) = ?"]
         sec_params: list[Any] = [eff_date, level]
@@ -708,7 +761,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         ]
 
         frozen_basket = []
-        if sector_code:
+        if sector_code and bk_src is not None and sb_src is not None:
             bk_rows = leased.cursor.execute(
                 f"""
                 SELECT b.event_id, b.ts_code, sb.name, b.birth_date, b.birth_price_source,
@@ -750,7 +803,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             ]
 
         stock_loo = None
-        if ts_code:
+        if ts_code and cs_src is not None and sb_src is not None:
             loo_row = leased.cursor.execute(
                 f"""
                 SELECT cs.ts_code, sb.name, cs.sw_l1_code, cs.sw_l2_code, cs.sw_l3_code,

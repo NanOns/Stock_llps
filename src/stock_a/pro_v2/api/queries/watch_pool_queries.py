@@ -25,7 +25,7 @@ from stock_a.pro_v2.compute.watch_pool_engine import (
     project_watch_record_as_of,
 )
 from stock_a.pro_v2.config import get_style_scissor_index_codes
-from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
+from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError, _escape_sql_path
 from stock_a.pro_v2.scheduler.pg_state import connect_v2, get_active_snapshot
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -68,15 +68,17 @@ def _lookup_symbol_price_on_date(
             raw_c = None
             hfq_c = None
             if row and str(row[0] or "").upper() == "ACTUAL":
-                raw_c = (
-                    float(row[1]) if row[1] is not None and float(row[1]) > 0 else None
-                )
-                hfq_c = (
-                    float(row[2]) if row[2] is not None and float(row[2]) > 0 else None
-                )
+                if row[1] is not None:
+                    v_raw = float(row[1])
+                    if math.isfinite(v_raw) and v_raw > 0:
+                        raw_c = v_raw
+                if row[2] is not None:
+                    v_hfq = float(row[2])
+                    if math.isfinite(v_hfq) and v_hfq > 0:
+                        hfq_c = v_hfq
 
             d2_st = None
-            try:
+            if leased.has_table("daily_cross_section"):
                 cs_src = leased.read_parquet_sql("daily_cross_section")
                 cs_row = leased.cursor.execute(
                     f"""
@@ -89,8 +91,6 @@ def _lookup_symbol_price_on_date(
                 ).fetchone()
                 if cs_row and cs_row[0]:
                     d2_st = str(cs_row[0])
-            except Exception:
-                d2_st = None
             return raw_c, hfq_c, d2_st
     except LakeUninitializedError:
         return None, None, None
@@ -101,6 +101,8 @@ def _lookup_symbol_names(ctx: Any, ts_codes: list[str]) -> dict[str, str]:
         return {}
     try:
         with ctx.reader.leased_cursor() as leased:
+            if not leased.has_table("dims/stock_basic"):
+                return {}
             sb_src = leased.read_parquet_sql("dims/stock_basic")
             placeholders = ", ".join(["?"] * len(ts_codes))
             rows = leased.cursor.execute(
@@ -108,7 +110,7 @@ def _lookup_symbol_names(ctx: Any, ts_codes: list[str]) -> dict[str, str]:
                 ts_codes,
             ).fetchall()
             return {str(r[0]): str(r[1] or "") for r in rows}
-    except Exception:
+    except LakeUninitializedError:
         return {}
 
 
@@ -195,26 +197,42 @@ def sync_watch_pool_daily_tracks(
                     "moneyflow_net_yuan": mf,
                 }
 
-            # 读取沪深 300 收盘价（优先从 raw/index_daily 读取）
+            # 读取沪深 300 收盘价：优先从统一不可变快照 dims/index_daily 读取，老快照缺该表时再安全回退 raw/index_daily
             hs300_map: dict[date, float] = {}
-            raw_idx_dir = reader.config.raw_root / "index_daily"
-            if raw_idx_dir.is_dir():
-                idx_files = sorted(raw_idx_dir.glob("year=*/part.parquet"))
-                if idx_files:
-                    idx_glob = str(raw_idx_dir / "year=*/part.parquet").replace(
-                        "\\", "/"
-                    )
-                    idx_rows = leased.cursor.execute(
-                        f"""
-                        SELECT trade_date, close
-                        FROM read_parquet('{idx_glob}')
-                        WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
-                        """,
-                        [large_idx, min_entry, as_of_date],
-                    ).fetchall()
-                    for td, c in idx_rows:
-                        if isinstance(td, date) and c is not None and float(c) > 0:
-                            hs300_map[td] = float(c)
+            if leased.has_table("dims/index_daily"):
+                idx_src = leased.read_parquet_sql("dims/index_daily")
+                idx_rows = leased.cursor.execute(
+                    f"""
+                    SELECT trade_date, close
+                    FROM {idx_src}
+                    WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
+                    """,
+                    [large_idx, min_entry, as_of_date],
+                ).fetchall()
+                for td, c in idx_rows:
+                    if isinstance(td, date) and c is not None:
+                        cf = float(c)
+                        if math.isfinite(cf) and cf > 0:
+                            hs300_map[td] = cf
+            else:
+                raw_idx_dir = reader.config.raw_root / "index_daily"
+                if raw_idx_dir.is_dir():
+                    idx_files = sorted(raw_idx_dir.glob("year=*/part.parquet"))
+                    if idx_files:
+                        idx_glob = _escape_sql_path(raw_idx_dir / "year=*/part.parquet")
+                        idx_rows = leased.cursor.execute(
+                            f"""
+                            SELECT trade_date, close
+                            FROM read_parquet('{idx_glob}', hive_partitioning=false, union_by_name=true)
+                            WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
+                            """,
+                            [large_idx, min_entry, as_of_date],
+                        ).fetchall()
+                        for td, c in idx_rows:
+                            if isinstance(td, date) and c is not None:
+                                cf = float(c)
+                                if math.isfinite(cf) and cf > 0:
+                                    hs300_map[td] = cf
     except LakeUninitializedError:
         return 0
 
@@ -291,8 +309,16 @@ def sync_watch_pool_daily_tracks(
                 )
                 upserted += 1
 
-            # 仅对 ACTIVE 记录更新状态；触发自动退出时清理退出日之后的任何脏轨迹行
-            if rec["watch_status"] == "ACTIVE" and tracks:
+            # 已 EXITED 的记录幂等清理退出日之后的任何残留轨迹行；ACTIVE 记录更新状态
+            if rec["watch_status"] == "EXITED" and rec.get("exit_date") is not None:
+                cur.execute(
+                    """
+                    DELETE FROM stock.watch_daily_track
+                    WHERE watch_id = %s AND trade_date > %s
+                    """,
+                    (rec["watch_id"], rec["exit_date"]),
+                )
+            elif rec["watch_status"] == "ACTIVE" and tracks:
                 latest_tr = tracks[-1]
                 if exit_tr is not None and auto_reason:
                     cur.execute(
@@ -644,6 +670,13 @@ def post_watch_pool_exit(
                 WHERE watch_id = %s AND watch_status = 'ACTIVE'
                 """,
                 (exit_date, exit_hfq, exit_reason, watch_id),
+            )
+            cur.execute(
+                """
+                DELETE FROM stock.watch_daily_track
+                WHERE watch_id = %s AND trade_date > %s
+                """,
+                (watch_id, exit_date),
             )
         conn.commit()
 

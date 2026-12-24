@@ -262,10 +262,17 @@ def verify_tushare_physical_consistency(
         pchg = r.get("pct_chg")
         if cl is None or lo is None or h is None:
             continue
-        of, hf, lof, clf = float(o or cl), float(h), float(lo), float(cl)
+        of = float(o) if o is not None else float(cl)
+        hf, lof, clf = float(h), float(lo), float(cl)
         checked += 1
 
-        if not (lof > 0 and hf >= lof and lof <= clf <= hf and lof <= of <= hf):
+        if not (
+            all(math.isfinite(x) for x in (of, hf, lof, clf))
+            and lof > 0
+            and hf >= lof
+            and lof <= clf <= hf
+            and lof <= of <= hf
+        ):
             order_bad += 1
             if len(samples) < sample_limit:
                 samples.append(
@@ -276,9 +283,14 @@ def verify_tushare_physical_consistency(
                     }
                 )
 
-        if v is not None and a is not None and float(v) > 0:
-            vwap = float(a) / float(v)
-            if not (lof * (1.0 - vwap_rel_tol) <= vwap <= hf * (1.0 + vwap_rel_tol)):
+        if v is not None and a is not None:
+            vf, af = float(v), float(a)
+            if (
+                not (math.isfinite(vf) and math.isfinite(af))
+                or vf < 0
+                or af < 0
+                or (vf == 0 and af > 0)
+            ):
                 vwap_bad += 1
                 if len(samples) < sample_limit:
                     samples.append(
@@ -286,15 +298,37 @@ def verify_tushare_physical_consistency(
                             "kind": "VWAP_UNIT",
                             "ts_code": r.get("ts_code"),
                             "trade_date": str(r.get("trade_date")),
-                            "vwap": round(vwap, 4),
-                            "low": lof,
-                            "high": hf,
+                            "vol": vf,
+                            "amount": af,
                         }
                     )
+            elif vf > 0:
+                vwap = af / vf
+                if not (
+                    math.isfinite(vwap)
+                    and math.isfinite(lof)
+                    and math.isfinite(hf)
+                    and lof * (1.0 - vwap_rel_tol) <= vwap <= hf * (1.0 + vwap_rel_tol)
+                ):
+                    vwap_bad += 1
+                    if len(samples) < sample_limit:
+                        samples.append(
+                            {
+                                "kind": "VWAP_UNIT",
+                                "ts_code": r.get("ts_code"),
+                                "trade_date": str(r.get("trade_date")),
+                                "vwap": round(vwap, 4) if math.isfinite(vwap) else None,
+                                "low": lof if math.isfinite(lof) else None,
+                                "high": hf if math.isfinite(hf) else None,
+                            }
+                        )
 
-        if pc is not None and float(pc) > 0 and pchg is not None:
-            calc_pct = clf / float(pc) - 1.0
-            if abs(calc_pct - float(pchg)) > pct_abs_tol:
+        if pc is not None and pchg is not None:
+            pcf, pchgf = float(pc), float(pchg)
+            if (
+                not (math.isfinite(pcf) and math.isfinite(pchgf) and math.isfinite(clf))
+                or pcf <= 0
+            ):
                 pct_bad += 1
                 if len(samples) < sample_limit:
                     samples.append(
@@ -302,10 +336,24 @@ def verify_tushare_physical_consistency(
                             "kind": "PCT_CHG",
                             "ts_code": r.get("ts_code"),
                             "trade_date": str(r.get("trade_date")),
-                            "calc": round(calc_pct, 6),
-                            "reported": round(float(pchg), 6),
+                            "pre_close": pcf if math.isfinite(pcf) else None,
+                            "pct_chg": pchgf if math.isfinite(pchgf) else None,
                         }
                     )
+            else:
+                calc_pct = clf / pcf - 1.0
+                if abs(calc_pct - pchgf) > pct_abs_tol:
+                    pct_bad += 1
+                    if len(samples) < sample_limit:
+                        samples.append(
+                            {
+                                "kind": "PCT_CHG",
+                                "ts_code": r.get("ts_code"),
+                                "trade_date": str(r.get("trade_date")),
+                                "calc": round(calc_pct, 6),
+                                "reported": round(pchgf, 6),
+                            }
+                        )
 
     return {
         "ok": checked > 0 and vwap_bad == 0 and pct_bad == 0 and order_bad == 0,
@@ -468,7 +516,7 @@ class FullInitG3Controller:
         end_date: date | None = None,
     ) -> dict[str, Any]:
         """执行 Stage 3 全量历史初始化（未显式确认 user_confirmed_g3=True 一律硬拒绝）。"""
-        if not user_confirmed_g3:
+        if user_confirmed_g3 is not True:
             raise PermissionError(
                 "G3_USER_CONFIRMATION_REQUIRED: 工作项 29 全量 5 年真实历史初始化需耗时 5–6+ 小时并消耗大量 Tushare 配额，"
                 "必须先完成 50 股小试与短窗容量测算并经用户明确确认（user_confirmed_g3=True）方可放行。"

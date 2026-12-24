@@ -79,11 +79,15 @@ def _quarter_num(d: date) -> int | None:
 
 
 def _resolve_pit_ann_date(row: dict[str, Any]) -> date | None:
-    for key in ("pit_ann_date", "f_ann_date", "ann_date"):
-        val = row.get(key)
-        if isinstance(val, date):
-            return val
-    return None
+    pit = row.get("pit_ann_date")
+    if isinstance(pit, date):
+        return pit
+    candidates = [
+        val
+        for key in ("f_ann_date", "ann_date")
+        if isinstance((val := row.get(key)), date)
+    ]
+    return max(candidates) if candidates else None
 
 
 @dataclass(frozen=True)

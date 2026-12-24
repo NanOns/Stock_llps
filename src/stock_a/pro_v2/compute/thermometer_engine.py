@@ -232,6 +232,7 @@ def _compute_daily_market_aggregates(
         up_cnt = 0
         down_cnt = 0
         flat_cnt = 0
+        pct_valid_cnt = 0
         amt_sum = 0.0
         amt_valid_cnt = 0
         heavy_drop_cnt = 0
@@ -240,6 +241,7 @@ def _compute_daily_market_aggregates(
             pc = info["pct_chg"]
             amt = info["raw_amount"]
             if pc is not None:
+                pct_valid_cnt += 1
                 if pc > 0:
                     up_cnt += 1
                 elif pc < 0:
@@ -296,12 +298,17 @@ def _compute_daily_market_aggregates(
             max_streak_lb = False
             limit_down_cnt = 0
 
-        # 压力轴：跌停或单日大跌 (>=7%) 占比
-        pressure_ratio = (
-            max(limit_down_cnt, heavy_drop_cnt) / active_count
-            if active_count > 0
-            else None
-        )
+        # 压力轴：跌停或单日大跌 (>=7%) 占比；若涨跌幅与涨跌停数据均缺失则诚实置 None（UNKNOWN）
+        has_limit_valid = lim is not None and lim["valid_regime_count"] > 0
+        if active_count <= 0 or (pct_valid_cnt == 0 and not has_limit_valid):
+            pressure_ratio: float | None = None
+        else:
+            candidates: list[float] = []
+            if has_limit_valid:
+                candidates.append(limit_down_cnt / active_count)
+            if pct_valid_cnt > 0:
+                candidates.append(heavy_drop_cnt / pct_valid_cnt)
+            pressure_ratio = max(candidates) if candidates else None
 
         result[td] = {
             "active_count": active_count,
@@ -436,6 +443,7 @@ def compute_market_thermometer_series(
         env_observations.append(
             {
                 "session": td,
+                "raw_status": raw_env["status"],
                 "raw_label": raw_env["label"],
                 "rule_version": "MARKET_PRESENTATION_R1",
             }

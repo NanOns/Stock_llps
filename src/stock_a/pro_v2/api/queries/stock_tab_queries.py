@@ -208,7 +208,12 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             if complete:
                 cur = complete[0]
                 cur_ed = date.fromisoformat(cur["end_date"])
-                prior_ed = date(cur_ed.year - 1, cur_ed.month, cur_ed.day).isoformat()
+                try:
+                    prior_ed = date(
+                        cur_ed.year - 1, cur_ed.month, cur_ed.day
+                    ).isoformat()
+                except ValueError:
+                    prior_ed = date(cur_ed.year - 1, cur_ed.month, 28).isoformat()
                 prev = by_end.get(prior_ed)
                 if prev:
                     from decimal import Decimal
