@@ -2514,7 +2514,8 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         "exposure_quality": r.exposure_quality,
                     }
                     for r in all_radar_records
-                ]
+                ],
+                infer_schema_length=None,
             ),
             "stock_radar_events",
         )
@@ -2546,7 +2547,8 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         else None,
                     }
                     for n in all_near_miss_records
-                ]
+                ],
+                infer_schema_length=None,
             ),
             "stock_near_miss",
         )
@@ -2555,7 +2557,22 @@ def run_d0_d1_d2_risk_priority_pipeline(
 
     updated_cs = sanitize_df(cross_section_df, "daily_cross_section")
     if cs_patch_rows:
-        patch_df = pl.DataFrame(cs_patch_rows).with_columns(
+        patch_df = pl.DataFrame(
+            cs_patch_rows,
+            schema_overrides={
+                "trade_date": pl.Date,
+                "ts_code": pl.String,
+                "_d0_signal": pl.String,
+                "_d1_structure": pl.String,
+                "_d2_state": pl.String,
+                "_active_d2_episode_count": pl.Int32,
+                "_risk_lower_bound": pl.Float64,
+                "_risk_upper_bound": pl.Float64,
+                "_improvement_age_status": pl.String,
+                "_improvement_age_sessions": pl.Int32,
+                "_priority_v1_rank": pl.Int32,
+            },
+        ).with_columns(
             [
                 pl.col("ts_code").cast(pl.String),
                 pl.lit(True).alias("_cs_patched"),

@@ -260,7 +260,23 @@ class TushareFinChipFetcher:
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         elif start_date is not None and end_date is not None:
-            df = self.client.query_date_range_safe("forecast", start_date, end_date)
+            # Tushare forecast 接口强制要求 ann_date 和 ts_code 至少传其一，
+            # 区间扫描须按自然日逐日调用 ann_date 以完整覆盖周末与节假日公告。
+            if (end_date - start_date).days > 366:
+                raise ValueError(
+                    f"fetch_forecast 无 ts_code 按自然日区间扫描跨度不得超过 366 天"
+                    f"（当前 {start_date}..{end_date}），历史全量请按 ts_code 分股拉取"
+                )
+            parts: list[pl.DataFrame] = []
+            cur_d = start_date
+            while cur_d <= end_date:
+                part = self.client.query_paginated_safe(
+                    "forecast", params={"ann_date": format_ts_date(cur_d)}
+                )
+                if not part.is_empty():
+                    parts.append(part)
+                cur_d += timedelta(days=1)
+            df = _concat_frames(parts)
         else:
             raise ValueError("fetch_forecast 须提供 ann_date、ts_code 或日期区间")
         if df.is_empty():

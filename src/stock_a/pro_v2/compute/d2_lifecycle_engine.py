@@ -922,7 +922,26 @@ def advance_stock_d2_two_pass(
         st0 = reduce_d2_episode(None, first_day, rules=rules)
         result_states.append(st0)
 
-    return result_states, exit_in_lineage_today
+    # 去重保护：同一 (trade_date, ts_code) 下每个非空 episode_id 唯一，避免多个空壳前态同日重复产出相同 CORE_ENTRY；
+    # 对 episode_id is None 的空壳最多保留 1 条，且优先保留 effective_eligibility == "UNKNOWN" 以防丢失三态语义。
+    deduped_states: list[D2EpisodeState] = []
+    seen_ep_ids: set[str] = set()
+    none_shell_idx: int | None = None
+    for s in result_states:
+        if s.episode_id is None:
+            if none_shell_idx is None:
+                none_shell_idx = len(deduped_states)
+                deduped_states.append(s)
+            elif (
+                deduped_states[none_shell_idx].effective_eligibility != "UNKNOWN"
+                and s.effective_eligibility == "UNKNOWN"
+            ):
+                deduped_states[none_shell_idx] = s
+        elif s.episode_id not in seen_ep_ids:
+            seen_ep_ids.add(s.episode_id)
+            deduped_states.append(s)
+
+    return deduped_states, exit_in_lineage_today
 
 
 def select_primary_episode(

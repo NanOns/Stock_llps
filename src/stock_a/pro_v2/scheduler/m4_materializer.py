@@ -534,77 +534,69 @@ def _backfill_cross_section_m4_columns(
     rep_by_sym = _group_rows_by_ts_code(repurchase_df)
     blk_by_sym = _group_rows_by_ts_code(block_trade_df)
 
-    # 预构建单股收盘价与流通股本字典（按日期严格截断 <= td）
-    close_by_sym: dict[str, dict[date, float]] = {}
-    if not daily_df.is_empty():
-        close_col = "raw_close" if "raw_close" in daily_df.columns else "close"
-        for row in daily_df.select(["ts_code", "trade_date", close_col]).to_dicts():
-            c_val = row.get(close_col)
-            td_v = row.get("trade_date")
-            code = str(row.get("ts_code") or "")
-            if (
-                code
-                and isinstance(td_v, date)
-                and c_val is not None
-                and float(c_val) > 0
-            ):
-                close_by_sym.setdefault(code, {})[td_v] = float(c_val)
+    # 纯 Polars 按股聚合有序 (dates, vals) 索引，彻底消灭整表 daily / daily_basic .to_dicts() 内存峰值
+    def _build_sorted_series_by_sym(
+        src_df: pl.DataFrame | None, val_col: str
+    ) -> dict[str, tuple[list[date], list[float]]]:
+        if src_df is None or src_df.is_empty() or val_col not in src_df.columns:
+            return {}
+        agg = (
+            src_df.select(
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date"),
+                pl.col(val_col).cast(pl.Float64, strict=False).alias("_v"),
+            )
+            .filter(
+                pl.col("ts_code").is_not_null()
+                & (pl.col("ts_code") != "")
+                & pl.col("trade_date").is_not_null()
+                & pl.col("_v").is_not_null()
+                & pl.col("_v").is_finite()
+                & (pl.col("_v") > 0)
+            )
+            .unique(subset=["ts_code", "trade_date"], keep="last")
+            .sort(["ts_code", "trade_date"])
+            .group_by("ts_code", maintain_order=False)
+            .agg(pl.col("trade_date").alias("_dates"), pl.col("_v").alias("_vals"))
+        )
+        return {
+            sym: (ds, vs)
+            for sym, ds, vs in zip(
+                agg["ts_code"].to_list(),
+                agg["_dates"].to_list(),
+                agg["_vals"].to_list(),
+            )
+        }
 
-    float_share_by_sym: dict[str, dict[date, float]] = {}
-    if (
-        daily_basic_df is not None
-        and not daily_basic_df.is_empty()
-        and "float_share" in daily_basic_df.columns
-    ):
-        for row in daily_basic_df.select(
-            ["ts_code", "trade_date", "float_share"]
-        ).to_dicts():
-            fs_val = row.get("float_share")
-            td_v = row.get("trade_date")
-            code = str(row.get("ts_code") or "")
-            if (
-                code
-                and isinstance(td_v, date)
-                and fs_val is not None
-                and float(fs_val) > 0
-            ):
-                float_share_by_sym.setdefault(code, {})[td_v] = float(fs_val)
+    close_col = "raw_close" if "raw_close" in daily_df.columns else "close"
+    close_sorted_by_sym = _build_sorted_series_by_sym(daily_df, close_col)
+    fs_sorted_by_sym = _build_sorted_series_by_sym(daily_basic_df, "float_share")
 
     ordered_open = sorted(open_dates)
     open_idx = {d: i for i, d in enumerate(ordered_open)}
 
-    delist_map: dict[tuple[date, str], bool] = {}
+    # 用 Polars 左连接将 is_delisting_period 挂到目标日截面，零全表 delist_map 字典开销且完整保留三态
     if (
         extended_cs_df is not None
         and not extended_cs_df.is_empty()
         and "is_delisting_period" in extended_cs_df.columns
     ):
-        for rec in extended_cs_df.select(
-            ["trade_date", "ts_code", "is_delisting_period"]
-        ).to_dicts():
-            td_v = rec.get("trade_date")
-            sym_v = str(rec.get("ts_code") or "")
-            if (
-                isinstance(td_v, date)
-                and sym_v
-                and rec.get("is_delisting_period") is not None
-            ):
-                delist_map[(td_v, sym_v)] = bool(rec["is_delisting_period"])
-
-    # P0-12：按股预构建有序 (dates, vals) 索引 + 财报公告日集合，彻底消灭 O(N×T²) 全历史字典复制与无公告日重扫
-    close_sorted_by_sym: dict[str, tuple[list[date], list[float]]] = {}
-    for sym, dmap in close_by_sym.items():
-        if dmap:
-            s_dates = sorted(dmap.keys())
-            close_sorted_by_sym[sym] = (s_dates, [dmap[d] for d in s_dates])
-    close_by_sym.clear()
-
-    fs_sorted_by_sym: dict[str, tuple[list[date], list[float]]] = {}
-    for sym, dmap in float_share_by_sym.items():
-        if dmap:
-            s_dates = sorted(dmap.keys())
-            fs_sorted_by_sym[sym] = (s_dates, [dmap[d] for d in s_dates])
-    float_share_by_sym.clear()
+        delist_ref = (
+            extended_cs_df.select(
+                pl.col("trade_date"),
+                pl.col("ts_code").cast(pl.String),
+                pl.col("is_delisting_period")
+                .cast(pl.Boolean, strict=False)
+                .alias("_is_delisting_period"),
+            )
+            .filter(pl.col("_is_delisting_period").is_not_null())
+            .unique(subset=["trade_date", "ts_code"], keep="last")
+        )
+        cs = cs.join(delist_ref, on=["trade_date", "ts_code"], how="left")
+    else:
+        cs = cs.with_columns(
+            pl.lit(None, dtype=pl.Boolean).alias("_is_delisting_period")
+        )
 
     fin_change_dates: set[date] = set()
     if has_fin:
@@ -635,7 +627,9 @@ def _backfill_cross_section_m4_columns(
 
     for td in cs_dates:
         day_cs = cs.filter(pl.col("trade_date") == td)
-        day_rows = day_cs.select(["ts_code", "is_bj", "is_st", "sw_l1_code"]).to_dicts()
+        day_rows = day_cs.select(
+            ["ts_code", "is_bj", "is_st", "sw_l1_code", "_is_delisting_period"]
+        ).to_dicts()
         sw_l1_map = {
             str(r["ts_code"]): (str(r["sw_l1_code"]) if r.get("sw_l1_code") else None)
             for r in day_rows
@@ -779,7 +773,7 @@ def _backfill_cross_section_m4_columns(
                 is_bj=is_bj,
                 sw_l1_code=sw_l1,
                 is_st=bool(is_st) if is_st is not None else None,
-                is_delisting_period=delist_map.get((td, sym)),
+                is_delisting_period=r.get("_is_delisting_period"),
                 effective_name=None,
                 latest_trade_date=as_of_date,
                 pledge_rows=pledge_by_sym.get(sym, []),
@@ -813,7 +807,7 @@ def _backfill_cross_section_m4_columns(
             )
 
     if not backfill_rows:
-        return sanitize_df(cs, "daily_cross_section")
+        return sanitize_df(cs.drop("_is_delisting_period"), "daily_cross_section")
 
     bf_df = pl.DataFrame(
         backfill_rows,
@@ -850,6 +844,7 @@ def _backfill_cross_section_m4_columns(
         )
         .drop(
             [
+                "_is_delisting_period",
                 "_f_score",
                 "_sue",
                 "_sloan_accrual",

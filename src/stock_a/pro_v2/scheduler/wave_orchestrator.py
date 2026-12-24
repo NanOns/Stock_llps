@@ -771,11 +771,21 @@ class WaveOrchestrator:
                                 snapshot_manager=self.snapshot_manager,
                             )
                             batch_id = f"INIT_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}"
+                            # 按股财报与筹码域采用历史预热起点（按股 1 次请求不增配额），
+                            # 防止短窗初始化落入休报期导致三表/F-Score/SUE/Sloan 全空
+                            fin_start = min(
+                                start_date,
+                                self.config.regime_calendar.fundamentals_start,
+                            )
+                            chips_start = min(
+                                start_date,
+                                start_date - timedelta(days=365),
+                            )
                             stock_stats = runner.run_interleaved_stock_domains(
                                 batch_window_id=batch_id,
                                 ts_codes=target_codes,
-                                start_date=start_date,
-                                chips_start_date=start_date,
+                                start_date=fin_start,
+                                chips_start_date=chips_start,
                                 end_date=end_date,
                                 conn=conn,
                             )

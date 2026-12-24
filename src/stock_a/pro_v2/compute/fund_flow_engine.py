@@ -54,6 +54,13 @@ def is_deep_discount_exact(price: float | None, raw_close: float | None) -> bool
     return p_c * 10 <= c_c * 9
 
 
+def _clean_finite_f64(col_name: str, df: pl.DataFrame) -> pl.Expr:
+    if col_name not in df.columns:
+        return pl.lit(None, dtype=pl.Float64)
+    c = pl.col(col_name).cast(pl.Float64, strict=False)
+    return pl.when(c.is_finite()).then(c).otherwise(None)
+
+
 def compute_moneyflow_and_margin_panel(
     *,
     daily_df: pl.DataFrame | None,
@@ -62,103 +69,150 @@ def compute_moneyflow_and_margin_panel(
     stock_basic_df: pl.DataFrame | None,
     as_of_date: date,
 ) -> pl.DataFrame:
-    """构建 symbol_details/moneyflow_margin 投影表（主力资金元单位 + 两融剔 ETF/.BJ + 净买=买-还）。"""
-    valid_codes: set[str] | None = None
+    """构建 symbol_details/moneyflow_margin 投影表（纯 Polars 列式实现：主力资金元单位 + 两融剔 ETF/.BJ + 净买=买-还）。"""
+    valid_codes_df: pl.DataFrame | None = None
     if stock_basic_df is not None and not stock_basic_df.is_empty():
-        valid_codes = set()
-        for row in stock_basic_df.to_dicts():
-            code = str(row.get("ts_code") or "")
-            is_bj = bool(row.get("is_bj")) or code.endswith(".BJ")
-            exch = str(row.get("exchange") or "")
-            if code and not is_bj and (not exch or exch in _MAIN_RESEARCH_EXCHANGES):
-                valid_codes.add(code)
+        sb = stock_basic_df.with_columns(pl.col("ts_code").cast(pl.String))
+        cond = (
+            pl.col("ts_code").is_not_null()
+            & (pl.col("ts_code") != "")
+            & ~pl.col("ts_code").str.ends_with(".BJ")
+        )
+        if "is_bj" in sb.columns:
+            cond = cond & ~pl.col("is_bj").fill_null(False).cast(pl.Boolean)
+        if "exchange" in sb.columns:
+            exch = pl.col("exchange").cast(pl.String).fill_null("")
+            cond = cond & ((exch == "") | exch.is_in(list(_MAIN_RESEARCH_EXCHANGES)))
+        valid_codes_df = sb.filter(cond).select("ts_code").unique()
 
-    # 索引 daily (raw_amount, raw_vol)
-    daily_map: dict[tuple[str, date], tuple[float | None, float | None]] = {}
+    # 1. 清洗 daily (raw_amount, raw_vol)
+    daily_clean: pl.DataFrame | None = None
     if daily_df is not None and not daily_df.is_empty():
-        for row in daily_df.to_dicts():
-            code = row.get("ts_code")
-            td = row.get("trade_date")
-            if not code or not isinstance(td, date) or td > as_of_date:
-                continue
-            amt = _safe_float(
-                row.get("raw_amount") if "raw_amount" in row else row.get("amount")
+        amt_col = "raw_amount" if "raw_amount" in daily_df.columns else "amount"
+        vol_col = "raw_vol" if "raw_vol" in daily_df.columns else "vol"
+        daily_clean = (
+            daily_df.select(
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date"),
+                _clean_finite_f64(amt_col, daily_df).alias("_amt"),
+                _clean_finite_f64(vol_col, daily_df).alias("_vol"),
             )
-            vol = _safe_float(
-                row.get("raw_vol") if "raw_vol" in row else row.get("vol")
+            .filter(
+                pl.col("ts_code").is_not_null()
+                & (pl.col("ts_code") != "")
+                & pl.col("trade_date").is_not_null()
+                & (pl.col("trade_date") <= as_of_date)
             )
-            daily_map[(str(code), td)] = (amt, vol)
+            .unique(subset=["ts_code", "trade_date"], keep="last")
+        )
 
-    # 索引 moneyflow 主力净额（大单 + 特大单买减卖，元单位）
-    mf_map: dict[tuple[str, date], tuple[float | None, float | None]] = {}
+    # 2. 计算 moneyflow 主力净额（大单 + 特大单买减卖，元单位）
+    mf_clean: pl.DataFrame | None = None
     if moneyflow_df is not None and not moneyflow_df.is_empty():
-        for row in moneyflow_df.to_dicts():
-            code = str(row.get("ts_code") or "")
-            td = row.get("trade_date")
-            if not code or not isinstance(td, date) or td > as_of_date:
-                continue
-            if valid_codes is not None and code not in valid_codes:
-                continue
-            b_lg = _safe_float(row.get("buy_lg_amount"))
-            b_elg = _safe_float(row.get("buy_elg_amount"))
-            s_lg = _safe_float(row.get("sell_lg_amount"))
-            s_elg = _safe_float(row.get("sell_elg_amount"))
-            if None in (b_lg, b_elg, s_lg, s_elg):
-                net_yuan = None
-            else:
-                net_yuan = (b_lg + b_elg) - (s_lg + s_elg)  # type: ignore[operator]
-            amt, vol = daily_map.get((code, td), (None, None))
-            if (
-                net_yuan is not None
-                and amt is not None
-                and amt > 0
-                and (vol is None or vol > 0)
-            ):
-                ratio = net_yuan / amt
-            else:
-                ratio = None
-            mf_map[(code, td)] = (net_yuan, ratio)
+        b_lg = _clean_finite_f64("buy_lg_amount", moneyflow_df)
+        b_elg = _clean_finite_f64("buy_elg_amount", moneyflow_df)
+        s_lg = _clean_finite_f64("sell_lg_amount", moneyflow_df)
+        s_elg = _clean_finite_f64("sell_elg_amount", moneyflow_df)
+        mf = moneyflow_df.select(
+            pl.col("ts_code").cast(pl.String),
+            pl.col("trade_date"),
+            pl.when(
+                b_lg.is_not_null()
+                & b_elg.is_not_null()
+                & s_lg.is_not_null()
+                & s_elg.is_not_null()
+            )
+            .then((b_lg + b_elg) - (s_lg + s_elg))
+            .otherwise(None)
+            .alias("moneyflow_net_yuan"),
+        ).filter(
+            pl.col("ts_code").is_not_null()
+            & (pl.col("ts_code") != "")
+            & pl.col("trade_date").is_not_null()
+            & (pl.col("trade_date") <= as_of_date)
+        )
+        if valid_codes_df is not None:
+            mf = mf.join(valid_codes_df, on="ts_code", how="semi")
+        mf = mf.unique(subset=["ts_code", "trade_date"], keep="last")
+        if daily_clean is not None and not daily_clean.is_empty():
+            mf = mf.join(daily_clean, on=["ts_code", "trade_date"], how="left")
+            mf = mf.with_columns(
+                pl.when(
+                    pl.col("moneyflow_net_yuan").is_not_null()
+                    & pl.col("_amt").is_not_null()
+                    & (pl.col("_amt") > 0)
+                    & (pl.col("_vol").is_null() | (pl.col("_vol") > 0))
+                )
+                .then(pl.col("moneyflow_net_yuan") / pl.col("_amt"))
+                .otherwise(None)
+                .alias("moneyflow_net_ratio")
+            ).drop(["_amt", "_vol"])
+        else:
+            mf = mf.with_columns(
+                pl.lit(None, dtype=pl.Float64).alias("moneyflow_net_ratio")
+            )
+        if not mf.is_empty():
+            mf_clean = mf
 
-    # 索引 margin_detail（半连接 stock_basic 剔 ETF/.BJ）
-    mg_map: dict[tuple[str, date], dict[str, float | None]] = {}
+    # 3. 清洗 margin_detail（半连接 stock_basic 剔 ETF/.BJ）
+    mg_clean: pl.DataFrame | None = None
     if margin_detail_df is not None and not margin_detail_df.is_empty():
-        for row in margin_detail_df.to_dicts():
-            code = str(row.get("ts_code") or "")
-            td = row.get("trade_date")
-            if not code or not isinstance(td, date) or td > as_of_date:
-                continue
-            if valid_codes is not None and code not in valid_codes:
-                continue
-            mg_map[(code, td)] = {
-                "rzye": _safe_float(row.get("rzye")),
-                "rzmre": _safe_float(row.get("rzmre")),
-                "rzche": _safe_float(row.get("rzche")),
-                "rqye": _safe_float(row.get("rqye")),
-                "rzrqye": _safe_float(row.get("rzrqye")),
-            }
+        mg = margin_detail_df.select(
+            pl.col("ts_code").cast(pl.String),
+            pl.col("trade_date"),
+            _clean_finite_f64("rzye", margin_detail_df).alias("rzye"),
+            _clean_finite_f64("rzmre", margin_detail_df).alias("rzmre"),
+            _clean_finite_f64("rzche", margin_detail_df).alias("rzche"),
+            _clean_finite_f64("rqye", margin_detail_df).alias("rqye"),
+            _clean_finite_f64("rzrqye", margin_detail_df).alias("rzrqye"),
+        ).filter(
+            pl.col("ts_code").is_not_null()
+            & (pl.col("ts_code") != "")
+            & pl.col("trade_date").is_not_null()
+            & (pl.col("trade_date") <= as_of_date)
+        )
+        if valid_codes_df is not None:
+            mg = mg.join(valid_codes_df, on="ts_code", how="semi")
+        mg = mg.unique(subset=["ts_code", "trade_date"], keep="last")
+        if not mg.is_empty():
+            mg_clean = mg
 
-    all_keys = sorted(set(mf_map) | set(mg_map))
-    if not all_keys:
+    if mf_clean is None and mg_clean is None:
         return create_empty_polars_df("symbol_details/moneyflow_margin")
 
-    out_rows: list[dict[str, Any]] = []
-    for code, td in all_keys:
-        net_y, net_r = mf_map.get((code, td), (None, None))
-        mg = mg_map.get((code, td), {})
-        out_rows.append(
-            {
-                "ts_code": code,
-                "trade_date": td,
-                "moneyflow_net_yuan": net_y,
-                "moneyflow_net_ratio": net_r,
-                "rzye": mg.get("rzye"),
-                "rzmre": mg.get("rzmre"),
-                "rzche": mg.get("rzche"),
-                "rqye": mg.get("rqye"),
-                "rzrqye": mg.get("rzrqye"),
-            }
+    if mf_clean is not None and mg_clean is not None:
+        out = mf_clean.join(
+            mg_clean, on=["ts_code", "trade_date"], how="full", coalesce=True
         )
-    return pl.DataFrame(out_rows)
+    elif mf_clean is not None:
+        out = mf_clean.with_columns(
+            [
+                pl.lit(None, dtype=pl.Float64).alias(c)
+                for c in ("rzye", "rzmre", "rzche", "rqye", "rzrqye")
+            ]
+        )
+    else:
+        assert mg_clean is not None
+        out = mg_clean.with_columns(
+            [
+                pl.lit(None, dtype=pl.Float64).alias("moneyflow_net_yuan"),
+                pl.lit(None, dtype=pl.Float64).alias("moneyflow_net_ratio"),
+            ]
+        )
+
+    return out.select(
+        [
+            "ts_code",
+            "trade_date",
+            "moneyflow_net_yuan",
+            "moneyflow_net_ratio",
+            "rzye",
+            "rzmre",
+            "rzche",
+            "rqye",
+            "rzrqye",
+        ]
+    ).sort(["ts_code", "trade_date"])
 
 
 def compute_rolling_moneyflow_summary(
@@ -508,58 +562,91 @@ def build_block_trade_panel(
     *,
     as_of_date: date,
 ) -> pl.DataFrame:
-    """构建 symbol_details/block_trade 投影表（保留合法同值两笔，精确计算折价率）。"""
+    """构建 symbol_details/block_trade 投影表（纯 Polars 列式实现：保留合法同值两笔，精确计算折价率）。"""
     if block_trade_df is None or block_trade_df.is_empty():
         return create_empty_polars_df("symbol_details/block_trade")
 
-    close_map: dict[tuple[str, date], float] = {}
-    if daily_df is not None and not daily_df.is_empty():
-        for row in daily_df.to_dicts():
-            code = row.get("ts_code")
-            td = row.get("trade_date")
-            c = _safe_float(
-                row.get("raw_close") if "raw_close" in row else row.get("close")
-            )
-            if (
-                code
-                and isinstance(td, date)
-                and td <= as_of_date
-                and c is not None
-                and c > 0
-            ):
-                close_map[(str(code), td)] = c
-
-    out_rows: list[dict[str, Any]] = []
-    for idx, row in enumerate(block_trade_df.to_dicts()):
-        code = str(row.get("ts_code") or "")
-        td = row.get("trade_date")
-        if not code or not isinstance(td, date) or td > as_of_date:
-            continue
-        price = _safe_float(row.get("price"))
-        vol = _safe_float(row.get("vol"))
-        amt = _safe_float(row.get("amount"))
-        raw_c = close_map.get((code, td))
-        disc = (
-            (raw_c - price) / raw_c
-            if (price is not None and raw_c is not None and raw_c > 0)
-            else None
+    row_seq_expr = (
+        pl.coalesce(
+            [
+                pl.col("row_seq").cast(pl.Int64, strict=False),
+                pl.int_range(0, pl.len(), dtype=pl.Int64),
+            ]
         )
-        out_rows.append(
-            {
-                "ts_code": code,
-                "trade_date": td,
-                "row_seq": int(
-                    row.get("row_seq") if row.get("row_seq") is not None else idx
-                ),
-                "price": price,
-                "vol": vol,
-                "amount": amt,
-                "discount_ratio": disc,
-                "buyer": str(row.get("buyer") or ""),
-                "seller": str(row.get("seller") or ""),
-            }
-        )
+        if "row_seq" in block_trade_df.columns
+        else pl.int_range(0, pl.len(), dtype=pl.Int64)
+    )
+    buyer_expr = (
+        pl.col("buyer").cast(pl.String).fill_null("")
+        if "buyer" in block_trade_df.columns
+        else pl.lit("", dtype=pl.String)
+    )
+    seller_expr = (
+        pl.col("seller").cast(pl.String).fill_null("")
+        if "seller" in block_trade_df.columns
+        else pl.lit("", dtype=pl.String)
+    )
 
-    if not out_rows:
+    bt = block_trade_df.select(
+        pl.col("ts_code").cast(pl.String),
+        pl.col("trade_date"),
+        row_seq_expr.alias("row_seq"),
+        _clean_finite_f64("price", block_trade_df).alias("price"),
+        _clean_finite_f64("vol", block_trade_df).alias("vol"),
+        _clean_finite_f64("amount", block_trade_df).alias("amount"),
+        buyer_expr.alias("buyer"),
+        seller_expr.alias("seller"),
+    ).filter(
+        pl.col("ts_code").is_not_null()
+        & (pl.col("ts_code") != "")
+        & pl.col("trade_date").is_not_null()
+        & (pl.col("trade_date") <= as_of_date)
+    )
+    if bt.is_empty():
         return create_empty_polars_df("symbol_details/block_trade")
-    return pl.DataFrame(out_rows)
+
+    if daily_df is not None and not daily_df.is_empty():
+        close_col = "raw_close" if "raw_close" in daily_df.columns else "close"
+        daily_close = (
+            daily_df.select(
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date"),
+                _clean_finite_f64(close_col, daily_df).alias("_raw_c"),
+            )
+            .filter(
+                pl.col("ts_code").is_not_null()
+                & (pl.col("ts_code") != "")
+                & pl.col("trade_date").is_not_null()
+                & (pl.col("trade_date") <= as_of_date)
+                & pl.col("_raw_c").is_not_null()
+                & (pl.col("_raw_c") > 0)
+            )
+            .unique(subset=["ts_code", "trade_date"], keep="last")
+        )
+        bt = bt.join(daily_close, on=["ts_code", "trade_date"], how="left")
+        bt = bt.with_columns(
+            pl.when(
+                pl.col("price").is_not_null()
+                & pl.col("_raw_c").is_not_null()
+                & (pl.col("_raw_c") > 0)
+            )
+            .then((pl.col("_raw_c") - pl.col("price")) / pl.col("_raw_c"))
+            .otherwise(None)
+            .alias("discount_ratio")
+        ).drop("_raw_c")
+    else:
+        bt = bt.with_columns(pl.lit(None, dtype=pl.Float64).alias("discount_ratio"))
+
+    return bt.select(
+        [
+            "ts_code",
+            "trade_date",
+            "row_seq",
+            "price",
+            "vol",
+            "amount",
+            "discount_ratio",
+            "buyer",
+            "seller",
+        ]
+    )

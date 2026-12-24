@@ -388,8 +388,10 @@ def run_pilot_50_drill(
     init_start: date,
     init_end: date,
     catchup_end: date | None = None,
+    include_extended_waves: bool = True,
+    include_stock_domains: bool = True,
 ) -> dict[str, Any]:
-    """工作项 28：50 股全波段小试演练（初始化 → 补日 → 读回校验 → 磁盘与耗时统计）。"""
+    """工作项 28：50 股全波段小试演练（全 5 波段+按股财报初始化 → 补日 → 读回校验 → 磁盘与耗时统计）。"""
     cfg = config or load_pro_v2_config(ensure_lake_dirs=True, validate_volume=True)
     orch = WaveOrchestrator(
         config=cfg, dsn=dsn, fetcher=fetcher, fin_fetcher=fin_fetcher
@@ -401,6 +403,8 @@ def run_pilot_50_drill(
         end_date=init_end,
         ts_codes=ts_codes,
         fetch_sw_industry=True,
+        include_extended_waves=include_extended_waves,
+        include_stock_domains=include_stock_domains,
     )
     init_ms = int((time.perf_counter() - t_init0) * 1000)
 
