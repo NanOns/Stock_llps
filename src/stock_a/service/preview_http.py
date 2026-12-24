@@ -1251,6 +1251,14 @@ class _PreviewState:
             research_cutoff=self._pinned_research_cutoff,
             execution_authorized=data_jobs_authorized,
         )
+        self._pro_v2_router: Any | None = None
+
+    def get_pro_v2_router(self) -> Any:
+        if self._pro_v2_router is None:
+            from stock_a.pro_v2.api.router import ProV2ApiRouter
+
+            self._pro_v2_router = ProV2ApiRouter()
+        return self._pro_v2_router
 
     @property
     def research_cutoff(self) -> date:
@@ -4379,10 +4387,65 @@ class _PreviewHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _dispatch_pro_v2(self, method: str) -> bool:
+        from urllib.parse import parse_qsl
+
+        parsed = urlsplit(self.path)
+        if not parsed.path.startswith("/api/v2/"):
+            return False
+        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        req_body: dict[str, Any] | None = None
+        if method in {"POST", "PUT", "PATCH"}:
+            raw_len = self.headers.get("Content-Length", "0").strip()
+            length = int(raw_len) if raw_len.isdigit() else 0
+            limit = (
+                2 * 1024 * 1024
+                if parsed.path == "/api/v2/assets/restore"
+                else 64 * 1024
+            )
+            if length > limit:
+                self._send_json(
+                    400,
+                    {
+                        "ok": False,
+                        "code": "V2_BODY_TOO_LARGE",
+                        "message": f"请求体超出上限（{limit} 字节）",
+                    },
+                )
+                return True
+            req_body = (
+                json.loads(self.rfile.read(length).decode("utf-8"))
+                if length > 0
+                else {}
+            )
+        router = self.preview_server.state.get_pro_v2_router()
+        status, payload = router.handle(method, parsed.path, query, req_body)
+        self._send_json(status, payload)
+        return True
+
+    def do_DELETE(self) -> None:
+        if not self._ensure_local_host():
+            return
+        try:
+            if self._dispatch_pro_v2("DELETE"):
+                return
+            self._send_json(
+                405,
+                {
+                    "ok": False,
+                    "code": "PREVIEW_METHOD_NOT_ALLOWED",
+                    "message": "此路径不接受DELETE请求",
+                },
+            )
+        except Exception as error:
+            self._handle_error(error)
+
     def do_GET(self) -> None:
         if not self._ensure_local_host():
             return
         try:
+            if self._dispatch_pro_v2("GET"):
+                return
             parsed = urlsplit(self.path)
             asset_name = static_asset_routes().get(parsed.path)
             if asset_name is not None:
@@ -11008,6 +11071,12 @@ class _PreviewHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._ensure_local_host():
+            return
+        try:
+            if self._dispatch_pro_v2("POST"):
+                return
+        except Exception as error:
+            self._handle_error(error)
             return
         post_path = self.path.split("?", 1)[0]
         if post_path not in {

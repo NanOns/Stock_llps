@@ -38,6 +38,7 @@ ROOT_FILES = {
 EXTENSIONS = {
     "src": {".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json"},
     "web": {".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json", ".svg"},
+    "frontend": {".vue", ".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json", ".svg"},
     "config": {".json", ".toml", ".yaml", ".yml"},
     "migrations": {".sql"},
     "migrations_v2": {".sql"},

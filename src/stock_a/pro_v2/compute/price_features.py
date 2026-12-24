@@ -1,0 +1,646 @@
+"""静态 HFQ+RAW 价格底座、四态 bar_state、三类物理隔离窗口管道与跨年尾段续接引擎。
+
+合同依据（TDD §4.1 + 工作项 07）：
+- 静态后复权：H(t) = RAW(t) * adj_factor(t)，不覆盖 RAW；
+- 四态（及上市前/退市后边界）bar_state：
+  ACTUAL / SUSPENDED / DATA_MISSING / PRE_LISTING / POST_DELISTING / UNKNOWN；
+  daily(vol > 0) 优先于 suspend_d 裁决盘中停复牌（记 is_intraday_suspend=True）；
+- 三类物理隔离窗口管道：
+  1. 管道 A（TECH_ACTUAL_R1）：跳过已知 SUSPENDED，遇 DATA_MISSING/UNKNOWN 阻断，
+     计算 MA5/10/20/60/120/250、ATR20（严格 21 根有效 K 线产生 20 个 TR 且前缀无缺口）、
+     hfq_atr20_prev、hfq_prior_high20 及完整 Core 辅助特征；
+  2. 管道 B（CROSS_SESSION_R1）：固定官方市场会话端点 T 与 T-k（k=1,3,5,20,60,120），
+     端点均须 ACTUAL，中间允许 SUSPENDED 但禁 DATA_MISSING/UNKNOWN/PRE_LISTING；
+     vol5/vol20 要求窗口内全 ACTUAL（ddof=0 对数收益标准差）；
+  3. 管道 C（D0_SESSION_R2）：20 会话 D0 连续窗特征（d0_ma5/10/20、d0_phc20、d0_phh20、
+     d0_ols20_slope、d0_ols20_r2、d0_liq20_median、d0_amr20）；
+- 跨年尾段续接：拼接历史尾段预热窗口计算后截断回目标区间，结果与全量计算一致（误差 <= 1e-12）。
+"""
+
+from __future__ import annotations
+
+import math
+from datetime import date
+
+import numpy as np
+import polars as pl
+
+from stock_a.pro_v2.lake.schemas import sanitize_df
+
+# bar_state 数值编码（供 Numba/NumPy 内核使用）
+STATE_MISSING_OR_UNKNOWN = 0
+STATE_ACTUAL = 1
+STATE_SUSPENDED = 2
+STATE_OUTSIDE_LISTING = 3
+
+# 跨年续接默认历史预热交易日数（覆盖 MA250 + 长停牌余量）
+DEFAULT_INCREMENTAL_WARMUP_SESSIONS = 360
+
+
+def encode_bar_states(states: list[str] | np.ndarray) -> np.ndarray:
+    """将 bar_state 字符串编码为紧凑 int8 向量。"""
+    n = len(states)
+    out = np.zeros(n, dtype=np.int8)
+    for i, s in enumerate(states):
+        if s == "ACTUAL":
+            out[i] = STATE_ACTUAL
+        elif s == "SUSPENDED":
+            out[i] = STATE_SUSPENDED
+        elif s in ("PRE_LISTING", "POST_DELISTING"):
+            out[i] = STATE_OUTSIDE_LISTING
+        else:
+            out[i] = STATE_MISSING_OR_UNKNOWN
+    return out
+
+
+def _is_valid_ohlc(o: float, h: float, low: float, c: float) -> bool:
+    if not (
+        math.isfinite(o)
+        and math.isfinite(h)
+        and math.isfinite(low)
+        and math.isfinite(c)
+    ):
+        return False
+    if o <= 0.0 or h <= 0.0 or low <= 0.0 or c <= 0.0:
+        return False
+    if low > h or low > o or low > c or o > h or c > h:
+        return False
+    return True
+
+
+def build_price_panel(
+    *,
+    trade_cal_df: pl.DataFrame,
+    stock_basic_df: pl.DataFrame,
+    daily_df: pl.DataFrame,
+    adj_factor_df: pl.DataFrame,
+    suspend_d_df: pl.DataFrame | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    ts_codes: list[str] | None = None,
+) -> pl.DataFrame:
+    """按官方开市日历与证券上市区间展开原始日线，裁决 bar_state 与静态 HFQ 价格。"""
+    if trade_cal_df.is_empty() or stock_basic_df.is_empty():
+        return sanitize_df(pl.DataFrame(), "price_features_by_sym")
+
+    cal = (
+        trade_cal_df.filter(pl.col("is_open") == 1)
+        .select("trade_date")
+        .unique()
+        .sort("trade_date")
+    )
+    if start_date is not None:
+        cal = cal.filter(pl.col("trade_date") >= start_date)
+    if end_date is not None:
+        cal = cal.filter(pl.col("trade_date") <= end_date)
+    if cal.is_empty():
+        return sanitize_df(pl.DataFrame(), "price_features_by_sym")
+
+    stocks = stock_basic_df.select(
+        [
+            pl.col("ts_code").cast(pl.String),
+            pl.col("list_date").cast(pl.Date),
+            pl.col("delist_date").cast(pl.Date)
+            if "delist_date" in stock_basic_df.columns
+            else pl.lit(None).cast(pl.Date).alias("delist_date"),
+        ]
+    ).unique(subset=["ts_code"], keep="last")
+    if ts_codes is not None:
+        stocks = stocks.filter(pl.col("ts_code").is_in(list(ts_codes)))
+    if stocks.is_empty():
+        return sanitize_df(pl.DataFrame(), "price_features_by_sym")
+
+    # 笛卡尔展开 (ts_code x 官方开市日)
+    grid = stocks.join(cal, how="cross").sort(["ts_code", "trade_date"])
+
+    # 合并 daily（原始未复权）
+    if not daily_df.is_empty():
+        d_sub = daily_df.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("open").cast(pl.Float64).alias("raw_open"),
+                pl.col("high").cast(pl.Float64).alias("raw_high"),
+                pl.col("low").cast(pl.Float64).alias("raw_low"),
+                pl.col("close").cast(pl.Float64).alias("raw_close"),
+                pl.col("pre_close").cast(pl.Float64).alias("raw_pre_close")
+                if "pre_close" in daily_df.columns
+                else pl.lit(None).cast(pl.Float64).alias("raw_pre_close"),
+                pl.col("vol").cast(pl.Float64).alias("raw_vol"),
+                pl.col("amount").cast(pl.Float64).alias("raw_amount"),
+            ]
+        ).unique(subset=["ts_code", "trade_date"], keep="last")
+        grid = grid.join(d_sub, on=["ts_code", "trade_date"], how="left")
+    else:
+        grid = grid.with_columns(
+            [
+                pl.lit(None).cast(pl.Float64).alias(c)
+                for c in (
+                    "raw_open",
+                    "raw_high",
+                    "raw_low",
+                    "raw_close",
+                    "raw_pre_close",
+                    "raw_vol",
+                    "raw_amount",
+                )
+            ]
+        )
+
+    # 合并 adj_factor（允许停牌日保留合法除权因子）
+    if not adj_factor_df.is_empty():
+        a_sub = adj_factor_df.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("adj_factor").cast(pl.Float64),
+            ]
+        ).unique(subset=["ts_code", "trade_date"], keep="last")
+        grid = grid.join(a_sub, on=["ts_code", "trade_date"], how="left")
+    else:
+        grid = grid.with_columns(pl.lit(None).cast(pl.Float64).alias("adj_factor"))
+
+    # 合并 suspend_d（存在当日停牌记录标记）
+    if suspend_d_df is not None and not suspend_d_df.is_empty():
+        has_type = "suspend_type" in suspend_d_df.columns
+        s_base = suspend_d_df.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date").cast(pl.Date),
+                (
+                    pl.col("suspend_type").cast(pl.String).str.to_uppercase()
+                    if has_type
+                    else pl.lit("S")
+                ).alias("_s_type"),
+            ]
+        )
+        s_agg = s_base.group_by(["ts_code", "trade_date"]).agg(
+            [
+                (pl.col("_s_type") == "S").any().alias("_has_suspend_s"),
+                pl.len().gt(0).alias("_has_suspend_any"),
+            ]
+        )
+        grid = grid.join(s_agg, on=["ts_code", "trade_date"], how="left")
+    else:
+        grid = grid.with_columns(
+            [
+                pl.lit(False).alias("_has_suspend_s"),
+                pl.lit(False).alias("_has_suspend_any"),
+            ]
+        )
+
+    grid = grid.with_columns(
+        [
+            pl.col("_has_suspend_s").fill_null(False),
+            pl.col("_has_suspend_any").fill_null(False),
+        ]
+    )
+
+    # 有效 daily 交易裁决：vol > 0 且 OHLC 正有限且满足高低约束
+    valid_ohlc = (
+        pl.col("raw_open").is_finite()
+        & pl.col("raw_high").is_finite()
+        & pl.col("raw_low").is_finite()
+        & pl.col("raw_close").is_finite()
+        & (pl.col("raw_open") > 0.0)
+        & (pl.col("raw_high") > 0.0)
+        & (pl.col("raw_low") > 0.0)
+        & (pl.col("raw_close") > 0.0)
+        & (pl.col("raw_low") <= pl.col("raw_high"))
+        & (pl.col("raw_low") <= pl.col("raw_open"))
+        & (pl.col("raw_low") <= pl.col("raw_close"))
+        & (pl.col("raw_open") <= pl.col("raw_high"))
+        & (pl.col("raw_close") <= pl.col("raw_high"))
+        & pl.col("raw_vol").is_finite()
+        & (pl.col("raw_vol") > 0.0)
+    )
+    has_valid_adj = pl.col("adj_factor").is_finite() & (pl.col("adj_factor") > 0.0)
+    is_pre = pl.col("list_date").is_not_null() & (
+        pl.col("trade_date") < pl.col("list_date")
+    )
+    is_post = pl.col("delist_date").is_not_null() & (
+        pl.col("trade_date") > pl.col("delist_date")
+    )
+
+    # daily(vol > 0) 优先裁决盘中停复牌；若无有效 adj_factor 仍记为 DATA_MISSING 避免构造非法 HFQ
+    bar_state_expr = (
+        pl.when(is_pre)
+        .then(pl.lit("PRE_LISTING"))
+        .when(is_post)
+        .then(pl.lit("POST_DELISTING"))
+        .when(valid_ohlc & has_valid_adj)
+        .then(pl.lit("ACTUAL"))
+        .when(valid_ohlc & ~has_valid_adj)
+        .then(pl.lit("DATA_MISSING"))
+        .when(pl.col("_has_suspend_s"))
+        .then(pl.lit("SUSPENDED"))
+        .otherwise(pl.lit("DATA_MISSING"))
+        .alias("bar_state")
+    )
+
+    is_intraday_suspend_expr = (
+        valid_ohlc & has_valid_adj & pl.col("_has_suspend_any")
+    ).alias("is_intraday_suspend")
+
+    grid = grid.with_columns([bar_state_expr, is_intraday_suspend_expr])
+
+    # 计算静态 HFQ 与 missing_cumsum（仅上市期内 DATA_MISSING / UNKNOWN 累加）
+    is_actual_e = pl.col("bar_state") == "ACTUAL"
+    is_missing_e = pl.col("bar_state").is_in(["DATA_MISSING", "UNKNOWN"])
+
+    grid = grid.with_columns(
+        [
+            is_missing_e.cast(pl.Int32)
+            .cum_sum()
+            .over("ts_code")
+            .alias("missing_cumsum"),
+            pl.when(is_actual_e)
+            .then(pl.col("raw_open") * pl.col("adj_factor"))
+            .otherwise(None)
+            .alias("hfq_open"),
+            pl.when(is_actual_e)
+            .then(pl.col("raw_high") * pl.col("adj_factor"))
+            .otherwise(None)
+            .alias("hfq_high"),
+            pl.when(is_actual_e)
+            .then(pl.col("raw_low") * pl.col("adj_factor"))
+            .otherwise(None)
+            .alias("hfq_low"),
+            pl.when(is_actual_e)
+            .then(pl.col("raw_close") * pl.col("adj_factor"))
+            .otherwise(None)
+            .alias("hfq_close"),
+        ]
+    ).drop(["list_date", "delist_date", "_has_suspend_s", "_has_suspend_any"])
+
+    return grid
+
+
+def compute_symbol_three_pipelines(
+    *,
+    bar_states: list[str],
+    hfq_open: np.ndarray,
+    hfq_high: np.ndarray,
+    hfq_low: np.ndarray,
+    hfq_close: np.ndarray,
+    raw_amount: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """对单只股票（按官方开市日升序）计算三类物理隔离管道的核心特征。
+
+    返回字段严格对齐 price_features_by_sym Schema。
+    """
+    n = len(bar_states)
+    states = encode_bar_states(bar_states)
+
+    # 输出数组初始化为 NaN
+    ma_periods = (5, 10, 20, 60, 120, 250)
+    ma_out = {p: np.full(n, np.nan, dtype=np.float64) for p in ma_periods}
+    atr20 = np.full(n, np.nan, dtype=np.float64)
+    atr20_prev = np.full(n, np.nan, dtype=np.float64)
+    prior_high20 = np.full(n, np.nan, dtype=np.float64)
+
+    # 管道 B：固定官方会话端点收益 ret1/3/5/20
+    ret_periods = (1, 3, 5, 20)
+    ret_out = {p: np.full(n, np.nan, dtype=np.float64) for p in ret_periods}
+
+    # 管道 C：D0 连续 20 会话窗特征
+    d0_ma5 = np.full(n, np.nan, dtype=np.float64)
+    d0_ma10 = np.full(n, np.nan, dtype=np.float64)
+    d0_ma20 = np.full(n, np.nan, dtype=np.float64)
+    d0_phc20 = np.full(n, np.nan, dtype=np.float64)
+    d0_phh20 = np.full(n, np.nan, dtype=np.float64)
+    d0_ols20_slope = np.full(n, np.nan, dtype=np.float64)
+    d0_ols20_r2 = np.full(n, np.nan, dtype=np.float64)
+    d0_liq20_median = np.full(n, np.nan, dtype=np.float64)
+    d0_amr20 = np.full(n, np.nan, dtype=np.float64)
+
+    # --- 1) 管道 A（TECH_ACTUAL_R1）：连续无缺口 ACTUAL 缓冲 ---
+    # 遇 DATA_MISSING/UNKNOWN 或 PRE_LISTING/POST_DELISTING 立即清空缓冲；SUSPENDED 跳过不清空
+    act_c = np.empty(n, dtype=np.float64)
+    act_h = np.empty(n, dtype=np.float64)
+    act_l = np.empty(n, dtype=np.float64)
+    act_tr = np.empty(n, dtype=np.float64)
+    act_len = 0
+    last_atr20_val = np.nan
+
+    for i in range(n):
+        st = states[i]
+        if st == STATE_SUSPENDED:
+            continue
+        if st != STATE_ACTUAL:
+            act_len = 0
+            last_atr20_val = np.nan
+            continue
+
+        o_i = hfq_open[i]
+        h_i = hfq_high[i]
+        l_i = hfq_low[i]
+        c_i = hfq_close[i]
+        if not _is_valid_ohlc(o_i, h_i, l_i, c_i):
+            act_len = 0
+            last_atr20_val = np.nan
+            continue
+
+        # 计算 TR（需前一根无缺口 ACTUAL 收盘）
+        if act_len >= 1:
+            prev_c = act_c[act_len - 1]
+            tr_i = max(h_i - l_i, abs(h_i - prev_c), abs(l_i - prev_c))
+        else:
+            tr_i = np.nan
+
+        act_c[act_len] = c_i
+        act_h[act_len] = h_i
+        act_l[act_len] = l_i
+        act_tr[act_len] = tr_i
+        act_len += 1
+
+        # MA5/10/20/60/120/250
+        for p in ma_periods:
+            if act_len >= p:
+                ma_out[p][i] = float(np.mean(act_c[act_len - p : act_len]))
+
+        # prior_high20（严格前 20 根 ACTUAL 最高价，不含今日）
+        if act_len >= 21:
+            prior_high20[i] = float(np.max(act_h[act_len - 21 : act_len - 1]))
+
+        # ATR20：严格需要 21 根连续无缺口 ACTUAL（产生 20 个相邻 TR）
+        atr20_prev[i] = last_atr20_val
+        if act_len >= 21:
+            cur_atr20 = float(np.mean(act_tr[act_len - 20 : act_len]))
+            atr20[i] = cur_atr20
+            last_atr20_val = cur_atr20
+        else:
+            last_atr20_val = np.nan
+
+    # --- 2) 管道 B（CROSS_SESSION_R1）：固定官方会话端点收益 ---
+    # 前缀不可越过障碍（DATA_MISSING / UNKNOWN / PRE_LISTING / POST_DELISTING）计数
+    barrier_cumsum = np.zeros(n + 1, dtype=np.int32)
+    for i in range(n):
+        is_barrier = (
+            1 if states[i] in (STATE_MISSING_OR_UNKNOWN, STATE_OUTSIDE_LISTING) else 0
+        )
+        barrier_cumsum[i + 1] = barrier_cumsum[i] + is_barrier
+
+    for p in ret_periods:
+        arr_ret = ret_out[p]
+        for i in range(p, n):
+            if states[i] != STATE_ACTUAL or states[i - p] != STATE_ACTUAL:
+                continue
+            # 区间 [i-p, i] 内不允许任何缺口或未上市边界（允许中间 SUSPENDED）
+            if barrier_cumsum[i + 1] - barrier_cumsum[i - p] != 0:
+                continue
+            c_prev = hfq_close[i - p]
+            c_cur = hfq_close[i]
+            if (
+                math.isfinite(c_prev)
+                and c_prev > 0.0
+                and math.isfinite(c_cur)
+                and c_cur > 0.0
+            ):
+                arr_ret[i] = c_cur / c_prev - 1.0
+
+    # --- 3) 管道 C（D0_SESSION_R2）：固定会话窗 D0 特征 ---
+    # 沿用管道 A 的无缺口 ACTUAL 序列做 D0 所需 MA/前高/OLS/流动中位数（停牌不阻断，缺口阻断）
+    # 预先计算 x = 0..19 的常数项加速 OLS20
+    x20 = np.arange(20, dtype=np.float64)
+    x20_mean = 9.5
+    x20_centered = x20 - x20_mean
+    x20_ss = float(np.sum(x20_centered * x20_centered))  # 665.0
+
+    d0_c = np.empty(n, dtype=np.float64)
+    d0_h = np.empty(n, dtype=np.float64)
+    d0_amt = np.empty(n, dtype=np.float64)
+    d0_len = 0
+
+    for i in range(n):
+        st = states[i]
+        if st == STATE_SUSPENDED:
+            continue
+        if st != STATE_ACTUAL:
+            d0_len = 0
+            continue
+        c_i = hfq_close[i]
+        h_i = hfq_high[i]
+        a_i = raw_amount[i]
+        if not (math.isfinite(c_i) and c_i > 0.0 and math.isfinite(h_i) and h_i > 0.0):
+            d0_len = 0
+            continue
+
+        d0_c[d0_len] = c_i
+        d0_h[d0_len] = h_i
+        d0_amt[d0_len] = a_i if (math.isfinite(a_i) and a_i >= 0.0) else np.nan
+        d0_len += 1
+
+        if d0_len >= 5:
+            d0_ma5[i] = float(np.mean(d0_c[d0_len - 5 : d0_len]))
+        if d0_len >= 10:
+            d0_ma10[i] = float(np.mean(d0_c[d0_len - 10 : d0_len]))
+        if d0_len >= 20:
+            win_c = d0_c[d0_len - 20 : d0_len]
+            d0_ma20[i] = float(np.mean(win_c))
+            # OLS20 对 ln(close) 做线性回归，保持价格齐次性
+            y = np.log(win_c)
+            y_mean = float(np.mean(y))
+            y_centered = y - y_mean
+            ss_tot = float(np.sum(y_centered * y_centered))
+            cov = float(np.sum(x20_centered * y_centered))
+            slope = cov / x20_ss
+            d0_ols20_slope[i] = slope
+            if ss_tot > 0.0:
+                y_hat = y_mean + slope * x20_centered
+                ss_res = float(np.sum((y - y_hat) ** 2))
+                r2 = 1.0 - ss_res / ss_tot
+                d0_ols20_r2[i] = max(0.0, min(1.0, r2))
+            else:
+                d0_ols20_r2[i] = 0.0
+
+        # 严格前 20 有效日（不含今日）
+        if d0_len >= 21:
+            d0_phc20[i] = float(np.max(d0_c[d0_len - 21 : d0_len - 1]))
+            d0_phh20[i] = float(np.max(d0_h[d0_len - 21 : d0_len - 1]))
+            prior_amt = d0_amt[d0_len - 21 : d0_len - 1]
+            if np.all(np.isfinite(prior_amt)):
+                med = float(np.median(prior_amt))
+                d0_liq20_median[i] = med
+                if math.isfinite(a_i) and a_i >= 0.0 and med > 0.0:
+                    d0_amr20[i] = a_i / med
+
+    return {
+        "hfq_ma5": ma_out[5],
+        "hfq_ma10": ma_out[10],
+        "hfq_ma20": ma_out[20],
+        "hfq_ma60": ma_out[60],
+        "hfq_ma120": ma_out[120],
+        "hfq_ma250": ma_out[250],
+        "hfq_atr20": atr20,
+        "hfq_atr20_prev": atr20_prev,
+        "hfq_prior_high20": prior_high20,
+        "ret1": ret_out[1],
+        "ret3": ret_out[3],
+        "ret5": ret_out[5],
+        "ret20": ret_out[20],
+        "d0_ma5": d0_ma5,
+        "d0_ma10": d0_ma10,
+        "d0_ma20": d0_ma20,
+        "d0_phc20": d0_phc20,
+        "d0_phh20": d0_phh20,
+        "d0_ols20_slope": d0_ols20_slope,
+        "d0_ols20_r2": d0_ols20_r2,
+        "d0_liq20_median": d0_liq20_median,
+        "d0_amr20": d0_amr20,
+    }
+
+
+def compute_price_features_panel(base_panel: pl.DataFrame) -> pl.DataFrame:
+    """对已展开并裁决 bar_state 的全市场面板批量计算 price_features_by_sym 全部特征列。"""
+    if base_panel.is_empty():
+        return sanitize_df(pl.DataFrame(), "price_features_by_sym")
+
+    sorted_df = base_panel.sort(["ts_code", "trade_date"])
+    codes = sorted_df["ts_code"].cast(pl.String).to_numpy()
+    states_list = sorted_df["bar_state"].cast(pl.String).to_list()
+    hfq_o = sorted_df["hfq_open"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+    hfq_h = sorted_df["hfq_high"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+    hfq_l = sorted_df["hfq_low"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+    hfq_c = sorted_df["hfq_close"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+    raw_amt = sorted_df["raw_amount"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+
+    n = sorted_df.height
+    change_idx = np.flatnonzero(codes[1:] != codes[:-1]) + 1
+    starts = np.concatenate(([0], change_idx))
+    ends = np.concatenate((change_idx, [n]))
+
+    out_cols = (
+        "hfq_ma5",
+        "hfq_ma10",
+        "hfq_ma20",
+        "hfq_ma60",
+        "hfq_ma120",
+        "hfq_ma250",
+        "hfq_atr20",
+        "hfq_atr20_prev",
+        "hfq_prior_high20",
+        "ret1",
+        "ret3",
+        "ret5",
+        "ret20",
+        "d0_ma5",
+        "d0_ma10",
+        "d0_ma20",
+        "d0_phc20",
+        "d0_phh20",
+        "d0_ols20_slope",
+        "d0_ols20_r2",
+        "d0_liq20_median",
+        "d0_amr20",
+    )
+    buffers = {c: np.full(n, np.nan, dtype=np.float64) for c in out_cols}
+
+    for s, e in zip(starts, ends, strict=True):
+        sym_res = compute_symbol_three_pipelines(
+            bar_states=states_list[s:e],
+            hfq_open=hfq_o[s:e],
+            hfq_high=hfq_h[s:e],
+            hfq_low=hfq_l[s:e],
+            hfq_close=hfq_c[s:e],
+            raw_amount=raw_amt[s:e],
+        )
+        for c in out_cols:
+            buffers[c][s:e] = sym_res[c]
+
+    enriched = sorted_df.with_columns(
+        [pl.Series(c, buffers[c], dtype=pl.Float64).fill_nan(None) for c in out_cols]
+    )
+    return sanitize_df(enriched, "price_features_by_sym")
+
+
+def compute_price_features_incremental(
+    *,
+    prior_base_panel: pl.DataFrame,
+    new_base_panel: pl.DataFrame,
+    target_start_date: date,
+    warmup_sessions: int = DEFAULT_INCREMENTAL_WARMUP_SESSIONS,
+) -> pl.DataFrame:
+    """跨年/增量尾段续接计算：截取历史尾段预热窗口 + 新增日面板，计算后仅返回 >= target_start_date。
+
+    确保跨年续算结果与全历史一次性计算逐字段一致（误差 <= 1e-12）。
+    """
+    if new_base_panel.is_empty():
+        return sanitize_df(pl.DataFrame(), "price_features_by_sym")
+
+    base_cols = [
+        "ts_code",
+        "trade_date",
+        "bar_state",
+        "is_intraday_suspend",
+        "missing_cumsum",
+        "adj_factor",
+        "raw_open",
+        "raw_high",
+        "raw_low",
+        "raw_close",
+        "raw_pre_close",
+        "raw_vol",
+        "raw_amount",
+        "hfq_open",
+        "hfq_high",
+        "hfq_low",
+        "hfq_close",
+    ]
+    new_clean = new_base_panel.select(
+        [c for c in base_cols if c in new_base_panel.columns]
+    ).with_columns(pl.col("ts_code").cast(pl.String))
+
+    if prior_base_panel.is_empty():
+        combined = new_clean
+    else:
+        prior_filtered = (
+            prior_base_panel.select(
+                [c for c in base_cols if c in prior_base_panel.columns]
+            )
+            .with_columns(pl.col("ts_code").cast(pl.String))
+            .filter(pl.col("trade_date") < target_start_date)
+        )
+        if not prior_filtered.is_empty():
+            # 取最近 warmup_sessions 个唯一交易日作为预热尾段
+            recent_dates = (
+                prior_filtered.select("trade_date")
+                .unique()
+                .sort("trade_date")
+                .tail(max(1, int(warmup_sessions)))
+            )
+            prior_tail = prior_filtered.join(recent_dates, on="trade_date", how="semi")
+            combined = pl.concat([prior_tail, new_clean], how="diagonal_relaxed")
+        else:
+            combined = new_clean
+
+    # 重新连续累加 missing_cumsum（基于预热起点即可保证窗口内差值一致）
+    combined = (
+        combined.unique(subset=["ts_code", "trade_date"], keep="last")
+        .sort(["ts_code", "trade_date"])
+        .with_columns(
+            pl.col("bar_state")
+            .cast(pl.String)
+            .is_in(["DATA_MISSING", "UNKNOWN"])
+            .cast(pl.Int32)
+            .cum_sum()
+            .over("ts_code")
+            .alias("missing_cumsum")
+        )
+    )
+    computed = compute_price_features_panel(combined)
+    return computed.filter(pl.col("trade_date") >= target_start_date)
+
+
+__all__ = [
+    "DEFAULT_INCREMENTAL_WARMUP_SESSIONS",
+    "STATE_ACTUAL",
+    "STATE_MISSING_OR_UNKNOWN",
+    "STATE_OUTSIDE_LISTING",
+    "STATE_SUSPENDED",
+    "build_price_panel",
+    "compute_price_features_incremental",
+    "compute_price_features_panel",
+    "compute_symbol_three_pipelines",
+    "encode_bar_states",
+]

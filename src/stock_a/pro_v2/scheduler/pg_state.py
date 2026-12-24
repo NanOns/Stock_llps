@@ -616,6 +616,143 @@ def cleanup_expired_leases(conn: psycopg.Connection[Any]) -> int:
         return int(cur.rowcount)
 
 
+def create_job_run(
+    conn: psycopg.Connection[Any],
+    *,
+    job_kind: str,
+    wave_code: str | None = None,
+    target_trade_date: date | None = None,
+    summary_text: str | None = None,
+) -> int:
+    """创建一条 RUNNING 状态的任务运行审计记录并返回 job_run_id。"""
+    sql = (
+        "INSERT INTO stock.job_runs "
+        "(job_kind, wave_code, target_trade_date, status, summary_text) "
+        "VALUES (%s, %s, %s, 'RUNNING', %s) RETURNING job_run_id"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, (job_kind, wave_code, target_trade_date, summary_text))
+        row = cur.fetchone()
+    return int(row[0])
+
+
+def finish_job_run(
+    conn: psycopg.Connection[Any],
+    *,
+    job_run_id: int,
+    status: str,
+    elapsed_ms: int,
+    snapshot_seq_after: int | None = None,
+    summary_text: str | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    """完结指定任务运行审计记录。"""
+    sql = (
+        "UPDATE stock.job_runs SET "
+        "status = %s, finished_at = NOW(), elapsed_ms = %s, "
+        "snapshot_seq_after = %s, summary_text = %s, error_code = %s, error_message = %s "
+        "WHERE job_run_id = %s"
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            sql,
+            (
+                status,
+                max(0, int(elapsed_ms)),
+                snapshot_seq_after,
+                summary_text,
+                error_code,
+                error_message,
+                int(job_run_id),
+            ),
+        )
+
+
+def list_job_runs(
+    conn: psycopg.Connection[Any], *, limit: int = 30
+) -> list[dict[str, Any]]:
+    """按开始时间倒序返回最近的任务运行记录。"""
+    sql = (
+        "SELECT job_run_id, job_kind, wave_code, target_trade_date, status, "
+        "started_at, finished_at, elapsed_ms, snapshot_seq_after, summary_text, "
+        "error_code, error_message "
+        "FROM stock.job_runs ORDER BY started_at DESC, job_run_id DESC LIMIT %s"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, (max(1, min(200, int(limit))),))
+        return [
+            {
+                "job_run_id": int(r[0]),
+                "job_kind": str(r[1]),
+                "wave_code": str(r[2]) if r[2] is not None else None,
+                "target_trade_date": r[3].isoformat() if r[3] is not None else None,
+                "status": str(r[4]),
+                "started_at": r[5].isoformat() if r[5] is not None else None,
+                "finished_at": r[6].isoformat() if r[6] is not None else None,
+                "elapsed_ms": int(r[7]) if r[7] is not None else None,
+                "snapshot_seq_after": int(r[8]) if r[8] is not None else None,
+                "summary_text": r[9],
+                "error_code": r[10],
+                "error_message": r[11],
+            }
+            for r in cur.fetchall()
+        ]
+
+
+def list_wave_watermarks_for_date(
+    conn: psycopg.Connection[Any], *, trade_date: date
+) -> list[dict[str, Any]]:
+    """查询指定交易日的波段就绪水印明细。"""
+    sql = (
+        "SELECT wave_code, status, row_count, w4_coverage_ratio, elapsed_ms, "
+        "detail_note, completed_at, updated_at "
+        "FROM stock.wave_watermark WHERE trade_date = %s ORDER BY wave_code ASC"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, (trade_date,))
+        return [
+            {
+                "wave_code": str(r[0]),
+                "status": str(r[1]),
+                "row_count": int(r[2]),
+                "w4_coverage_ratio": float(r[3]) if r[3] is not None else None,
+                "elapsed_ms": int(r[4]),
+                "detail_note": r[5],
+                "completed_at": r[6].isoformat() if r[6] is not None else None,
+                "updated_at": r[7].isoformat() if r[7] is not None else None,
+            }
+            for r in cur.fetchall()
+        ]
+
+
+def list_wave_source_statuses_for_date(
+    conn: psycopg.Connection[Any], *, trade_date: date
+) -> list[dict[str, Any]]:
+    """查询指定交易日的逐源就绪与缺口状态明细。"""
+    sql = (
+        "SELECT wave_code, source_name, status, expected_count, actual_count, "
+        "missing_summary, next_probe_at, observed_at "
+        "FROM stock.wave_source_status WHERE trade_date = %s "
+        "ORDER BY wave_code ASC, source_name ASC"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, (trade_date,))
+        return [
+            {
+                "wave_code": str(r[0]),
+                "source_name": str(r[1]),
+                "status": str(r[2]),
+                "expected_count": int(r[3]),
+                "actual_count": int(r[4]),
+                "missing_summary": r[5],
+                "next_probe_at": r[6].isoformat() if r[6] is not None else None,
+                "observed_at": r[7].isoformat() if r[7] is not None else None,
+            }
+            for r in cur.fetchall()
+        ]
+
+
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Stock A Tushare Pro V2 独立新库迁移与校验工具"

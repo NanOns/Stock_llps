@@ -38,6 +38,17 @@
 !/web/**/*.html
 !/web/**/*.json
 !/web/**/*.svg
+!/frontend/
+!/frontend/**/
+!/frontend/**/*.vue
+!/frontend/**/*.js
+!/frontend/**/*.jsx
+!/frontend/**/*.ts
+!/frontend/**/*.tsx
+!/frontend/**/*.css
+!/frontend/**/*.html
+!/frontend/**/*.json
+!/frontend/**/*.svg
 !/config/
 !/config/**/
 !/config/**/*.json
