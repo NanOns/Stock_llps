@@ -21,7 +21,7 @@ from collections.abc import Callable
 from datetime import date, timedelta
 from typing import Any
 
-from fastapi import Query, Request, Response
+from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from stock_a.pro_v2.api.serializers import (
@@ -122,6 +122,41 @@ class ProV2ApiRouter:
     def close(self) -> None:
         self.reader.close_all()
 
+    def _route_table(
+        self,
+    ) -> dict[
+        tuple[str, str], Callable[[dict[str, str], dict[str, Any]], dict[str, Any]]
+    ]:
+        """兼容旧 handle() 调用方的静态路由表（FastAPI 直连业务方法，不经此处）。"""
+        return {
+            ("GET", "/api/v2/catalog"): lambda _q, _b: self._get_catalog(),
+            ("GET", "/api/v2/status"): lambda q, _b: self._get_status(q),
+            ("GET", "/api/v2/stocks/resolve"): lambda q, _b: self._get_stocks_resolve(
+                q
+            ),
+            ("GET", "/api/v2/stock/kline"): lambda q, _b: self._get_stock_kline(q),
+            ("GET", "/api/v2/stock/profile"): lambda q, _b: self._get_stock_profile(q),
+            ("GET", "/api/v2/limit-up/board"): lambda q, _b: self._get_limit_up_board(
+                q
+            ),
+            ("GET", "/api/v2/sectors/board"): lambda q, _b: self._get_sectors_board(q),
+            ("GET", "/api/v2/market/overview"): lambda q, _b: self._get_market_overview(
+                q
+            ),
+            ("GET", "/api/v2/initialize/status"): lambda _q, _b: (
+                self.orchestrator.get_initialize_status()
+            ),
+            ("GET", "/api/v2/jobs/runs"): lambda q, _b: self._get_jobs_runs(q),
+            ("GET", "/api/v2/diagnostics"): lambda _q, _b: self._get_diagnostics(),
+            ("POST", "/api/v2/stocks/screen"): lambda _q, b: self._post_stocks_screen(
+                b
+            ),
+            ("POST", "/api/v2/initialize/run"): lambda _q, b: self._post_initialize_run(
+                b
+            ),
+            ("POST", "/api/v2/jobs/trigger"): lambda _q, b: self._post_jobs_trigger(b),
+        }
+
     def handle(
         self,
         method: str,
@@ -129,51 +164,16 @@ class ProV2ApiRouter:
         query: dict[str, str],
         body: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """统一分发 /api/v2/* 请求，返回 (http_status, json_dict)。"""
-        m = method.upper()
-        try:
-            if m == "GET":
-                if path == "/api/v2/catalog":
-                    return 200, self._get_catalog()
-                if path == "/api/v2/status":
-                    return 200, self._get_status(query)
-                if path == "/api/v2/stocks/resolve":
-                    return 200, self._get_stocks_resolve(query)
-                if path == "/api/v2/stock/kline":
-                    return 200, self._get_stock_kline(query)
-                if path == "/api/v2/stock/profile":
-                    return 200, self._get_stock_profile(query)
-                if path == "/api/v2/limit-up/board":
-                    return 200, self._get_limit_up_board(query)
-                if path == "/api/v2/sectors/board":
-                    return 200, self._get_sectors_board(query)
-                if path == "/api/v2/market/overview":
-                    return 200, self._get_market_overview(query)
-                if path == "/api/v2/initialize/status":
-                    return 200, self.orchestrator.get_initialize_status()
-                if path == "/api/v2/jobs/runs":
-                    return 200, self._get_jobs_runs(query)
-                if path == "/api/v2/diagnostics":
-                    return 200, self._get_diagnostics()
-            elif m == "POST":
-                payload = body or {}
-                if path == "/api/v2/stocks/screen":
-                    return 200, self._post_stocks_screen(payload)
-                if path == "/api/v2/initialize/run":
-                    return 200, self._post_initialize_run(payload)
-                if path == "/api/v2/jobs/trigger":
-                    return 200, self._post_jobs_trigger(payload)
-            elif m == "DELETE":
-                return 404, {
-                    "ok": False,
-                    "code": "V2_ROUTE_NOT_FOUND",
-                    "message": f"未实现的 DELETE 路由：{path}",
-                }
+        """兼容旧调用方（preview_http / 外置 E2E）的同步分发入口。"""
+        handler = self._route_table().get((method.upper(), path))
+        if handler is None:
             return 404, {
                 "ok": False,
                 "code": "V2_ROUTE_NOT_FOUND",
-                "message": f"未知 V2 接口路径：{m} {path}",
+                "message": f"未知接口路径：{method.upper()} {path}",
             }
+        try:
+            return 200, handler(query, body or {})
         except LakeUninitializedError as exc:
             return 200, {
                 "ok": True,
@@ -193,7 +193,7 @@ class ProV2ApiRouter:
             return 500, {
                 "ok": False,
                 "code": "V2_INTERNAL_ERROR",
-                "message": f"V2 服务内部错误：{exc}",
+                "message": f"服务内部错误：{exc}",
             }
 
     # ---------- GET /api/v2/catalog ----------
@@ -1681,68 +1681,38 @@ class JobsTriggerRequest(BaseModel):
     sync: bool | str | None = Field(default=False, description="是否同步执行")
 
 
-def register_fastapi_routes(
-    app: Any,
-    get_router: Callable[[], ProV2ApiRouter],
-) -> None:
-    """将全部 /api/v2/* 路由显式注册到 FastAPI 应用，统一复用 ProV2ApiRouter.handle。"""
+def _strict_json(payload: Any, status_code: int = 200) -> Response:
+    return Response(
+        content=dumps_strict_json(payload),
+        status_code=status_code,
+        media_type="application/json; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
 
-    def _to_query(raw: dict[str, str | None]) -> dict[str, str]:
+
+def build_fastapi_router(
+    get_router: Callable[[], ProV2ApiRouter],
+    *,
+    prefix: str = "/api/v2",
+) -> APIRouter:
+    """构建标准 FastAPI APIRouter，直接调用业务方法（Phase 6 去掉 v2 只需改 prefix="/api"）。"""
+    api = APIRouter(prefix=prefix)
+
+    def _q(**raw: str | None) -> dict[str, str]:
         return {k: v for k, v in raw.items() if v is not None}
 
-    def _respond(
-        method: str,
-        path: str,
-        query: dict[str, str | None] | None = None,
-        body: dict[str, Any] | None = None,
-        *,
-        head_only: bool = False,
-    ) -> Response:
-        status, payload = get_router().handle(
-            method, path, _to_query(query or {}), body
-        )
-        raw = dumps_strict_json(payload)
-        return Response(
-            content=b"" if head_only else raw,
-            status_code=status,
-            media_type="application/json; charset=utf-8",
-            headers={
-                "Content-Length": str(len(raw)),
-                "Cache-Control": "no-store",
-            },
-        )
+    @api.get("/catalog", tags=["目录与状态"], summary="获取可用交易日与覆盖目录")
+    def catalog() -> Response:
+        return _strict_json(get_router()._get_catalog())
 
-    def _v2_get(path: str, *, tags: list[str], summary: str) -> Callable[[Any], Any]:
-        """注册 GET OpenAPI 路由，并静默挂载同路径 HEAD 支持（不污染 Swagger 方法列表）。"""
-
-        def _decorator(fn: Any) -> Any:
-            app.get(path, tags=tags, summary=summary)(fn)
-            app.head(path, include_in_schema=False)(fn)
-            return fn
-
-        return _decorator
-
-    @_v2_get("/api/v2/catalog", tags=["目录与状态"], summary="获取可用交易日与覆盖目录")
-    def v2_catalog(request: Request) -> Response:
-        return _respond("GET", "/api/v2/catalog", head_only=request.method == "HEAD")
-
-    @_v2_get(
-        "/api/v2/status", tags=["目录与状态"], summary="获取单日波段与逐源健康状态"
-    )
-    def v2_status(
-        request: Request,
+    @api.get("/status", tags=["目录与状态"], summary="获取单日波段与逐源健康状态")
+    def status(
         trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
     ) -> Response:
-        return _respond(
-            "GET",
-            "/api/v2/status",
-            {"trade_date": trade_date},
-            head_only=request.method == "HEAD",
-        )
+        return _strict_json(get_router()._get_status(_q(trade_date=trade_date)))
 
-    @_v2_get("/api/v2/stocks/resolve", tags=["个股研究"], summary="证券代码/名称解析")
-    def v2_stocks_resolve(
-        request: Request,
+    @api.get("/stocks/resolve", tags=["个股研究"], summary="证券代码/名称解析")
+    def stocks_resolve(
         query: str | None = Query(default=None, description="代码/简称"),
         q: str | None = Query(default=None, description="query 兼容别名"),
         limit: str | None = Query(default=None, description="返回条数上限（1..50）"),
@@ -1750,18 +1720,14 @@ def register_fastapi_routes(
             default=None, description="观察交易日 YYYY-MM-DD"
         ),
     ) -> Response:
-        return _respond(
-            "GET",
-            "/api/v2/stocks/resolve",
-            {"query": query, "q": q, "limit": limit, "trade_date": trade_date},
-            head_only=request.method == "HEAD",
+        return _strict_json(
+            get_router()._get_stocks_resolve(
+                _q(query=query, q=q, limit=limit, trade_date=trade_date)
+            )
         )
 
-    @_v2_get(
-        "/api/v2/stock/kline", tags=["个股研究"], summary="个股双坐标日/周/月 K 线"
-    )
-    def v2_stock_kline(
-        request: Request,
+    @api.get("/stock/kline", tags=["个股研究"], summary="个股双坐标日/周/月 K 线")
+    def stock_kline(
         ts_code: str | None = Query(default=None, description="Tushare 规范代码"),
         symbol: str | None = Query(default=None, description="ts_code 兼容别名"),
         coord: str | None = Query(default=None, description="价格坐标 QFQ/RAW/HFQ"),
@@ -1773,48 +1739,40 @@ def register_fastapi_routes(
             default=None, description="截止交易日 YYYY-MM-DD"
         ),
     ) -> Response:
-        return _respond(
-            "GET",
-            "/api/v2/stock/kline",
-            {
-                "ts_code": ts_code,
-                "symbol": symbol,
-                "coord": coord,
-                "period": period,
-                "limit": limit,
-                "trade_date": trade_date,
-            },
-            head_only=request.method == "HEAD",
+        return _strict_json(
+            get_router()._get_stock_kline(
+                _q(
+                    ts_code=ts_code,
+                    symbol=symbol,
+                    coord=coord,
+                    period=period,
+                    limit=limit,
+                    trade_date=trade_date,
+                )
+            )
         )
 
-    @_v2_get(
-        "/api/v2/stock/profile", tags=["个股研究"], summary="个股完整画像与落选原因"
-    )
-    def v2_stock_profile(
-        request: Request,
+    @api.get("/stock/profile", tags=["个股研究"], summary="个股完整画像与落选原因")
+    def stock_profile(
         ts_code: str | None = Query(default=None, description="Tushare 规范代码"),
         symbol: str | None = Query(default=None, description="ts_code 兼容别名"),
         trade_date: str | None = Query(
             default=None, description="研究交易日 YYYY-MM-DD"
         ),
     ) -> Response:
-        return _respond(
-            "GET",
-            "/api/v2/stock/profile",
-            {"ts_code": ts_code, "symbol": symbol, "trade_date": trade_date},
-            head_only=request.method == "HEAD",
+        return _strict_json(
+            get_router()._get_stock_profile(
+                _q(ts_code=ts_code, symbol=symbol, trade_date=trade_date)
+            )
         )
 
-    @app.post("/api/v2/stocks/screen", tags=["个股研究"], summary="全池截面筛选与分页")
-    def v2_stocks_screen(payload: StocksScreenRequest | None = None) -> Response:
+    @api.post("/stocks/screen", tags=["个股研究"], summary="全池截面筛选与分页")
+    def stocks_screen(payload: StocksScreenRequest | None = None) -> Response:
         body = payload.model_dump(exclude_unset=True) if payload is not None else {}
-        return _respond("POST", "/api/v2/stocks/screen", body=body)
+        return _strict_json(get_router()._post_stocks_screen(body))
 
-    @_v2_get(
-        "/api/v2/limit-up/board", tags=["市场与板块"], summary="涨停复盘与分制度共性"
-    )
-    def v2_limit_up_board(
-        request: Request,
+    @api.get("/limit-up/board", tags=["市场与板块"], summary="涨停复盘与分制度共性")
+    def limit_up_board(
         trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
         as_of_date: str | None = Query(
             default=None, description="防未来截止日 YYYY-MM-DD"
@@ -1826,27 +1784,23 @@ def register_fastapi_routes(
         board_group: str | None = Query(default=None, description="板别筛选"),
         ts_code: str | None = Query(default=None, description="按单股过滤"),
     ) -> Response:
-        return _respond(
-            "GET",
-            "/api/v2/limit-up/board",
-            {
-                "trade_date": trade_date,
-                "as_of_date": as_of_date,
-                "horizon": horizon,
-                "exclude_st": exclude_st,
-                "board_group": board_group,
-                "ts_code": ts_code,
-            },
-            head_only=request.method == "HEAD",
+        return _strict_json(
+            get_router()._get_limit_up_board(
+                _q(
+                    trade_date=trade_date,
+                    as_of_date=as_of_date,
+                    horizon=horizon,
+                    exclude_st=exclude_st,
+                    board_group=board_group,
+                    ts_code=ts_code,
+                )
+            )
         )
 
-    @_v2_get(
-        "/api/v2/sectors/board",
-        tags=["市场与板块"],
-        summary="申万 PIT 行业板块与 R03 轮动",
+    @api.get(
+        "/sectors/board", tags=["市场与板块"], summary="申万 PIT 行业板块与 R03 轮动"
     )
-    def v2_sectors_board(
-        request: Request,
+    def sectors_board(
         trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
         sector_level: str | None = Query(default=None, description="层级 L1/L2/L3"),
         sector_code: str | None = Query(
@@ -1854,65 +1808,50 @@ def register_fastapi_routes(
         ),
         ts_code: str | None = Query(default=None, description="按个股反查行业"),
     ) -> Response:
-        return _respond(
-            "GET",
-            "/api/v2/sectors/board",
-            {
-                "trade_date": trade_date,
-                "sector_level": sector_level,
-                "sector_code": sector_code,
-                "ts_code": ts_code,
-            },
-            head_only=request.method == "HEAD",
+        return _strict_json(
+            get_router()._get_sectors_board(
+                _q(
+                    trade_date=trade_date,
+                    sector_level=sector_level,
+                    sector_code=sector_code,
+                    ts_code=ts_code,
+                )
+            )
         )
 
-    @_v2_get("/api/v2/market/overview", tags=["市场与板块"], summary="市场总览快照")
-    def v2_market_overview(
-        request: Request,
+    @api.get("/market/overview", tags=["市场与板块"], summary="市场总览快照")
+    def market_overview(
         trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
     ) -> Response:
-        return _respond(
-            "GET",
-            "/api/v2/market/overview",
-            {"trade_date": trade_date},
-            head_only=request.method == "HEAD",
+        return _strict_json(
+            get_router()._get_market_overview(_q(trade_date=trade_date))
         )
 
-    @_v2_get(
-        "/api/v2/initialize/status", tags=["调度与运维"], summary="查询数据湖初始化状态"
-    )
-    def v2_initialize_status(request: Request) -> Response:
-        return _respond(
-            "GET", "/api/v2/initialize/status", head_only=request.method == "HEAD"
-        )
+    @api.get("/initialize/status", tags=["调度与运维"], summary="查询数据湖初始化状态")
+    def initialize_status() -> Response:
+        return _strict_json(get_router().orchestrator.get_initialize_status())
 
-    @app.post("/api/v2/initialize/run", tags=["调度与运维"], summary="触发最小初始化")
-    def v2_initialize_run(payload: InitializeRunRequest | None = None) -> Response:
+    @api.post("/initialize/run", tags=["调度与运维"], summary="触发最小初始化")
+    def initialize_run(payload: InitializeRunRequest | None = None) -> Response:
         body = payload.model_dump(exclude_unset=True) if payload is not None else {}
-        return _respond("POST", "/api/v2/initialize/run", body=body)
+        return _strict_json(get_router()._post_initialize_run(body))
 
-    @_v2_get("/api/v2/jobs/runs", tags=["调度与运维"], summary="任务运行审计流水")
-    def v2_jobs_runs(
-        request: Request,
+    @api.get("/jobs/runs", tags=["调度与运维"], summary="任务运行审计流水")
+    def jobs_runs(
         limit: str | None = Query(default=None, description="返回条数（1..200）"),
     ) -> Response:
-        return _respond(
-            "GET",
-            "/api/v2/jobs/runs",
-            {"limit": limit},
-            head_only=request.method == "HEAD",
-        )
+        return _strict_json(get_router()._get_jobs_runs(_q(limit=limit)))
 
-    @app.post("/api/v2/jobs/trigger", tags=["调度与运维"], summary="触发一键补日任务")
-    def v2_jobs_trigger(payload: JobsTriggerRequest | None = None) -> Response:
+    @api.post("/jobs/trigger", tags=["调度与运维"], summary="触发一键补日任务")
+    def jobs_trigger(payload: JobsTriggerRequest | None = None) -> Response:
         body = payload.model_dump(exclude_unset=True) if payload is not None else {}
-        return _respond("POST", "/api/v2/jobs/trigger", body=body)
+        return _strict_json(get_router()._post_jobs_trigger(body))
 
-    @_v2_get("/api/v2/diagnostics", tags=["调度与运维"], summary="环境与单源缺口诊断")
-    def v2_diagnostics(request: Request) -> Response:
-        return _respond(
-            "GET", "/api/v2/diagnostics", head_only=request.method == "HEAD"
-        )
+    @api.get("/diagnostics", tags=["调度与运维"], summary="环境与单源缺口诊断")
+    def diagnostics() -> Response:
+        return _strict_json(get_router()._get_diagnostics())
+
+    return api
 
 
-__all__ = ["ProV2ApiRouter", "register_fastapi_routes"]
+__all__ = ["ProV2ApiRouter", "build_fastapi_router"]
