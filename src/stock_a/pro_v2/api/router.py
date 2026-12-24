@@ -139,6 +139,8 @@ class ProV2ApiRouter:
                     return 200, self._get_limit_up_board(query)
                 if path == "/api/v2/sectors/board":
                     return 200, self._get_sectors_board(query)
+                if path == "/api/v2/market/overview":
+                    return 200, self._get_market_overview(query)
                 if path == "/api/v2/initialize/status":
                     return 200, self.orchestrator.get_initialize_status()
                 if path == "/api/v2/jobs/runs":
@@ -524,7 +526,10 @@ class ProV2ApiRouter:
                     total_mv, circ_mv, pe_ttm, pb, ps_ttm, dv_ttm,
                     pe_ttm_pct5y, pb_pct5y, dv_ttm_pct5y,
                     rps5, rps5_chg1, rps5_chg3, rps20, rps20_chg1, rps20_chg3,
-                    rps60, rps120, ma_bull, exclusion_reason
+                    rps60, rps120, ma_bull, exclusion_reason,
+                    d0_signal, d1_structure, d2_state, active_d2_episode_count,
+                    risk_lower_bound, risk_upper_bound,
+                    improvement_age_status, improvement_age_sessions, priority_v1_rank
                 FROM {cs_src}
                 WHERE ts_code = ? AND trade_date = ?
                 LIMIT 1
@@ -612,6 +617,21 @@ class ProV2ApiRouter:
                     "rps120": _clean_num(cs_row[29]),
                     "ma_bull": cs_row[30],
                     "exclusion_reason": str(cs_row[31] or "未提供落选解释"),
+                    "d0_signal": cs_row[32],
+                    "d1_structure": cs_row[33],
+                    "d2_state": cs_row[34],
+                    "active_d2_episode_count": int(cs_row[35])
+                    if cs_row[35] is not None
+                    else 0,
+                    "risk_lower_bound": _clean_num(cs_row[36]),
+                    "risk_upper_bound": _clean_num(cs_row[37]),
+                    "improvement_age_status": cs_row[38],
+                    "improvement_age_sessions": int(cs_row[39])
+                    if cs_row[39] is not None
+                    else None,
+                    "priority_v1_rank": int(cs_row[40])
+                    if cs_row[40] is not None
+                    else None,
                 }
 
             technical = None
@@ -650,11 +670,288 @@ class ProV2ApiRouter:
                     "ret20": _clean_num(pf_row[19]),
                 }
 
+            # 附加当日 D2 活跃周期、Radar 变化与 Near-Miss 研究上下文（仅表物理不存在时跳过，绝不静默吞异常）
+            d2_episodes: list[dict[str, Any]] = []
+            radar_events: list[dict[str, Any]] = []
+            near_miss_items: list[dict[str, Any]] = []
+            if leased.has_table("d2_episode_state"):
+                d2_src = leased.read_parquet_sql("d2_episode_state")
+                for er in leased.cursor.execute(
+                    f"""
+                    SELECT episode_id, parent_episode_id, episode_class, scenario, state,
+                           birth_date, invalidation_line, age_sessions, health_bucket,
+                           validity, freshness, tracking, is_active, is_primary, transitions
+                    FROM {d2_src}
+                    WHERE ts_code = ? AND trade_date = ?
+                    ORDER BY is_primary DESC, birth_date DESC
+                    LIMIT 20
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    d2_episodes.append(
+                        {
+                            "episode_id": str(er[0]),
+                            "parent_episode_id": er[1],
+                            "episode_class": er[2],
+                            "scenario": er[3],
+                            "state": er[4],
+                            "birth_date": er[5].isoformat() if er[5] else None,
+                            "invalidation_line": _clean_num(er[6]),
+                            "age_sessions": int(er[7] or 0),
+                            "health_bucket": er[8],
+                            "validity": er[9],
+                            "freshness": er[10],
+                            "tracking": er[11],
+                            "is_active": bool(er[12]),
+                            "is_primary": bool(er[13]),
+                            "transitions": [
+                                x for x in str(er[14] or "").split(",") if x
+                            ],
+                        }
+                    )
+            if leased.has_table("stock_radar_events"):
+                rd_src = leased.read_parquet_sql("stock_radar_events")
+                for rr in leased.cursor.execute(
+                    f"""
+                    SELECT event_type, scenario, is_primary_event, priority_rank,
+                           why_now, waiting_for, invalid_if, annotations,
+                           risk_level, risk_lower_bound, risk_upper_bound, risk_primary_reason,
+                           exposure_flags, exposure_quality
+                    FROM {rd_src}
+                    WHERE entity_type = 'STOCK' AND entity_id = ? AND trade_date = ?
+                    ORDER BY is_primary_event DESC
+                    LIMIT 10
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    radar_events.append(
+                        {
+                            "event_type": rr[0],
+                            "scenario": rr[1],
+                            "is_primary_event": bool(rr[2]),
+                            "priority_rank": int(rr[3]) if rr[3] is not None else None,
+                            "why_now": rr[4],
+                            "waiting_for": rr[5],
+                            "invalid_if": rr[6],
+                            "annotations": [
+                                x for x in str(rr[7] or "").split(",") if x
+                            ],
+                            "risk_level": rr[8],
+                            "risk_lower_bound": rr[9],
+                            "risk_upper_bound": rr[10],
+                            "risk_primary_reason": rr[11],
+                            "exposure_flags": [
+                                x for x in str(rr[12] or "").split(",") if x
+                            ],
+                            "exposure_quality": rr[13],
+                        }
+                    )
+            if leased.has_table("stock_near_miss"):
+                nm_src = leased.read_parquet_sql("stock_near_miss")
+                for nr in leased.cursor.execute(
+                    f"""
+                    SELECT scenario, path_id, failed_predicate_id, soft_kind,
+                           actual_value, threshold_value, operator, distance, tolerance, normalized_distance
+                    FROM {nm_src}
+                    WHERE ts_code = ? AND trade_date = ?
+                    ORDER BY normalized_distance ASC
+                    LIMIT 10
+                    """,
+                    [ts_code, eff_date],
+                ).fetchall():
+                    near_miss_items.append(
+                        {
+                            "scenario": nr[0],
+                            "path_id": nr[1],
+                            "failed_predicate_id": nr[2],
+                            "soft_kind": nr[3],
+                            "actual_value": _clean_num(nr[4]),
+                            "threshold_value": _clean_num(nr[5]),
+                            "operator": nr[6],
+                            "distance": _clean_num(nr[7]),
+                            "tolerance": _clean_num(nr[8]),
+                            "normalized_distance": _clean_num(nr[9]),
+                        }
+                    )
+
             return build_v2_envelope(
                 {
                     "basic": basic_info,
                     "profile": profile_data,
                     "technical": technical,
+                    "research_context": {
+                        "d2_episodes": d2_episodes,
+                        "radar_events": radar_events,
+                        "near_miss": near_miss_items,
+                    },
+                },
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=eff_date,
+            )
+
+    # ---------- GET /api/v2/market/overview ----------
+    def _get_market_overview(self, query: dict[str, str]) -> dict[str, Any]:
+        """首页总览：Radar（板块<=15、个股<=30）、Priority V1 Top 与 Near-Miss 摘要。"""
+        as_of = _parse_date_param(query.get("trade_date"), "trade_date")
+        with self.reader.leased_cursor() as leased:
+            eff_date = as_of or leased.latest_trade_date
+            if eff_date is None:
+                raise LakeUninitializedError("当前快照暂无交易日数据")
+
+            radar_stocks: list[dict[str, Any]] = []
+            radar_sectors: list[dict[str, Any]] = []
+            near_miss_top: list[dict[str, Any]] = []
+            priority_top: list[dict[str, Any]] = []
+
+            if leased.has_table("stock_radar_events") and leased.has_table(
+                "dims/stock_basic"
+            ):
+                rd_src = leased.read_parquet_sql("stock_radar_events")
+                sb_src = leased.read_parquet_sql("dims/stock_basic")
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT r.entity_id, sb.name, r.event_type, r.scenario, r.priority_rank,
+                           r.why_now, r.waiting_for, r.invalid_if, r.risk_level,
+                           r.risk_lower_bound, r.risk_upper_bound, r.exposure_flags
+                    FROM {rd_src} r
+                    LEFT JOIN {sb_src} sb ON sb.ts_code = r.entity_id
+                    WHERE r.trade_date = ? AND r.entity_type = 'STOCK' AND r.is_primary_event = TRUE
+                    ORDER BY r.priority_group ASC, COALESCE(r.priority_rank, 999999) ASC, r.entity_id ASC
+                    LIMIT 30
+                    """,
+                    [eff_date],
+                ).fetchall():
+                    radar_stocks.append(
+                        {
+                            "ts_code": str(r[0]),
+                            "name": str(r[1] or r[0]),
+                            "event_type": r[2],
+                            "scenario": r[3],
+                            "priority_rank": int(r[4]) if r[4] is not None else None,
+                            "why_now": r[5],
+                            "waiting_for": r[6],
+                            "invalid_if": r[7],
+                            "risk_level": r[8],
+                            "risk_lower_bound": r[9],
+                            "risk_upper_bound": r[10],
+                            "exposure_flags": [
+                                x for x in str(r[11] or "").split(",") if x
+                            ],
+                        }
+                    )
+
+            if leased.has_table("sector_daily_metrics"):
+                sec_src = leased.read_parquet_sql("sector_daily_metrics")
+                for s in leased.cursor.execute(
+                    f"""
+                    SELECT sector_code, sector_name, qual_tier, rotation_state,
+                           rs5_pct, rs20_pct, wilson_lower, limit_up_count, excess_limit_up
+                    FROM {sec_src}
+                    WHERE trade_date = ? AND sector_level = 'L2'
+                    ORDER BY
+                        CASE qual_tier
+                            WHEN 'CONFIRMED' THEN 0
+                            WHEN 'WARM' THEN 1
+                            WHEN 'PREWATCH' THEN 2
+                            ELSE 3
+                        END ASC,
+                        COALESCE(rs20_pct, -1) DESC,
+                        sector_code ASC
+                    LIMIT 15
+                    """,
+                    [eff_date],
+                ).fetchall():
+                    radar_sectors.append(
+                        {
+                            "sector_code": str(s[0]),
+                            "sector_name": str(s[1] or s[0]),
+                            "qual_tier": s[2],
+                            "rotation_state": s[3],
+                            "rs5_pct": _clean_num(s[4]),
+                            "rs20_pct": _clean_num(s[5]),
+                            "wilson_lower": _clean_num(s[6]),
+                            "limit_up_count": int(s[7] or 0),
+                            "excess_limit_up": _clean_num(s[8]),
+                        }
+                    )
+
+            if leased.has_table("stock_near_miss") and leased.has_table(
+                "dims/stock_basic"
+            ):
+                nm_src = leased.read_parquet_sql("stock_near_miss")
+                sb_src = leased.read_parquet_sql("dims/stock_basic")
+                for n in leased.cursor.execute(
+                    f"""
+                    SELECT nm.ts_code, sb.name, nm.scenario, nm.failed_predicate_id,
+                           nm.soft_kind, nm.actual_value, nm.threshold_value,
+                           nm.distance, nm.tolerance, nm.normalized_distance
+                    FROM {nm_src} nm
+                    LEFT JOIN {sb_src} sb ON sb.ts_code = nm.ts_code
+                    WHERE nm.trade_date = ?
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY nm.ts_code
+                        ORDER BY nm.normalized_distance ASC, nm.scenario ASC
+                    ) = 1
+                    ORDER BY nm.normalized_distance ASC, nm.ts_code ASC
+                    LIMIT 30
+                    """,
+                    [eff_date],
+                ).fetchall():
+                    near_miss_top.append(
+                        {
+                            "ts_code": str(n[0]),
+                            "name": str(n[1] or n[0]),
+                            "scenario": n[2],
+                            "failed_predicate_id": n[3],
+                            "soft_kind": n[4],
+                            "actual_value": _clean_num(n[5]),
+                            "threshold_value": _clean_num(n[6]),
+                            "distance": _clean_num(n[7]),
+                            "tolerance": _clean_num(n[8]),
+                            "normalized_distance": _clean_num(n[9]),
+                        }
+                    )
+
+            if leased.has_table("daily_cross_section") and leased.has_table(
+                "dims/stock_basic"
+            ):
+                cs_src = leased.read_parquet_sql("daily_cross_section")
+                sb_src = leased.read_parquet_sql("dims/stock_basic")
+                for p in leased.cursor.execute(
+                    f"""
+                    SELECT cs.ts_code, sb.name, cs.priority_v1_rank, cs.d0_signal,
+                           cs.d1_structure, cs.d2_state, cs.rps20, cs.rps5_chg3,
+                           cs.risk_lower_bound, cs.risk_upper_bound
+                    FROM {cs_src} cs
+                    LEFT JOIN {sb_src} sb ON sb.ts_code = cs.ts_code
+                    WHERE cs.trade_date = ? AND cs.priority_v1_rank IS NOT NULL
+                    ORDER BY cs.priority_v1_rank ASC
+                    LIMIT 30
+                    """,
+                    [eff_date],
+                ).fetchall():
+                    priority_top.append(
+                        {
+                            "ts_code": str(p[0]),
+                            "name": str(p[1] or p[0]),
+                            "priority_v1_rank": int(p[2]),
+                            "d0_signal": p[3],
+                            "d1_structure": p[4],
+                            "d2_state": p[5],
+                            "rps20": _clean_num(p[6]),
+                            "rps5_chg3": _clean_num(p[7]),
+                            "risk_lower_bound_rank": _clean_num(p[8]),
+                            "risk_upper_bound_rank": _clean_num(p[9]),
+                        }
+                    )
+
+            return build_v2_envelope(
+                {
+                    "limits": {"max_sectors": 15, "max_stocks": 30},
+                    "radar_sectors": radar_sectors,
+                    "radar_stocks": radar_stocks,
+                    "priority_top": priority_top,
+                    "near_miss_top": near_miss_top,
                 },
                 snapshot_seq=leased.snapshot_seq,
                 trade_date=eff_date,

@@ -7,7 +7,10 @@ from stock_a.pro_v2.lake.schemas import POSITIVE_BIT_SPEC, RISK_BIT_SPEC
 VIEW_COMMENTS_CN: dict[str, str] = {
     "v_daily_cross_section": "每日全市场截面原表（含行情、估值、RPS、D0/D1/D2、申万LOO及位掩码）",
     "v_cross_section_readable": "每日全市场截面可读版（推荐：已将五维风险灯与三维正向催化位掩码展开为布尔列）",
-    "v_d2_episode_state": "D2状态机活跃与历史周期状态表（含入场锚价、失效线、持续交易日与重入次数）",
+    "v_d1_structure_anchors": "D1十类结构锚窄事件表（创建/可测/触及/浅破/硬破/收复/接受/确认与完整观察前态）",
+    "v_d2_episode_state": "D2状态机活跃与历史周期状态表（含完整可恢复前态、入场锚价、失效线、父峰与重入状态）",
+    "v_stock_radar_events": "每日股票与板块Radar变化事件表（含主展示优先序、五维量价风险与暴露标签）",
+    "v_stock_near_miss": "每日D0近阈值未入选（Near-Miss）解释明细表（含单失败软谓词差值与容差）",
     "v_r03_frozen_baskets": "R03板块冻结篮子成员表（含出生价来源、停牌估值龄、种子与篮子基准收益）",
     "v_price_features_by_sym": "个股日线价格特征表（未复权/后复权OHLC、MA5~250、ATR20、D0回归斜率等）",
     "v_market_thermometer": "市场双轨温度计（盘后EOD/完整FULL温度分、市场宽度、环境标签）",

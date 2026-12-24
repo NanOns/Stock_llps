@@ -515,10 +515,37 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 "
         "trigger_reason:str exclusion_reason:str rule_version:str w1_snapshot_seq:i64"
     ),
+    "d1_structure_anchors": _s(
+        "anchor_id:str ts_code:cat anchor_type:cat relation:cat source_event_id:str "
+        "created_date:date testable_date:date upper_bound:f64 lower_bound:f64 invalidation_line:f64 "
+        "obs_state:cat obs_acceptance:cat obs_freshness:cat test_segment_count:i32 "
+        "breach_streak:i32 acceptance_streak:i32 separated_sessions:i32 retest_qualified:bool "
+        "gap_fill_state:cat last_obs_date:date accepted_date:date confirmed_date:date invalidated_date:date reason:str"
+    ),
     "d2_episode_state": _s(
-        "trade_date:date ts_code:cat episode_id:str parent_episode_id:str state:cat "
+        "trade_date:date ts_code:cat episode_id:str parent_episode_id:str event_id:str "
+        "episode_class:cat scenario:cat state:cat exact_maturity:cat lower_bound_maturity:cat "
         "birth_date:date anchor_price:f64 invalidation_line:f64 age_sessions:i32 "
-        "interrupted_kind:cat reentry_count:i32 is_active:bool"
+        "last_valid_state:cat health_bucket:cat qual_lower_bound:cat qual_upper_bound:cat "
+        "linked_anchor_id:str validity:cat freshness:cat tracking:cat "
+        "downgrade_target:cat downgrade_streak:i32 no_improve_streak:i32 "
+        "frozen_improve_baseline:f64 last_improve_date:date last_valid_session:date "
+        "interrupted_kind:cat termination_reason:cat exit_date:date track_until_date:date "
+        "reentry_count:i32 reentry_armed:bool is_left_censored:bool is_active:bool is_primary:bool "
+        "transitions:str peak_date:date peak_high:f64 peak_close:f64 peak_seq:i32"
+    ),
+    "stock_radar_events": _s(
+        "trade_date:date entity_type:cat entity_id:cat event_type:cat "
+        "episode_id:str event_id:str scenario:cat is_primary_event:bool "
+        "priority_group:i32 priority_rank:i32 why_now:str waiting_for:str invalid_if:str "
+        "annotations:str risk_level:cat risk_lower_bound:cat risk_upper_bound:cat "
+        "risk_primary_reason:cat exposure_flags:str exposure_quality:cat"
+    ),
+    "stock_near_miss": _s(
+        "trade_date:date ts_code:cat scenario:cat path_id:str "
+        "parent_episode_id:str peak_id:str failed_predicate_id:cat soft_kind:cat "
+        "actual_value:f64 threshold_value:f64 operator:cat distance:f64 tolerance:f64 "
+        "normalized_distance:f64 emergence_rank:i32 rps5_delta3_pp:f64"
     ),
     "r03_frozen_baskets": _s(
         "trade_date:date event_id:str sector_level:cat sector_code:cat ts_code:cat "
@@ -756,7 +783,10 @@ TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "price_features_by_sym": ("ts_code", "trade_date"),
     "daily_cross_section": ("trade_date", "ts_code"),
     "w1_core_freeze": ("trade_date", "ts_code"),
+    "d1_structure_anchors": ("ts_code", "anchor_id"),
     "d2_episode_state": ("trade_date", "ts_code", "episode_id"),
+    "stock_radar_events": ("trade_date", "entity_type", "entity_id", "event_type"),
+    "stock_near_miss": ("trade_date", "ts_code", "scenario", "path_id"),
     "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
     "limit_events": ("trade_date", "ts_code"),
     "limit_board_coverage_day": ("trade_date", "board_group"),

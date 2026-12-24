@@ -5,6 +5,7 @@ import { terminalState } from "../stores/terminal.js";
 
 const props = defineProps({
   bars: { type: Array, default: () => [] },
+  d1Anchors: { type: Array, default: () => [] },
   coord: { type: String, default: "QFQ" },
   period: { type: String, default: "daily" },
   coordNotice: { type: String, default: "" },
@@ -43,6 +44,7 @@ let chart = null;
 let candleSeries = null;
 let volumeSeries = null;
 const maSeries = {};
+let anchorPriceLines = [];
 let resizeObserver = null;
 let barByTime = new Map();
 let renderedCount = 0;
@@ -248,6 +250,31 @@ function applyData(resetRange = true) {
   for (const key of ["ma5", "ma10", "ma20", "ma60"]) {
     maSeries[key]?.setData(isRaw ? [] : maData[key]);
   }
+  for (const plLine of anchorPriceLines) {
+    try {
+      candleSeries.removePriceLine(plLine);
+    } catch (_) {
+      // ignore
+    }
+  }
+  anchorPriceLines = [];
+  if (!isRaw && Array.isArray(props.d1Anchors) && props.d1Anchors.length > 0) {
+    const activeAnchors = props.d1Anchors
+      .filter((a) => !a.display_hidden && a.obs_state !== "BROKEN" && isFiniteNum(a.lower_bound))
+      .slice(0, 8);
+    for (const anc of activeAnchors) {
+      const isRes = anc.relation === "RESISTANCE";
+      const line = candleSeries.createPriceLine({
+        price: Number(anc.lower_bound),
+        color: isRes ? "#f59e0b" : anc.obs_state === "ACCEPTED" ? "#10b981" : "#38bdf8",
+        lineWidth: 1,
+        lineStyle: isRes ? 2 : 1,
+        axisLabelVisible: true,
+        title: `${anc.anchor_type}${anc.obs_state ? `(${anc.obs_state})` : ""}`,
+      });
+      anchorPriceLines.push(line);
+    }
+  }
   renderedCount = candles.length;
   hoverBar.value = props.bars.length ? props.bars[props.bars.length - 1] : null;
   if (resetRange && candles.length > 0) {
@@ -297,6 +324,7 @@ watch(
   },
 );
 watch(() => props.coord, () => applyData(false));
+watch(() => props.d1Anchors, () => applyData(false));
 watch(showMA, () => applyData(false));
 watch(() => terminalState.theme, applyThemeToChart);
 

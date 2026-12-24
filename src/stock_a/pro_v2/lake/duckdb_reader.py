@@ -91,6 +91,13 @@ class LeasedSnapshotCursor:
             return f"read_parquet('{glob_str}', hive_partitioning=false, union_by_name=true)"
         return f"read_parquet('{glob_str}')"
 
+    def has_table(self, table_name: str) -> bool:
+        """检查快照内指定表是否存在至少一个物理 Parquet 文件（区分表未初始化与查询故障）。"""
+        if table_name in YEAR_PARTITIONED_SNAPSHOT_TABLES:
+            t_dir = self.snapshot_root / table_name
+            return t_dir.is_dir() and any(t_dir.glob("year=*/part.parquet"))
+        return (self.snapshot_root / f"{table_name}.parquet").is_file()
+
     def renew(self) -> bool:
         """为长查询续期 60s PG 读租约。"""
         return bool(self._renew_fn())
@@ -384,6 +391,108 @@ class DuckDBReader:
                 if (coord_norm == "QFQ" and anchor_adj_factor and anchor_adj_factor > 0)
                 else None
             )
+            # 读取截至 eff_as_of 的 D1 结构锚（历史回看严格零未来泄露；仅表物理不存在时跳过，不吞 SQL/文件异常）
+            d1_anchors: list[dict[str, Any]] = []
+            is_historical_view = (
+                leased.latest_trade_date is not None
+                and eff_as_of < leased.latest_trade_date
+            )
+            if leased.has_table("d1_structure_anchors"):
+                d1_src = leased.read_parquet_sql("d1_structure_anchors")
+                a_rows = leased.cursor.execute(
+                    f"""
+                    SELECT
+                        anchor_id, anchor_type, relation, source_event_id,
+                        created_date, testable_date, upper_bound, lower_bound, invalidation_line,
+                        obs_state, obs_acceptance, test_segment_count, gap_fill_state,
+                        accepted_date, confirmed_date, invalidated_date
+                    FROM {d1_src}
+                    WHERE ts_code = ? AND created_date <= ?
+                    ORDER BY
+                        CASE WHEN invalidated_date IS NULL OR invalidated_date > ? THEN 0 ELSE 1 END ASC,
+                        created_date DESC,
+                        anchor_id ASC
+                    LIMIT 40
+                    """,
+                    [code, eff_as_of, eff_as_of],
+                ).fetchall()
+                mult = (
+                    scale_factor
+                    if coord_norm == "QFQ"
+                    else (1.0 if coord_norm == "HFQ" else None)
+                )
+                for ar in a_rows:
+                    acc_d = (
+                        ar[13] if (ar[13] is not None and ar[13] <= eff_as_of) else None
+                    )
+                    conf_d = (
+                        ar[14] if (ar[14] is not None and ar[14] <= eff_as_of) else None
+                    )
+                    inv_d = (
+                        ar[15] if (ar[15] is not None and ar[15] <= eff_as_of) else None
+                    )
+                    rel = str(ar[2] or "SUPPORT")
+                    if is_historical_view:
+                        # 历史回看严禁透出快照最新日累积的 obs_state/test_segment_count/gap_fill_state
+                        if rel == "RESISTANCE":
+                            as_of_state = "RESISTANCE_ONLY"
+                        elif inv_d is not None:
+                            as_of_state = "BROKEN"
+                        elif acc_d is not None:
+                            as_of_state = "ACCEPTED"
+                        elif conf_d is not None:
+                            as_of_state = "HELD_CONFIRMED"
+                        elif ar[5] is not None and ar[5] > eff_as_of:
+                            as_of_state = "IDLE"
+                        else:
+                            as_of_state = "ACTIVE_AS_OF"
+                        seg_cnt = None
+                        gap_st = None
+                    else:
+                        as_of_state = str(
+                            ar[9]
+                            or ("RESISTANCE_ONLY" if rel == "RESISTANCE" else "IDLE")
+                        )
+                        seg_cnt = int(ar[11] or 0)
+                        gap_st = ar[12]
+                    ub = (
+                        float(ar[6]) * mult
+                        if (mult is not None and ar[6] is not None)
+                        else None
+                    )
+                    lb = (
+                        float(ar[7]) * mult
+                        if (mult is not None and ar[7] is not None)
+                        else None
+                    )
+                    ivl = (
+                        float(ar[8]) * mult
+                        if (mult is not None and ar[8] is not None)
+                        else None
+                    )
+                    d1_anchors.append(
+                        {
+                            "anchor_id": str(ar[0]),
+                            "anchor_type": str(ar[1]),
+                            "relation": rel,
+                            "created_date": ar[4].isoformat() if ar[4] else None,
+                            "testable_date": ar[5].isoformat() if ar[5] else None,
+                            "upper_bound": round(ub, 4) if ub is not None else None,
+                            "lower_bound": round(lb, 4) if lb is not None else None,
+                            "invalidation_line": round(ivl, 4)
+                            if ivl is not None
+                            else None,
+                            "obs_state": as_of_state,
+                            "test_segment_count": seg_cnt,
+                            "gap_fill_state": gap_st,
+                            "accepted_date": acc_d.isoformat() if acc_d else None,
+                            "confirmed_date": conf_d.isoformat() if conf_d else None,
+                            "invalidated_date": inv_d.isoformat() if inv_d else None,
+                            "as_of_truncated": is_historical_view,
+                            "display_hidden": (coord_norm == "RAW") or (mult is None),
+                        }
+                    )
+
             payload: dict[str, Any] = {
                 "ok": True,
                 "status": status,
@@ -396,6 +505,7 @@ class DuckDBReader:
                 "snapshot_seq": leased.snapshot_seq,
                 "snapshot_dir": leased.snapshot_dir,
                 "bars": bars,
+                "d1_anchors": d1_anchors,
             }
             if period_norm != "daily":
                 payload["calendar_max_date"] = (

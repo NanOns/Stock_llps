@@ -15,6 +15,7 @@ const detailLoading = ref(false);
 const klineLoading = ref(false);
 const profileData = ref(null);
 const klineBars = ref([]);
+const klineAnchors = ref([]);
 const coord = ref("QFQ");
 const period = ref("daily");
 const coordNotice = ref("");
@@ -101,6 +102,7 @@ async function loadDetail() {
   if (!sym || !terminalState.initialized || !terminalState.tradeDate) {
     profileData.value = null;
     klineBars.value = [];
+    klineAnchors.value = [];
     calendarWarning.value = "";
     return;
   }
@@ -132,12 +134,14 @@ async function loadDetail() {
     reconcileSnapshotSeq(prof?.snapshot_seq ?? kline?.snapshot_seq);
     profileData.value = prof;
     klineBars.value = Array.isArray(kline?.bars) ? kline.bars : [];
+    klineAnchors.value = Array.isArray(kline?.d1_anchors) ? kline.d1_anchors : [];
     coordNotice.value = kline?.coord_notice || "";
     calendarWarning.value = kline?.calendar_coverage_warning || "";
   } catch (err) {
     if (err?.name === "AbortError" || detailCtrl !== ctrl) return;
     profileData.value = null;
     klineBars.value = [];
+    klineAnchors.value = [];
     coordNotice.value = "";
     calendarWarning.value = "";
   } finally {
@@ -357,6 +361,7 @@ onBeforeUnmount(() => {
           v-model:coord="coord"
           v-model:period="period"
           :bars="klineBars"
+          :d1-anchors="klineAnchors"
           :coord-notice="coordNotice"
           :calendar-warning="calendarWarning"
           :loading="klineLoading"

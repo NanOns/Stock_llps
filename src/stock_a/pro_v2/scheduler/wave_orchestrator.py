@@ -43,6 +43,9 @@ from stock_a.pro_v2.compute.price_features import (
     compute_price_features_incremental,
     compute_price_features_panel,
 )
+from stock_a.pro_v2.compute.risk_priority_engine import (
+    run_d0_d1_d2_risk_priority_pipeline,
+)
 from stock_a.pro_v2.compute.sector_r03_engine import build_sector_r03_and_loo
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
 from stock_a.pro_v2.lake.schemas import sanitize_df
@@ -354,6 +357,10 @@ class WaveOrchestrator:
                         limit_cov_df,
                         sector_metrics_df,
                         r03_baskets_df,
+                        d1_anchors_df,
+                        d2_states_df,
+                        radar_events_df,
+                        near_miss_df,
                     ) = self._run_limit_and_sector_pipeline(
                         price_features_df=price_feats,
                         cross_section_df=cross_section,
@@ -379,6 +386,10 @@ class WaveOrchestrator:
                         "limit_board_coverage_day": limit_cov_df,
                         "sector_daily_metrics": sector_metrics_df,
                         "r03_frozen_baskets": r03_baskets_df,
+                        "d1_structure_anchors": d1_anchors_df,
+                        "d2_episode_state": d2_states_df,
+                        "stock_radar_events": radar_events_df,
+                        "stock_near_miss": near_miss_df,
                     }
                     if not namechange_df.is_empty():
                         payloads["dims/namechange"] = namechange_df
@@ -755,12 +766,45 @@ class WaveOrchestrator:
                                 )
                                 .collect()
                             )
+                    # 读取上一快照的 D1 锚点与 D2 完整前态，保证跨年/断档续算无损
+                    prior_d1_anchors: pl.DataFrame | None = None
+                    prev_d1_root = (
+                        self.config.snapshots_root
+                        / active.active_snapshot_dir
+                        / "d1_structure_anchors"
+                    )
+                    if prev_d1_root.is_dir():
+                        d1_files = sorted(prev_d1_root.glob("year=*/part.parquet"))
+                        if d1_files:
+                            prior_d1_anchors = (
+                                pl.scan_parquet([str(p) for p in d1_files])
+                                .filter(pl.col("created_date") < earliest_dirty)
+                                .collect()
+                            )
+                    prior_d2_states: pl.DataFrame | None = None
+                    prev_d2_root = (
+                        self.config.snapshots_root
+                        / active.active_snapshot_dir
+                        / "d2_episode_state"
+                    )
+                    if prev_d2_root.is_dir():
+                        d2_files = sorted(prev_d2_root.glob("year=*/part.parquet"))
+                        if d2_files:
+                            prior_d2_states = (
+                                pl.scan_parquet([str(p) for p in d2_files])
+                                .filter(pl.col("trade_date") < earliest_dirty)
+                                .collect()
+                            )
                     (
                         dirty_cs,
                         dirty_limit_events,
                         dirty_limit_cov,
                         dirty_sector_metrics,
                         dirty_r03_baskets,
+                        dirty_d1_anchors,
+                        dirty_d2_states,
+                        dirty_radar_events,
+                        dirty_near_miss,
                     ) = self._run_limit_and_sector_pipeline(
                         price_features_df=all_feats,
                         cross_section_df=full_cs_win,
@@ -772,6 +816,8 @@ class WaveOrchestrator:
                         as_of_date=compute_end_date,
                         prior_baskets_df=prior_baskets,
                         prior_unmatured_events_df=prior_unmatured_events,
+                        prior_d1_anchors_df=prior_d1_anchors,
+                        prior_d2_states_df=prior_d2_states,
                         target_dates=dirty_dates_list,
                     )
 
@@ -785,6 +831,10 @@ class WaveOrchestrator:
                             "limit_board_coverage_day": dirty_limit_cov,
                             "sector_daily_metrics": dirty_sector_metrics,
                             "r03_frozen_baskets": dirty_r03_baskets,
+                            "d1_structure_anchors": dirty_d1_anchors,
+                            "d2_episode_state": dirty_d2_states,
+                            "stock_radar_events": dirty_radar_events,
+                            "stock_near_miss": dirty_near_miss,
                         },
                         write_mode="UPSERT_DATES",
                         latest_trade_date=latest_td,
@@ -912,9 +962,21 @@ class WaveOrchestrator:
         as_of_date: date,
         prior_baskets_df: pl.DataFrame | None,
         prior_unmatured_events_df: pl.DataFrame | None = None,
+        prior_d1_anchors_df: pl.DataFrame | None = None,
+        prior_d2_states_df: pl.DataFrame | None = None,
         target_dates: list[date] | None,
-    ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
-        """统一执行工作项 10-14：涨停四态/事件/覆盖 + 申万 PIT 共性演化 + R03 Native/LOO/Rotation，并回填日截面。"""
+    ) -> tuple[
+        pl.DataFrame,
+        pl.DataFrame,
+        pl.DataFrame,
+        pl.DataFrame,
+        pl.DataFrame,
+        pl.DataFrame,
+        pl.DataFrame,
+        pl.DataFrame,
+        pl.DataFrame,
+    ]:
+        """统一执行工作项 10-18：涨停/共性/R03/LOO + D0/D1/D2/风险/Priority/Radar/Near-Miss，并回填日截面。"""
         daily_states, limit_events, limit_cov = build_limit_events_and_coverage(
             price_features_df=price_features_df,
             stock_basic_df=stock_basic_df,
@@ -1002,12 +1064,46 @@ class WaveOrchestrator:
                 )
             cs = sanitize_df(cs, "daily_cross_section")
 
+        # 串接工作项 15-18：D0 -> D1 -> D2 -> 五维风险/Priority/Radar/Near-Miss，并回填日截面
+        (
+            cs,
+            d1_anchors_df,
+            d2_states_df,
+            radar_events_df,
+            near_miss_df,
+        ) = run_d0_d1_d2_risk_priority_pipeline(
+            price_features_df=price_features_df,
+            cross_section_df=cs,
+            extended_cs_df=extended_cs_df,
+            daily_limit_states_df=daily_states,
+            stock_loo_df=stock_loo,
+            trade_cal_df=trade_cal_df,
+            prior_d1_anchors_df=prior_d1_anchors_df,
+            prior_d2_states_df=prior_d2_states_df,
+            target_dates=target_dates,
+        )
+
         if target_dates is not None:
             t_list = list(target_dates)
             if not cs.is_empty():
                 cs = sanitize_df(
                     cs.filter(pl.col("trade_date").is_in(t_list)),
                     "daily_cross_section",
+                )
+            if not d2_states_df.is_empty():
+                d2_states_df = sanitize_df(
+                    d2_states_df.filter(pl.col("trade_date").is_in(t_list)),
+                    "d2_episode_state",
+                )
+            if not radar_events_df.is_empty():
+                radar_events_df = sanitize_df(
+                    radar_events_df.filter(pl.col("trade_date").is_in(t_list)),
+                    "stock_radar_events",
+                )
+            if not near_miss_df.is_empty():
+                near_miss_df = sanitize_df(
+                    near_miss_df.filter(pl.col("trade_date").is_in(t_list)),
+                    "stock_near_miss",
                 )
             if not limit_events.is_empty():
                 limit_events = sanitize_df(
@@ -1042,7 +1138,17 @@ class WaveOrchestrator:
                     "limit_board_coverage_day",
                 )
 
-        return cs, limit_events, limit_cov, sector_metrics, r03_baskets
+        return (
+            cs,
+            limit_events,
+            limit_cov,
+            sector_metrics,
+            r03_baskets,
+            d1_anchors_df,
+            d2_states_df,
+            radar_events_df,
+            near_miss_df,
+        )
 
     def _fetch_and_record_w0_w1_for_date(
         self,

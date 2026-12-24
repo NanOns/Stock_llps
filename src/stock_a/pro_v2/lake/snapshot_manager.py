@@ -53,7 +53,10 @@ YEAR_PARTITIONED_SNAPSHOT_TABLES: frozenset[str] = frozenset(
     {
         "price_features_by_sym",
         "daily_cross_section",
+        "d1_structure_anchors",
         "d2_episode_state",
+        "stock_radar_events",
+        "stock_near_miss",
         "r03_frozen_baskets",
         "limit_events",
         "sector_daily_metrics",
@@ -72,7 +75,10 @@ TABLE_DATE_COL: dict[str, str] = {
     "dims/sw_industry_members": "in_date",
     "price_features_by_sym": "trade_date",
     "daily_cross_section": "trade_date",
+    "d1_structure_anchors": "created_date",
     "d2_episode_state": "trade_date",
+    "stock_radar_events": "trade_date",
+    "stock_near_miss": "trade_date",
     "r03_frozen_baskets": "trade_date",
     "limit_events": "trade_date",
     "limit_board_coverage_day": "trade_date",
@@ -96,7 +102,10 @@ TABLE_DATE_COL: dict[str, str] = {
 TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
     "price_features_by_sym": ("ts_code", "trade_date"),
     "daily_cross_section": ("ts_code", "trade_date"),
+    "d1_structure_anchors": ("ts_code", "anchor_id"),
     "d2_episode_state": ("ts_code", "trade_date", "episode_id"),
+    "stock_radar_events": ("trade_date", "entity_type", "entity_id", "event_type"),
+    "stock_near_miss": ("trade_date", "ts_code", "scenario", "path_id"),
     "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
     "limit_events": ("ts_code", "trade_date"),
     "symbol_details/moneyflow_margin": ("ts_code", "trade_date"),
@@ -121,11 +130,18 @@ TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
 # 不属于快照目录内的独立冻结表
 EXTERNAL_SNAPSHOT_TABLES: frozenset[str] = frozenset({"w1_core_freeze"})
 
+# 按实体生命周期原地演化的窄事件表：在 UPSERT_DATES 模式下强制改用业务主键 anti-join，
+# 绝不按 created_date 整日抹除同日其他股票未触及的锚点。
+ENTITY_KEY_UPSERT_TABLES: frozenset[str] = frozenset({"d1_structure_anchors"})
+
 # 各派生表的显式排序键与 RowGroup 大小契约
 TABLE_SORT_AND_ROWGROUP: dict[str, tuple[tuple[str, ...], int]] = {
     "price_features_by_sym": (("ts_code", "trade_date"), 25_000),
     "daily_cross_section": (("trade_date", "ts_code"), 15_000),
+    "d1_structure_anchors": (("created_date", "ts_code", "anchor_id"), 25_000),
     "d2_episode_state": (("trade_date", "ts_code", "episode_id"), 25_000),
+    "stock_radar_events": (("trade_date", "entity_type", "entity_id"), 25_000),
+    "stock_near_miss": (("trade_date", "ts_code", "scenario"), 25_000),
     "r03_frozen_baskets": (("trade_date", "event_id", "ts_code"), 25_000),
     "limit_events": (("trade_date", "ts_code"), 25_000),
     "sector_daily_metrics": (("trade_date", "sector_level", "sector_code"), 25_000),
@@ -1014,6 +1030,21 @@ class SnapshotManager:
             return old_df
 
         if write_mode == "UPSERT_DATES":
+            if table_name in ENTITY_KEY_UPSERT_TABLES:
+                key_cols = TABLE_SYMBOL_DAY_KEYS.get(table_name)
+                if key_cols is None or any(c not in old_df.columns for c in key_cols):
+                    raise ValueError(
+                        f"实体演进表 {table_name} 缺少显式业务主键，禁止 UPSERT"
+                    )
+                if old_df.is_empty():
+                    return sanitized_new
+                key_df = sanitized_new.select(list(key_cols)).unique()
+                kept_old = old_df.join(key_df, on=list(key_cols), how="anti")
+                return (
+                    pl.concat([kept_old, sanitized_new], how="diagonal_relaxed")
+                    if not kept_old.is_empty()
+                    else sanitized_new
+                )
             if date_col is None or date_col not in old_df.columns:
                 raise ValueError(
                     f"表 {table_name} 未登记主日期列，禁止使用 UPSERT_DATES（防止静默覆写整表）"
