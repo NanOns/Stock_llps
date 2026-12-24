@@ -16,6 +16,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator, TypeVar
 
+from tenacity import (
+    RetryCallState,
+    Retrying,
+    retry_if_exception,
+    stop_after_attempt,
+)
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -451,9 +458,26 @@ class TokenBucketRateLimiter:
         *,
         on_quota_exhausted: Callable[[str, str], None] | None = None,
     ) -> T:
-        """执行单次接口调用并按三态规则处置：无权0重试、分控休眠62s重试、日控回调挂起、编程异常原样上抛。"""
-        attempt = 0
-        while True:
+        """基于 tenacity 执行单次接口调用：无权/日控/编程异常 0 重试，分控降速休眠，瞬时错误指数退避。"""
+
+        def _is_retryable(exc: BaseException) -> bool:
+            # TusharePermissionError / TushareDailyQuotaError 虽为子类，但严禁重试
+            return type(exc) in (TushareMinuteLimitError, TushareClientError)
+
+        def _wait_seconds(retry_state: RetryCallState) -> float:
+            outcome = retry_state.outcome
+            exc = outcome.exception() if outcome is not None else None
+            if isinstance(exc, TushareMinuteLimitError):
+                return self.minute_cooldown_seconds
+            return min(30.0, 2.0**retry_state.attempt_number)
+
+        def _before_sleep(retry_state: RetryCallState) -> None:
+            outcome = retry_state.outcome
+            exc = outcome.exception() if outcome is not None else None
+            if isinstance(exc, TushareMinuteLimitError):
+                self.throttle_down()
+
+        def _attempt() -> T:
             try:
                 self.acquire(api_name)
                 result = fn()
@@ -465,6 +489,8 @@ class TokenBucketRateLimiter:
                 if on_quota_exhausted is not None:
                     on_quota_exhausted(api_name, str(error))
                 raise
+            except (TushareMinuteLimitError, TushareClientError):
+                raise
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 state = classify_tushare_error(str(exc), code=code)
@@ -474,18 +500,19 @@ class TokenBucketRateLimiter:
                     if on_quota_exhausted is not None:
                         on_quota_exhausted(api_name, str(exc))
                     raise TushareDailyQuotaError(state, api_name, str(exc)) from exc
-                if attempt >= self.max_retries:
-                    if state == RateLimitState.MINUTE_LIMIT:
-                        raise TushareMinuteLimitError(
-                            state, api_name, str(exc)
-                        ) from exc
-                    raise TushareClientError(state, api_name, str(exc)) from exc
-                attempt += 1
                 if state == RateLimitState.MINUTE_LIMIT:
-                    self.throttle_down()
-                    self._sleep(self.minute_cooldown_seconds)
-                else:
-                    self._sleep(min(30.0, 2.0**attempt))
+                    raise TushareMinuteLimitError(state, api_name, str(exc)) from exc
+                raise TushareClientError(state, api_name, str(exc)) from exc
+
+        retrying = Retrying(
+            stop=stop_after_attempt(self.max_retries + 1),
+            retry=retry_if_exception(_is_retryable),
+            wait=_wait_seconds,
+            before_sleep=_before_sleep,
+            sleep=self._sleep,
+            reraise=True,
+        )
+        return retrying(_attempt)
 
 
 def split_date_range(start_date: date, end_date: date) -> list[tuple[date, date]]:

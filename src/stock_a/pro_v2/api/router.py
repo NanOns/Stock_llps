@@ -17,10 +17,18 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from datetime import date, timedelta
 from typing import Any
 
-from stock_a.pro_v2.api.serializers import build_v2_envelope, sanitize_json_value
+from fastapi import Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from stock_a.pro_v2.api.serializers import (
+    build_v2_envelope,
+    dumps_strict_json,
+    sanitize_json_value,
+)
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
 from stock_a.pro_v2.config import PRO_V2_TARGET_DB, ProV2Config, load_pro_v2_config
 from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader, LakeUninitializedError
@@ -1630,4 +1638,281 @@ class ProV2ApiRouter:
         )
 
 
-__all__ = ["ProV2ApiRouter"]
+class StocksScreenRequest(BaseModel):
+    """POST /api/v2/stocks/screen 请求体。"""
+
+    model_config = ConfigDict(extra="allow")
+    trade_date: str | None = Field(default=None, description="交易日 YYYY-MM-DD")
+    q: str | None = Field(default=None, description="代码或简称模糊过滤")
+    page: int | str | None = Field(default=1, description="页码（>=1）")
+    page_size: int | str | None = Field(default=50, description="每页条数（1..200）")
+    only_research_universe: bool | str | None = Field(
+        default=False, description="仅看沪深正式研究池"
+    )
+    only_ma_bull: bool | str | None = Field(default=False, description="仅看多头排列")
+    sort_by: str | None = Field(default="rps20", description="排序字段")
+    sort_dir: str | None = Field(default="desc", description="排序方向 asc/desc")
+
+
+class InitializeRunRequest(BaseModel):
+    """POST /api/v2/initialize/run 请求体。"""
+
+    model_config = ConfigDict(extra="allow")
+    start_date: str | None = Field(default=None, description="起始日 YYYY-MM-DD")
+    end_date: str | None = Field(default=None, description="结束日 YYYY-MM-DD")
+    ts_codes: list[str] | None = Field(
+        default=None, description="可选股票代码列表，空表示全市场"
+    )
+    fetch_sw_industry: bool | str | None = Field(
+        default=False, description="是否同步拉取申万行业"
+    )
+    sync: bool | str | None = Field(default=False, description="是否同步执行")
+
+
+class JobsTriggerRequest(BaseModel):
+    """POST /api/v2/jobs/trigger 请求体。"""
+
+    model_config = ConfigDict(extra="allow")
+    target_end_date: str | None = Field(
+        default=None, description="补齐截止交易日 YYYY-MM-DD"
+    )
+    end_date: str | None = Field(default=None, description="target_end_date 兼容别名")
+    ts_codes: list[str] | None = Field(default=None, description="可选股票代码列表")
+    sync: bool | str | None = Field(default=False, description="是否同步执行")
+
+
+def register_fastapi_routes(
+    app: Any,
+    get_router: Callable[[], ProV2ApiRouter],
+) -> None:
+    """将全部 /api/v2/* 路由显式注册到 FastAPI 应用，统一复用 ProV2ApiRouter.handle。"""
+
+    def _to_query(raw: dict[str, str | None]) -> dict[str, str]:
+        return {k: v for k, v in raw.items() if v is not None}
+
+    def _respond(
+        method: str,
+        path: str,
+        query: dict[str, str | None] | None = None,
+        body: dict[str, Any] | None = None,
+        *,
+        head_only: bool = False,
+    ) -> Response:
+        status, payload = get_router().handle(
+            method, path, _to_query(query or {}), body
+        )
+        raw = dumps_strict_json(payload)
+        return Response(
+            content=b"" if head_only else raw,
+            status_code=status,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Length": str(len(raw)),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    def _v2_get(path: str, *, tags: list[str], summary: str) -> Callable[[Any], Any]:
+        """注册 GET OpenAPI 路由，并静默挂载同路径 HEAD 支持（不污染 Swagger 方法列表）。"""
+
+        def _decorator(fn: Any) -> Any:
+            app.get(path, tags=tags, summary=summary)(fn)
+            app.head(path, include_in_schema=False)(fn)
+            return fn
+
+        return _decorator
+
+    @_v2_get("/api/v2/catalog", tags=["目录与状态"], summary="获取可用交易日与覆盖目录")
+    def v2_catalog(request: Request) -> Response:
+        return _respond("GET", "/api/v2/catalog", head_only=request.method == "HEAD")
+
+    @_v2_get(
+        "/api/v2/status", tags=["目录与状态"], summary="获取单日波段与逐源健康状态"
+    )
+    def v2_status(
+        request: Request,
+        trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+    ) -> Response:
+        return _respond(
+            "GET",
+            "/api/v2/status",
+            {"trade_date": trade_date},
+            head_only=request.method == "HEAD",
+        )
+
+    @_v2_get("/api/v2/stocks/resolve", tags=["个股研究"], summary="证券代码/名称解析")
+    def v2_stocks_resolve(
+        request: Request,
+        query: str | None = Query(default=None, description="代码/简称"),
+        q: str | None = Query(default=None, description="query 兼容别名"),
+        limit: str | None = Query(default=None, description="返回条数上限（1..50）"),
+        trade_date: str | None = Query(
+            default=None, description="观察交易日 YYYY-MM-DD"
+        ),
+    ) -> Response:
+        return _respond(
+            "GET",
+            "/api/v2/stocks/resolve",
+            {"query": query, "q": q, "limit": limit, "trade_date": trade_date},
+            head_only=request.method == "HEAD",
+        )
+
+    @_v2_get(
+        "/api/v2/stock/kline", tags=["个股研究"], summary="个股双坐标日/周/月 K 线"
+    )
+    def v2_stock_kline(
+        request: Request,
+        ts_code: str | None = Query(default=None, description="Tushare 规范代码"),
+        symbol: str | None = Query(default=None, description="ts_code 兼容别名"),
+        coord: str | None = Query(default=None, description="价格坐标 QFQ/RAW/HFQ"),
+        period: str | None = Query(
+            default=None, description="周期 daily/weekly/monthly"
+        ),
+        limit: str | None = Query(default=None, description="K 线条数（1..20000）"),
+        trade_date: str | None = Query(
+            default=None, description="截止交易日 YYYY-MM-DD"
+        ),
+    ) -> Response:
+        return _respond(
+            "GET",
+            "/api/v2/stock/kline",
+            {
+                "ts_code": ts_code,
+                "symbol": symbol,
+                "coord": coord,
+                "period": period,
+                "limit": limit,
+                "trade_date": trade_date,
+            },
+            head_only=request.method == "HEAD",
+        )
+
+    @_v2_get(
+        "/api/v2/stock/profile", tags=["个股研究"], summary="个股完整画像与落选原因"
+    )
+    def v2_stock_profile(
+        request: Request,
+        ts_code: str | None = Query(default=None, description="Tushare 规范代码"),
+        symbol: str | None = Query(default=None, description="ts_code 兼容别名"),
+        trade_date: str | None = Query(
+            default=None, description="研究交易日 YYYY-MM-DD"
+        ),
+    ) -> Response:
+        return _respond(
+            "GET",
+            "/api/v2/stock/profile",
+            {"ts_code": ts_code, "symbol": symbol, "trade_date": trade_date},
+            head_only=request.method == "HEAD",
+        )
+
+    @app.post("/api/v2/stocks/screen", tags=["个股研究"], summary="全池截面筛选与分页")
+    def v2_stocks_screen(payload: StocksScreenRequest | None = None) -> Response:
+        body = payload.model_dump(exclude_unset=True) if payload is not None else {}
+        return _respond("POST", "/api/v2/stocks/screen", body=body)
+
+    @_v2_get(
+        "/api/v2/limit-up/board", tags=["市场与板块"], summary="涨停复盘与分制度共性"
+    )
+    def v2_limit_up_board(
+        request: Request,
+        trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+        as_of_date: str | None = Query(
+            default=None, description="防未来截止日 YYYY-MM-DD"
+        ),
+        horizon: str | None = Query(default=None, description="后继收益期限（1..30）"),
+        exclude_st: str | None = Query(
+            default=None, description="剔除 ST 口径 true/false"
+        ),
+        board_group: str | None = Query(default=None, description="板别筛选"),
+        ts_code: str | None = Query(default=None, description="按单股过滤"),
+    ) -> Response:
+        return _respond(
+            "GET",
+            "/api/v2/limit-up/board",
+            {
+                "trade_date": trade_date,
+                "as_of_date": as_of_date,
+                "horizon": horizon,
+                "exclude_st": exclude_st,
+                "board_group": board_group,
+                "ts_code": ts_code,
+            },
+            head_only=request.method == "HEAD",
+        )
+
+    @_v2_get(
+        "/api/v2/sectors/board",
+        tags=["市场与板块"],
+        summary="申万 PIT 行业板块与 R03 轮动",
+    )
+    def v2_sectors_board(
+        request: Request,
+        trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+        sector_level: str | None = Query(default=None, description="层级 L1/L2/L3"),
+        sector_code: str | None = Query(
+            default=None, description="行业代码（返回冻结篮子）"
+        ),
+        ts_code: str | None = Query(default=None, description="按个股反查行业"),
+    ) -> Response:
+        return _respond(
+            "GET",
+            "/api/v2/sectors/board",
+            {
+                "trade_date": trade_date,
+                "sector_level": sector_level,
+                "sector_code": sector_code,
+                "ts_code": ts_code,
+            },
+            head_only=request.method == "HEAD",
+        )
+
+    @_v2_get("/api/v2/market/overview", tags=["市场与板块"], summary="市场总览快照")
+    def v2_market_overview(
+        request: Request,
+        trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+    ) -> Response:
+        return _respond(
+            "GET",
+            "/api/v2/market/overview",
+            {"trade_date": trade_date},
+            head_only=request.method == "HEAD",
+        )
+
+    @_v2_get(
+        "/api/v2/initialize/status", tags=["调度与运维"], summary="查询数据湖初始化状态"
+    )
+    def v2_initialize_status(request: Request) -> Response:
+        return _respond(
+            "GET", "/api/v2/initialize/status", head_only=request.method == "HEAD"
+        )
+
+    @app.post("/api/v2/initialize/run", tags=["调度与运维"], summary="触发最小初始化")
+    def v2_initialize_run(payload: InitializeRunRequest | None = None) -> Response:
+        body = payload.model_dump(exclude_unset=True) if payload is not None else {}
+        return _respond("POST", "/api/v2/initialize/run", body=body)
+
+    @_v2_get("/api/v2/jobs/runs", tags=["调度与运维"], summary="任务运行审计流水")
+    def v2_jobs_runs(
+        request: Request,
+        limit: str | None = Query(default=None, description="返回条数（1..200）"),
+    ) -> Response:
+        return _respond(
+            "GET",
+            "/api/v2/jobs/runs",
+            {"limit": limit},
+            head_only=request.method == "HEAD",
+        )
+
+    @app.post("/api/v2/jobs/trigger", tags=["调度与运维"], summary="触发一键补日任务")
+    def v2_jobs_trigger(payload: JobsTriggerRequest | None = None) -> Response:
+        body = payload.model_dump(exclude_unset=True) if payload is not None else {}
+        return _respond("POST", "/api/v2/jobs/trigger", body=body)
+
+    @_v2_get("/api/v2/diagnostics", tags=["调度与运维"], summary="环境与单源缺口诊断")
+    def v2_diagnostics(request: Request) -> Response:
+        return _respond(
+            "GET", "/api/v2/diagnostics", head_only=request.method == "HEAD"
+        )
+
+
+__all__ = ["ProV2ApiRouter", "register_fastapi_routes"]

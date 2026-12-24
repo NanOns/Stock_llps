@@ -1,8 +1,14 @@
 <script setup>
+import { NButton, NCheckbox, NTag } from "naive-ui";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { apiGet, apiPost } from "../api/client.js";
 import TradingKlineChart from "../components/TradingKlineChart.vue";
-import { navigateTo, reconcileSnapshotSeq, terminalState } from "../stores/terminal.js";
+import { useTerminalStore } from "../stores/terminal.js";
+
+const store = useTerminalStore();
+const route = useRoute();
+const router = useRouter();
 
 const filterText = ref("");
 const onlyUniverse = ref(false);
@@ -54,7 +60,7 @@ const isQualified = computed(() =>
 );
 
 async function loadList() {
-  if (!terminalState.initialized || !terminalState.tradeDate) {
+  if (!store.initialized || !store.tradeDate) {
     items.value = [];
     totalCount.value = 0;
     return false;
@@ -67,7 +73,7 @@ async function loadList() {
     const res = await apiPost(
       "/api/v2/stocks/screen",
       {
-        trade_date: terminalState.tradeDate,
+        trade_date: store.tradeDate,
         q: filterText.value.trim(),
         only_research_universe: onlyUniverse.value,
         page: 1,
@@ -78,11 +84,12 @@ async function loadList() {
       { signal: ctrl.signal },
     );
     if (listCtrl !== ctrl) return false;
-    reconcileSnapshotSeq(res?.snapshot_seq);
+    store.reconcileSnapshotSeq(res?.snapshot_seq);
     items.value = Array.isArray(res?.items) ? res.items : [];
     totalCount.value = Number(res?.total ?? items.value.length);
-    if (!terminalState.selectedSymbol && items.value.length > 0) {
-      terminalState.selectedSymbol = items.value[0].ts_code;
+    if (!store.selectedSymbol && items.value.length > 0) {
+      store.selectedSymbol = items.value[0].ts_code;
+      router.replace({ path: "/stocks", query: { symbol: store.selectedSymbol } });
     }
     return true;
   } catch (err) {
@@ -98,8 +105,8 @@ async function loadList() {
 }
 
 async function loadDetail() {
-  const sym = terminalState.selectedSymbol;
-  if (!sym || !terminalState.initialized || !terminalState.tradeDate) {
+  const sym = store.selectedSymbol;
+  if (!sym || !store.initialized || !store.tradeDate) {
     profileData.value = null;
     klineBars.value = [];
     klineAnchors.value = [];
@@ -115,14 +122,14 @@ async function loadDetail() {
     const [prof, kline] = await Promise.all([
       apiGet(
         "/api/v2/stock/profile",
-        { ts_code: sym, trade_date: terminalState.tradeDate },
+        { ts_code: sym, trade_date: store.tradeDate },
         { signal: ctrl.signal },
       ),
       apiGet(
         "/api/v2/stock/kline",
         {
           ts_code: sym,
-          trade_date: terminalState.tradeDate,
+          trade_date: store.tradeDate,
           coord: coord.value,
           period: period.value,
           limit: period.value === "daily" ? 750 : period.value === "weekly" ? 360 : 120,
@@ -131,7 +138,7 @@ async function loadDetail() {
       ),
     ]);
     if (detailCtrl !== ctrl) return;
-    reconcileSnapshotSeq(prof?.snapshot_seq ?? kline?.snapshot_seq);
+    store.reconcileSnapshotSeq(prof?.snapshot_seq ?? kline?.snapshot_seq);
     profileData.value = prof;
     klineBars.value = Array.isArray(kline?.bars) ? kline.bars : [];
     klineAnchors.value = Array.isArray(kline?.d1_anchors) ? kline.d1_anchors : [];
@@ -153,26 +160,32 @@ async function loadDetail() {
 }
 
 function selectStock(tsCode) {
-  terminalState.selectedSymbol = tsCode;
-  navigateTo("stocks", { symbol: tsCode });
+  store.selectedSymbol = tsCode;
+  router.replace({ path: "/stocks", query: { symbol: tsCode } });
 }
 
 watch(
-  () => [
-    terminalState.initialized,
-    terminalState.tradeDate,
-    terminalState.snapshotVersion,
-  ],
+  () => route.query.symbol,
+  (sym) => {
+    if (typeof sym === "string" && sym.trim() && sym !== store.selectedSymbol) {
+      store.selectedSymbol = sym.trim();
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  () => [store.initialized, store.tradeDate, store.snapshotVersion],
   async () => {
     const ok = await loadList();
     if (ok) await loadDetail();
   },
 );
-watch(() => [terminalState.selectedSymbol, coord.value, period.value], loadDetail);
+watch(() => [store.selectedSymbol, coord.value, period.value], loadDetail);
 watch([onlyUniverse, sortBy], loadList);
 
 onMounted(async () => {
-  if (terminalState.initialized && terminalState.tradeDate) {
+  if (store.initialized && store.tradeDate) {
     await loadList();
     await loadDetail();
   }
@@ -185,7 +198,7 @@ onBeforeUnmount(() => {
 
 <template>
   <!-- 空湖冷启动：现代产品 Hero 引导 -->
-  <div v-if="terminalState.catalogLoaded && !terminalState.initialized" class="hero-empty">
+  <div v-if="store.catalogLoaded && !store.initialized" class="hero-empty">
     <div class="bento hero-card">
       <div class="chip chip-accent mono" style="align-self: flex-start">
         <span class="pulse-dot ok"></span>
@@ -193,22 +206,16 @@ onBeforeUnmount(() => {
       </div>
       <h1 class="hero-title">开启你的下一代 A 股量化研究</h1>
       <p class="hero-desc">
-        独立新库 <code class="mono">{{ terminalState.database }}</code> + Parquet 不可变数据湖已就绪。
+        独立新库 <code class="mono">{{ store.database }}</code> + Parquet 不可变数据湖已就绪。
         完成首次初始化后，即可毫秒级切换任意历史研究日、探索 TradingView 级双坐标 K 线与全池量化诊断。
       </p>
       <div class="hero-actions">
-        <button
-          class="m-btn m-btn-primary"
-          @click="navigateTo('operations', { opsTab: 'initialize' })"
-        >
+        <NButton type="primary" @click="router.push('/operations/initialize')">
           立即初始化数据湖 →
-        </button>
-        <button
-          class="m-btn"
-          @click="navigateTo('operations', { opsTab: 'diagnostics' })"
-        >
+        </NButton>
+        <NButton @click="router.push('/operations/diagnostics')">
           查看环境诊断
-        </button>
+        </NButton>
       </div>
     </div>
   </div>
@@ -235,9 +242,7 @@ onBeforeUnmount(() => {
           placeholder="筛选代码或名称…"
           @keyup.enter="loadList"
         />
-        <label class="sf-toggle">
-          <input v-model="onlyUniverse" type="checkbox" /> 沪深
-        </label>
+        <NCheckbox v-model:checked="onlyUniverse" size="small">沪深</NCheckbox>
       </div>
 
       <div class="sf-list">
@@ -246,7 +251,7 @@ onBeforeUnmount(() => {
           v-for="it in items"
           :key="it.ts_code"
           class="stock-tile"
-          :class="{ active: it.ts_code === terminalState.selectedSymbol }"
+          :class="{ active: it.ts_code === store.selectedSymbol }"
           @click="selectStock(it.ts_code)"
         >
           <div class="st-top">
@@ -297,13 +302,14 @@ onBeforeUnmount(() => {
               <div class="hq-title-line">
                 <h2 class="hq-name">{{ profileData.basic.name }}</h2>
                 <span class="hq-code mono">{{ profileData.basic.ts_code }}</span>
-                <span v-if="profileData.basic.is_st" class="chip chip-warn">ST</span>
-                <span
-                  class="chip"
-                  :class="profileData.basic.is_bj ? 'chip-warn' : 'chip-accent'"
+                <NTag v-if="profileData.basic.is_st" size="tiny" type="warning" round>ST</NTag>
+                <NTag
+                  size="tiny"
+                  round
+                  :type="profileData.basic.is_bj ? 'warning' : 'info'"
                 >
                   {{ profileData.basic.is_bj ? "北交所 · 基础可读" : "沪深正式池" }}
-                </span>
+                </NTag>
                 <span class="chip chip-neutral mono">
                   {{ profileData.profile?.bar_state || "UNKNOWN" }}
                 </span>

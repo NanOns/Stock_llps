@@ -1,59 +1,36 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { onClickOutside, useDebounceFn } from "@vueuse/core";
+import { NButton, NSwitch, NTag, NTooltip } from "naive-ui";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { useRouter } from "vue-router";
 import { apiGet } from "../api/client.js";
-import {
-  jumpLatestTradeDate,
-  navigateTo,
-  selectTradeDate,
-  stepTradeDate,
-  terminalState,
-  toggleTheme,
-} from "../stores/terminal.js";
+import { useTerminalStore } from "../stores/terminal.js";
 
+const store = useTerminalStore();
+const router = useRouter();
+
+const searchWrap = ref(null);
 const searchInput = ref(null);
 const query = ref("");
 const dropdownOpen = ref(false);
 const searching = ref(false);
 const candidates = ref([]);
 const activeIdx = ref(-1);
-
-let debounceTimer = null;
 let searchCtrl = null;
 
-const navTabs = [
-  { key: "stocks", label: "行情与K线" },
-  { key: "sectors", label: "行业板块" },
-  { key: "limit-up", label: "涨停复盘" },
-  { key: "overview", label: "驾驶舱" },
-  { key: "daily", route: "operations", opsTab: "daily", label: "一键补日" },
-  { key: "initialize", route: "operations", opsTab: "initialize", label: "初始化" },
-  { key: "diagnostics", route: "operations", opsTab: "diagnostics", label: "诊断" },
-];
-
-function isTabActive(tab) {
-  if (tab.route === "operations") {
-    return terminalState.route === "operations" && terminalState.opsTab === tab.opsTab;
-  }
-  return terminalState.route === tab.key;
-}
-
-function goTab(tab) {
-  if (tab.route === "operations") {
-    navigateTo("operations", { opsTab: tab.opsTab });
-  } else {
-    navigateTo(tab.key);
-  }
-}
-
-function isPrevDisabled() {
-  const idx = terminalState.availableDates.indexOf(terminalState.tradeDate);
+const isPrevDisabled = computed(() => {
+  const idx = store.availableDates.indexOf(store.tradeDate);
   return idx <= 0;
-}
+});
 
-function isNextDisabled() {
-  const idx = terminalState.availableDates.indexOf(terminalState.tradeDate);
-  return idx < 0 || idx >= terminalState.availableDates.length - 1;
-}
+const isNextDisabled = computed(() => {
+  const idx = store.availableDates.indexOf(store.tradeDate);
+  return idx < 0 || idx >= store.availableDates.length - 1;
+});
+
+const asOfOptions = computed(() =>
+  [...store.availableDates].reverse().filter((d) => !store.tradeDate || d >= store.tradeDate),
+);
 
 function closeSearch() {
   if (searchCtrl) {
@@ -72,7 +49,7 @@ async function runSearch(raw) {
     closeSearch();
     return;
   }
-  if (!terminalState.initialized) {
+  if (!store.initialized) {
     if (searchCtrl) {
       searchCtrl.abort();
       searchCtrl = null;
@@ -90,7 +67,7 @@ async function runSearch(raw) {
   try {
     const res = await apiGet(
       "/api/v2/stocks/resolve",
-      { query: text, trade_date: terminalState.tradeDate, limit: 12 },
+      { query: text, trade_date: store.tradeDate, limit: 12 },
       { signal: ctrl.signal },
     );
     if (searchCtrl !== ctrl) return;
@@ -100,23 +77,19 @@ async function runSearch(raw) {
     if (err?.name === "AbortError" || searchCtrl !== ctrl) return;
     candidates.value = [];
   } finally {
-    if (searchCtrl === ctrl) {
-      searching.value = false;
-    }
+    if (searchCtrl === ctrl) searching.value = false;
   }
 }
 
-function onInput() {
-  clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => runSearch(query.value), 150);
-}
+const debouncedSearch = useDebounceFn((v) => runSearch(v), 150);
 
 function choose(item) {
   if (!item) return;
   query.value = "";
   closeSearch();
   searchInput.value?.blur();
-  navigateTo("stocks", { symbol: item.ts_code });
+  store.selectedSymbol = item.ts_code;
+  router.push({ path: "/stocks", query: { symbol: item.ts_code } });
 }
 
 function onKeydown(e) {
@@ -154,20 +127,11 @@ function onGlobalKey(e) {
   }
 }
 
-function onDocClick(e) {
-  if (!e.target?.closest?.(".nav-search")) {
-    closeSearch();
-  }
-}
+onClickOutside(searchWrap, () => closeSearch());
 
-onMounted(() => {
-  window.addEventListener("keydown", onGlobalKey);
-  document.addEventListener("click", onDocClick);
-});
-
+onMounted(() => window.addEventListener("keydown", onGlobalKey));
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKey);
-  document.removeEventListener("click", onDocClick);
   if (searchCtrl) searchCtrl.abort();
 });
 </script>
@@ -175,43 +139,8 @@ onBeforeUnmount(() => {
 <template>
   <header class="floating-nav-wrap">
     <nav class="floating-nav">
-      <!-- 品牌极光徽标 -->
-      <div class="nav-brand" @click="navigateTo('stocks')">
-        <div class="brand-orb">
-          <svg viewBox="0 0 24 24" fill="none">
-            <path
-              d="M4 16L9.5 10.5L13.2 14L20 7"
-              stroke="white"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </div>
-        <div class="brand-copy">
-          <span class="brand-name">Stock A</span>
-          <span class="brand-sub mono">QUANT V2</span>
-        </div>
-      </div>
-
-      <!-- 居中胶囊主导航 -->
-      <div class="m-pill-group nav-tabs">
-        <button
-          v-for="tab in navTabs"
-          :key="tab.key"
-          :class="{ active: isTabActive(tab) }"
-          @click="goTab(tab)"
-        >
-          {{ tab.label }}
-          <span
-            v-if="tab.key === 'daily' && terminalState.missingSourceCount > 0"
-            class="tab-dot"
-          ></span>
-        </button>
-      </div>
-
       <!-- 快捷搜索胶囊 -->
-      <div class="nav-search">
+      <div ref="searchWrap" class="nav-search">
         <svg class="s-icon" viewBox="0 0 16 16" fill="none">
           <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5" />
           <path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
@@ -224,7 +153,7 @@ onBeforeUnmount(() => {
           class="s-input"
           placeholder="搜索股票代码 / 中文简称…"
           autocomplete="off"
-          @input="onInput"
+          @input="debouncedSearch(query)"
           @keydown="onKeydown"
           @focus="query.trim() && runSearch(query)"
         />
@@ -232,7 +161,7 @@ onBeforeUnmount(() => {
 
         <div v-if="dropdownOpen" class="s-dropdown">
           <div v-if="searching" class="s-empty">检索中…</div>
-          <div v-else-if="!terminalState.initialized" class="s-empty">数据湖尚未初始化</div>
+          <div v-else-if="!store.initialized" class="s-empty">数据湖尚未初始化</div>
           <div v-else-if="!candidates.length" class="s-empty">未找到匹配证券</div>
           <div
             v-for="(item, idx) in candidates"
@@ -246,37 +175,51 @@ onBeforeUnmount(() => {
               <span class="s-code mono">{{ item.ts_code }}</span>
             </div>
             <div class="s-item-r">
-              <span v-if="item.is_st" class="chip chip-warn">ST</span>
-              <span class="chip" :class="item.is_bj ? 'chip-warn' : 'chip-accent'">
+              <NTag v-if="item.is_st" size="tiny" type="warning" round>ST</NTag>
+              <NTag size="tiny" :type="item.is_bj ? 'warning' : 'info'" round>
                 {{ item.is_bj ? "北交所" : "沪深" }}
-              </span>
+              </NTag>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- 右侧日期控制器 + 状态胶囊 + 主题切换 -->
+      <!-- 全局研究上下文控制器（trade_date / as_of_date / 剔 ST / 快照 / 主题） -->
       <div class="nav-right">
+        <NTooltip trigger="hover">
+          <template #trigger>
+            <div class="st-pill">
+              <span class="ctx-lbl">剔 ST</span>
+              <NSwitch
+                size="small"
+                :value="store.excludeSt"
+                @update:value="store.setExcludeSt($event)"
+              />
+            </div>
+          </template>
+          <span>全局剔除 ST 开关：作用于涨停复盘双 ST 覆盖与共性期望重算口径（不影响研究池总体保留 ST）</span>
+        </NTooltip>
+
         <div class="date-capsule">
           <button
             id="date-prev-btn"
             class="dc-btn"
             title="前一日"
-            :disabled="isPrevDisabled()"
-            @click="stepTradeDate(-1)"
+            :disabled="isPrevDisabled"
+            @click="store.stepTradeDate(-1)"
           >
             ‹
           </button>
           <select
             id="global-date-select"
             class="dc-select num"
-            :value="terminalState.tradeDate || ''"
-            :disabled="!terminalState.availableDates.length"
-            @change="selectTradeDate($event.target.value)"
+            :value="store.tradeDate || ''"
+            :disabled="!store.availableDates.length"
+            @change="store.selectTradeDate($event.target.value)"
           >
-            <option v-if="!terminalState.availableDates.length" value="">空湖</option>
+            <option v-if="!store.availableDates.length" value="">空湖</option>
             <option
-              v-for="d in [...terminalState.availableDates].reverse()"
+              v-for="d in [...store.availableDates].reverse()"
               :key="d"
               :value="d"
             >
@@ -287,59 +230,79 @@ onBeforeUnmount(() => {
             id="date-next-btn"
             class="dc-btn"
             title="后一日"
-            :disabled="isNextDisabled()"
-            @click="stepTradeDate(1)"
+            :disabled="isNextDisabled"
+            @click="store.stepTradeDate(1)"
           >
             ›
           </button>
           <button
             id="date-latest-btn"
             class="dc-latest"
-            :disabled="isNextDisabled()"
-            @click="jumpLatestTradeDate()"
+            :disabled="isNextDisabled"
+            @click="store.jumpLatestTradeDate()"
           >
             最新
           </button>
         </div>
 
+        <NTooltip trigger="hover">
+          <template #trigger>
+            <div class="asof-capsule" :class="{ override: store.hasAsOfOverride }">
+              <span class="ctx-lbl mono">as_of</span>
+              <select
+                class="dc-select num"
+                :value="store.effectiveAsOfDate || ''"
+                :disabled="!asOfOptions.length"
+                @change="store.setAsOfDate($event.target.value)"
+              >
+                <option v-if="!asOfOptions.length" value="">—</option>
+                <option v-for="d in asOfOptions" :key="d" :value="d">{{ d }}</option>
+              </select>
+            </div>
+          </template>
+          <span>
+            信息截止视角日（默认对齐 trade_date 严格防未来泄露；可手动放宽观察涨停后继成熟度）
+          </span>
+        </NTooltip>
+
         <span
           id="date-status-badge"
           class="chip"
           :class="
-            !terminalState.initialized
+            !store.initialized
               ? 'chip-warn'
-              : terminalState.dayStatus === 'CORE_READY' ||
-                  terminalState.dayStatus === 'READY'
+              : store.dayStatus === 'CORE_READY' || store.dayStatus === 'READY'
                 ? 'chip-ok'
                 : 'chip-warn'
           "
-          :title="`独立新库：${terminalState.database} | 快照 seq=${terminalState.snapshotSeq}`"
+          :title="`独立新库：${store.database} | 快照 seq=${store.snapshotSeq} | 日态=${store.dayStatus}`"
         >
           <span
             class="pulse-dot"
             :class="
-              !terminalState.initialized
+              !store.initialized
                 ? 'warn'
-                : terminalState.dayStatus === 'CORE_READY' ||
-                    terminalState.dayStatus === 'READY'
+                : store.dayStatus === 'CORE_READY' || store.dayStatus === 'READY'
                   ? 'ok'
                   : 'warn'
             "
           ></span>
           {{
-            !terminalState.initialized
+            !store.initialized
               ? "待初始化"
-              : `v${terminalState.snapshotSeq} · ${terminalState.database}`
+              : `v${store.snapshotSeq} · ${store.database}`
           }}
         </span>
 
-        <button
-          class="theme-btn"
-          :title="terminalState.theme === 'dark' ? '切换晨光浅色' : '切换极光暗夜'"
-          @click="toggleTheme()"
+        <NButton
+          size="small"
+          quaternary
+          circle
+          :title="store.isDark ? '切换晨光浅色' : '切换极光暗夜'"
+          @click="store.toggleTheme()"
         >
-          {{ terminalState.theme === "dark" ? "☀" : "☾" }}
-        </button>
+          {{ store.isDark ? "☀" : "☾" }}
+        </NButton>
       </div>
     </nav>
   </header>
@@ -356,10 +319,10 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  height: 52px;
+  gap: 12px;
+  height: 50px;
   padding: 0 14px;
-  border-radius: 16px;
+  border-radius: 14px;
   background: var(--bg-glass-strong);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
@@ -367,63 +330,12 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow-bento);
 }
 
-.nav-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  cursor: pointer;
-  user-select: none;
-  flex-shrink: 0;
-}
-.brand-orb {
-  width: 30px;
-  height: 30px;
-  border-radius: 10px;
-  background: var(--accent-grad);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: var(--shadow-glow);
-}
-.brand-orb svg {
-  width: 18px;
-  height: 18px;
-}
-.brand-copy {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.1;
-}
-.brand-name {
-  font-size: 14.5px;
-  font-weight: 700;
-  letter-spacing: 0.2px;
-}
-.brand-sub {
-  font-size: 9.5px;
-  font-weight: 600;
-  color: var(--accent-text);
-  letter-spacing: 0.8px;
-}
-
-.nav-tabs {
-  flex-shrink: 0;
-}
-.tab-dot {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  margin-left: 4px;
-  border-radius: 50%;
-  background: var(--warn);
-}
-
 .nav-search {
   position: relative;
   display: flex;
   align-items: center;
   flex: 1 1 260px;
-  max-width: 320px;
+  max-width: 360px;
 }
 .s-icon {
   position: absolute;
@@ -437,7 +349,7 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 32px;
   padding: 0 58px 0 32px;
-  border-radius: 11px;
+  border-radius: 10px;
   border: 1px solid var(--border-glass);
   background: var(--bg-input);
   color: var(--text-primary);
@@ -468,7 +380,7 @@ onBeforeUnmount(() => {
   background: var(--bg-glass-strong);
   backdrop-filter: blur(22px);
   border: 1px solid var(--border-glass-hover);
-  border-radius: 14px;
+  border-radius: 12px;
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
   padding: 6px;
   max-height: 320px;
@@ -486,9 +398,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 8px 10px;
-  border-radius: 10px;
+  border-radius: 8px;
   cursor: pointer;
-  transition: background 0.12s;
 }
 .s-item:hover,
 .s-item.active {
@@ -517,14 +428,28 @@ onBeforeUnmount(() => {
   gap: 8px;
   flex-shrink: 0;
 }
+.st-pill,
+.asof-capsule,
 .date-capsule {
   display: inline-flex;
   align-items: center;
   height: 32px;
-  padding: 2px 4px;
-  border-radius: 11px;
+  padding: 2px 8px;
+  border-radius: 10px;
   background: var(--bg-pill);
   border: 1px solid var(--border-glass);
+  gap: 6px;
+}
+.asof-capsule.override {
+  border-color: var(--warn);
+}
+.ctx-lbl {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.date-capsule {
+  padding: 2px 4px;
   gap: 2px;
 }
 .dc-btn,
@@ -537,7 +462,6 @@ onBeforeUnmount(() => {
   cursor: pointer;
   font-size: 12px;
   padding: 0 7px;
-  transition: all 0.12s;
 }
 .dc-btn:hover:not(:disabled),
 .dc-latest:hover:not(:disabled) {
@@ -557,7 +481,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
   outline: none;
   cursor: pointer;
-  padding: 0 4px;
+  padding: 0 2px;
 }
 .dc-select option {
   background: #0f172a;
@@ -566,23 +490,5 @@ onBeforeUnmount(() => {
 [data-theme="light"] .dc-select option {
   background: #ffffff;
   color: #0f172a;
-}
-.theme-btn {
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  border: 1px solid var(--border-glass);
-  background: var(--bg-pill);
-  color: var(--text-primary);
-  font-size: 14px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: all 0.16s;
-}
-.theme-btn:hover {
-  background: var(--bg-glass-hover);
-  border-color: var(--border-glass-hover);
 }
 </style>

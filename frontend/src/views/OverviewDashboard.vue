@@ -1,7 +1,13 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { NButton, NCard, NDataTable, NGi, NGrid, NStatistic, NTag } from "naive-ui";
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useRouter } from "vue-router";
 import { apiPost } from "../api/client.js";
-import { navigateTo, reconcileSnapshotSeq, terminalState } from "../stores/terminal.js";
+import EChartPanel from "../components/EChartPanel.vue";
+import { useTerminalStore } from "../stores/terminal.js";
+
+const store = useTerminalStore();
+const router = useRouter();
 
 const topItems = ref([]);
 const totalStocks = ref(0);
@@ -18,8 +24,144 @@ function fmtPct(v) {
   return `${n > 0 ? "+" : ""}${n.toFixed(2)}%`;
 }
 
+const rpsChartOption = computed(() => {
+  const rows = topItems.value.slice(0, 15);
+  return {
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+    grid: { left: 40, right: 20, top: 20, bottom: 52 },
+    xAxis: {
+      type: "category",
+      data: rows.map((it) => it.name || it.ts_code),
+      axisLabel: { rotate: 28, fontSize: 11 },
+    },
+    yAxis: {
+      type: "value",
+      name: "RPS20",
+      min: 0,
+      max: 100,
+      splitLine: { lineStyle: { opacity: 0.14 } },
+    },
+    series: [
+      {
+        name: "RPS20",
+        type: "bar",
+        barMaxWidth: 22,
+        data: rows.map((it) => ({
+          value: it.rps20 != null ? Number(Number(it.rps20).toFixed(1)) : 0,
+          tsCode: it.ts_code,
+          itemStyle: {
+            borderRadius: [4, 4, 0, 0],
+            color: it.pct_chg > 0 ? "#ff4d6d" : it.pct_chg < 0 ? "#00e5a0" : "#6366f1",
+          },
+        })),
+      },
+    ],
+  };
+});
+
+function onBarClick(params) {
+  const sym = params?.data?.tsCode;
+  if (!sym) return;
+  store.selectedSymbol = sym;
+  router.push({ path: "/stocks", query: { symbol: sym } });
+}
+
+const topColumns = [
+  {
+    title: "标的",
+    key: "ts_code",
+    width: 150,
+    render: (row) =>
+      h("div", [
+        h("b", null, row.name || row.ts_code),
+        h("span", { class: "mono c-muted", style: { marginLeft: "6px", fontSize: "11px" } }, row.ts_code),
+      ]),
+  },
+  {
+    title: "收盘",
+    key: "raw_close",
+    width: 82,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, fmtNum(row.raw_close)),
+  },
+  {
+    title: "涨跌幅",
+    key: "pct_chg",
+    width: 90,
+    align: "right",
+    render: (row) =>
+      h(
+        "span",
+        { class: ["num", row.pct_chg > 0 ? "c-up" : row.pct_chg < 0 ? "c-down" : "c-flat"] },
+        fmtPct(row.pct_chg),
+      ),
+  },
+  {
+    title: "RPS20",
+    key: "rps20",
+    width: 74,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, fmtNum(row.rps20, 1)),
+  },
+  {
+    title: "多头",
+    key: "ma_bull",
+    width: 74,
+    render: (row) =>
+      h(
+        NTag,
+        { size: "tiny", round: true, type: row.ma_bull ? "error" : "default" },
+        () => (row.ma_bull ? "多头" : "非多头"),
+      ),
+  },
+  {
+    title: "筛选/落选说明",
+    key: "exclusion_reason",
+    ellipsis: { tooltip: true },
+    render: (row) => row.exclusion_reason || "—",
+  },
+];
+
+const sourceColumns = [
+  { title: "波段", key: "wave_code", width: 84 },
+  { title: "数据源", key: "source_name", width: 132 },
+  {
+    title: "状态",
+    key: "status",
+    width: 112,
+    render: (row) =>
+      h(
+        NTag,
+        {
+          size: "tiny",
+          round: true,
+          type: row.status === "READY" || row.status === "LEGALLY_EMPTY" ? "success" : "warning",
+        },
+        () => row.status,
+      ),
+  },
+  {
+    title: "覆盖",
+    key: "coverage",
+    width: 92,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, `${row.actual_count} / ${row.expected_count}`),
+  },
+];
+
+function stockRowProps(row) {
+  return {
+    style: { cursor: "pointer" },
+    onClick: () => {
+      store.selectedSymbol = row.ts_code;
+      router.push({ path: "/stocks", query: { symbol: row.ts_code } });
+    },
+  };
+}
+
 async function loadTop() {
-  if (!terminalState.initialized || !terminalState.tradeDate) {
+  if (!store.initialized || !store.tradeDate) {
     topItems.value = [];
     totalStocks.value = 0;
     return;
@@ -32,7 +174,7 @@ async function loadTop() {
     const res = await apiPost(
       "/api/v2/stocks/screen",
       {
-        trade_date: terminalState.tradeDate,
+        trade_date: store.tradeDate,
         page: 1,
         page_size: 20,
         sort_by: "rps20",
@@ -41,198 +183,112 @@ async function loadTop() {
       { signal: ctrl.signal },
     );
     if (topCtrl !== ctrl) return;
-    reconcileSnapshotSeq(res?.snapshot_seq);
+    store.reconcileSnapshotSeq(res?.snapshot_seq);
     topItems.value = Array.isArray(res?.items) ? res.items : [];
     totalStocks.value = Number(res?.total ?? topItems.value.length);
   } catch (err) {
     if (err?.name === "AbortError" || topCtrl !== ctrl) return;
     topItems.value = [];
   } finally {
-    if (topCtrl === ctrl) {
-      loading.value = false;
-    }
+    if (topCtrl === ctrl) loading.value = false;
   }
 }
 
-watch(
-  () => [
-    terminalState.initialized,
-    terminalState.tradeDate,
-    terminalState.snapshotVersion,
-  ],
-  loadTop,
-);
+watch(() => [store.initialized, store.tradeDate, store.snapshotVersion], loadTop);
 onMounted(loadTop);
-onBeforeUnmount(() => {
-  topCtrl?.abort();
-});
+onBeforeUnmount(() => topCtrl?.abort());
 </script>
 
 <template>
   <div class="ov-bento">
-    <div class="kpi-row">
-      <div class="bento kpi-card">
-        <span class="kpi-lbl">研究交易日</span>
-        <strong class="kpi-big num">{{ terminalState.tradeDate || "空湖" }}</strong>
-        <span
-          class="chip"
-          :class="
-            terminalState.dayStatus === 'READY' ||
-            terminalState.dayStatus === 'CORE_READY'
-              ? 'chip-ok'
-              : terminalState.dayStatus === 'PARTIAL' ||
-                  terminalState.dayStatus === 'WAIT_SOURCE_READY'
-                ? 'chip-warn'
-                : terminalState.dayStatus === 'FAILED' ||
-                    terminalState.dayStatus === 'ERROR'
-                  ? 'chip-down'
-                  : 'chip-neutral'
-          "
-          style="align-self: flex-start"
-        >
-          {{ terminalState.dayStatus }}
-        </span>
-      </div>
-      <div class="bento kpi-card">
-        <span class="kpi-lbl">独立新库与快照</span>
-        <strong class="kpi-big grad-txt mono">seq {{ terminalState.snapshotSeq }}</strong>
-        <span class="kpi-sub mono">{{ terminalState.database }}</span>
-      </div>
-      <div class="bento kpi-card">
-        <span class="kpi-lbl">当日全池覆盖</span>
-        <strong class="kpi-big num">{{ totalStocks }}</strong>
-        <span class="kpi-sub">含沪深正式池、落选股与北交所</span>
-      </div>
-      <div class="bento kpi-card">
-        <span class="kpi-lbl">单源缺口告警</span>
-        <strong
-          class="kpi-big num"
-          :class="terminalState.missingSourceCount > 0 ? 'c-warn' : 'c-ok'"
-        >
-          {{ terminalState.missingSourceCount }}
-        </strong>
-        <span class="kpi-sub">
-          {{ terminalState.missingSourceCount > 0 ? "可一键定向补缺" : "核心 W0/W1 来源齐全" }}
-        </span>
-      </div>
-    </div>
+    <NGrid :cols="4" :x-gap="10" :y-gap="10">
+      <NGi>
+        <NCard size="small">
+          <NStatistic label="研究交易日" :value="store.tradeDate || '空湖'" />
+          <NTag
+            size="tiny"
+            round
+            :type="
+              store.dayStatus === 'READY' || store.dayStatus === 'CORE_READY'
+                ? 'success'
+                : store.dayStatus === 'FAILED' || store.dayStatus === 'ERROR'
+                  ? 'error'
+                  : 'warning'
+            "
+          >
+            {{ store.dayStatus }}
+          </NTag>
+        </NCard>
+      </NGi>
+      <NGi>
+        <NCard size="small">
+          <NStatistic label="独立新库与快照" :value="`seq ${store.snapshotSeq}`" />
+          <span class="kpi-sub mono">{{ store.database }}</span>
+        </NCard>
+      </NGi>
+      <NGi>
+        <NCard size="small">
+          <NStatistic label="当日全池覆盖" :value="totalStocks" />
+          <span class="kpi-sub">含沪深正式池、落选股与北交所</span>
+        </NCard>
+      </NGi>
+      <NGi>
+        <NCard size="small">
+          <NStatistic label="单源缺口告警" :value="store.missingSourceCount" />
+          <span class="kpi-sub">
+            {{ store.missingSourceCount > 0 ? "可一键定向补缺" : "核心 W0/W1 来源齐全" }}
+          </span>
+        </NCard>
+      </NGi>
+    </NGrid>
+
+    <NCard v-if="topItems.length" size="small" title="当日 Top 15 截面 RPS20 动量分布（点击柱子直达 K 线）">
+      <EChartPanel :option="rpsChartOption" height="175px" @chart-click="onBarClick" />
+    </NCard>
 
     <div class="ov-cols">
-      <section class="bento">
-        <div class="bento-head">
-          <span>当日截面强弱榜（点击直达 K 线）</span>
-          <button class="m-btn m-btn-sm" @click="navigateTo('stocks')">
-            进入行情工作台 →
-          </button>
-        </div>
-        <div class="ov-scroll">
-          <table class="m-table">
-            <thead>
-              <tr>
-                <th>标的</th>
-                <th class="r">收盘</th>
-                <th class="r">涨跌幅</th>
-                <th class="r">RPS20</th>
-                <th>多头</th>
-                <th>筛选/落选说明</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="!terminalState.initialized">
-                <td colspan="6" class="c-muted" style="text-align: center; padding: 28px">
-                  数据湖尚未初始化，请前往顶栏「初始化」完成冷启动
-                </td>
-              </tr>
-              <tr v-else-if="loading && !topItems.length">
-                <td colspan="6" class="c-muted" style="text-align: center; padding: 28px">
-                  加载中…
-                </td>
-              </tr>
-              <tr
-                v-for="it in topItems"
-                :key="it.ts_code"
-                style="cursor: pointer"
-                @click="navigateTo('stocks', { symbol: it.ts_code })"
-              >
-                <td>
-                  <b>{{ it.name || it.ts_code }}</b>
-                  <span class="mono c-muted" style="margin-left: 6px; font-size: 11px">
-                    {{ it.ts_code }}
-                  </span>
-                </td>
-                <td class="r num">{{ fmtNum(it.raw_close) }}</td>
-                <td class="r num" :class="it.pct_chg > 0 ? 'c-up' : it.pct_chg < 0 ? 'c-down' : 'c-flat'">
-                  {{ fmtPct(it.pct_chg) }}
-                </td>
-                <td class="r num">{{ fmtNum(it.rps20, 1) }}</td>
-                <td>
-                  <span class="chip" :class="it.ma_bull ? 'chip-up' : 'chip-neutral'">
-                    {{ it.ma_bull ? "多头" : "非多头" }}
-                  </span>
-                </td>
-                <td class="c-muted" style="max-width: 240px; overflow: hidden; text-overflow: ellipsis">
-                  {{ it.exclusion_reason || "—" }}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+      <NCard size="small" title="当日截面强弱榜（点击直达 K 线）">
+        <template #header-extra>
+          <NButton size="tiny" @click="router.push('/stocks')">进入行情工作台 →</NButton>
+        </template>
+        <NDataTable
+          size="small"
+          :max-height="320"
+          :loading="loading"
+          :columns="topColumns"
+          :data="topItems"
+          :row-key="(row) => row.ts_code"
+          :row-props="stockRowProps"
+          :scroll-x="680"
+        />
+      </NCard>
 
-      <section class="bento">
-        <div class="bento-head">
-          <span>逐源健康矩阵（wave_source_status）</span>
-          <button
-            class="m-btn m-btn-sm m-btn-primary"
-            @click="navigateTo('operations', { opsTab: 'daily' })"
-          >
+      <NCard size="small" title="逐源健康矩阵（wave_source_status）">
+        <template #header-extra>
+          <NButton size="tiny" type="primary" @click="router.push('/operations/daily')">
             一键补日
-          </button>
-        </div>
-        <div v-if="terminalState.waves.length" class="wave-pills">
-          <span
-            v-for="w in terminalState.waves"
+          </NButton>
+        </template>
+        <div v-if="store.waves.length" class="wave-pills">
+          <NTag
+            v-for="w in store.waves"
             :key="w.wave_code"
-            class="chip"
-            :class="w.status === 'READY' ? 'chip-ok' : 'chip-warn'"
+            size="tiny"
+            round
+            :type="w.status === 'READY' ? 'success' : 'warning'"
           >
-            <span class="pulse-dot" :class="w.status === 'READY' ? 'ok' : 'warn'"></span>
             {{ w.wave_code }} · {{ w.status }}
-          </span>
+          </NTag>
         </div>
-        <div class="ov-scroll">
-          <table class="m-table">
-            <thead>
-              <tr>
-                <th>波段</th>
-                <th>数据源</th>
-                <th>状态</th>
-                <th class="r">覆盖</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="!terminalState.sources.length">
-                <td colspan="4" class="c-muted" style="text-align: center; padding: 28px">
-                  当日暂无逐源登记明细
-                </td>
-              </tr>
-              <tr v-for="s in terminalState.sources" :key="`${s.wave_code}-${s.source_name}`">
-                <td class="mono">{{ s.wave_code }}</td>
-                <td class="mono">{{ s.source_name }}</td>
-                <td>
-                  <span
-                    class="chip"
-                    :class="s.status === 'READY' || s.status === 'LEGALLY_EMPTY' ? 'chip-ok' : 'chip-warn'"
-                  >
-                    {{ s.status }}
-                  </span>
-                </td>
-                <td class="r num">{{ s.actual_count }} / {{ s.expected_count }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+        <NDataTable
+          size="small"
+          :max-height="280"
+          :columns="sourceColumns"
+          :data="store.sources"
+          :row-key="(row) => `${row.wave_code}-${row.source_name}`"
+          :scroll-x="420"
+        />
+      </NCard>
     </div>
   </div>
 </template>
@@ -244,41 +300,24 @@ onBeforeUnmount(() => {
   gap: 10px;
   flex: 1;
   min-height: 0;
+  overflow: auto;
+  padding-bottom: 10px;
 }
-.kpi-row {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+.kpi-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
-.kpi-card {
-  padding: 16px 18px;
-  gap: 6px;
-}
-.kpi-lbl { font-size: 12px; color: var(--text-secondary); }
-.kpi-big { font-size: 26px; font-weight: 800; letter-spacing: -0.4px; }
-.grad-txt {
-  background: var(--accent-grad);
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-.kpi-sub { font-size: 11.5px; color: var(--text-muted); }
-
 .ov-cols {
   display: grid;
   grid-template-columns: 1.4fr 1fr;
   gap: 10px;
   flex: 1;
-  min-height: 0;
-}
-.ov-scroll {
-  flex: 1;
-  overflow: auto;
-  padding-bottom: 8px;
+  min-height: 280px;
 }
 .wave-pills {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 0 16px 10px 16px;
+  margin-bottom: 10px;
 }
 </style>

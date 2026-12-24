@@ -1,190 +1,211 @@
-import { reactive } from "vue";
+import { useStorage } from "@vueuse/core";
+import { defineStore } from "pinia";
+import { computed, ref, watch } from "vue";
 import { apiGet } from "../api/client.js";
 
-const THEME_KEY = "stock_a_v2_theme";
+export const useTerminalStore = defineStore("terminal", () => {
+  // 持久化终端偏好（统一使用 stock_a_v2_* 前缀）
+  const theme = useStorage("stock_a_v2_theme", "dark");
+  const excludeSt = useStorage("stock_a_v2_exclude_st", false);
+  const siderCollapsed = useStorage("stock_a_v2_sider_collapsed", false);
 
-function initTheme() {
-  try {
-    const saved = localStorage.getItem(THEME_KEY);
-    return saved === "light" ? "light" : "dark";
-  } catch {
-    return "dark";
-  }
-}
+  // 运维页当前子标签（与路由联动）
+  const opsTab = ref("daily");
 
-export const terminalState = reactive({
-  // 导航与主题
-  route: "stocks", // stocks | overview | operations
-  opsTab: "daily", // initialize | daily | diagnostics
-  theme: initTheme(),
-
-  // 目录与日期上下文
-  catalogLoaded: false,
-  initialized: false,
-  database: "stock_a_v2",
-  snapshotSeq: 0,
-  snapshotVersion: 0,
-  snapshotDir: null,
-  availableDates: [],
-  versions: [],
-  tradeDate: null,
-  latestTradeDate: null,
-  dateGeneration: 0,
+  // 目录与研究上下文（trade_date / as_of_date / 快照版本）
+  const catalogLoaded = ref(false);
+  const initialized = ref(false);
+  const database = ref("stock_a_v2");
+  const snapshotSeq = ref(0);
+  const snapshotVersion = ref(0);
+  const snapshotDir = ref(null);
+  const availableDates = ref([]);
+  const versions = ref([]);
+  const tradeDate = ref(null);
+  const asOfDate = ref(null);
+  const latestTradeDate = ref(null);
+  const dateGeneration = ref(0);
 
   // 当日逐源状态
-  dayStatus: "UNKNOWN",
-  waves: [],
-  sources: [],
-  missingSourceCount: 0,
-  runningAsync: false,
+  const dayStatus = ref("UNKNOWN");
+  const waves = ref([]);
+  const sources = ref([]);
+  const missingSourceCount = ref(0);
+  const runningAsync = ref(false);
 
-  // 全局选中的个股
-  selectedSymbol: null,
+  // 全局选中证券
+  const selectedSymbol = ref(null);
+
+  let statusController = null;
+
+  const isDark = computed(() => theme.value !== "light");
+  const effectiveAsOfDate = computed(() => asOfDate.value || tradeDate.value || null);
+  const hasAsOfOverride = computed(
+    () => Boolean(asOfDate.value && tradeDate.value && asOfDate.value !== tradeDate.value),
+  );
+
+  function applyTheme(mode) {
+    const next = mode === "light" ? "light" : "dark";
+    theme.value = next;
+    document.documentElement.setAttribute("data-theme", next);
+  }
+
+  function toggleTheme() {
+    applyTheme(theme.value === "dark" ? "light" : "dark");
+  }
+
+  function setExcludeSt(val) {
+    excludeSt.value = Boolean(val);
+  }
+
+  function setAsOfDate(val) {
+    asOfDate.value = val || tradeDate.value || null;
+  }
+
+  function resetAsOfDate() {
+    asOfDate.value = tradeDate.value || null;
+  }
+
+  watch(
+    theme,
+    (val) => {
+      document.documentElement.setAttribute("data-theme", val === "light" ? "light" : "dark");
+    },
+    { immediate: true },
+  );
+
+  async function loadCatalog() {
+    const data = await apiGet("/api/v2/catalog");
+    catalogLoaded.value = true;
+    initialized.value = Boolean(data?.initialized);
+    database.value = data?.database || "stock_a_v2";
+    snapshotSeq.value = Number(data?.snapshot_seq || 0);
+    snapshotDir.value = data?.snapshot_dir || null;
+    versions.value = Array.isArray(data?.versions) ? data.versions : [];
+    availableDates.value = Array.isArray(data?.dates) ? data.dates : [];
+    latestTradeDate.value = data?.latest_trade_date || null;
+
+    if (!initialized.value) {
+      tradeDate.value = null;
+      asOfDate.value = null;
+      dayStatus.value = "LAKE_UNINITIALIZED";
+      waves.value = [];
+      sources.value = [];
+      return null;
+    }
+
+    const target =
+      tradeDate.value && availableDates.value.includes(tradeDate.value)
+        ? tradeDate.value
+        : latestTradeDate.value ||
+          availableDates.value[availableDates.value.length - 1] ||
+          null;
+
+    if (target) {
+      await selectTradeDate(target);
+    }
+    return target;
+  }
+
+  async function selectTradeDate(dateStr) {
+    if (!dateStr) return;
+    if (statusController) {
+      statusController.abort();
+      statusController = null;
+    }
+    dateGeneration.value += 1;
+    const gen = dateGeneration.value;
+    tradeDate.value = dateStr;
+    // 切换研究日时自动对齐 as_of_date，确保默认严格防未来泄露
+    asOfDate.value = dateStr;
+
+    statusController = new AbortController();
+    try {
+      const [st, diag] = await Promise.all([
+        apiGet("/api/v2/status", { trade_date: dateStr }, { signal: statusController.signal }),
+        apiGet("/api/v2/diagnostics", null, { signal: statusController.signal }).catch(() => null),
+      ]);
+      if (gen !== dateGeneration.value) return;
+      dayStatus.value = st?.day_status || "UNKNOWN";
+      waves.value = Array.isArray(st?.waves) ? st.waves : [];
+      sources.value = Array.isArray(st?.sources) ? st.sources : [];
+      runningAsync.value = Boolean(st?.running_async);
+      if (st?.snapshot_seq) {
+        snapshotSeq.value = Number(st.snapshot_seq);
+      }
+      if (diag) {
+        missingSourceCount.value = Number(diag.missing_source_count || 0);
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      dayStatus.value = "ERROR";
+    }
+  }
+
+  function reconcileSnapshotSeq(nextSeq) {
+    const num = Number(nextSeq || 0);
+    if (num > 0 && snapshotSeq.value > 0 && num !== snapshotSeq.value) {
+      snapshotSeq.value = num;
+      snapshotVersion.value += 1;
+      return true;
+    }
+    if (num > 0 && snapshotSeq.value === 0) {
+      snapshotSeq.value = num;
+    }
+    return false;
+  }
+
+  function stepTradeDate(delta) {
+    const idx = availableDates.value.indexOf(tradeDate.value);
+    if (idx < 0) return;
+    const next = availableDates.value[idx + delta];
+    if (next) selectTradeDate(next);
+  }
+
+  function jumpLatestTradeDate() {
+    const list = availableDates.value;
+    if (list.length === 0) return;
+    const latest = list[list.length - 1];
+    if (latest && latest !== tradeDate.value) {
+      selectTradeDate(latest);
+    }
+  }
+
+  return {
+    theme,
+    isDark,
+    excludeSt,
+    siderCollapsed,
+    opsTab,
+    catalogLoaded,
+    initialized,
+    database,
+    snapshotSeq,
+    snapshotVersion,
+    snapshotDir,
+    availableDates,
+    versions,
+    tradeDate,
+    asOfDate,
+    effectiveAsOfDate,
+    hasAsOfOverride,
+    latestTradeDate,
+    dateGeneration,
+    dayStatus,
+    waves,
+    sources,
+    missingSourceCount,
+    runningAsync,
+    selectedSymbol,
+    applyTheme,
+    toggleTheme,
+    setExcludeSt,
+    setAsOfDate,
+    resetAsOfDate,
+    loadCatalog,
+    selectTradeDate,
+    reconcileSnapshotSeq,
+    stepTradeDate,
+    jumpLatestTradeDate,
+  };
 });
-
-let statusController = null;
-
-export function applyTheme(mode) {
-  const next = mode === "light" ? "light" : "dark";
-  terminalState.theme = next;
-  document.documentElement.setAttribute("data-theme", next);
-  try {
-    localStorage.setItem(THEME_KEY, next);
-  } catch {
-    // 忽略本地存储受限
-  }
-}
-
-export function toggleTheme() {
-  applyTheme(terminalState.theme === "dark" ? "light" : "dark");
-}
-
-export function navigateTo(route, { symbol = null, opsTab = null } = {}) {
-  terminalState.route = route;
-  if (symbol) terminalState.selectedSymbol = symbol;
-  if (opsTab) terminalState.opsTab = opsTab;
-  const hash =
-    route === "operations"
-      ? `#/${terminalState.opsTab}`
-      : route === "stocks" && terminalState.selectedSymbol
-        ? `#/stocks?symbol=${encodeURIComponent(terminalState.selectedSymbol)}`
-        : `#/${route}`;
-  if (window.location.hash !== hash) {
-    window.history.replaceState(null, "", hash);
-  }
-}
-
-export function syncRouteFromHash() {
-  const raw = (window.location.hash || "").replace(/^#\/?/, "");
-  const [path, qs] = raw.split("?");
-  const params = new URLSearchParams(qs || "");
-  const sym = params.get("symbol");
-  if (sym) terminalState.selectedSymbol = sym;
-  if (path === "overview") {
-    terminalState.route = "overview";
-  } else if (path === "sectors") {
-    terminalState.route = "sectors";
-  } else if (path === "limit-up") {
-    terminalState.route = "limit-up";
-  } else if (path === "initialize" || path === "daily" || path === "diagnostics") {
-    terminalState.route = "operations";
-    terminalState.opsTab = path;
-  } else {
-    terminalState.route = "stocks";
-  }
-}
-
-export async function loadCatalog() {
-  const data = await apiGet("/api/v2/catalog");
-  terminalState.catalogLoaded = true;
-  terminalState.initialized = Boolean(data?.initialized);
-  terminalState.database = data?.database || "stock_a_v2";
-  terminalState.snapshotSeq = Number(data?.snapshot_seq || 0);
-  terminalState.snapshotDir = data?.snapshot_dir || null;
-  terminalState.versions = Array.isArray(data?.versions) ? data.versions : [];
-  terminalState.availableDates = Array.isArray(data?.dates) ? data.dates : [];
-  terminalState.latestTradeDate = data?.latest_trade_date || null;
-
-  if (!terminalState.initialized) {
-    terminalState.tradeDate = null;
-    terminalState.dayStatus = "LAKE_UNINITIALIZED";
-    terminalState.waves = [];
-    terminalState.sources = [];
-    return null;
-  }
-
-  const target =
-    terminalState.tradeDate &&
-    terminalState.availableDates.includes(terminalState.tradeDate)
-      ? terminalState.tradeDate
-      : terminalState.latestTradeDate ||
-        terminalState.availableDates[terminalState.availableDates.length - 1] ||
-        null;
-
-  if (target) {
-    await selectTradeDate(target);
-  }
-  return target;
-}
-
-export async function selectTradeDate(dateStr) {
-  if (!dateStr) return;
-  if (statusController) {
-    statusController.abort();
-    statusController = null;
-  }
-  terminalState.dateGeneration += 1;
-  const gen = terminalState.dateGeneration;
-  terminalState.tradeDate = dateStr;
-
-  statusController = new AbortController();
-  try {
-    const [st, diag] = await Promise.all([
-      apiGet("/api/v2/status", { trade_date: dateStr }, { signal: statusController.signal }),
-      apiGet("/api/v2/diagnostics", null, { signal: statusController.signal }).catch(() => null),
-    ]);
-    if (gen !== terminalState.dateGeneration) return;
-    terminalState.dayStatus = st?.day_status || "UNKNOWN";
-    terminalState.waves = Array.isArray(st?.waves) ? st.waves : [];
-    terminalState.sources = Array.isArray(st?.sources) ? st.sources : [];
-    terminalState.runningAsync = Boolean(st?.running_async);
-    if (st?.snapshot_seq) {
-      terminalState.snapshotSeq = Number(st.snapshot_seq);
-    }
-    if (diag) {
-      terminalState.missingSourceCount = Number(diag.missing_source_count || 0);
-    }
-  } catch (err) {
-    if (err?.name === "AbortError") return;
-    terminalState.dayStatus = "ERROR";
-  }
-}
-
-export function reconcileSnapshotSeq(nextSeq) {
-  const num = Number(nextSeq || 0);
-  if (num > 0 && terminalState.snapshotSeq > 0 && num !== terminalState.snapshotSeq) {
-    terminalState.snapshotSeq = num;
-    terminalState.snapshotVersion += 1;
-    return true;
-  }
-  if (num > 0 && terminalState.snapshotSeq === 0) {
-    terminalState.snapshotSeq = num;
-  }
-  return false;
-}
-
-export function stepTradeDate(delta) {
-  const idx = terminalState.availableDates.indexOf(terminalState.tradeDate);
-  if (idx < 0) return;
-  const next = terminalState.availableDates[idx + delta];
-  if (next) selectTradeDate(next);
-}
-
-export function jumpLatestTradeDate() {
-  const list = terminalState.availableDates;
-  if (list.length === 0) return;
-  const latest = list[list.length - 1];
-  if (latest && latest !== terminalState.tradeDate) {
-    selectTradeDate(latest);
-  }
-}

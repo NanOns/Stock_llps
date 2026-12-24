@@ -1,7 +1,26 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NDataTable,
+  NForm,
+  NFormItem,
+  NInput,
+  NTabPane,
+  NTabs,
+  NTag,
+  useMessage,
+} from "naive-ui";
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { apiGet, apiPost } from "../api/client.js";
-import { loadCatalog, navigateTo, terminalState } from "../stores/terminal.js";
+import { useTerminalStore } from "../stores/terminal.js";
+
+const store = useTerminalStore();
+const route = useRoute();
+const router = useRouter();
+const message = useMessage();
 
 function isoOffset(days) {
   // 按北京时间（UTC+8，无夏令时）生成自然日 YYYY-MM-DD，避免 00:00–08:00 跨日偏差
@@ -21,6 +40,27 @@ const runs = ref([]);
 const missingSources = ref([]);
 const runningAsync = ref(false);
 
+const activeTab = computed({
+  get() {
+    const t = route.params.tab;
+    return t === "initialize" || t === "diagnostics" ? t : "daily";
+  },
+  set(val) {
+    store.opsTab = val;
+    router.push(`/operations/${val}`);
+  },
+});
+
+watch(
+  () => route.params.tab,
+  (t) => {
+    if (t === "daily" || t === "initialize" || t === "diagnostics") {
+      store.opsTab = t;
+    }
+  },
+  { immediate: true },
+);
+
 let pollTimer = null;
 let disposed = false;
 function stopPolling() {
@@ -34,7 +74,7 @@ function startPolling(left = 20) {
   if (disposed) return;
   pollTimer = setTimeout(async () => {
     if (disposed) return;
-    await loadCatalog();
+    await store.loadCatalog();
     if (disposed) return;
     await refreshAll();
     if (!disposed && left > 1 && runningAsync.value) {
@@ -43,12 +83,68 @@ function startPolling(left = 20) {
   }, 2000);
 }
 
+const missingColumns = [
+  { title: "交易日", key: "trade_date", width: 100 },
+  { title: "波段", key: "wave_code", width: 80 },
+  { title: "数据源", key: "source_name", width: 132 },
+  {
+    title: "状态",
+    key: "status",
+    width: 108,
+    render: (row) => h(NTag, { size: "tiny", type: "warning", round: true }, () => row.status),
+  },
+  {
+    title: "缺口原因",
+    key: "missing_summary",
+    ellipsis: { tooltip: true },
+    render: (row) => row.missing_summary || "—",
+  },
+];
+
+const runColumns = [
+  { title: "ID", key: "job_run_id", width: 70, render: (row) => h("span", { class: "num" }, `#${row.job_run_id}`) },
+  { title: "类型", key: "job_kind", width: 112 },
+  {
+    title: "状态",
+    key: "status",
+    width: 96,
+    render: (row) =>
+      h(NTag, { size: "tiny", type: row.status === "SUCCESS" ? "success" : "warning", round: true }, () => row.status),
+  },
+  { title: "目标日", key: "target_trade_date", width: 102, render: (row) => row.target_trade_date || "—" },
+  {
+    title: "快照",
+    key: "snapshot_seq_after",
+    width: 68,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, row.snapshot_seq_after ?? "—"),
+  },
+  {
+    title: "耗时",
+    key: "elapsed_ms",
+    width: 82,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, row.elapsed_ms != null ? `${row.elapsed_ms}ms` : "—"),
+  },
+  {
+    title: "摘要",
+    key: "summary_text",
+    ellipsis: { tooltip: true },
+    render: (row) => row.summary_text || row.error_message || "—",
+  },
+];
+
+let refreshCtrl = null;
 async function refreshAll() {
+  if (refreshCtrl) refreshCtrl.abort();
+  const ctrl = new AbortController();
+  refreshCtrl = ctrl;
   try {
     const [initSt, diag] = await Promise.all([
-      apiGet("/api/v2/initialize/status"),
-      apiGet("/api/v2/diagnostics"),
+      apiGet("/api/v2/initialize/status", null, { signal: ctrl.signal }),
+      apiGet("/api/v2/diagnostics", null, { signal: ctrl.signal }),
     ]);
+    if (disposed || refreshCtrl !== ctrl) return;
     diagData.value = diag;
     runningAsync.value = Boolean(initSt?.running_async);
     runs.value = Array.isArray(initSt?.recent_runs) ? initSt.recent_runs : [];
@@ -59,6 +155,7 @@ async function refreshAll() {
       feedback.value = `后台任务异常：${initSt.last_async_error}`;
     }
   } catch (err) {
+    if (err?.name === "AbortError" || disposed || refreshCtrl !== ctrl) return;
     feedback.value = `状态刷新失败：${err?.message || err}`;
   }
 }
@@ -78,9 +175,11 @@ async function runInit() {
       sync: false,
     });
     feedback.value = resp?.message || "初始化任务已启动";
+    message.success(feedback.value);
     startPolling();
   } catch (err) {
     feedback.value = `初始化失败：${err?.message || err}`;
+    message.error(feedback.value);
   } finally {
     busy.value = false;
   }
@@ -95,9 +194,11 @@ async function runDaily() {
       sync: false,
     });
     feedback.value = resp?.message || "一键补日任务已启动";
+    message.success(feedback.value);
     startPolling();
   } catch (err) {
     feedback.value = `补日失败：${err?.message || err}`;
+    message.error(feedback.value);
   } finally {
     busy.value = false;
   }
@@ -107,200 +208,120 @@ onMounted(refreshAll);
 onBeforeUnmount(() => {
   disposed = true;
   stopPolling();
+  refreshCtrl?.abort();
 });
 </script>
 
 <template>
   <div class="ops-bento">
-    <section class="bento ops-ctrl">
-      <div class="bento-head">
-        <span>V2 数据运维台</span>
-        <div class="m-pill-group">
-          <button
-            :class="{ active: terminalState.opsTab === 'daily' }"
-            @click="navigateTo('operations', { opsTab: 'daily' })"
-          >
-            补日
-          </button>
-          <button
-            :class="{ active: terminalState.opsTab === 'initialize' }"
-            @click="navigateTo('operations', { opsTab: 'initialize' })"
-          >
-            初始
-          </button>
-          <button
-            :class="{ active: terminalState.opsTab === 'diagnostics' }"
-            @click="navigateTo('operations', { opsTab: 'diagnostics' })"
-          >
-            诊断
-          </button>
-        </div>
-      </div>
+    <NCard size="small" title="V2 数据运维台" class="ops-ctrl">
+      <NTabs v-model:value="activeTab" type="segment" size="small">
+        <NTabPane name="daily" tab="补日">
+          <NForm label-placement="top" size="small" class="ops-form">
+            <p class="ops-hint">
+              自动识别断档交易日（含跨年/长假）与 <code>wave_source_status</code> 历史缺失单源，仅定向补拉缺失来源并原子发布新快照。
+            </p>
+            <NFormItem label="补齐截止日期（YYYY-MM-DD）">
+              <NInput v-model:value="dailyEnd" placeholder="YYYY-MM-DD" />
+            </NFormItem>
+            <div class="ops-btns">
+              <NButton id="v2-run-daily-btn" type="primary" :loading="busy" @click="runDaily">
+                一键补日（含断档与单源补缺）
+              </NButton>
+              <NButton @click="refreshAll">刷新</NButton>
+            </div>
+          </NForm>
+        </NTabPane>
 
-      <div class="ops-inner">
-        <div v-if="terminalState.opsTab === 'daily'" class="ops-form">
-          <p class="ops-hint">
-            自动识别断档交易日（含跨年/长假）与 <code>wave_source_status</code> 历史缺失单源，仅定向补拉缺失来源并原子发布新快照。
-          </p>
-          <label class="ops-field">
-            <span>补齐截止日期</span>
-            <input v-model="dailyEnd" type="date" class="m-input num" />
-          </label>
-          <div class="ops-btns">
-            <button
-              id="v2-run-daily-btn"
-              class="m-btn m-btn-primary"
-              :disabled="busy"
-              @click="runDaily"
-            >
-              一键补日（含断档与单源补缺）
-            </button>
-            <button class="m-btn" @click="refreshAll">刷新</button>
-          </div>
-        </div>
+        <NTabPane name="initialize" tab="初始">
+          <NForm label-placement="top" size="small" class="ops-form">
+            <p class="ops-hint">
+              在独立新库 <code>stock_a_v2</code> 与 Parquet 数据湖执行最小初始化，零触碰老库。
+            </p>
+            <NFormItem label="起始日期（YYYY-MM-DD）">
+              <NInput v-model:value="initStart" placeholder="YYYY-MM-DD" />
+            </NFormItem>
+            <NFormItem label="结束日期（YYYY-MM-DD）">
+              <NInput v-model:value="initEnd" placeholder="YYYY-MM-DD" />
+            </NFormItem>
+            <NFormItem label="股票代码池（可选）">
+              <NInput
+                v-model:value="initCodes"
+                placeholder="输入逗号分隔的 ts_code 列表，留空表示全市场"
+              />
+            </NFormItem>
+            <div class="ops-btns">
+              <NButton id="v2-run-init-btn" type="primary" :loading="busy" @click="runInit">
+                执行初始化
+              </NButton>
+              <NButton @click="refreshAll">刷新</NButton>
+            </div>
+          </NForm>
+        </NTabPane>
 
-        <div v-else-if="terminalState.opsTab === 'initialize'" class="ops-form">
-          <p class="ops-hint">
-            在独立新库 <code>stock_a_v2</code> 与 Parquet 数据湖执行最小初始化，零触碰老库。
-          </p>
-          <label class="ops-field">
-            <span>起始日期</span>
-            <input v-model="initStart" type="date" class="m-input num" />
-          </label>
-          <label class="ops-field">
-            <span>结束日期</span>
-            <input v-model="initEnd" type="date" class="m-input num" />
-          </label>
-          <label class="ops-field">
-            <span>股票代码池（可选）</span>
-            <input
-              v-model="initCodes"
-              type="text"
-              class="m-input mono"
-              placeholder="输入逗号分隔的 ts_code 列表，留空表示全市场"
-            />
-          </label>
-          <div class="ops-btns">
-            <button
-              id="v2-run-init-btn"
-              class="m-btn m-btn-primary"
-              :disabled="busy"
-              @click="runInit"
-            >
-              执行初始化
-            </button>
-            <button class="m-btn" @click="refreshAll">刷新</button>
+        <NTabPane name="diagnostics" tab="诊断">
+          <div class="diag-list">
+            <div class="diag-tile">
+              <span>目标数据库</span>
+              <code class="mono">{{ diagData?.database || "stock_a_v2" }}</code>
+            </div>
+            <div class="diag-tile">
+              <span>活跃快照</span>
+              <code class="mono">{{ diagData?.active_snapshot_dir || "空湖" }}</code>
+            </div>
+            <div class="diag-tile">
+              <span>最新交易日</span>
+              <strong class="num">{{ diagData?.latest_trade_date || "—" }}</strong>
+            </div>
+            <div class="diag-tile">
+              <span>数据湖路径</span>
+              <code class="mono">{{ diagData?.lake_root || "—" }}</code>
+            </div>
+            <div class="diag-tile">
+              <span>临时工作区</span>
+              <code class="mono">{{ diagData?.work_root || "—" }}</code>
+            </div>
           </div>
-        </div>
+        </NTabPane>
+      </NTabs>
 
-        <div v-else class="diag-list">
-          <div class="diag-tile">
-            <span>目标数据库</span>
-            <code class="mono">{{ diagData?.database || "stock_a_v2" }}</code>
-          </div>
-          <div class="diag-tile">
-            <span>活跃快照</span>
-            <code class="mono">{{ diagData?.active_snapshot_dir || "空湖" }}</code>
-          </div>
-          <div class="diag-tile">
-            <span>最新交易日</span>
-            <strong class="num">{{ diagData?.latest_trade_date || "—" }}</strong>
-          </div>
-          <div class="diag-tile">
-            <span>数据湖路径</span>
-            <code class="mono">{{ diagData?.lake_root || "—" }}</code>
-          </div>
-          <div class="diag-tile">
-            <span>临时工作区</span>
-            <code class="mono">{{ diagData?.work_root || "—" }}</code>
-          </div>
-        </div>
-
-        <div v-if="feedback" class="ops-toast">{{ feedback }}</div>
-      </div>
-    </section>
+      <NAlert v-if="feedback" type="info" :show-icon="false" class="ops-toast">
+        {{ feedback }}
+      </NAlert>
+    </NCard>
 
     <section class="ops-right">
-      <div class="bento ops-panel">
-        <div class="bento-head">
-          <span>未齐单源缺口监控（wave_source_status）</span>
-          <span class="chip" :class="missingSources.length ? 'chip-warn' : 'chip-ok'">
+      <NCard size="small" title="未齐单源缺口监控（wave_source_status）">
+        <template #header-extra>
+          <NTag size="tiny" round :type="missingSources.length ? 'warning' : 'success'">
             {{ missingSources.length }} 项待补
-          </span>
-        </div>
-        <div class="ops-scroll">
-          <table class="m-table">
-            <thead>
-              <tr>
-                <th>交易日</th>
-                <th>波段</th>
-                <th>数据源</th>
-                <th>状态</th>
-                <th>缺口原因</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="!missingSources.length">
-                <td colspan="5" class="c-muted" style="text-align: center; padding: 22px">
-                  当前无未齐单源缺口
-                </td>
-              </tr>
-              <tr
-                v-for="m in missingSources"
-                :key="`${m.trade_date}-${m.wave_code}-${m.source_name}`"
-              >
-                <td class="num">{{ m.trade_date }}</td>
-                <td class="mono">{{ m.wave_code }}</td>
-                <td class="mono">{{ m.source_name }}</td>
-                <td><span class="chip chip-warn">{{ m.status }}</span></td>
-                <td class="c-muted">{{ m.missing_summary || "—" }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
+          </NTag>
+        </template>
+        <NDataTable
+          size="small"
+          virtual-scroll
+          :max-height="220"
+          :columns="missingColumns"
+          :data="missingSources"
+          :row-key="(row) => `${row.trade_date}-${row.wave_code}-${row.source_name}`"
+          :scroll-x="560"
+        />
+      </NCard>
 
-      <div class="bento ops-panel">
-        <div class="bento-head">
-          <span>任务运行审计流水（stock.job_runs）</span>
-          <button class="m-btn m-btn-sm" @click="refreshAll">刷新</button>
-        </div>
-        <div class="ops-scroll">
-          <table class="m-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>类型</th>
-                <th>状态</th>
-                <th>目标日</th>
-                <th class="r">快照</th>
-                <th class="r">耗时</th>
-                <th>摘要</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="!runs.length">
-                <td colspan="7" class="c-muted" style="text-align: center; padding: 22px">
-                  暂无任务运行记录
-                </td>
-              </tr>
-              <tr v-for="r in runs" :key="r.job_run_id">
-                <td class="num">#{{ r.job_run_id }}</td>
-                <td class="mono">{{ r.job_kind }}</td>
-                <td>
-                  <span class="chip" :class="r.status === 'SUCCESS' ? 'chip-ok' : 'chip-warn'">
-                    {{ r.status }}
-                  </span>
-                </td>
-                <td class="num">{{ r.target_trade_date || "—" }}</td>
-                <td class="r num">{{ r.snapshot_seq_after ?? "—" }}</td>
-                <td class="r num">{{ r.elapsed_ms != null ? `${r.elapsed_ms}ms` : "—" }}</td>
-                <td class="c-muted">{{ r.summary_text || r.error_message || "—" }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <NCard size="small" title="任务运行审计流水（stock.job_runs）">
+        <template #header-extra>
+          <NButton size="tiny" @click="refreshAll">刷新</NButton>
+        </template>
+        <NDataTable
+          size="small"
+          virtual-scroll
+          :max-height="240"
+          :columns="runColumns"
+          :data="runs"
+          :row-key="(row) => row.job_run_id"
+          :scroll-x="680"
+        />
+      </NCard>
     </section>
   </div>
 </template>
@@ -312,30 +333,20 @@ onBeforeUnmount(() => {
   gap: 10px;
   flex: 1;
   min-height: 0;
-}
-.ops-inner {
-  padding: 6px 16px 16px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-.ops-hint {
-  margin: 0;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.6;
+  overflow: auto;
+  padding-bottom: 10px;
 }
 .ops-form {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-}
-.ops-field {
-  display: flex;
-  flex-direction: column;
   gap: 6px;
-  font-size: 12px;
+  margin-top: 8px;
+}
+.ops-hint {
+  margin: 0 0 8px 0;
+  font-size: 12.5px;
   color: var(--text-secondary);
+  line-height: 1.6;
 }
 .ops-btns {
   display: flex;
@@ -346,6 +357,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  margin-top: 8px;
 }
 .diag-tile {
   padding: 10px 12px;
@@ -361,27 +373,12 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
 }
 .ops-toast {
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--accent-bg);
-  color: var(--accent-text);
-  font-size: 12.5px;
+  margin-top: 12px;
 }
 .ops-right {
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
-  min-height: 0;
-}
-.ops-panel {
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-}
-.ops-scroll {
-  flex: 1;
-  overflow: auto;
-  padding-bottom: 8px;
 }
 </style>

@@ -1,7 +1,9 @@
 <script setup>
 import { ColorType, createChart, CrosshairMode } from "lightweight-charts";
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { terminalState } from "../stores/terminal.js";
+import { useTerminalStore } from "../stores/terminal.js";
+
+const store = useTerminalStore();
 
 const props = defineProps({
   bars: { type: Array, default: () => [] },
@@ -50,7 +52,7 @@ let barByTime = new Map();
 let renderedCount = 0;
 
 function themePalette() {
-  const dark = terminalState.theme === "dark";
+  const dark = store.theme === "dark";
   return {
     text: dark ? "#94a3b8" : "#64748b",
     grid: dark ? "rgba(148, 163, 184, 0.06)" : "rgba(15, 23, 42, 0.05)",
@@ -326,7 +328,7 @@ watch(
 watch(() => props.coord, () => applyData(false));
 watch(() => props.d1Anchors, () => applyData(false));
 watch(showMA, () => applyData(false));
-watch(() => terminalState.theme, applyThemeToChart);
+watch(() => store.theme, applyThemeToChart);
 
 onMounted(initChart);
 onBeforeUnmount(() => {

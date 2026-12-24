@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from datetime import date, timedelta
@@ -14,6 +13,12 @@ from typing import Any
 import polars as pl
 import pyarrow.parquet as pq
 import tushare as ts
+from tenacity import (
+    Retrying,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_incrementing,
+)
 
 from stock_a.pro_v2.client.rate_limiter import (
     EXCHANGE_SHARDS,
@@ -157,17 +162,13 @@ def atomic_write_parquet(
             compression=compression,
             row_group_size=row_group_size,
         )
-        last_err: OSError | None = None
-        for attempt in range(max(1, retries)):
-            try:
-                os.replace(tmp_path, output_path)
-                last_err = None
-                break
-            except PermissionError as err:
-                last_err = err
-                time.sleep(0.05 * (attempt + 1))
-        if last_err is not None:
-            raise last_err
+        retrying = Retrying(
+            stop=stop_after_attempt(max(1, retries)),
+            retry=retry_if_exception_type(PermissionError),
+            wait=wait_incrementing(start=0.05, increment=0.05),
+            reraise=True,
+        )
+        retrying(os.replace, tmp_path, output_path)
     except Exception:
         if tmp_path.exists():
             try:
