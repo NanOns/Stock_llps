@@ -552,13 +552,20 @@ onBeforeUnmount(() => {
 
 .bento-workspace {
   display: grid;
-  grid-template-columns: 306px 1fr;
+  grid-template-columns: 280px minmax(0, 1fr);
   gap: 10px;
   flex: 1;
+  height: calc(100vh - 76px);
+  max-height: calc(100vh - 76px);
   min-height: 0;
+  overflow: hidden;
 }
 
 .side-feed {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
   overflow: hidden;
 }
 .sf-sort {
@@ -589,11 +596,12 @@ onBeforeUnmount(() => {
 }
 .sf-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0 10px 10px 10px;
+  padding: 0 8px 10px 8px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 .sf-empty {
   padding: 28px 12px;
@@ -602,14 +610,15 @@ onBeforeUnmount(() => {
 }
 
 .stock-tile {
-  padding: 10px 12px;
-  border-radius: 12px;
+  padding: 7px 10px;
+  border-radius: 10px;
   background: rgba(255, 255, 255, 0.025);
   border: 1px solid transparent;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 3px;
+  flex-shrink: 0;
   transition: all 0.16s ease;
 }
 .stock-tile:hover {
@@ -686,7 +695,10 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  height: 100%;
   min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .hero-quote {
@@ -790,8 +802,9 @@ onBeforeUnmount(() => {
 }
 
 .chart-bento {
-  flex: 1;
-  min-height: 260px;
+  flex: 0 0 auto;
+  height: clamp(380px, 50vh, 520px);
+  min-height: 360px;
   overflow: hidden;
 }
 
