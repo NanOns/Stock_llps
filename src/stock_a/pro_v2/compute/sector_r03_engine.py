@@ -1946,11 +1946,15 @@ def build_sector_r03_and_loo(
                     )
 
     sector_df = sanitize_df(
-        pl.DataFrame(sector_records) if sector_records else pl.DataFrame(),
+        pl.DataFrame(sector_records, infer_schema_length=None)
+        if sector_records
+        else pl.DataFrame(),
         "sector_daily_metrics",
     )
     baskets_df = sanitize_df(
-        pl.DataFrame(basket_records) if basket_records else pl.DataFrame(),
+        pl.DataFrame(basket_records, infer_schema_length=None)
+        if basket_records
+        else pl.DataFrame(),
         "r03_frozen_baskets",
     )
     loo_df = (

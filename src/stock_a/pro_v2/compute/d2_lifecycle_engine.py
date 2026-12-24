@@ -22,7 +22,6 @@ import polars as pl
 from stock_a.pro_v2.compute.d0_engine import (
     D0_SCENARIOS,
     D0AdmittedEvent,
-    D0FrozenLine,
     PeakEvent,
     create_birth_peak_event,
     evaluate_new_peak_event,
@@ -814,12 +813,12 @@ def advance_stock_d2_two_pass(
             if isinstance(followup_complete_by_ep, Mapping)
             else base_day.followup_complete_state,
         )
-        # 若该 episode 为活跃 CORE 且今日原始资格仅含 CONFIRMED（实际将由新 FORMAL 事件 fork），
-        # 在 Pass 1 推进旧 CORE 时按其自身非 CONFIRMED 资格上限评估，避免无事件升 CONFIRMED 报错
-        if (
-            prior.episode_class == "CORE"
-            and prior.exit_ordinal is None
-            and ep_day.qualifications.get("CONFIRMED") == "TRUE"
+        # Pass 1 仅推进既有 episode 且不带 new_event；若 prior 为 CORE、已退出（可能到期重入）或空壳（episode_id is None），
+        # 均不得在 Pass 1 无事件升/入 CONFIRMED（新正式 CONFIRMED 统一由 Pass 2 绑定 admitted_events 创建）
+        if ep_day.qualifications.get("CONFIRMED") == "TRUE" and (
+            prior.episode_id is None
+            or prior.episode_class == "CORE"
+            or prior.exit_ordinal is not None
         ):
             q_copy = dict(ep_day.qualifications)
             q_copy["CONFIRMED"] = "FALSE"

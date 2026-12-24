@@ -385,7 +385,12 @@ class WaveOrchestrator:
                     # 合并维表入 raw/（显式传 api_name 确保申万目录与成分按合同去重）
                     self.snapshot_manager.merge_df_into_raw(conn, "trade_cal", cal_df)
                     self.snapshot_manager.merge_df_into_raw(
-                        conn, "stock_basic", stock_basic_df
+                        conn,
+                        "stock_basic",
+                        stock_basic_df,
+                        replace_scope="full_table"
+                        if norm_codes is not None
+                        else "dedup_merge",
                     )
                     if not namechange_df.is_empty():
                         self.snapshot_manager.merge_df_into_raw(

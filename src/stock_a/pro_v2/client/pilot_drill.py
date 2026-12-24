@@ -199,6 +199,124 @@ def compare_cross_source_ohlc(
     }
 
 
+def verify_tushare_physical_consistency(
+    daily_df: pl.DataFrame,
+    *,
+    vwap_rel_tol: float = 0.015,
+    pct_abs_tol: float = 0.002,
+    sample_limit: int = 10,
+) -> dict[str, Any]:
+    """Tushare Pro 单源物理自洽校验（替代 BaoStock 跨源对照，验证单位换算与价格口径）：
+    1) 均价自洽：low * (1 - tol) <= amount / vol <= high * (1 + tol)（校验 vol 股、amount 元单位零错位）；
+    2) 涨跌幅自洽：|(close / pre_close - 1) - pct_chg| <= pct_abs_tol（校验 pct_chg 小数口径）；
+    3) 价格顺序自洽：low <= open, close <= high 且全为有限正数。
+    """
+    if daily_df.is_empty():
+        return {
+            "ok": False,
+            "checked_rows": 0,
+            "vwap_violations": 0,
+            "pct_chg_violations": 0,
+            "ohlc_order_violations": 0,
+            "samples": [],
+        }
+
+    open_c = "raw_open" if "raw_open" in daily_df.columns else "open"
+    high_c = "raw_high" if "raw_high" in daily_df.columns else "high"
+    low_c = "raw_low" if "raw_low" in daily_df.columns else "low"
+    close_c = "raw_close" if "raw_close" in daily_df.columns else "close"
+    pre_c = "raw_pre_close" if "raw_pre_close" in daily_df.columns else "pre_close"
+    vol_c = "raw_vol" if "raw_vol" in daily_df.columns else "vol"
+    amt_c = "raw_amount" if "raw_amount" in daily_df.columns else "amount"
+
+    checked = 0
+    vwap_bad = 0
+    pct_bad = 0
+    order_bad = 0
+    samples: list[dict[str, Any]] = []
+
+    cols = [
+        c
+        for c in (
+            "ts_code",
+            "trade_date",
+            open_c,
+            high_c,
+            low_c,
+            close_c,
+            pre_c,
+            vol_c,
+            amt_c,
+            "pct_chg",
+        )
+        if c in daily_df.columns
+    ]
+    for r in daily_df.select(cols).to_dicts():
+        o = r.get(open_c)
+        h = r.get(high_c)
+        lo = r.get(low_c)
+        cl = r.get(close_c)
+        pc = r.get(pre_c)
+        v = r.get(vol_c)
+        a = r.get(amt_c)
+        pchg = r.get("pct_chg")
+        if cl is None or lo is None or h is None:
+            continue
+        of, hf, lof, clf = float(o or cl), float(h), float(lo), float(cl)
+        checked += 1
+
+        if not (lof > 0 and hf >= lof and lof <= clf <= hf and lof <= of <= hf):
+            order_bad += 1
+            if len(samples) < sample_limit:
+                samples.append(
+                    {
+                        "kind": "OHLC_ORDER",
+                        "ts_code": r.get("ts_code"),
+                        "trade_date": str(r.get("trade_date")),
+                    }
+                )
+
+        if v is not None and a is not None and float(v) > 0:
+            vwap = float(a) / float(v)
+            if not (lof * (1.0 - vwap_rel_tol) <= vwap <= hf * (1.0 + vwap_rel_tol)):
+                vwap_bad += 1
+                if len(samples) < sample_limit:
+                    samples.append(
+                        {
+                            "kind": "VWAP_UNIT",
+                            "ts_code": r.get("ts_code"),
+                            "trade_date": str(r.get("trade_date")),
+                            "vwap": round(vwap, 4),
+                            "low": lof,
+                            "high": hf,
+                        }
+                    )
+
+        if pc is not None and float(pc) > 0 and pchg is not None:
+            calc_pct = clf / float(pc) - 1.0
+            if abs(calc_pct - float(pchg)) > pct_abs_tol:
+                pct_bad += 1
+                if len(samples) < sample_limit:
+                    samples.append(
+                        {
+                            "kind": "PCT_CHG",
+                            "ts_code": r.get("ts_code"),
+                            "trade_date": str(r.get("trade_date")),
+                            "calc": round(calc_pct, 6),
+                            "reported": round(float(pchg), 6),
+                        }
+                    )
+
+    return {
+        "ok": checked > 0 and vwap_bad == 0 and pct_bad == 0 and order_bad == 0,
+        "checked_rows": checked,
+        "vwap_violations": vwap_bad,
+        "pct_chg_violations": pct_bad,
+        "ohlc_order_violations": order_bad,
+        "samples": samples,
+    }
+
+
 def _dir_size_bytes(path: Path) -> int:
     if not path.exists():
         return 0
@@ -385,4 +503,5 @@ __all__ = [
     "compare_cross_source_ohlc",
     "estimate_full_init_capacity",
     "run_pilot_50_drill",
+    "verify_tushare_physical_consistency",
 ]

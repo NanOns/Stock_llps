@@ -343,7 +343,9 @@ class TushareProClient:
         if spec_keys and not first.is_empty():
             first_keys = first.select(spec_keys).unique()
             merged_keys = merged.select(spec_keys).unique()
-            missing_keys = first_keys.join(merged_keys, on=spec_keys, how="anti")
+            missing_keys = first_keys.join(
+                merged_keys, on=spec_keys, how="anti", nulls_equal=True
+            )
             if not missing_keys.is_empty():
                 sample = missing_keys.head(3).to_dicts()
                 raise RuntimeError(
@@ -570,6 +572,17 @@ class TushareMarketFetcher:
                 raise ValueError(
                     f"namechange 存在 end_date < start_date 非法区间：{bad_span.head(3).to_dicts()}"
                 )
+        # 过滤上游全市场 namechange 混入的非标准早期特殊代码（如 X19363.SH），仅保留标准 A 股/退市整理代码
+        df = df.filter(
+            pl.col("ts_code")
+            .cast(pl.String)
+            .str.strip_chars()
+            .str.contains(
+                r"(?i)^(?:\d{6}\.(?:SH|SZ|BJ)|T\d{5}\.(?:SH|SZ)|(?:SH|SZ|BJ)\.?\d{6})$"
+            )
+        )
+        if df.is_empty():
+            return df
         df = df.with_columns(
             pl.col("ts_code")
             .cast(pl.String)

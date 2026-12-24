@@ -116,11 +116,14 @@ def _build_dividend_projection(
         return create_empty_polars_df("symbol_details/dividend")
     norm: list[dict[str, Any]] = []
     for r in pit_rows:
+        eff_ann = r.get("ann_date") or r.get("imp_ann_date")
+        if eff_ann is None or r.get("end_date") is None or not r.get("ts_code"):
+            continue
         norm.append(
             {
                 "ts_code": r.get("ts_code"),
                 "end_date": r.get("end_date"),
-                "ann_date": r.get("ann_date"),
+                "ann_date": eff_ann,
                 "imp_ann_date": r.get("imp_ann_date"),
                 "ex_date": r.get("ex_date"),
                 "div_proc": r.get("div_proc"),
@@ -128,7 +131,11 @@ def _build_dividend_projection(
                 "cash_div_tax": r.get("cash_div_tax"),
             }
         )
-    return sanitize_df(pl.DataFrame(norm), "symbol_details/dividend")
+    if not norm:
+        return create_empty_polars_df("symbol_details/dividend")
+    return sanitize_df(
+        pl.DataFrame(norm, infer_schema_length=None), "symbol_details/dividend"
+    )
 
 
 def _build_simple_detail_projection(
