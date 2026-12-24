@@ -1,5 +1,5 @@
 <script setup>
-import { createChart, CrosshairMode } from "lightweight-charts";
+import { ColorType, createChart, CrosshairMode } from "lightweight-charts";
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { terminalState } from "../stores/terminal.js";
 
@@ -27,13 +27,14 @@ let barByTime = new Map();
 function themePalette() {
   const dark = terminalState.theme === "dark";
   return {
-    bg: dark ? "#131722" : "#ffffff",
-    text: dark ? "#8a94a6" : "#5b6577",
-    grid: dark ? "#1b202e" : "#eef2f7",
-    border: dark ? "#242b3d" : "#dce2ec",
-    up: dark ? "#f23645" : "#d92638",
-    down: dark ? "#089981" : "#058a6c",
-    ma5: dark ? "#f5b700" : "#d97706",
+    text: dark ? "#94a3b8" : "#64748b",
+    grid: dark ? "rgba(148, 163, 184, 0.06)" : "rgba(15, 23, 42, 0.05)",
+    border: dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)",
+    up: dark ? "#ff4d6d" : "#e11d48",
+    down: dark ? "#00e5a0" : "#059669",
+    volUp: dark ? "rgba(255, 77, 109, 0.38)" : "rgba(225, 29, 72, 0.3)",
+    volDown: dark ? "rgba(0, 229, 160, 0.36)" : "rgba(5, 150, 105, 0.28)",
+    ma5: dark ? "#fbbf24" : "#d97706",
     ma10: dark ? "#38bdf8" : "#0284c7",
     ma20: dark ? "#c084fc" : "#9333ea",
     ma60: dark ? "#fb7185" : "#e11d48",
@@ -45,7 +46,7 @@ function initChart() {
   const p = themePalette();
   chart = createChart(chartHost.value, {
     layout: {
-      background: { color: p.bg },
+      background: { type: ColorType.Solid, color: "transparent" },
       textColor: p.text,
       fontFamily: "JetBrains Mono, Consolas, monospace",
       fontSize: 11,
@@ -54,9 +55,7 @@ function initChart() {
       vertLines: { color: p.grid },
       horzLines: { color: p.grid },
     },
-    crosshair: {
-      mode: CrosshairMode.Normal,
-    },
+    crosshair: { mode: CrosshairMode.Normal },
     rightPriceScale: {
       borderColor: p.border,
       scaleMargins: { top: 0.08, bottom: 0.24 },
@@ -64,8 +63,8 @@ function initChart() {
     timeScale: {
       borderColor: p.border,
       timeVisible: false,
-      rightOffset: 4,
-      barSpacing: 9,
+      rightOffset: 5,
+      barSpacing: 10,
       minBarSpacing: 3,
     },
     handleScroll: { mouseWheel: true, pressedMouseMove: true },
@@ -92,7 +91,7 @@ function initChart() {
   for (const key of ["ma5", "ma10", "ma20", "ma60"]) {
     maSeries[key] = chart.addLineSeries({
       color: p[key],
-      lineWidth: 1.25,
+      lineWidth: 1.5,
       priceLineVisible: false,
       lastValueVisible: false,
       crosshairMarkerVisible: false,
@@ -124,7 +123,7 @@ function applyThemeToChart() {
   if (!chart) return;
   const p = themePalette();
   chart.applyOptions({
-    layout: { background: { color: p.bg }, textColor: p.text },
+    layout: { background: { type: ColorType.Solid, color: "transparent" }, textColor: p.text },
     grid: { vertLines: { color: p.grid }, horzLines: { color: p.grid } },
     rightPriceScale: { borderColor: p.border },
     timeScale: { borderColor: p.border },
@@ -177,7 +176,7 @@ function applyData() {
       vols.push({
         time: t,
         value: Number(b.vol),
-        color: isUp ? "rgba(242, 54, 69, 0.45)" : "rgba(8, 153, 129, 0.45)",
+        color: isUp ? p.volUp : p.volDown,
       });
     }
     if (!isRaw) {
@@ -195,16 +194,13 @@ function applyData() {
     maSeries[key]?.setData(isRaw ? [] : maData[key]);
   }
   hoverBar.value = props.bars.length ? props.bars[props.bars.length - 1] : null;
-  if (candles.length > 0) {
-    chart?.timeScale().fitContent();
-  }
+  if (candles.length > 0) chart?.timeScale().fitContent();
 }
 
 function fmt(v, d = 2) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
   return Number(v).toFixed(d);
 }
-
 function fmtAmt(v) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
   const n = Number(v);
@@ -226,11 +222,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="kline-wrap">
-    <!-- 顶部图内精密工具条 -->
-    <div class="kline-toolbar">
-      <div class="kline-tb-left">
-        <div class="t-seg" id="v2-period-tabs">
+  <div class="kc-wrap">
+    <div class="kc-bar">
+      <div class="kc-left">
+        <div class="m-pill-group" id="v2-period-tabs">
           <button
             data-period="daily"
             :class="{ active: period === 'daily' }"
@@ -254,164 +249,157 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="t-seg" id="v2-coord-tabs">
+        <div class="m-pill-group" id="v2-coord-tabs">
           <button
             data-coord="QFQ"
             :class="{ active: coord === 'QFQ' }"
             @click="emit('update:coord', 'QFQ')"
           >
-            前复权 QFQ
+            前复权
           </button>
           <button
             data-coord="RAW"
             :class="{ active: coord === 'RAW' }"
             @click="emit('update:coord', 'RAW')"
           >
-            未复权 RAW
+            未复权
           </button>
           <button
             data-coord="HFQ"
             :class="{ active: coord === 'HFQ' }"
             @click="emit('update:coord', 'HFQ')"
           >
-            后复权 HFQ
+            后复权
           </button>
         </div>
 
-        <div v-if="coord !== 'RAW'" class="ma-toggles">
-          <label class="ma-chip" style="--mc: var(--ma5)">
-            <input v-model="showMA.ma5" type="checkbox" /> MA5
-          </label>
-          <label class="ma-chip" style="--mc: var(--ma10)">
-            <input v-model="showMA.ma10" type="checkbox" /> MA10
-          </label>
-          <label class="ma-chip" style="--mc: var(--ma20)">
-            <input v-model="showMA.ma20" type="checkbox" /> MA20
-          </label>
-          <label class="ma-chip" style="--mc: var(--ma60)">
-            <input v-model="showMA.ma60" type="checkbox" /> MA60
-          </label>
+        <div v-if="coord !== 'RAW'" class="kc-mas">
+          <button
+            v-for="k in ['ma5', 'ma10', 'ma20', 'ma60']"
+            :key="k"
+            class="ma-pill mono"
+            :class="{ off: !showMA[k] }"
+            :style="{ '--mc': `var(--${k})` }"
+            @click="showMA[k] = !showMA[k]"
+          >
+            <span class="ma-dot"></span>{{ k.toUpperCase() }}
+          </button>
         </div>
       </div>
 
-      <!-- 实时十字光标 OHLCV 数值条 -->
-      <div v-if="hoverBar" class="kline-hud num">
-        <span class="hud-date">{{ hoverBar.trade_date }}</span>
-        <span>开 <strong>{{ fmt(hoverBar.open) }}</strong></span>
-        <span>高 <strong class="c-up">{{ fmt(hoverBar.high) }}</strong></span>
-        <span>低 <strong class="c-down">{{ fmt(hoverBar.low) }}</strong></span>
-        <span>收 <strong>{{ fmt(hoverBar.close) }}</strong></span>
-        <span>额 <strong>{{ fmtAmt(hoverBar.amount) }}</strong></span>
-        <template v-if="coord !== 'RAW'">
-          <span v-if="showMA.ma5 && hoverBar.ma5 != null" style="color: var(--ma5)">
-            MA5 {{ fmt(hoverBar.ma5) }}
-          </span>
-          <span v-if="showMA.ma20 && hoverBar.ma20 != null" style="color: var(--ma20)">
-            MA20 {{ fmt(hoverBar.ma20) }}
-          </span>
-        </template>
+      <div v-if="hoverBar" class="kc-hud num">
+        <span class="hud-d">{{ hoverBar.trade_date }}</span>
+        <span>开 <b>{{ fmt(hoverBar.open) }}</b></span>
+        <span>高 <b class="c-up">{{ fmt(hoverBar.high) }}</b></span>
+        <span>低 <b class="c-down">{{ fmt(hoverBar.low) }}</b></span>
+        <span>收 <b>{{ fmt(hoverBar.close) }}</b></span>
+        <span>额 <b>{{ fmtAmt(hoverBar.amount) }}</b></span>
       </div>
     </div>
 
-    <!-- 画布容器 -->
-    <div class="kline-stage">
-      <div
-        v-if="coord === 'RAW' && coordNotice"
-        id="v2-coord-notice"
-        class="kline-raw-banner"
-      >
+    <div class="kc-stage">
+      <div v-if="coord === 'RAW' && coordNotice" id="v2-coord-notice" class="kc-raw-pill">
         {{ coordNotice }}
       </div>
-      <div v-if="loading" class="kline-loading">K 线加载中…</div>
-      <div ref="chartHost" class="kline-canvas"></div>
+      <div v-if="loading" class="kc-loading">加载行情中…</div>
+      <div ref="chartHost" class="kc-canvas"></div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.kline-wrap {
+.kc-wrap {
   display: flex;
   flex-direction: column;
   flex: 1;
   min-height: 0;
-  background: var(--bg-panel);
 }
-.kline-toolbar {
+.kc-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 10px 14px 8px 14px;
   gap: 10px;
   flex-wrap: wrap;
 }
-.kline-tb-left {
+.kc-left {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.ma-toggles {
+.kc-mas {
   display: inline-flex;
-  align-items: center;
-  gap: 8px;
+  gap: 4px;
   margin-left: 4px;
 }
-.ma-chip {
+.ma-pill {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  font-size: 11px;
-  font-family: var(--font-mono);
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-pill);
   color: var(--mc);
+  font-size: 10.5px;
+  font-weight: 600;
   cursor: pointer;
-  user-select: none;
+  transition: opacity 0.14s;
 }
-.ma-chip input {
-  margin: 0;
-  accent-color: var(--mc);
+.ma-pill.off {
+  opacity: 0.35;
 }
-.kline-hud {
+.ma-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mc);
+}
+.kc-hud {
   display: flex;
   align-items: center;
   gap: 10px;
   font-size: 11.5px;
   color: var(--text-secondary);
 }
-.hud-date {
+.hud-d {
   color: var(--text-primary);
   font-weight: 600;
 }
-.kline-stage {
+.kc-stage {
   position: relative;
   flex: 1;
   min-height: 260px;
+  padding: 0 6px 6px 6px;
 }
-.kline-canvas {
+.kc-canvas {
   width: 100%;
   height: 100%;
 }
-.kline-raw-banner {
+.kc-raw-pill {
   position: absolute;
-  top: 8px;
-  left: 10px;
+  top: 10px;
+  left: 16px;
   z-index: 12;
-  padding: 4px 10px;
-  border-radius: 3px;
+  padding: 5px 12px;
+  border-radius: 99px;
   background: var(--warn-bg);
-  border: 1px solid rgba(245, 158, 11, 0.35);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(251, 191, 36, 0.35);
   color: var(--warn);
   font-size: 11.5px;
+  font-weight: 500;
   pointer-events: none;
 }
-.kline-loading {
+.kc-loading {
   position: absolute;
   inset: 0;
   z-index: 10;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(11, 14, 20, 0.35);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 12.5px;
 }
 </style>

@@ -20,6 +20,29 @@ const activeIdx = ref(-1);
 let debounceTimer = null;
 let searchCtrl = null;
 
+const navTabs = [
+  { key: "stocks", label: "行情与K线" },
+  { key: "overview", label: "驾驶舱" },
+  { key: "daily", route: "operations", opsTab: "daily", label: "一键补日" },
+  { key: "initialize", route: "operations", opsTab: "initialize", label: "初始化" },
+  { key: "diagnostics", route: "operations", opsTab: "diagnostics", label: "诊断" },
+];
+
+function isTabActive(tab) {
+  if (tab.route === "operations") {
+    return terminalState.route === "operations" && terminalState.opsTab === tab.opsTab;
+  }
+  return terminalState.route === tab.key;
+}
+
+function goTab(tab) {
+  if (tab.route === "operations") {
+    navigateTo("operations", { opsTab: tab.opsTab });
+  } else {
+    navigateTo(tab.key);
+  }
+}
+
 function isPrevDisabled() {
   const idx = terminalState.availableDates.indexOf(terminalState.tradeDate);
   return idx <= 0;
@@ -69,7 +92,7 @@ async function runSearch(raw) {
 
 function onInput() {
   clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => runSearch(query.value), 160);
+  debounceTimer = setTimeout(() => runSearch(query.value), 150);
 }
 
 function choose(item) {
@@ -116,7 +139,7 @@ function onGlobalKey(e) {
 }
 
 function onDocClick(e) {
-  if (!e.target?.closest?.(".tb-search-wrap")) {
+  if (!e.target?.closest?.(".nav-search")) {
     closeSearch();
   }
 }
@@ -134,322 +157,416 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <header class="terminal-topbar">
-    <div class="tb-left">
-      <div class="tb-brand" @click="navigateTo('stocks')">
-        <svg class="tb-logo" viewBox="0 0 24 24" fill="none">
-          <rect x="2" y="2" width="20" height="20" rx="4" fill="#2962ff" fill-opacity="0.16" stroke="#2962ff" stroke-width="1.5" />
-          <path d="M5.5 15.5L9.5 11.5L12.5 13.8L18.5 7.5" stroke="#2962ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-          <circle cx="18.5" cy="7.5" r="1.8" fill="#f23645" />
+  <header class="floating-nav-wrap">
+    <nav class="floating-nav">
+      <!-- 品牌极光徽标 -->
+      <div class="nav-brand" @click="navigateTo('stocks')">
+        <div class="brand-orb">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path
+              d="M4 16L9.5 10.5L13.2 14L20 7"
+              stroke="white"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <span class="brand-name">Stock A</span>
+          <span class="brand-sub mono">QUANT V2</span>
+        </div>
+      </div>
+
+      <!-- 居中胶囊主导航 -->
+      <div class="m-pill-group nav-tabs">
+        <button
+          v-for="tab in navTabs"
+          :key="tab.key"
+          :class="{ active: isTabActive(tab) }"
+          @click="goTab(tab)"
+        >
+          {{ tab.label }}
+          <span
+            v-if="tab.key === 'daily' && terminalState.missingSourceCount > 0"
+            class="tab-dot"
+          ></span>
+        </button>
+      </div>
+
+      <!-- 快捷搜索胶囊 -->
+      <div class="nav-search">
+        <svg class="s-icon" viewBox="0 0 16 16" fill="none">
+          <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5" />
+          <path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
         </svg>
-        <span class="tb-title">Stock A</span>
-        <span class="tb-ver mono">PRO V2</span>
-      </div>
+        <input
+          id="global-search-input"
+          ref="searchInput"
+          v-model="query"
+          type="text"
+          class="s-input"
+          placeholder="搜索股票代码 / 中文简称…"
+          autocomplete="off"
+          @input="onInput"
+          @keydown="onKeydown"
+          @focus="query.trim() && runSearch(query)"
+        />
+        <kbd class="s-kbd mono">Ctrl K</kbd>
 
-      <div class="tb-divider"></div>
-
-      <!-- 研究日切换器 -->
-      <div class="tb-date-group">
-        <button
-          id="date-prev-btn"
-          class="t-btn t-btn-xs"
-          title="前一个交易日"
-          :disabled="isPrevDisabled()"
-          @click="stepTradeDate(-1)"
-        >
-          ◀
-        </button>
-        <select
-          id="global-date-select"
-          class="t-select num tb-date-select"
-          :value="terminalState.tradeDate || ''"
-          :disabled="!terminalState.availableDates.length"
-          @change="selectTradeDate($event.target.value)"
-        >
-          <option v-if="!terminalState.availableDates.length" value="">
-            空湖（未初始化）
-          </option>
-          <option
-            v-for="d in [...terminalState.availableDates].reverse()"
-            :key="d"
-            :value="d"
+        <div v-if="dropdownOpen" class="s-dropdown">
+          <div v-if="searching" class="s-empty">检索中…</div>
+          <div v-else-if="!terminalState.initialized" class="s-empty">数据湖尚未初始化</div>
+          <div v-else-if="!candidates.length" class="s-empty">未找到匹配证券</div>
+          <div
+            v-for="(item, idx) in candidates"
+            :key="item.ts_code"
+            class="s-item"
+            :class="{ active: idx === activeIdx }"
+            @mousedown.prevent="choose(item)"
           >
-            {{ d }}
-          </option>
-        </select>
-        <button
-          id="date-next-btn"
-          class="t-btn t-btn-xs"
-          title="后一个交易日"
-          :disabled="isNextDisabled()"
-          @click="stepTradeDate(1)"
-        >
-          ▶
-        </button>
-        <button
-          id="date-latest-btn"
-          class="t-btn t-btn-xs"
-          :disabled="isNextDisabled()"
-          @click="jumpLatestTradeDate()"
-        >
-          最新
-        </button>
-      </div>
-    </div>
-
-    <!-- 全局股票快捷搜索 -->
-    <div class="tb-search-wrap">
-      <svg class="tb-search-icon" viewBox="0 0 16 16" fill="none">
-        <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4" />
-        <path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-      </svg>
-      <input
-        id="global-search-input"
-        ref="searchInput"
-        v-model="query"
-        type="text"
-        class="tb-search-input"
-        placeholder="搜索股票代码 / 中文简称…"
-        autocomplete="off"
-        @input="onInput"
-        @keydown="onKeydown"
-        @focus="query.trim() && runSearch(query)"
-      />
-      <kbd class="tb-kbd mono">Ctrl K</kbd>
-
-      <div v-if="dropdownOpen" class="tb-dropdown">
-        <div v-if="searching" class="tb-drop-msg">检索中…</div>
-        <div v-else-if="!terminalState.initialized" class="tb-drop-msg">
-          数据湖尚未初始化
-        </div>
-        <div v-else-if="!candidates.length" class="tb-drop-msg">
-          未找到匹配证券
-        </div>
-        <div
-          v-for="(item, idx) in candidates"
-          :key="item.ts_code"
-          class="tb-drop-item"
-          :class="{ active: idx === activeIdx }"
-          @mousedown.prevent="choose(item)"
-        >
-          <div class="tb-drop-main">
-            <span class="tb-drop-name">{{ item.name || item.ts_code }}</span>
-            <span class="tb-drop-code mono">{{ item.ts_code }}</span>
+            <div class="s-item-l">
+              <span class="s-name">{{ item.name || item.ts_code }}</span>
+              <span class="s-code mono">{{ item.ts_code }}</span>
+            </div>
+            <div class="s-item-r">
+              <span v-if="item.is_st" class="chip chip-warn">ST</span>
+              <span class="chip" :class="item.is_bj ? 'chip-warn' : 'chip-accent'">
+                {{ item.is_bj ? "北交所" : "沪深" }}
+              </span>
+            </div>
           </div>
-          <div class="tb-drop-tags">
-            <span v-if="item.is_st" class="t-badge t-badge-warn">ST</span>
-            <span
-              class="t-badge"
-              :class="item.is_bj ? 't-badge-warn' : 't-badge-accent'"
+        </div>
+      </div>
+
+      <!-- 右侧日期控制器 + 状态胶囊 + 主题切换 -->
+      <div class="nav-right">
+        <div class="date-capsule">
+          <button
+            id="date-prev-btn"
+            class="dc-btn"
+            title="前一日"
+            :disabled="isPrevDisabled()"
+            @click="stepTradeDate(-1)"
+          >
+            ‹
+          </button>
+          <select
+            id="global-date-select"
+            class="dc-select num"
+            :value="terminalState.tradeDate || ''"
+            :disabled="!terminalState.availableDates.length"
+            @change="selectTradeDate($event.target.value)"
+          >
+            <option v-if="!terminalState.availableDates.length" value="">空湖</option>
+            <option
+              v-for="d in [...terminalState.availableDates].reverse()"
+              :key="d"
+              :value="d"
             >
-              {{ item.is_bj ? "北交所" : "沪深" }}
-            </span>
-          </div>
+              {{ d }}
+            </option>
+          </select>
+          <button
+            id="date-next-btn"
+            class="dc-btn"
+            title="后一日"
+            :disabled="isNextDisabled()"
+            @click="stepTradeDate(1)"
+          >
+            ›
+          </button>
+          <button
+            id="date-latest-btn"
+            class="dc-latest"
+            :disabled="isNextDisabled()"
+            @click="jumpLatestTradeDate()"
+          >
+            最新
+          </button>
         </div>
-      </div>
-    </div>
 
-    <!-- 右侧紧凑状态与快捷动作 -->
-    <div class="tb-right">
-      <span
-        id="date-status-badge"
-        class="t-badge"
-        :class="
-          !terminalState.initialized
-            ? 't-badge-warn'
-            : terminalState.dayStatus === 'CORE_READY' ||
-                terminalState.dayStatus === 'READY'
-              ? 't-badge-ok'
-              : 't-badge-warn'
-        "
-      >
         <span
-          class="status-dot"
+          id="date-status-badge"
+          class="chip"
           :class="
             !terminalState.initialized
-              ? 'warn'
+              ? 'chip-warn'
               : terminalState.dayStatus === 'CORE_READY' ||
                   terminalState.dayStatus === 'READY'
-                ? 'ok'
-                : 'warn'
+                ? 'chip-ok'
+                : 'chip-warn'
           "
-        ></span>
-        {{
-          !terminalState.initialized
-            ? "空湖待初始化"
-            : `${terminalState.dayStatus} · seq ${terminalState.snapshotSeq}`
-        }}
-      </span>
-
-      <button
-        class="t-btn t-btn-xs"
-        @click="navigateTo('operations', { opsTab: 'daily' })"
-      >
-        一键补日
-        <span v-if="terminalState.missingSourceCount > 0" class="tb-miss-pill num">
-          {{ terminalState.missingSourceCount }}
+          :title="`独立新库：${terminalState.database} | 快照 seq=${terminalState.snapshotSeq}`"
+        >
+          <span
+            class="pulse-dot"
+            :class="
+              !terminalState.initialized
+                ? 'warn'
+                : terminalState.dayStatus === 'CORE_READY' ||
+                    terminalState.dayStatus === 'READY'
+                  ? 'ok'
+                  : 'warn'
+            "
+          ></span>
+          {{
+            !terminalState.initialized
+              ? "待初始化"
+              : `v${terminalState.snapshotSeq} · ${terminalState.database}`
+          }}
         </span>
-      </button>
 
-      <button
-        class="t-btn t-btn-ghost t-btn-xs"
-        :title="terminalState.theme === 'dark' ? '切换浅色终端' : '切换暗色终端'"
-        @click="toggleTheme()"
-      >
-        {{ terminalState.theme === "dark" ? "☀ 浅色" : "☾ 暗色" }}
-      </button>
-    </div>
+        <button
+          class="theme-btn"
+          :title="terminalState.theme === 'dark' ? '切换晨光浅色' : '切换极光暗夜'"
+          @click="toggleTheme()"
+        >
+          {{ terminalState.theme === "dark" ? "☀" : "☾" }}
+        </button>
+      </div>
+    </nav>
   </header>
 </template>
 
 <style scoped>
-.tb-left,
-.tb-right {
+.floating-nav-wrap {
+  position: relative;
+  z-index: 40;
+  padding: 10px 14px 8px 14px;
+  flex-shrink: 0;
+}
+.floating-nav {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 14px;
+  height: 52px;
+  padding: 0 14px;
+  border-radius: 16px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  border: 1px solid var(--border-glass);
+  box-shadow: var(--shadow-bento);
 }
-.tb-brand {
-  display: inline-flex;
+
+.nav-brand {
+  display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 10px;
   cursor: pointer;
   user-select: none;
+  flex-shrink: 0;
 }
-.tb-logo {
-  width: 22px;
-  height: 22px;
+.brand-orb {
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  background: var(--accent-grad);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-glow);
 }
-.tb-title {
+.brand-orb svg {
+  width: 18px;
+  height: 18px;
+}
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.1;
+}
+.brand-name {
+  font-size: 14.5px;
   font-weight: 700;
-  font-size: 14px;
   letter-spacing: 0.2px;
 }
-.tb-ver {
-  font-size: 10px;
+.brand-sub {
+  font-size: 9.5px;
   font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 3px;
-  background: var(--accent-bg);
-  color: #6ea8fe;
+  color: var(--accent-text);
+  letter-spacing: 0.8px;
 }
-[data-theme="light"] .tb-ver {
-  color: var(--accent);
+
+.nav-tabs {
+  flex-shrink: 0;
 }
-.tb-divider {
-  width: 1px;
-  height: 18px;
-  background: var(--border-subtle);
-  margin: 0 2px;
+.tab-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 4px;
+  border-radius: 50%;
+  background: var(--warn);
 }
-.tb-date-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.tb-date-select {
-  height: 24px;
-  font-size: 12px;
-  min-width: 118px;
-}
-.tb-search-wrap {
+
+.nav-search {
   position: relative;
   display: flex;
   align-items: center;
-  flex: 0 1 360px;
-  min-width: 220px;
+  flex: 1 1 260px;
+  max-width: 320px;
 }
-.tb-search-icon {
+.s-icon {
   position: absolute;
-  left: 9px;
+  left: 11px;
   width: 14px;
   height: 14px;
   color: var(--text-muted);
   pointer-events: none;
 }
-.tb-search-input {
+.s-input {
   width: 100%;
-  height: 28px;
-  padding: 0 54px 0 28px;
-  border-radius: 4px;
-  border: 1px solid var(--border-strong);
+  height: 32px;
+  padding: 0 58px 0 32px;
+  border-radius: 11px;
+  border: 1px solid var(--border-glass);
   background: var(--bg-input);
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 12.5px;
   outline: none;
-  transition: border-color 0.12s;
+  transition: all 0.16s ease;
 }
-.tb-search-input:focus {
+.s-input:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
 }
-.tb-kbd {
+.s-kbd {
   position: absolute;
-  right: 6px;
+  right: 7px;
   font-size: 10px;
-  padding: 1px 5px;
-  border-radius: 3px;
-  border: 1px solid var(--border-strong);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--bg-pill);
+  border: 1px solid var(--border-glass);
   color: var(--text-muted);
-  background: var(--bg-panel);
   pointer-events: none;
 }
-.tb-dropdown {
+.s-dropdown {
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + 8px);
   left: 0;
   right: 0;
-  background: var(--bg-panel);
-  border: 1px solid var(--border-strong);
-  border-radius: 5px;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  background: var(--bg-glass-strong);
+  backdrop-filter: blur(22px);
+  border: 1px solid var(--border-glass-hover);
+  border-radius: 14px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.5);
+  padding: 6px;
   max-height: 320px;
   overflow-y: auto;
-  z-index: 60;
+  z-index: 80;
 }
-.tb-drop-msg {
-  padding: 12px;
+.s-empty {
+  padding: 14px;
   text-align: center;
   color: var(--text-secondary);
   font-size: 12px;
 }
-.tb-drop-item {
+.s-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 7px 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
   cursor: pointer;
-  border-bottom: 1px solid var(--border-subtle);
+  transition: background 0.12s;
 }
-.tb-drop-item:last-child {
-  border-bottom: none;
+.s-item:hover,
+.s-item.active {
+  background: var(--bg-glass-active);
 }
-.tb-drop-item:hover,
-.tb-drop-item.active {
-  background: var(--bg-active);
-}
-.tb-drop-main {
+.s-item-l {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.tb-drop-name {
+.s-name {
   font-weight: 600;
-  color: var(--text-primary);
 }
-.tb-drop-code {
+.s-code {
   font-size: 11.5px;
   color: var(--text-secondary);
 }
-.tb-drop-tags {
+.s-item-r {
   display: flex;
   gap: 4px;
 }
-.tb-miss-pill {
+
+.nav-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.date-capsule {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 2px 4px;
+  border-radius: 11px;
+  background: var(--bg-pill);
+  border: 1px solid var(--border-glass);
+  gap: 2px;
+}
+.dc-btn,
+.dc-latest {
+  height: 24px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 7px;
+  transition: all 0.12s;
+}
+.dc-btn:hover:not(:disabled),
+.dc-latest:hover:not(:disabled) {
+  background: var(--bg-glass-hover);
+  color: var(--text-primary);
+}
+.dc-btn:disabled,
+.dc-latest:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.dc-select {
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  outline: none;
+  cursor: pointer;
   padding: 0 4px;
-  border-radius: 8px;
-  background: var(--warn);
-  color: #111;
-  font-size: 10px;
-  font-weight: 700;
+}
+.dc-select option {
+  background: #0f172a;
+  color: #f1f5f9;
+}
+[data-theme="light"] .dc-select option {
+  background: #ffffff;
+  color: #0f172a;
+}
+.theme-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  font-size: 14px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.16s;
+}
+.theme-btn:hover {
+  background: var(--bg-glass-hover);
+  border-color: var(--border-glass-hover);
 }
 </style>

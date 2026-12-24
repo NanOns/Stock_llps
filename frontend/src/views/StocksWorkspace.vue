@@ -26,14 +26,11 @@ function fmtNum(v, d = 2) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
   return Number(v).toFixed(d);
 }
-
 function fmtPct(v, d = 2, signed = false) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
   const n = Number(v) * 100;
-  const prefix = signed && n > 0 ? "+" : "";
-  return `${prefix}${n.toFixed(d)}%`;
+  return `${signed && n > 0 ? "+" : ""}${n.toFixed(d)}%`;
 }
-
 function fmtAmt(v) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
   const n = Number(v);
@@ -41,21 +38,18 @@ function fmtAmt(v) {
   if (n >= 1e4) return `${(n / 1e4).toFixed(0)}万`;
   return n.toFixed(0);
 }
-
 function colorClass(v) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "c-flat";
   return Number(v) > 0 ? "c-up" : Number(v) < 0 ? "c-down" : "c-flat";
 }
-
-function pctBarWidth(v) {
-  if (v === null || v === undefined || Number.isNaN(Number(v))) return "0%";
-  return `${Math.max(0, Math.min(100, Number(v) * 100)).toFixed(1)}%`;
+function pctPos(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return 0;
+  return Math.max(0, Math.min(100, Number(v) * 100));
 }
 
-const isQualified = computed(() => {
-  const r = profileData.value?.profile?.exclusion_reason || "";
-  return r.includes("通过基础多头");
-});
+const isQualified = computed(() =>
+  (profileData.value?.profile?.exclusion_reason || "").includes("通过基础多头"),
+);
 
 async function loadList() {
   if (!terminalState.initialized || !terminalState.tradeDate) {
@@ -146,7 +140,6 @@ watch(
     await loadDetail();
   },
 );
-
 watch(() => [terminalState.selectedSymbol, coord.value, period.value], loadDetail);
 watch([onlyUniverse, sortBy], loadList);
 
@@ -156,7 +149,6 @@ onMounted(async () => {
     await loadDetail();
   }
 });
-
 onBeforeUnmount(() => {
   listCtrl?.abort();
   detailCtrl?.abort();
@@ -164,189 +156,179 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <!-- 空湖冷启动终端引导 -->
-  <div v-if="terminalState.catalogLoaded && !terminalState.initialized" class="empty-lake">
-    <div class="empty-box">
-      <div class="empty-tag mono">LAKE_UNINITIALIZED · stock_a_v2</div>
-      <h2>数据湖尚未初始化</h2>
-      <p>
-        当前运行在独立新库 <code class="mono">{{ terminalState.database }}</code>（零访问老库）。
-        请先完成小样本或区间冷启动，随后即可浏览双坐标 K 线、全池 RPS 排行与逐股落选诊断。
+  <!-- 空湖冷启动：现代产品 Hero 引导 -->
+  <div v-if="terminalState.catalogLoaded && !terminalState.initialized" class="hero-empty">
+    <div class="bento hero-card">
+      <div class="chip chip-accent mono" style="align-self: flex-start">
+        <span class="pulse-dot ok"></span>
+        STOCK A · QUANT ENGINE V2
+      </div>
+      <h1 class="hero-title">开启你的下一代 A 股量化研究</h1>
+      <p class="hero-desc">
+        独立新库 <code class="mono">{{ terminalState.database }}</code> + Parquet 不可变数据湖已就绪。
+        完成首次初始化后，即可毫秒级切换任意历史研究日、探索 TradingView 级双坐标 K 线与全池量化诊断。
       </p>
-      <div class="empty-actions">
+      <div class="hero-actions">
         <button
-          class="t-btn t-btn-primary"
+          class="m-btn m-btn-primary"
           @click="navigateTo('operations', { opsTab: 'initialize' })"
         >
-          前往数据初始化
+          立即初始化数据湖 →
         </button>
         <button
-          class="t-btn"
+          class="m-btn"
           @click="navigateTo('operations', { opsTab: 'diagnostics' })"
         >
-          查看系统诊断
+          查看环境诊断
         </button>
       </div>
     </div>
   </div>
 
-  <!-- 专业三栏行情主工作台 -->
-  <div v-else class="ws-grid">
-    <!-- 左侧：高密度证券报价与筛选面板 -->
-    <section class="t-pane ws-list-pane">
-      <div class="t-pane-head">
-        <span>全池报价 <span class="num c-muted">({{ totalCount }})</span></span>
-        <select v-model="sortBy" class="t-select ws-sort">
-          <option value="rps20">按 RPS20</option>
-          <option value="pct_chg">按涨跌幅</option>
-          <option value="raw_amount">按成交额</option>
-          <option value="ts_code">按代码</option>
+  <!-- 主工作台 Bento Grid -->
+  <div v-else class="bento-workspace">
+    <!-- 左栏：现代报价卡片流 -->
+    <aside class="bento side-feed">
+      <div class="bento-head">
+        <span>市场报价 <span class="num c-muted">{{ totalCount }}</span></span>
+        <select v-model="sortBy" class="m-select sf-sort">
+          <option value="rps20">RPS20 强度</option>
+          <option value="pct_chg">当日涨跌幅</option>
+          <option value="raw_amount">成交额</option>
+          <option value="ts_code">代码</option>
         </select>
       </div>
-      <div class="ws-filter-bar">
+
+      <div class="sf-tools">
         <input
           v-model="filterText"
           type="text"
-          class="t-input ws-filter-input"
-          placeholder="过滤代码/名称…"
+          class="m-input sf-search"
+          placeholder="筛选代码或名称…"
           @keyup.enter="loadList"
         />
-        <label class="ws-chk">
-          <input v-model="onlyUniverse" type="checkbox" /> 仅沪深
+        <label class="sf-toggle">
+          <input v-model="onlyUniverse" type="checkbox" /> 沪深
         </label>
-        <button class="t-btn t-btn-xs" @click="loadList">筛选</button>
       </div>
-      <div class="ws-table-scroll">
-        <table class="q-table">
-          <thead>
-            <tr>
-              <th>代码 / 名称</th>
-              <th class="r">现价</th>
-              <th class="r">涨跌</th>
-              <th class="r">RPS20</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="listLoading && !items.length">
-              <td colspan="4" class="c-muted" style="text-align: center; padding: 20px">
-                加载截面中…
-              </td>
-            </tr>
-            <tr
-              v-for="it in items"
-              :key="it.ts_code"
-              :class="{ selected: it.ts_code === terminalState.selectedSymbol }"
-              style="cursor: pointer"
-              @click="selectStock(it.ts_code)"
-            >
-              <td>
-                <div class="sym-cell">
-                  <span class="sym-name">{{ it.name || it.ts_code }}</span>
-                  <span v-if="it.is_bj" class="mini-tag warn">BJ</span>
-                  <span v-else-if="it.is_st" class="mini-tag warn">ST</span>
-                </div>
-                <div class="sym-code mono">{{ it.ts_code }}</div>
-              </td>
-              <td class="r num" :class="colorClass(it.pct_chg)">
-                {{ fmtNum(it.raw_close) }}
-              </td>
-              <td class="r num" :class="colorClass(it.pct_chg)">
-                {{ fmtPct(it.pct_chg, 2, true) }}
-              </td>
-              <td class="r">
-                <div class="rps-cell">
-                  <span class="num">{{ fmtNum(it.rps20, 1) }}</span>
-                  <div class="rps-bar">
-                    <div
-                      class="rps-fill"
-                      :style="{
-                        width:
-                          it.rps20 != null
-                            ? `${Math.min(100, Math.max(0, it.rps20))}%`
-                            : '0%',
-                        background:
-                          it.rps20 >= 80
-                            ? 'var(--up)'
-                            : it.rps20 >= 50
-                              ? 'var(--accent)'
-                              : 'var(--text-muted)',
-                      }"
-                    ></div>
-                  </div>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
 
-    <!-- 右侧主区：行情头栏 + TradingView K 线 + 底部量化指标带 -->
-    <section class="ws-right">
-      <!-- 1. 精密行情头栏 -->
-      <div class="t-pane quote-header">
-        <template v-if="profileData?.basic">
-          <div class="qh-main">
-            <div class="qh-title">
-              <span class="qh-name">{{ profileData.basic.name }}</span>
-              <span class="qh-code mono">{{ profileData.basic.ts_code }}</span>
-              <span v-if="profileData.basic.is_st" class="t-badge t-badge-warn">ST</span>
-              <span
-                class="t-badge"
-                :class="profileData.basic.is_bj ? 't-badge-warn' : 't-badge-accent'"
-              >
-                {{ profileData.basic.is_bj ? "北交所·基础可读" : "沪深研究池" }}
-              </span>
-              <span class="t-badge t-badge-neutral mono">
-                {{ profileData.profile?.bar_state || "UNKNOWN" }}
-              </span>
+      <div class="sf-list">
+        <div v-if="listLoading && !items.length" class="sf-empty">加载全池截面…</div>
+        <div
+          v-for="it in items"
+          :key="it.ts_code"
+          class="stock-tile"
+          :class="{ active: it.ts_code === terminalState.selectedSymbol }"
+          @click="selectStock(it.ts_code)"
+        >
+          <div class="st-top">
+            <div class="st-id">
+              <span class="st-name">{{ it.name || it.ts_code }}</span>
+              <span v-if="it.is_bj" class="st-tag warn">BJ</span>
+              <span v-else-if="it.is_st" class="st-tag warn">ST</span>
             </div>
-
-            <div class="qh-prices">
-              <span
-                class="qh-last num"
-                :class="colorClass(profileData.profile?.pct_chg)"
-              >
-                {{ fmtNum(profileData.profile?.raw_close) }}
-              </span>
-              <span
-                class="qh-chg num"
-                :class="colorClass(profileData.profile?.pct_chg)"
-              >
-                {{ fmtPct(profileData.profile?.pct_chg, 2, true) }}
-              </span>
-              <span class="qh-kv">
-                额 <strong class="num">{{ fmtAmt(profileData.profile?.raw_amount) }}</strong>
-              </span>
-              <span class="qh-kv">
-                换手 <strong class="num">{{ fmtPct(profileData.profile?.turnover_rate) }}</strong>
-              </span>
-              <span class="qh-kv">
-                总市值 <strong class="num">{{ fmtAmt(profileData.profile?.total_mv) }}</strong>
-              </span>
-            </div>
-          </div>
-
-          <!-- 精炼入围/落选诊断条 -->
-          <div
-            id="v2-exclusion-reason"
-            class="qh-diag"
-            :class="isQualified ? 'is-pass' : 'is-drop'"
-          >
-            <span class="status-dot" :class="isQualified ? 'ok' : 'warn'"></span>
-            <span class="qh-diag-label">{{ isQualified ? "研究入围" : "落选诊断" }}</span>
-            <span class="qh-diag-text">
-              {{ profileData.profile?.exclusion_reason || "—" }}
+            <span class="st-price num" :class="colorClass(it.pct_chg)">
+              {{ fmtNum(it.raw_close) }}
             </span>
           </div>
+          <div class="st-mid">
+            <span class="st-code mono">{{ it.ts_code }}</span>
+            <span
+              class="st-chg num"
+              :class="it.pct_chg > 0 ? 'up' : it.pct_chg < 0 ? 'down' : 'flat'"
+            >
+              {{ fmtPct(it.pct_chg, 2, true) }}
+            </span>
+          </div>
+          <div class="st-bot">
+            <span class="st-rps-lbl mono">RPS20 {{ fmtNum(it.rps20, 1) }}</span>
+            <div class="st-rps-track">
+              <div
+                class="st-rps-bar"
+                :style="{
+                  width: it.rps20 != null ? `${Math.min(100, Math.max(0, it.rps20))}%` : '0%',
+                  background:
+                    it.rps20 >= 80
+                      ? 'linear-gradient(90deg, #ff4d6d, #fbbf24)'
+                      : 'linear-gradient(90deg, #6366f1, #06b6d4)',
+                }"
+              ></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 右侧主区：行情头栏 + K线大卡 + 4 张 Bento 因子卡 -->
+    <section class="main-col">
+      <!-- 行情头栏 Bento -->
+      <div class="bento hero-quote">
+        <template v-if="profileData?.basic">
+          <div class="hq-row">
+            <div class="hq-left">
+              <div class="hq-title-line">
+                <h2 class="hq-name">{{ profileData.basic.name }}</h2>
+                <span class="hq-code mono">{{ profileData.basic.ts_code }}</span>
+                <span v-if="profileData.basic.is_st" class="chip chip-warn">ST</span>
+                <span
+                  class="chip"
+                  :class="profileData.basic.is_bj ? 'chip-warn' : 'chip-accent'"
+                >
+                  {{ profileData.basic.is_bj ? "北交所 · 基础可读" : "沪深正式池" }}
+                </span>
+                <span class="chip chip-neutral mono">
+                  {{ profileData.profile?.bar_state || "UNKNOWN" }}
+                </span>
+              </div>
+
+              <!-- 精炼流光诊断胶囊 -->
+              <div
+                id="v2-exclusion-reason"
+                class="hq-diag"
+                :class="isQualified ? 'pass' : 'drop'"
+              >
+                <span class="pulse-dot" :class="isQualified ? 'ok' : 'warn'"></span>
+                <span class="hq-diag-tag">{{ isQualified ? "研究入围" : "落选诊断" }}</span>
+                <span class="hq-diag-msg">{{ profileData.profile?.exclusion_reason || "—" }}</span>
+              </div>
+            </div>
+
+            <div class="hq-right">
+              <div class="hq-price-wrap">
+                <span
+                  class="hq-price num"
+                  :class="colorClass(profileData.profile?.pct_chg)"
+                >
+                  {{ fmtNum(profileData.profile?.raw_close) }}
+                </span>
+                <span
+                  class="chip num"
+                  :class="
+                    profileData.profile?.pct_chg > 0
+                      ? 'chip-up'
+                      : profileData.profile?.pct_chg < 0
+                        ? 'chip-down'
+                        : 'chip-neutral'
+                  "
+                >
+                  {{ fmtPct(profileData.profile?.pct_chg, 2, true) }}
+                </span>
+              </div>
+              <div class="hq-stats num">
+                <div><span>成交额</span><b>{{ fmtAmt(profileData.profile?.raw_amount) }}</b></div>
+                <div><span>换手率</span><b>{{ fmtPct(profileData.profile?.turnover_rate) }}</b></div>
+                <div><span>总市值</span><b>{{ fmtAmt(profileData.profile?.total_mv) }}</b></div>
+              </div>
+            </div>
+          </div>
         </template>
-        <div v-else class="c-muted" style="padding: 14px">
-          {{ detailLoading ? "正在加载个股档案…" : "请从左侧列表选择任意标的查看行情与量化诊断" }}
+        <div v-else class="c-muted" style="padding: 18px">
+          {{ detailLoading ? "加载标的档案…" : "从左侧选择任意标的开始研究" }}
         </div>
       </div>
 
-      <!-- 2. 中央大面积 TradingView K 线图 -->
-      <div class="t-pane ws-chart-pane">
+      <!-- 主 K 线 Bento 大卡 -->
+      <div class="bento chart-bento">
         <TradingKlineChart
           v-model:coord="coord"
           v-model:period="period"
@@ -356,146 +338,111 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <!-- 3. 底部四栏专业量化指标带 -->
-      <div class="metrics-strip">
-        <!-- 栏 1：RPS 动量矩阵 -->
-        <div class="t-pane m-card">
-          <div class="m-title">RPS 动量横截面</div>
-          <div class="m-rows num">
-            <div class="m-row">
-              <span class="c-muted">RPS5</span>
-              <strong>{{ fmtNum(profileData?.profile?.rps5, 1) }}</strong>
-              <span :class="colorClass(profileData?.profile?.rps5_chg1)">
-                1D {{ fmtNum(profileData?.profile?.rps5_chg1, 1) }}
-              </span>
-              <span :class="colorClass(profileData?.profile?.rps5_chg3)">
-                3D {{ fmtNum(profileData?.profile?.rps5_chg3, 1) }}
-              </span>
-            </div>
-            <div class="m-row">
-              <span class="c-muted">RPS20</span>
-              <strong>{{ fmtNum(profileData?.profile?.rps20, 1) }}</strong>
-              <span :class="colorClass(profileData?.profile?.rps20_chg1)">
-                1D {{ fmtNum(profileData?.profile?.rps20_chg1, 1) }}
-              </span>
-              <span :class="colorClass(profileData?.profile?.rps20_chg3)">
-                3D {{ fmtNum(profileData?.profile?.rps20_chg3, 1) }}
+      <!-- 底部 4 张 Bento 量化因子卡 -->
+      <div class="factor-bento-row">
+        <!-- 卡 1：RPS 动量 -->
+        <div class="bento f-card">
+          <div class="f-head">
+            <span>RPS 横截面动量</span>
+            <span class="chip chip-accent mono">
+              {{ fmtNum(profileData?.profile?.rps20, 1) }}
+            </span>
+          </div>
+          <div class="f-rps-grid num">
+            <div class="f-rps-box">
+              <span class="f-lbl">RPS5</span>
+              <strong class="f-big">{{ fmtNum(profileData?.profile?.rps5, 1) }}</strong>
+              <span class="f-sub" :class="colorClass(profileData?.profile?.rps5_chg1)">
+                1D {{ fmtNum(profileData?.profile?.rps5_chg1, 1) }} · 3D {{ fmtNum(profileData?.profile?.rps5_chg3, 1) }}
               </span>
             </div>
-            <div class="m-row">
-              <span class="c-muted">长窗</span>
-              <span>RPS60 <strong>{{ fmtNum(profileData?.profile?.rps60, 1) }}</strong></span>
-              <span>RPS120 <strong>{{ fmtNum(profileData?.profile?.rps120, 1) }}</strong></span>
+            <div class="f-rps-box">
+              <span class="f-lbl">RPS20</span>
+              <strong class="f-big">{{ fmtNum(profileData?.profile?.rps20, 1) }}</strong>
+              <span class="f-sub" :class="colorClass(profileData?.profile?.rps20_chg1)">
+                1D {{ fmtNum(profileData?.profile?.rps20_chg1, 1) }} · 3D {{ fmtNum(profileData?.profile?.rps20_chg3, 1) }}
+              </span>
             </div>
           </div>
         </div>
 
-        <!-- 栏 2：5 年估值中秩分位 -->
-        <div class="t-pane m-card">
-          <div class="m-title">估值 5 年中秩分位</div>
-          <div class="val-rows num">
-            <div class="val-row">
-              <span class="c-muted">PE_TTM</span>
-              <strong>{{ fmtNum(profileData?.profile?.pe_ttm, 2) }}</strong>
-              <div class="pct-track">
-                <div
-                  class="pct-fill"
-                  :style="{ width: pctBarWidth(profileData?.profile?.pe_ttm_pct5y) }"
-                ></div>
+        <!-- 卡 2：5 年估值分位刻度 -->
+        <div class="bento f-card">
+          <div class="f-head">
+            <span>5 年估值中秩分位</span>
+            <span class="c-muted mono" style="font-size: 10.5px">1250D</span>
+          </div>
+          <div class="val-list num">
+            <div
+              v-for="row in [
+                { k: 'PE_TTM', v: fmtNum(profileData?.profile?.pe_ttm, 2), p: profileData?.profile?.pe_ttm_pct5y },
+                { k: 'PB', v: fmtNum(profileData?.profile?.pb, 2), p: profileData?.profile?.pb_pct5y },
+                { k: '股息率', v: fmtPct(profileData?.profile?.dv_ttm, 2), p: profileData?.profile?.dv_ttm_pct5y },
+              ]"
+              :key="row.k"
+              class="val-item"
+            >
+              <span class="c-muted">{{ row.k }}</span>
+              <b>{{ row.v }}</b>
+              <div class="gauge-bar">
+                <div class="gauge-fill" :style="{ width: `${pctPos(row.p)}%` }"></div>
               </div>
-              <span class="pct-txt">{{ fmtPct(profileData?.profile?.pe_ttm_pct5y, 0) }}</span>
-            </div>
-            <div class="val-row">
-              <span class="c-muted">PB</span>
-              <strong>{{ fmtNum(profileData?.profile?.pb, 2) }}</strong>
-              <div class="pct-track">
-                <div
-                  class="pct-fill"
-                  :style="{ width: pctBarWidth(profileData?.profile?.pb_pct5y) }"
-                ></div>
-              </div>
-              <span class="pct-txt">{{ fmtPct(profileData?.profile?.pb_pct5y, 0) }}</span>
-            </div>
-            <div class="val-row">
-              <span class="c-muted">股息TTM</span>
-              <strong>{{ fmtPct(profileData?.profile?.dv_ttm, 2) }}</strong>
-              <div class="pct-track">
-                <div
-                  class="pct-fill ok"
-                  :style="{ width: pctBarWidth(profileData?.profile?.dv_ttm_pct5y) }"
-                ></div>
-              </div>
-              <span class="pct-txt">{{ fmtPct(profileData?.profile?.dv_ttm_pct5y, 0) }}</span>
+              <span class="c-muted" style="text-align: right">{{ fmtPct(row.p, 0) }}</span>
             </div>
           </div>
         </div>
 
-        <!-- 栏 3：量价与波动结构 -->
-        <div class="t-pane m-card">
-          <div class="m-title">Core 量价与波动结构</div>
-          <div class="kv-grid num">
-            <div>
-              <span class="c-muted">均线排列</span>
-              <strong
-                :class="
-                  profileData?.profile?.ma_bull === true
-                    ? 'c-up'
-                    : profileData?.profile?.ma_bull === false
-                      ? 'c-down'
-                      : 'c-muted'
-                "
-              >
-                {{
-                  profileData?.profile?.ma_bull === true
-                    ? "多头排列"
-                    : profileData?.profile?.ma_bull === false
-                      ? "非多头"
-                      : "未就绪"
-                }}
-              </strong>
-            </div>
-            <div>
-              <span class="c-muted">ATR20 (QFQ)</span>
-              <strong>{{ fmtNum(profileData?.technical?.qfq_atr20, 3) }}</strong>
-            </div>
-            <div>
-              <span class="c-muted">前20高 (QFQ)</span>
-              <strong>{{ fmtNum(profileData?.technical?.qfq_prior_high20, 2) }}</strong>
-            </div>
-            <div>
-              <span class="c-muted">换手 60D分位</span>
-              <strong>{{ fmtNum(profileData?.profile?.turnover_pct60, 1) }}</strong>
-            </div>
+        <!-- 卡 3：Core 量价结构 -->
+        <div class="bento f-card">
+          <div class="f-head">
+            <span>Core 量价结构</span>
+            <span
+              class="chip"
+              :class="
+                profileData?.profile?.ma_bull === true
+                  ? 'chip-up'
+                  : profileData?.profile?.ma_bull === false
+                    ? 'chip-down'
+                    : 'chip-neutral'
+              "
+            >
+              {{
+                profileData?.profile?.ma_bull === true
+                  ? "多头排列"
+                  : profileData?.profile?.ma_bull === false
+                    ? "非多头"
+                    : "未就绪"
+              }}
+            </span>
+          </div>
+          <div class="core-kv num">
+            <div><span>ATR20 (QFQ)</span><b>{{ fmtNum(profileData?.technical?.qfq_atr20, 3) }}</b></div>
+            <div><span>前20高 (QFQ)</span><b>{{ fmtNum(profileData?.technical?.qfq_prior_high20, 2) }}</b></div>
+            <div><span>换手 60D 分位</span><b>{{ fmtNum(profileData?.profile?.turnover_pct60, 1) }}</b></div>
+            <div><span>RPS60 / 120</span><b>{{ fmtNum(profileData?.profile?.rps60, 0) }} / {{ fmtNum(profileData?.profile?.rps120, 0) }}</b></div>
           </div>
         </div>
 
-        <!-- 栏 4：连续区间收益 -->
-        <div class="t-pane m-card">
-          <div class="m-title">固定会话区间收益 (HFQ)</div>
-          <div class="kv-grid num">
-            <div>
-              <span class="c-muted">1日收益</span>
-              <strong :class="colorClass(profileData?.technical?.ret1)">
-                {{ fmtPct(profileData?.technical?.ret1, 2, true) }}
-              </strong>
-            </div>
-            <div>
-              <span class="c-muted">3日收益</span>
-              <strong :class="colorClass(profileData?.technical?.ret3)">
-                {{ fmtPct(profileData?.technical?.ret3, 2, true) }}
-              </strong>
-            </div>
-            <div>
-              <span class="c-muted">5日收益</span>
-              <strong :class="colorClass(profileData?.technical?.ret5)">
-                {{ fmtPct(profileData?.technical?.ret5, 2, true) }}
-              </strong>
-            </div>
-            <div>
-              <span class="c-muted">20日收益</span>
-              <strong :class="colorClass(profileData?.technical?.ret20)">
-                {{ fmtPct(profileData?.technical?.ret20, 2, true) }}
-              </strong>
+        <!-- 卡 4：4 格红绿微光区间收益 -->
+        <div class="bento f-card">
+          <div class="f-head">
+            <span>固定会话区间收益</span>
+            <span class="c-muted mono" style="font-size: 10.5px">HFQ</span>
+          </div>
+          <div class="ret-tiles num">
+            <div
+              v-for="r in [
+                { lbl: '1D', val: profileData?.technical?.ret1 },
+                { lbl: '3D', val: profileData?.technical?.ret3 },
+                { lbl: '5D', val: profileData?.technical?.ret5 },
+                { lbl: '20D', val: profileData?.technical?.ret20 },
+              ]"
+              :key="r.lbl"
+              class="ret-tile"
+              :class="r.val > 0 ? 'up' : r.val < 0 ? 'down' : 'flat'"
+            >
+              <span class="rt-lbl">{{ r.lbl }}</span>
+              <strong class="rt-val">{{ fmtPct(r.val, 2, true) }}</strong>
             </div>
           </div>
         </div>
@@ -505,281 +452,371 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.empty-lake {
+.hero-empty {
   flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 24px;
 }
-.empty-box {
-  max-width: 520px;
-  padding: 28px;
-  background: var(--bg-panel);
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
+.hero-card {
+  max-width: 560px;
+  padding: 36px;
+  gap: 16px;
 }
-.empty-tag {
-  font-size: 11px;
-  color: var(--warn);
-  margin-bottom: 8px;
+.hero-title {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.5px;
+  background: linear-gradient(135deg, var(--text-primary) 20%, var(--accent-text) 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
 }
-.empty-box h2 {
-  margin: 0 0 8px 0;
-  font-size: 18px;
-}
-.empty-box p {
-  margin: 0 0 18px 0;
+.hero-desc {
+  margin: 0;
   color: var(--text-secondary);
-  line-height: 1.6;
+  font-size: 14px;
+  line-height: 1.7;
 }
-.empty-actions {
+.hero-actions {
   display: flex;
-  gap: 10px;
+  gap: 12px;
+  margin-top: 6px;
 }
 
-.ws-grid {
+.bento-workspace {
   display: grid;
-  grid-template-columns: 300px 1fr;
-  gap: 4px;
-  padding: 4px;
+  grid-template-columns: 306px 1fr;
+  gap: 10px;
   flex: 1;
   min-height: 0;
-}
-.ws-list-pane {
-  overflow: hidden;
-}
-.ws-sort {
-  height: 22px;
-  font-size: 11px;
-  padding: 0 6px;
-}
-.ws-filter-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.ws-filter-input {
-  flex: 1;
-  min-width: 0;
-  height: 24px;
-  font-size: 11.5px;
-}
-.ws-chk {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  cursor: pointer;
-}
-.ws-table-scroll {
-  flex: 1;
-  overflow-y: auto;
-}
-.sym-cell {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.sym-name {
-  font-weight: 600;
-  color: var(--text-primary);
-}
-.sym-code {
-  font-size: 10.5px;
-  color: var(--text-muted);
-}
-.mini-tag {
-  font-size: 9.5px;
-  padding: 0 3px;
-  border-radius: 2px;
-  font-weight: 600;
-}
-.mini-tag.warn {
-  background: var(--warn-bg);
-  color: var(--warn);
-}
-.rps-cell {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
-}
-.rps-bar {
-  width: 44px;
-  height: 3px;
-  background: var(--border-subtle);
-  border-radius: 2px;
-  overflow: hidden;
-}
-.rps-fill {
-  height: 100%;
 }
 
-.ws-right {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  min-height: 0;
+.side-feed {
+  overflow: hidden;
 }
-.quote-header {
-  padding: 8px 12px;
-  gap: 6px;
-  flex-shrink: 0;
+.sf-sort {
+  height: 26px;
+  font-size: 11.5px;
+  padding: 0 8px;
+  border-radius: 8px;
 }
-.qh-main {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.qh-title {
+.sf-tools {
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 0 12px 10px 12px;
 }
-.qh-name {
-  font-size: 16px;
-  font-weight: 700;
+.sf-search {
+  flex: 1;
+  height: 30px;
+  font-size: 12px;
 }
-.qh-code {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-}
-.qh-prices {
-  display: flex;
-  align-items: baseline;
-  gap: 14px;
-}
-.qh-last {
-  font-size: 20px;
-  font-weight: 700;
-}
-.qh-chg {
-  font-size: 13px;
-  font-weight: 600;
-}
-.qh-kv {
+.sf-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 12px;
   color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
 }
-.qh-kv strong {
-  color: var(--text-primary);
-  margin-left: 3px;
+.sf-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 10px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
-.qh-diag {
+.sf-empty {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.stock-tile {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid transparent;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: all 0.16s ease;
+}
+.stock-tile:hover {
+  background: var(--bg-glass-hover);
+  border-color: var(--border-glass-hover);
+  transform: translateY(-1px);
+}
+.stock-tile.active {
+  background: var(--bg-glass-active);
+  border-color: var(--border-glow);
+  box-shadow: 0 0 18px -6px rgba(99, 102, 241, 0.45);
+}
+.st-top,
+.st-mid,
+.st-bot {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 4px 9px;
-  border-radius: 3px;
-  font-size: 12px;
+  justify-content: space-between;
+  gap: 8px;
 }
-.qh-diag.is-pass {
+.st-id {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.st-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+.st-tag.warn {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 99px;
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.st-price {
+  font-weight: 700;
+  font-size: 13.5px;
+}
+.st-code {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.st-chg {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 99px;
+}
+.st-chg.up { background: var(--up-bg); color: var(--up); }
+.st-chg.down { background: var(--down-bg); color: var(--down); }
+.st-chg.flat { background: var(--bg-pill); color: var(--flat); }
+
+.st-rps-lbl {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.st-rps-track {
+  width: 92px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--bg-pill);
+  overflow: hidden;
+}
+.st-rps-bar {
+  height: 100%;
+  border-radius: 99px;
+}
+
+.main-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.hero-quote {
+  padding: 12px 16px;
+  flex-shrink: 0;
+}
+.hq-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.hq-left {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.hq-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hq-name {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+}
+.hq-code {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.hq-diag {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
+  border-radius: 99px;
+  font-size: 12px;
+  max-width: 100%;
+}
+.hq-diag.pass {
   background: var(--ok-bg);
   color: var(--ok);
 }
-.qh-diag.is-drop {
-  background: var(--bg-elevated);
-  border-left: 2px solid var(--warn);
-  color: var(--text-primary);
+.hq-diag.drop {
+  background: var(--warn-bg);
+  color: var(--warn);
 }
-.qh-diag-label {
-  font-weight: 600;
+.hq-diag-tag {
+  font-weight: 700;
   flex-shrink: 0;
 }
-.qh-diag-text {
-  color: var(--text-secondary);
+.hq-diag-msg {
+  color: var(--text-primary);
+  opacity: 0.9;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.qh-diag.is-pass .qh-diag-text {
-  color: var(--ok);
+
+.hq-right {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+.hq-price-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.hq-price {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.5px;
+}
+.hq-price.c-up {
+  text-shadow: 0 0 22px var(--up-glow);
+}
+.hq-price.c-down {
+  text-shadow: 0 0 22px var(--down-glow);
+}
+.hq-stats {
+  display: flex;
+  gap: 14px;
+}
+.hq-stats > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.hq-stats span {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.hq-stats b {
+  font-size: 12.5px;
 }
 
-.ws-chart-pane {
+.chart-bento {
   flex: 1;
   min-height: 260px;
   overflow: hidden;
 }
 
-.metrics-strip {
+.factor-bento-row {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
+  gap: 10px;
   flex-shrink: 0;
 }
-.m-card {
-  padding: 8px 10px;
-  gap: 6px;
+.f-card {
+  padding: 12px 14px;
+  gap: 10px;
 }
-.m-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  letter-spacing: 0.2px;
-}
-.m-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-}
-.m-row {
+.f-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
-.val-rows {
+.f-rps-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.f-rps-box {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-pill);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 2px;
+}
+.f-lbl { font-size: 10.5px; color: var(--text-muted); }
+.f-big { font-size: 18px; font-weight: 700; }
+.f-sub { font-size: 10.5px; }
+
+.val-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
   font-size: 12px;
 }
-.val-row {
+.val-item {
   display: grid;
-  grid-template-columns: 52px 46px 1fr 34px;
+  grid-template-columns: 48px 46px 1fr 34px;
   align-items: center;
   gap: 6px;
 }
-.pct-track {
-  height: 5px;
-  background: var(--bg-input);
-  border-radius: 2px;
+.gauge-bar {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--bg-pill);
   overflow: hidden;
 }
-.pct-fill {
+.gauge-fill {
   height: 100%;
-  background: var(--accent);
+  border-radius: 99px;
+  background: var(--accent-grad);
 }
-.pct-fill.ok {
-  background: var(--ok);
-}
-.pct-txt {
-  text-align: right;
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-.kv-grid {
+
+.core-kv {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px 10px;
-  font-size: 12px;
+  gap: 8px 10px;
 }
-.kv-grid > div {
+.core-kv > div {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
-.kv-grid span {
-  font-size: 10.5px;
+.core-kv span { font-size: 10.5px; color: var(--text-muted); }
+.core-kv b { font-size: 13px; }
+
+.ret-tiles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
 }
+.ret-tile {
+  padding: 7px 10px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.ret-tile.up { background: var(--up-bg); color: var(--up); }
+.ret-tile.down { background: var(--down-bg); color: var(--down); }
+.ret-tile.flat { background: var(--bg-pill); color: var(--text-secondary); }
+.rt-lbl { font-size: 11px; opacity: 0.85; }
+.rt-val { font-size: 12.5px; font-weight: 700; }
 </style>

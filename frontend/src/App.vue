@@ -1,7 +1,5 @@
 <script setup>
 import { onBeforeUnmount, onMounted } from "vue";
-import SideRail from "./components/SideRail.vue";
-import StatusFooter from "./components/StatusFooter.vue";
 import TopBar from "./components/TopBar.vue";
 import {
   applyTheme,
@@ -34,14 +32,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="terminal-shell">
+  <div class="aurora-shell">
+    <div class="aurora-bg" aria-hidden="true"></div>
     <TopBar />
-    <SideRail />
-    <main class="terminal-main">
+    <main class="aurora-main">
       <StocksWorkspace v-if="terminalState.route === 'stocks'" />
       <OverviewDashboard v-else-if="terminalState.route === 'overview'" />
       <OperationsCenter v-else />
     </main>
-    <StatusFooter />
   </div>
 </template>
