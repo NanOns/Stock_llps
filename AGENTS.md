@@ -19,7 +19,7 @@
 - 算法接规范数据与显式参数，禁在导入期或计算中隐式读盘/网络 I/O；唯一正式 CLI 归 `src/`，禁根 `scripts/`、反向导入仓外测试、运行时覆盖源码或 SQL 正则兜底。
 - 前后端拆分：`web/product/` 为现役旧前端（保留 `service/preview_http.py` 与 `/api/preview/*`）；`service/` 不嵌前端源码，前端不复制正式算法且禁外部 HTTP(S) 链接（标准 XML/SVG 命名空间除外）。
 - 现役源码/配置/页面禁硬编码固定交易日、证券样例、板别分支及旁路结果文件；仅官方日历、法规有效期与正式指数目录等合同常量按消费者核验保留。
-- 统一 UTF-8 与中文优先（协议键/枚举/标识留原写法并附中文说明）。**单源码文件上限 3,000 行（特例 3,500 行）；超标旧文件只减不增。**提交前 Python 过 `ruff format --check` 与 `ruff check --select E701,E702`，Web 改动对本轮 `web/product/` 过 `prettier --check`。
+- 统一 UTF-8 与中文优先（协议键/枚举/标识留原写法并附中文说明）。**单源码文件上限 3,000 行（特例 3,500 行）；超标旧文件只减不增。**提交前 Python 过 `ruff format --check` 与 `ruff check --select E701,E702`，Web 改动对本轮 `web/product/` 过 `prettier --check`；避免无关大面积改格式。
 
 ## A05 来源分工与双价格坐标
 - 老库现役 BaoStock 为 OHLC 与官方复权因子主源：`adjustflag=3` 未复权用于真价/涨跌停/原始量额换手；`adjustflag=2` 前复权由合法 RAW3 与同源官方 `foreAdjustFactor` 经 Decimal 精确乘法本地生成，用于连续收益/MA/ATR/结构（已退出直接下载，双坐标独立保存禁混用；后验前复权标 `NON_PIT`）。
@@ -63,11 +63,11 @@
 
 ## A16 测试安全与 PG 隔离策略
 - 默认合成数据与 Mock，禁触未授权来源、生产服务、旧恢复入口或只读源写路径。Mock 仅替外部依赖，严禁 Mock 待测核心；走正常入口、独立推导预期、正反配对，禁降断言、放宽容差或按错实现改预期。
-- 纯算法不连 PG；PG 优先单事务 `ROLLBACK` 异连接验零污染。确需提交极少合成事实验证提交/读回/恢复时，先证日期与对象键空闲并在外置 `runtime/` 原子落盘最小清理句柄，清理后异连接验零残留及真实锚点无损方删句柄；禁建测试库/schema/永久隔离表，读用 `READ ONLY`。详见 [工程与存储规范 S05/S19](docs/design/工程与存储规范.md#s05)。
+- 纯算法不连 PG；PG 优先单事务 `ROLLBACK` 异连接验零污染。确需提交极少合成事实验证提交/读回/恢复时，先证日期与对象键空闲并在外置 `runtime/` 原子落盘最小清理句柄，异常或接力先核旧写者停写并按实证恢复回收，清理后异连接验零残留及真实锚点无损方删句柄；归属不明禁盲删，无法安全隔离则留回滚/Mock，禁建测试库/schema/永久隔离表，读用 `READ ONLY`。详见 [工程与存储规范 S05/S19](docs/design/工程与存储规范.md#s05)。
 
 ## A17 测试资产、最小验证与浏览器边界
-- 测试、fixture、Oracle 与证据留外置目录，禁入 Git 或被业务反向依赖；复用 `_shared_synth_fixture.py` 与 `preflight_check.py`，含 PG 写入支持 `prepare/run/verify/cleanup` 分段复验，按四类分层最小必要执行，未跑标 `NOT_RUN`。
-- 正式页面与 1920×1080 浏览器交互验收现行仅用内置浏览器（HTTP 200/静态 DOM/截图不替代）；受限标 `NOT_RUN/BLOCKED` 并继续独立开发。详见 [工程与存储规范 S19](docs/design/工程与存储规范.md#s19)。
+- 测试、fixture、Oracle 与证据留外置目录，禁入 Git 或被业务反向依赖；复用 `_shared_synth_fixture.py`（禁预填被测输出/完成态）与 `preflight_check.py`，含 PG 写入支持 `prepare/run/verify/cleanup` 分段复验，按四类分层最小必要执行，未跑标 `NOT_RUN`。
+- 正式页面与 1920×1080 浏览器交互验收现行仅用内置浏览器（HTTP 200/静态 DOM/截图不替代）；受限标 `NOT_RUN/BLOCKED` 并继续独立开发，扩展其它浏览器工具须用户另行授权。详见 [工程与存储规范 S19](docs/design/工程与存储规范.md#s19)。
 
 ## A18 业务命令与过程工具
 - 正式 CLI 具动态参数、退出码、必要超时/幂等与中文帮助，干净子进程可运行，不靠全局 `PYTHONPATH` 或仓外修补脚本。一次性脚本仅建于 `G:/codex_tmp` 用后即删；任务/测试 SQL 不进 `migrations/`。外置回归测试按实际价值保留，不按轮次整套复制。
