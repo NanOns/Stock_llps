@@ -78,6 +78,47 @@ def _evaluate_code_set_coverage(
     return ("READY", len(expected_codes), matched_count, None)
 
 
+def _extract_codes(df: pl.DataFrame) -> set[str]:
+    if df.is_empty() or "ts_code" not in df.columns:
+        return set()
+    return {str(c) for c in df["ts_code"].cast(pl.String).drop_nulls().to_list()}
+
+
+def load_suspended_codes_for_date(raw_root: Any, trade_date: date) -> set[str]:
+    """从 raw/suspend_d 读取当日停牌（suspend_type == 'S'）证券集合。"""
+    susp_part = raw_root / "suspend_d" / f"year={trade_date.year:04d}" / "part.parquet"
+    if not susp_part.is_file():
+        return set()
+    try:
+        s_old = pl.read_parquet(susp_part).filter(pl.col("trade_date") == trade_date)
+        if s_old.is_empty():
+            return set()
+        if "suspend_type" in s_old.columns:
+            s_old = s_old.filter(
+                pl.col("suspend_type").cast(pl.String).str.to_uppercase() == "S"
+            )
+        return _extract_codes(s_old)
+    except Exception:
+        return set()
+
+
+def compute_expected_trading_codes(
+    stock_basic_df: pl.DataFrame | None,
+    trade_date: date,
+    raw_root: Any,
+    *,
+    ts_codes: list[str] | None = None,
+) -> set[str]:
+    """计算指定交易日应有交易的证券代码集合（在市股剔除当日停牌股）。"""
+    listed = compute_expected_listed_codes(
+        stock_basic_df, trade_date, ts_codes=ts_codes
+    )
+    if not listed:
+        return set()
+    suspended = load_suspended_codes_for_date(raw_root, trade_date)
+    return listed - suspended
+
+
 def fetch_and_record_w0_w1_for_date(
     orch: Any,
     conn: psycopg.Connection[Any],
@@ -107,11 +148,6 @@ def fetch_and_record_w0_w1_for_date(
         if ts_codes is not None and not df.is_empty() and "ts_code" in df.columns:
             return df.filter(pl.col("ts_code").cast(pl.String).is_in(ts_codes))
         return df
-
-    def _extract_codes(df: pl.DataFrame) -> set[str]:
-        if df.is_empty() or "ts_code" not in df.columns:
-            return set()
-        return {str(c) for c in df["ts_code"].cast(pl.String).drop_nulls().to_list()}
 
     # 先收集当日已知停牌集合（若本轮采集 suspend_d 则先拉取，否则从 raw 读取已有 suspend_d），用于精确界定 daily 应有交易池
     suspended_codes: set[str] = set()
@@ -186,26 +222,9 @@ def fetch_and_record_w0_w1_for_date(
             )
     else:
         # 从 raw 读取同日已有停牌记录，避免补拉 daily 时误把合法停牌股判缺口
-        susp_part = (
-            orch.config.raw_root
-            / "suspend_d"
-            / f"year={trade_date.year:04d}"
-            / "part.parquet"
+        suspended_codes = load_suspended_codes_for_date(
+            orch.config.raw_root, trade_date
         )
-        if susp_part.is_file():
-            try:
-                s_old = pl.read_parquet(susp_part).filter(
-                    pl.col("trade_date") == trade_date
-                )
-                if not s_old.is_empty():
-                    if "suspend_type" in s_old.columns:
-                        s_old = s_old.filter(
-                            pl.col("suspend_type").cast(pl.String).str.to_uppercase()
-                            == "S"
-                        )
-                    suspended_codes = _extract_codes(s_old)
-            except Exception:
-                suspended_codes = set()
 
     expected_trading_codes = listed_codes - suspended_codes
 

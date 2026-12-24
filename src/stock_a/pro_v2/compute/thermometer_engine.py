@@ -598,12 +598,12 @@ def compute_market_thermometer_series(
         displayed_env = disp.get("displayed_label") or "UNKNOWN"
         disp_status = str(disp.get("display_status") or "UNKNOWN")
 
-        # P1-04：按 250 日窗口内实际非空样本数（以关键序列 adv_raw / amt_ma20 实有非空数为准）判定，
-        # 绝不用日期下标 min(i + 1, window) 冒充实际有效样本数！
+        # P1-04：按 250 日窗口内实际非空样本数（以关键序列 adv_raw 与 amt_ma20 实有非空数较小值为准）判定，
+        # 绝不用日期下标 min(i + 1, window) 冒充有效样本数，且 amt_ma20 全空时严禁回退成 FULL_WINDOW！
         win_start_i = max(0, i - window + 1)
         adv_valid_n = sum(1 for v in adv_raw[win_start_i : i + 1] if v is not None)
         amt_valid_n = sum(1 for v in amt_ma20[win_start_i : i + 1] if v is not None)
-        sample_n = min(adv_valid_n, amt_valid_n) if amt_valid_n > 0 else adv_valid_n
+        sample_n = min(adv_valid_n, amt_valid_n)
         warmup_st = (
             "FULL_WINDOW"
             if sample_n >= window

@@ -703,11 +703,14 @@ class WaveOrchestrator:
                                 )
                             )
                             from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
-                                compute_expected_listed_codes,
+                                compute_expected_trading_codes,
                             )
 
-                            td_listed_init = compute_expected_listed_codes(
-                                stock_basic_df, td, ts_codes=norm_codes
+                            td_trading_init = compute_expected_trading_codes(
+                                stock_basic_df,
+                                td,
+                                self.config.raw_root,
+                                ts_codes=norm_codes,
                             )
                             missing_records.extend(
                                 fetch_w2_for_date(
@@ -717,7 +720,7 @@ class WaveOrchestrator:
                                     fin_fetcher=fin_fetcher,
                                     trade_date=td,
                                     only_sources=None,
-                                    expected_trading_codes=td_listed_init,
+                                    expected_trading_codes=td_trading_init,
                                 )
                             )
                             missing_records.extend(
@@ -1267,15 +1270,18 @@ class WaveOrchestrator:
                                         else None,
                                     )
                                 )
-                            # W2 资金/北向/龙虎榜/大宗（透传当日应有在市集合供 moneyflow 集合核验）
+                            # W2 资金/北向/龙虎榜/大宗（透传当日应有交易集合：在市股剔除停牌股，供 moneyflow 集合核验）
                             w2_miss = missing_by_date_wave.get((td, "W2"), set())
                             if is_new_day or w2_miss:
                                 from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
-                                    compute_expected_listed_codes,
+                                    compute_expected_trading_codes,
                                 )
 
-                                td_listed = compute_expected_listed_codes(
-                                    stock_basic_df, td, ts_codes=norm_codes
+                                td_trading = compute_expected_trading_codes(
+                                    stock_basic_df,
+                                    td,
+                                    self.config.raw_root,
+                                    ts_codes=norm_codes,
                                 )
                                 still_missing.extend(
                                     fetch_w2_for_date(
@@ -1287,7 +1293,7 @@ class WaveOrchestrator:
                                         only_sources=w2_miss
                                         if not is_new_day
                                         else None,
-                                        expected_trading_codes=td_listed,
+                                        expected_trading_codes=td_trading,
                                     )
                                 )
                             # W3 两融

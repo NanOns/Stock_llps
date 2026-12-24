@@ -582,9 +582,9 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                             f"SELECT is_open FROM {cal_src} WHERE CAST(trade_date AS DATE) = ? LIMIT 1",
                             [entry_date],
                         ).fetchone()
-                        if is_open_row is not None and int(is_open_row[0] or 0) != 1:
+                        if is_open_row is None or int(is_open_row[0] or 0) != 1:
                             raise ValueError(
-                                f"entry_date ({entry_date.isoformat()}) 非官方交易日（休市/周末），禁止正式观察记录入池"
+                                f"entry_date ({entry_date.isoformat()}) 非官方交易日（休市/周末或超出交易日历范围），禁止正式观察记录入池"
                             )
             except LakeUninitializedError:
                 pass
