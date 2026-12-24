@@ -9,11 +9,38 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Iterator, TypeVar
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+def today_shanghai() -> date:
+    """返回北京时间（UTC+8，无夏令时）当前自然日，避免跨时区环境日期漂移。"""
+    return datetime.now(_SHANGHAI_TZ).date()
+
+
+# 编程/契约异常集合：严禁被网络重试机制吞没或误判为 TRANSIENT_ERROR
+_NON_RETRYABLE_PROGRAMMING_ERRORS = (
+    KeyError,
+    TypeError,
+    AttributeError,
+    ZeroDivisionError,
+    NameError,
+    IndexError,
+    AssertionError,
+    ValueError,
+    SyntaxError,
+)
 
 T = TypeVar("T")
 
@@ -135,7 +162,7 @@ class DailyQuotaLedger:
     api_daily_limits: dict[str, int] = field(default_factory=dict)
     global_daily_limit: int | None = None
     state_path: Path | None = None
-    ledger_date: date = field(default_factory=date.today)
+    ledger_date: date = field(default_factory=today_shanghai)
     total_calls: int = 0
     by_api: dict[str, int] = field(default_factory=dict)
     _lock: threading.Lock = field(
@@ -144,39 +171,106 @@ class DailyQuotaLedger:
 
     def __post_init__(self) -> None:
         if self.state_path is not None:
-            self._load_state_locked()
+            with self._file_lock():
+                self._load_state_locked()
 
-    def _load_state_locked(self) -> None:
+    @contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        """跨进程文件互斥锁（序列化多入口并发读改写配额账本，防相互覆盖丢失计数）。"""
+        if self.state_path is None:
+            yield
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.state_path.with_name(f"{self.state_path.name}.lock")
+        fh = open(lock_path, "a+b")
+        try:
+            if os.name == "nt":
+                fh.seek(0)
+                if fh.tell() == 0:
+                    fh.write(b"0")
+                    fh.flush()
+                fh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.01)
+            else:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                if os.name == "nt":
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+
+    def _load_state_locked(self, *, target_date: date | None = None) -> None:
         if self.state_path is None or not self.state_path.is_file():
             return
+        raw_text = self.state_path.read_text(encoding="utf-8")
         try:
-            payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
+            payload = json.loads(raw_text)
+        except ValueError as err:
+            raise RuntimeError(
+                f"配额账本文件损坏，拒绝清零放行请求：{self.state_path} ({err})"
+            ) from err
+        if not isinstance(payload, dict):
+            raise RuntimeError(
+                f"配额账本格式非法（非 JSON 对象），拒绝清零放行：{self.state_path}"
+            )
         saved_date_raw = payload.get("ledger_date")
-        if saved_date_raw != self.ledger_date.isoformat():
+        check_date = target_date or self.ledger_date
+        if not isinstance(saved_date_raw, str):
+            raise RuntimeError(
+                f"配额账本缺少有效 ledger_date，拒绝清零放行：{self.state_path}"
+            )
+        if saved_date_raw != check_date.isoformat():
+            self.ledger_date = check_date
+            self.by_api = {}
+            self.total_calls = 0
             return
         saved_by_api = payload.get("by_api")
-        if isinstance(saved_by_api, dict):
-            self.by_api = {
-                str(k): int(v)
-                for k, v in saved_by_api.items()
-                if isinstance(v, int) and v >= 0
-            }
-            self.total_calls = sum(self.by_api.values())
+        if not isinstance(saved_by_api, dict):
+            raise RuntimeError(
+                f"配额账本缺少有效 by_api 对象，拒绝清零放行：{self.state_path}"
+            )
+        parsed_by_api: dict[str, int] = {}
+        for k, v in saved_by_api.items():
+            if type(v) is not int or v < 0:
+                raise RuntimeError(
+                    f"配额账本存在非法计数值 ({k}={v!r})，拒绝清零放行：{self.state_path}"
+                )
+            parsed_by_api[str(k)] = v
+        self.ledger_date = check_date
+        self.by_api = parsed_by_api
+        self.total_calls = sum(parsed_by_api.values())
 
-    def _save_state_locked(self) -> None:
+    def _save_state_locked(
+        self,
+        *,
+        ledger_date: date | None = None,
+        total_calls: int | None = None,
+        by_api: dict[str, int] | None = None,
+    ) -> None:
         if self.state_path is None:
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_name(
             f".{self.state_path.name}.tmp.{uuid.uuid4().hex}"
         )
+        eff_date = ledger_date if ledger_date is not None else self.ledger_date
+        eff_by_api = by_api if by_api is not None else self.by_api
+        eff_total = total_calls if total_calls is not None else self.total_calls
         payload = {
-            "ledger_date": self.ledger_date.isoformat(),
+            "ledger_date": eff_date.isoformat(),
             "daily_limit": self.daily_limit,
-            "total_calls": self.total_calls,
-            "by_api": self.by_api,
+            "total_calls": eff_total,
+            "by_api": eff_by_api,
         }
         try:
             tmp.write_text(
@@ -191,12 +285,15 @@ class DailyQuotaLedger:
                     pass
 
     def _roll_if_needed(self, today: date | None = None) -> None:
-        current = today or date.today()
+        current = today or today_shanghai()
+        if self.state_path is not None and self.state_path.is_file():
+            self._load_state_locked(target_date=current)
         if current != self.ledger_date:
+            # 先落盘再改内存状态，避免落盘失败导致内存与磁盘不一致
+            self._save_state_locked(ledger_date=current, total_calls=0, by_api={})
             self.ledger_date = current
             self.total_calls = 0
             self.by_api.clear()
-            self._save_state_locked()
 
     def limit_for_api(self, api_name: str) -> int:
         """返回指定接口的单日配额上限（优先接口覆盖值，默认 100,000 次/接口/日）。"""
@@ -205,10 +302,10 @@ class DailyQuotaLedger:
     def reserve(
         self, api_name: str, count: int = 1, *, today: date | None = None
     ) -> int:
-        """事前预扣配额；按接口单日上限（及可选全局上限）核验，超限立即抛出 TushareDailyQuotaError。"""
+        """事前预扣配额；跨进程加锁重读并原子落盘，超限立即抛出 TushareDailyQuotaError。"""
         if type(count) is not int or count <= 0:
             raise ValueError("count 必须为正整数")
-        with self._lock:
+        with self._lock, self._file_lock():
             self._roll_if_needed(today)
             api_used = self.by_api.get(api_name, 0)
             api_cap = self.limit_for_api(api_name)
@@ -227,14 +324,21 @@ class DailyQuotaLedger:
                     api_name,
                     f"全局单日配额账本已达上限 ({self.total_calls}/{self.global_daily_limit})，挂起待次日续跑",
                 )
-            self.total_calls += count
-            self.by_api[api_name] = api_used + count
-            self._save_state_locked()
-            return self.by_api[api_name]
+            new_by_api = dict(self.by_api)
+            new_by_api[api_name] = api_used + count
+            new_total = self.total_calls + count
+            self._save_state_locked(
+                ledger_date=self.ledger_date,
+                total_calls=new_total,
+                by_api=new_by_api,
+            )
+            self.total_calls = new_total
+            self.by_api = new_by_api
+            return new_by_api[api_name]
 
     def snapshot(self, *, today: date | None = None) -> dict[str, Any]:
-        """返回只读配额账本快照（跨日自动滚动清零）。"""
-        with self._lock:
+        """返回只读配额账本快照（跨进程加锁并按北京时间跨日自动滚动清零）。"""
+        with self._lock, self._file_lock():
             self._roll_if_needed(today)
             remaining_by_api = {
                 api: max(0, self.limit_for_api(api) - used)
@@ -280,6 +384,8 @@ class TokenBucketRateLimiter:
         self._sleep = sleep_fn
         self._last_refill = self._clock()
         self._window_timestamps: deque[float] = deque()
+        self._consecutive_ok = 0
+        self._recovery_step_calls = 20
         self._lock = threading.Lock()
         self.ledger = DailyQuotaLedger(
             daily_limit=daily_quota_limit,
@@ -319,10 +425,24 @@ class TokenBucketRateLimiter:
             self._sleep(wait_sec)
 
     def throttle_down(self) -> None:
-        """命中每分钟频控后将令牌速率温和降速至 75%（下限 30 次/分）。"""
+        """命中每分钟频控后将令牌速率温和降速至 75%（下限 30 次/分），并重置恢复计数。"""
         with self._lock:
             self.current_rate_per_sec = max(0.5, self.current_rate_per_sec * 0.75)
             self.tokens = 0.0
+            self._consecutive_ok = 0
+
+    def record_success(self) -> None:
+        """降速状态下连续成功达到阈值后温和恢复 10% 速率直至基础上限。"""
+        with self._lock:
+            if self.current_rate_per_sec >= self.base_rate_per_sec - 1e-12:
+                self._consecutive_ok = 0
+                return
+            self._consecutive_ok += 1
+            if self._consecutive_ok >= self._recovery_step_calls:
+                self.current_rate_per_sec = min(
+                    self.base_rate_per_sec, self.current_rate_per_sec * 1.10
+                )
+                self._consecutive_ok = 0
 
     def execute_with_retry(
         self,
@@ -331,13 +451,15 @@ class TokenBucketRateLimiter:
         *,
         on_quota_exhausted: Callable[[str, str], None] | None = None,
     ) -> T:
-        """执行单次接口调用并按三态规则处置：无权0重试、分控休眠62s重试、日控回调挂起。"""
+        """执行单次接口调用并按三态规则处置：无权0重试、分控休眠62s重试、日控回调挂起、编程异常原样上抛。"""
         attempt = 0
         while True:
             try:
                 self.acquire(api_name)
-                return fn()
-            except TusharePermissionError:
+                result = fn()
+                self.record_success()
+                return result
+            except (TusharePermissionError, *_NON_RETRYABLE_PROGRAMMING_ERRORS):
                 raise
             except TushareDailyQuotaError as error:
                 if on_quota_exhausted is not None:

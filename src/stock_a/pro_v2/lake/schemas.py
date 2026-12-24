@@ -342,9 +342,9 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         100,
         {c: 0.01 for c in sorted(FINA_INDICATOR_PERCENT_COLS)},
         {},
-        ("ts_code", "end_date", "ann_date"),
+        ("ts_code", "end_date", "ann_date", "update_flag"),
         force_float_cols=tuple(sorted(FINA_INDICATOR_KEEP_RAW_COLS)),
-        note="仅白名单百分数列/100，保留原值数值列强转Float64防全Null拼接退化为String",
+        note="仅白名单百分数列/100，保留原值数值列强转Float64防全Null拼接退化为String；去重键纳入update_flag防静默丢修订版",
     ),
     "dividend": ApiUnitSpec(
         "dividend",
@@ -387,9 +387,9 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         2000,
         {},
         {},
-        ("ts_code", "end_date", "ann_date"),
+        ("ts_code", "end_date", "ann_date", "update_flag"),
         force_float_cols=("yoy_dedu_np",),
-        note="yoy_net_profit为上年金额元绝不/100",
+        note="yoy_net_profit为上年金额元绝不/100；去重键纳入update_flag防静默丢修订版",
     ),
     "stk_holdernumber": ApiUnitSpec(
         "stk_holdernumber",
@@ -412,9 +412,18 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         3000,
         {"change_ratio": 0.01, "after_ratio": 0.01},
         {},
-        ("ts_code", "ann_date", "holder_name", "in_de", "change_vol"),
+        (
+            "ts_code",
+            "ann_date",
+            "holder_name",
+            "in_de",
+            "change_vol",
+            "begin_date",
+            "close_date",
+            "avg_price",
+        ),
         force_float_cols=("after_share", "after_ratio", "avg_price", "total_share"),
-        note="缺失列强转Float64",
+        note="缺失列强转Float64；去重键纳入起止日与均价防同人同日同向同量误吞两笔",
     ),
     "pledge_stat": ApiUnitSpec(
         "pledge_stat",
@@ -635,8 +644,53 @@ def write_empty_placeholder(table_name: str, output_path: Path) -> Path:
     return output_path
 
 
+def _strict_float64_expr(
+    df: pl.DataFrame, col: str, api_name: str
+) -> tuple[pl.Expr, int]:
+    """构造严格 Float64 转换表达式并返回预期有效非空计数（防非法字符串被 strict=False 静默吞为 NULL）。"""
+    src_dtype = df.schema[col]
+    col_expr = pl.col(col)
+    if isinstance(src_dtype, (pl.String, pl.Categorical)):
+        cleaned = col_expr.cast(pl.String, strict=False).str.strip_chars()
+        expected = int(
+            df.select(
+                (
+                    cleaned.is_not_null()
+                    & (cleaned != "")
+                    & ~cleaned.str.to_lowercase().is_in(
+                        ["nan", "inf", "+inf", "-inf", "infinity", "-infinity"]
+                    )
+                ).sum()
+            ).item()
+        )
+        casted = (
+            pl.when(cleaned.is_null() | (cleaned == ""))
+            .then(None)
+            .otherwise(cleaned)
+            .cast(pl.Float64, strict=False)
+        )
+    else:
+        expected = int(
+            df.select(
+                (
+                    col_expr.is_not_null()
+                    & ~col_expr.cast(pl.Float64, strict=False).is_nan()
+                    & ~col_expr.cast(pl.Float64, strict=False).is_infinite()
+                ).sum()
+            ).item()
+        )
+        casted = col_expr.cast(pl.Float64, strict=False)
+    safe = (
+        pl.when(casted.is_nan() | casted.is_infinite())
+        .then(None)
+        .otherwise(casted)
+        .alias(col)
+    )
+    return safe, expected
+
+
 def apply_unit_standardization(df: pl.DataFrame, api_name: str) -> pl.DataFrame:
-    """按 TUSHARE_31_UNIT_SPECS 对原始 Tushare DataFrame 执行重命名、空串强转与单位标准化。"""
+    """按 TUSHARE_31_UNIT_SPECS 对原始 Tushare DataFrame 执行重命名、严格数值强转与单位标准化。"""
     if api_name not in TUSHARE_31_UNIT_SPECS:
         raise KeyError(f"未知 Tushare 接口单位规范：{api_name}")
     spec = TUSHARE_31_UNIT_SPECS[api_name]
@@ -647,24 +701,34 @@ def apply_unit_standardization(df: pl.DataFrame, api_name: str) -> pl.DataFrame:
         }
         if renames:
             result = result.rename(renames)
-    exprs: list[pl.Expr] = []
-    for col in spec.float_string_cols:
-        if col in result.columns:
-            cleaned = pl.col(col).cast(pl.String).str.strip_chars()
-            exprs.append(
-                pl.when(cleaned.is_null() | (cleaned == ""))
-                .then(None)
-                .otherwise(cleaned)
-                .cast(pl.Float64, strict=False)
-                .alias(col)
-            )
-    for col in spec.force_float_cols:
-        if col in result.columns and col not in spec.float_string_cols:
-            exprs.append(pl.col(col).cast(pl.Float64, strict=False).alias(col))
-    if exprs:
+    target_float_cols: list[str] = []
+    for col in (*spec.float_string_cols, *spec.force_float_cols, *spec.scale_factors):
+        if col in result.columns and col not in target_float_cols:
+            target_float_cols.append(col)
+    if target_float_cols and not result.is_empty():
+        exprs: list[pl.Expr] = []
+        checks: list[tuple[str, int]] = []
+        for col in target_float_cols:
+            expr, expected = _strict_float64_expr(result, col, api_name)
+            exprs.append(expr)
+            checks.append((col, expected))
         result = result.with_columns(exprs)
+        for col, expected in checks:
+            actual = int(result.select(pl.col(col).is_not_null().sum()).item())
+            if actual < expected:
+                raise ValueError(
+                    f"接口 {api_name} 数值列 {col} 含无法解析的非法数值"
+                    f"（有效非空 {actual}/{expected}）"
+                )
+    elif target_float_cols:
+        result = result.with_columns(
+            [
+                pl.col(col).cast(pl.Float64, strict=False).alias(col)
+                for col in target_float_cols
+            ]
+        )
     scale_exprs = [
-        (pl.col(col).cast(pl.Float64, strict=False) * factor).alias(col)
+        (pl.col(col) * factor).alias(col)
         for col, factor in spec.scale_factors.items()
         if col in result.columns
     ]

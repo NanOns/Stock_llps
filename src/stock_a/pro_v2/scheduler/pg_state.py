@@ -1,4 +1,4 @@
-"""独立新库 stock_a_v2 连接校验、前向迁移应用、pg_advisory_lock 活性护栏与 8 表读写封装。"""
+"""独立新库 stock_a_v2 连接校验、前向迁移应用、pg_advisory_lock 活性护栏与 12 表读写封装。"""
 
 from __future__ import annotations
 
@@ -180,6 +180,32 @@ def release_publish_lock(
         return bool(row and row[0])
 
 
+def acquire_publish_lock_shared(
+    conn: psycopg.Connection[Any],
+    *,
+    lock_key: int = PRO_V2_PUBLISH_LOCK_KEY,
+    blocking: bool = True,
+) -> bool:
+    """获取 PG 会话级共享顾问锁（供读租约登记与 GC 排他锁互斥，不影响多读者并发）。"""
+    with conn.cursor() as cur:
+        if blocking:
+            cur.execute("SELECT pg_advisory_lock_shared(%s)", (lock_key,))
+            return True
+        cur.execute("SELECT pg_try_advisory_lock_shared(%s)", (lock_key,))
+        row = cur.fetchone()
+        return bool(row and row[0])
+
+
+def release_publish_lock_shared(
+    conn: psycopg.Connection[Any], *, lock_key: int = PRO_V2_PUBLISH_LOCK_KEY
+) -> bool:
+    """释放 PG 会话级共享顾问锁。"""
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_unlock_shared(%s)", (lock_key,))
+        row = cur.fetchone()
+        return bool(row and row[0])
+
+
 def assert_lock_alive(
     conn: psycopg.Connection[Any], *, lock_key: int = PRO_V2_PUBLISH_LOCK_KEY
 ) -> None:
@@ -352,7 +378,7 @@ def _has_chinese(text: str | None) -> bool:
 def verify_schema_and_comments(
     *, config: ProV2Config | None = None, dsn: str | None = None
 ) -> dict[str, Any]:
-    """独立只读连接核验 stock_a_v2 8 张表存在性及 100% 中文表/列注释覆盖率。"""
+    """独立只读连接核验 stock_a_v2 全部 12 张表存在性及 100% 中文表/列注释覆盖率。"""
     cfg = config or load_pro_v2_config(validate_volume=False)
     q_tbl = (
         "SELECT c.relname, obj_description(c.oid, 'pg_class') FROM pg_class c "

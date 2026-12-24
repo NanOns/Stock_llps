@@ -195,9 +195,12 @@ class ProV2ApiRouter:
                         SUM(CASE WHEN bar_state = 'ACTUAL' THEN 1 ELSE 0 END) AS actual_count,
                         SUM(CASE WHEN is_research_universe THEN 1 ELSE 0 END) AS universe_count
                     FROM {cs_src}
+                    WHERE (? IS NULL OR trade_date <= ?)
                     GROUP BY trade_date
+                    HAVING SUM(CASE WHEN bar_state = 'ACTUAL' THEN 1 ELSE 0 END) > 0
                     ORDER BY trade_date ASC
-                    """
+                    """,
+                    [leased.latest_trade_date, leased.latest_trade_date],
                 ).fetchall()
                 dates = [
                     r[0].isoformat() if isinstance(r[0], date) else str(r[0])
@@ -347,7 +350,7 @@ class ProV2ApiRouter:
                       AND start_date <= ?
                       AND (end_date IS NULL OR end_date >= ?)
                       AND (ann_date IS NULL OR ann_date <= ?)
-                    QUALIFY ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY start_date DESC, ann_date DESC) = 1
+                    QUALIFY ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST) = 1
                 ),
                 cs AS (
                     SELECT ts_code, bar_state, is_research_universe, is_st, raw_close, pct_chg, exclusion_reason
@@ -448,15 +451,10 @@ class ProV2ApiRouter:
         ts_code = normalize_ts_code(raw_code)
         coord = (query.get("coord") or "QFQ").strip().upper()
         period = (query.get("period") or "daily").strip().lower()
-        limit = _parse_int_param(query.get("limit"), 250, min_value=1, max_value=2000)
+        limit = _parse_int_param(query.get("limit"), 750, min_value=1, max_value=20000)
         as_of = _parse_date_param(query.get("trade_date"), "trade_date")
 
-        if as_of is None:
-            with self.reader.leased_cursor() as leased:
-                as_of = leased.latest_trade_date
-            if as_of is None:
-                raise LakeUninitializedError("当前快照暂无交易日数据")
-
+        # 单租约读取 K 线（as_of=None 时在同租约内取快照最新交易日，消除两次独立 leased_cursor 竞态）
         res = self.reader.get_kline(
             ts_code,
             as_of_date=as_of,
@@ -475,7 +473,7 @@ class ProV2ApiRouter:
         )
         res["code"] = _pure_code(ts_code)
         res["coord_notice"] = coord_notice
-        res["trade_date"] = as_of.isoformat()
+        res["trade_date"] = res["as_of_date"]
         return sanitize_json_value(res)
 
     # ---------- GET /api/v2/stock/profile ----------
@@ -508,7 +506,7 @@ class ProV2ApiRouter:
                 f"WHERE ts_code = ? AND start_date <= ? "
                 f"AND (end_date IS NULL OR end_date >= ?) "
                 f"AND (ann_date IS NULL OR ann_date <= ?) "
-                f"ORDER BY start_date DESC, ann_date DESC LIMIT 1",
+                f"ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST LIMIT 1",
                 [ts_code, eff_date, eff_date, eff_date],
             ).fetchone()
 
@@ -565,13 +563,14 @@ class ProV2ApiRouter:
                 "is_st": bool(cs_row[3])
                 if cs_row is not None
                 else bool(nc_row[1] if nc_row else False),
+                "is_delisting_period": bool(nc_row[2]) if nc_row else False,
             }
 
             if cs_row is None:
                 profile_data = {
                     "present": False,
                     "bar_state": str(pf_row[0]) if pf_row else "UNKNOWN",
-                    "is_research_universe": not bool(sb_row[10]),
+                    "is_research_universe": None,
                     "exclusion_reason": "目标研究日暂无该股截面计算记录（可能未上市、已退市或尚未计算该日）",
                 }
             else:
@@ -683,7 +682,11 @@ class ProV2ApiRouter:
             "pe_ttm": "cs.pe_ttm",
             "ts_code": "cs.ts_code",
         }
-        order_col = allowed_sorts.get(sort_by, "cs.rps20")
+        if sort_by not in allowed_sorts:
+            raise ValueError(
+                f"不支持的排序字段 sort_by={sort_by}，允许值：{sorted(allowed_sorts)}"
+            )
+        order_col = allowed_sorts[sort_by]
 
         with self.reader.leased_cursor() as leased:
             eff_date = as_of or leased.latest_trade_date
@@ -691,6 +694,22 @@ class ProV2ApiRouter:
                 raise LakeUninitializedError("当前快照暂无交易日数据")
             cs_src = leased.read_parquet_sql("daily_cross_section")
             sb_src = leased.read_parquet_sql("dims/stock_basic")
+            nc_src = leased.read_parquet_sql("dims/namechange")
+
+            # 复用严格 PIT namechange CTE（ann_date <= eff_date），确保筛选列表名称与详情页及 ST 徽标一致
+            nc_cte = f"""
+                WITH nc AS (
+                    SELECT ts_code, name AS eff_name
+                    FROM {nc_src}
+                    WHERE start_date <= ?
+                      AND (end_date IS NULL OR end_date >= ?)
+                      AND (ann_date IS NULL OR ann_date <= ?)
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY ts_code ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
+                    ) = 1
+                )
+            """
+            nc_params: list[Any] = [eff_date, eff_date, eff_date]
 
             where_parts = ["cs.trade_date = ?"]
             params: list[Any] = [eff_date]
@@ -700,22 +719,26 @@ class ProV2ApiRouter:
                 where_parts.append("cs.ma_bull = TRUE")
             if q:
                 where_parts.append(
-                    "(UPPER(cs.ts_code) LIKE ? OR UPPER(COALESCE(sb.name, '')) LIKE ?)"
+                    "(UPPER(cs.ts_code) LIKE ? OR UPPER(COALESCE(nc.eff_name, sb.name, '')) LIKE ?)"
                 )
                 params.extend([f"%{q}%", f"%{q}%"])
             where_sql = " AND ".join(where_parts)
 
             total = int(
                 leased.cursor.execute(
-                    f"SELECT COUNT(*) FROM {cs_src} cs LEFT JOIN {sb_src} sb ON cs.ts_code = sb.ts_code WHERE {where_sql}",
-                    params,
+                    f"{nc_cte} SELECT COUNT(*) FROM {cs_src} cs "
+                    f"LEFT JOIN {sb_src} sb ON cs.ts_code = sb.ts_code "
+                    f"LEFT JOIN nc ON cs.ts_code = nc.ts_code "
+                    f"WHERE {where_sql}",
+                    [*nc_params, *params],
                 ).fetchone()[0]
             )
             offset = (page - 1) * page_size
             rows = leased.cursor.execute(
                 f"""
+                {nc_cte}
                 SELECT
-                    cs.ts_code, COALESCE(sb.name, '') AS name, cs.bar_state,
+                    cs.ts_code, COALESCE(nc.eff_name, sb.name, '') AS name, cs.bar_state,
                     cs.is_research_universe, cs.is_bj, cs.is_st,
                     cs.raw_close, cs.pct_chg, cs.raw_amount,
                     cs.turnover_rate, cs.turnover_pct60,
@@ -723,11 +746,12 @@ class ProV2ApiRouter:
                     cs.rps5, cs.rps20, cs.rps20_chg1, cs.ma_bull, cs.exclusion_reason
                 FROM {cs_src} cs
                 LEFT JOIN {sb_src} sb ON cs.ts_code = sb.ts_code
+                LEFT JOIN nc ON cs.ts_code = nc.ts_code
                 WHERE {where_sql}
                 ORDER BY {order_col} {sort_dir} NULLS LAST, cs.ts_code ASC
                 LIMIT ? OFFSET ?
                 """,
-                [*params, page_size, offset],
+                [*nc_params, *params, page_size, offset],
             ).fetchall()
 
             items = [

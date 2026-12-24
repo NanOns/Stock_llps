@@ -344,23 +344,38 @@ def build_exclusion_reason(
     atr20: float | None,
     rps20: float | None,
     seed_passed: bool,
+    is_st: bool = False,
+    is_delisting_period: bool = False,
+    liquidity_mean20: float | None = None,
+    bias20_atr: float | None = None,
 ) -> str:
     """为全池任意个股（含落选股与范围外股）生成可读、可溯源的中文落选/入围解释。"""
-    if is_bj or not is_research_universe:
-        return "北交所或非沪深正式研究范围（保留基础画像、K线与搜索，不入正式选股池）"
+    prefix_notes: list[str] = []
+    if is_st:
+        prefix_notes.append("ST警示股（仍在研究总体内）")
     if bar_state == "PRE_LISTING":
-        return "目标日尚未上市"
+        return "目标日尚未上市" + ("（北交所）" if is_bj else "")
     if bar_state == "POST_DELISTING":
-        return "目标日已退市"
+        return "目标日已退市" + ("（北交所）" if is_bj else "")
+    if is_delisting_period:
+        return "退市整理期证券（不入正式选股池）"
+    if is_bj:
+        return (
+            "北交所证券（非沪深正式研究范围，保留基础画像、K线与搜索，不入正式选股池）"
+        )
+    if not is_research_universe:
+        return "非沪深正式研究范围证券（如B股/基金/非A股，不入正式选股池）"
     if bar_state == "SUSPENDED":
-        return "目标日停牌无成交，不参与当日信号筛选"
+        return "；".join(prefix_notes + ["目标日停牌无成交，不参与当日信号筛选"])
     if bar_state in ("DATA_MISSING", "UNKNOWN"):
-        return "目标日行情或复权因子缺失，窗口指标阻断"
-    reasons: list[str] = []
+        return "；".join(prefix_notes + ["目标日行情或复权因子缺失，窗口指标阻断"])
+    reasons: list[str] = list(prefix_notes)
     if atr20 is None:
         reasons.append("上市或无缺口有效交易日不足21日（ATR20/前高未就绪）")
     if price_damage is True:
         reasons.append("触发20日价格损伤（跌破前低0.5×ATR20且当日收阴）")
+    elif price_damage is None:
+        reasons.append("20日价格损伤暂不可评估（复牌首日或前置窗口不足）")
     if ma_bull is False:
         reasons.append("未形成均线多头结构（收盘未站上MA20或MA5/10/20未多头排列）")
     elif ma_bull is None:
@@ -369,9 +384,16 @@ def build_exclusion_reason(
         reasons.append("RPS20横截面排名未就绪（20日固定会话端点不足或被缺口阻断）")
     elif rps20 < 70.0:
         reasons.append(f"RPS20={rps20:.1f} 未达强势门槛（<70.0）")
-    if not reasons and seed_passed:
-        return "通过基础多头与强势筛选（无损伤）"
-    return "；".join(reasons) if reasons else "未满足Seed基础入围条件"
+    if liquidity_mean20 is not None and liquidity_mean20 < 20_000_000.0:
+        reasons.append(
+            f"近20日成交额均值={liquidity_mean20 / 1e4:.0f}万 未达流动性门槛（<2000万）"
+        )
+    if bias20_atr is not None and bias20_atr >= 3.0:
+        reasons.append(f"20日ATR乖离={bias20_atr:.2f} 偏高（>=3.0）")
+    if seed_passed:
+        note = "通过基础多头与强势初筛（待工作项15叠加完整D0压缩与动量Seed门控）"
+        return "；".join(prefix_notes + [note])
+    return "；".join(reasons) if reasons else "未满足基础初筛条件"
 
 
 def compute_relative_market_returns(
@@ -474,40 +496,81 @@ def build_daily_cross_section(
     # 3) 5 年滚动估值中秩分位（仅 pe_ttm / pb / dv_ttm）
     df = compute_valuation_pct5y_df(df)
 
-    # 4) 关联 namechange 判定当日 is_st（区间 [start_date, end_date]）
+    # 4) 关联 namechange 执行严格 PIT（ann_date <= trade_date）判定当日 is_st 与 is_delisting_period
     if namechange_df is not None and not namechange_df.is_empty():
+        has_ann = "ann_date" in namechange_df.columns
+        has_delist = "is_delisting_period" in namechange_df.columns
         nc = namechange_df.select(
             [
                 pl.col("ts_code").cast(pl.String),
                 pl.col("start_date").cast(pl.Date),
                 pl.col("end_date").cast(pl.Date),
+                (
+                    pl.col("ann_date").cast(pl.Date)
+                    if has_ann
+                    else pl.lit(None).cast(pl.Date)
+                ).alias("ann_date"),
                 pl.col("is_st").cast(pl.Boolean),
+                (
+                    pl.col("is_delisting_period").cast(pl.Boolean)
+                    if has_delist
+                    else pl.lit(False)
+                ).alias("is_delisting_period"),
             ]
-        ).filter(pl.col("is_st"))
-        if not nc.is_empty():
-            st_hits = (
-                df.select(["ts_code", "trade_date"])
-                .join(nc, on="ts_code", how="inner")
-                .filter(
-                    (pl.col("trade_date") >= pl.col("start_date"))
-                    & (
-                        pl.col("end_date").is_null()
-                        | (pl.col("trade_date") <= pl.col("end_date"))
-                    )
+        )
+        nc_matched = (
+            df.select(["ts_code", "trade_date"])
+            .join(nc, on="ts_code", how="inner")
+            .filter(
+                (pl.col("trade_date") >= pl.col("start_date"))
+                & (
+                    pl.col("end_date").is_null()
+                    | (pl.col("trade_date") <= pl.col("end_date"))
                 )
-                .select(["ts_code", "trade_date"])
-                .unique()
-                .with_columns(pl.lit(True).alias("is_st"))
+                & (
+                    pl.col("ann_date").is_null()
+                    | (pl.col("ann_date") <= pl.col("trade_date"))
+                )
             )
-            df = df.join(
-                st_hits, on=["ts_code", "trade_date"], how="left"
-            ).with_columns(pl.col("is_st").fill_null(False))
-        else:
-            df = df.with_columns(pl.lit(False).alias("is_st"))
+            .sort(
+                ["ts_code", "trade_date", "start_date", "ann_date"],
+                descending=[False, False, True, True],
+                nulls_last=True,
+            )
+            .unique(subset=["ts_code", "trade_date"], keep="first", maintain_order=True)
+            .select(["ts_code", "trade_date", "is_st", "is_delisting_period"])
+        )
+        df = df.join(nc_matched, on=["ts_code", "trade_date"], how="left").with_columns(
+            [
+                pl.col("is_st").fill_null(False),
+                pl.col("is_delisting_period").fill_null(False),
+            ]
+        )
     else:
-        df = df.with_columns(pl.lit(False).alias("is_st"))
+        df = df.with_columns(
+            [
+                pl.lit(False).alias("is_st"),
+                pl.lit(False).alias("is_delisting_period"),
+            ]
+        )
 
-    # 5) 关联申万 PIT 行业区间（sw_l1/l2/l3_code）
+    # 精确收紧正式研究总体：排除北交所、B股/ETF非A股代码、退市整理期以及 PRE_LISTING/POST_DELISTING；保留 ST
+    is_a_share_code = pl.col("ts_code").str.contains(
+        r"^(?:T)?(?:00|30|60|68)[0-9]{4}\.(?:SH|SZ)$"
+    )
+    is_listed_now = ~pl.col("bar_state").cast(pl.String).is_in(
+        ["PRE_LISTING", "POST_DELISTING"]
+    )
+    df = df.with_columns(
+        (
+            ~pl.col("is_bj")
+            & is_a_share_code
+            & ~pl.col("is_delisting_period")
+            & is_listed_now
+        ).alias("is_research_universe")
+    )
+
+    # 5) 关联申万 PIT 行业区间（sw_l1/l2/l3_code）；严禁对同日双行业冲突静默 keep='last'
     if sw_members_df is not None and not sw_members_df.is_empty():
         sw = sw_members_df.select(
             [
@@ -519,7 +582,7 @@ def build_daily_cross_section(
                 pl.col("l3_code").cast(pl.String).alias("sw_l3_code"),
             ]
         )
-        sw_matched = (
+        sw_hits = (
             df.select(["ts_code", "trade_date"])
             .join(sw, on="ts_code", how="inner")
             .filter(
@@ -529,7 +592,7 @@ def build_daily_cross_section(
                     | (pl.col("trade_date") <= pl.col("out_date"))
                 )
             )
-            .sort(
+            .select(
                 [
                     "ts_code",
                     "trade_date",
@@ -539,6 +602,25 @@ def build_daily_cross_section(
                     "sw_l3_code",
                 ]
             )
+        )
+        sw_conflicts = (
+            sw_hits.group_by(["ts_code", "trade_date"])
+            .agg(
+                [
+                    pl.col("sw_l1_code").n_unique().alias("_n1"),
+                    pl.col("sw_l2_code").n_unique().alias("_n2"),
+                    pl.col("sw_l3_code").n_unique().alias("_n3"),
+                ]
+            )
+            .filter((pl.col("_n1") > 1) | (pl.col("_n2") > 1) | (pl.col("_n3") > 1))
+        )
+        if not sw_conflicts.is_empty():
+            sample = sw_conflicts.head(5).to_dicts()
+            raise ValueError(
+                f"build_daily_cross_section 检测到同股同日申万双行业冲突（禁止静默丢弃）：{sample}"
+            )
+        sw_matched = (
+            sw_hits.sort(["ts_code", "trade_date", "in_date"])
             .unique(subset=["ts_code", "trade_date"], keep="last")
             .select(["ts_code", "trade_date", "sw_l1_code", "sw_l2_code", "sw_l3_code"])
         )
@@ -630,27 +712,78 @@ def build_daily_cross_section(
         ]
     )
 
-    # 7) 按 trade_date 横截面计算 RPS5/20/60/120 与相对市场收益 rel_market_1/3/5/20
-    #    相对市场 Universe 严格排除 PRE_LISTING/POST_DELISTING（且要求收益起点 T-p 已在市）
+    # 7) 官方交易日历滞后映射（供相对市场终点/起点对齐与 RPS5/20 1/3 日变化共用，杜绝缺行 shift 错位）
+    if trade_cal_df is not None and not trade_cal_df.is_empty():
+        cal_src = trade_cal_df
+        if "exchange" in cal_src.columns:
+            sse_cal = cal_src.filter(
+                pl.col("exchange").cast(pl.String).str.to_uppercase() == "SSE"
+            )
+            if not sse_cal.is_empty():
+                cal_src = sse_cal
+        cal_dates = (
+            cal_src.filter(pl.col("is_open") == 1)
+            .select("trade_date")
+            .unique()
+            .sort("trade_date")["trade_date"]
+            .to_list()
+        )
+    else:
+        cal_dates = (
+            df.select("trade_date").unique().sort("trade_date")["trade_date"].to_list()
+        )
+
+    lag_map_rows = [
+        {
+            "trade_date": d,
+            "_prev1_date": cal_dates[i - 1] if i >= 1 else None,
+            "_prev3_date": cal_dates[i - 3] if i >= 3 else None,
+            "_prev5_date": cal_dates[i - 5] if i >= 5 else None,
+            "_prev20_date": cal_dates[i - 20] if i >= 20 else None,
+        }
+        for i, d in enumerate(cal_dates)
+    ]
+    lag_map = pl.DataFrame(
+        lag_map_rows,
+        schema={
+            "trade_date": pl.Date,
+            "_prev1_date": pl.Date,
+            "_prev3_date": pl.Date,
+            "_prev5_date": pl.Date,
+            "_prev20_date": pl.Date,
+        },
+    )
+
+    # 相对市场 Universe 严格排除 PRE_LISTING/POST_DELISTING（且按官方交易日历精确校验起点 T-p 是否在市）
     df = df.sort(["ts_code", "trade_date"]).with_columns(
-        [
-            (
-                ~pl.col("bar_state")
-                .cast(pl.String)
-                .is_in(["PRE_LISTING", "POST_DELISTING"])
-            ).alias("_is_listed_cur"),
-        ]
+        (
+            ~pl.col("bar_state")
+            .cast(pl.String)
+            .is_in(["PRE_LISTING", "POST_DELISTING"])
+        ).alias("_is_listed_cur")
     )
-    df = df.with_columns(
-        [
-            (
-                pl.col("is_research_universe")
-                & pl.col("_is_listed_cur")
-                & pl.col("_is_listed_cur").shift(p).over("ts_code").fill_null(False)
-            ).alias(f"_rel_elig_{p}")
-            for p in (1, 3, 5, 20)
-        ]
-    )
+    listed_lookup = df.select(["ts_code", "trade_date", "_is_listed_cur"])
+    df = df.join(lag_map, on="trade_date", how="left")
+    for p in (1, 3, 5, 20):
+        prev_col = f"_prev{p}_date"
+        flag_col = f"_listed_p{p}"
+        df = (
+            df.join(
+                listed_lookup.rename(
+                    {"trade_date": prev_col, "_is_listed_cur": flag_col}
+                ),
+                on=["ts_code", prev_col],
+                how="left",
+            )
+            .with_columns(
+                (
+                    pl.col("is_research_universe")
+                    & pl.col("_is_listed_cur")
+                    & pl.col(flag_col).fill_null(False)
+                ).alias(f"_rel_elig_{p}")
+            )
+            .drop(flag_col)
+        )
 
     df = df.sort(["trade_date", "ts_code"])
     dates_arr = df["trade_date"].to_numpy()
@@ -691,43 +824,21 @@ def build_daily_cross_section(
             ],
         ]
     ).drop(
-        ["_is_listed_cur", "_rel_elig_1", "_rel_elig_3", "_rel_elig_5", "_rel_elig_20"]
+        [
+            "_is_listed_cur",
+            "_rel_elig_1",
+            "_rel_elig_3",
+            "_rel_elig_5",
+            "_rel_elig_20",
+            "_prev5_date",
+            "_prev20_date",
+        ]
     )
 
-    # 8) 严格按官方交易日历精确匹配前 1 / 前 3 会话计算 RPS5/20 变化（杜绝单股缺行时 shift 错位）
-    if trade_cal_df is not None and not trade_cal_df.is_empty():
-        cal_dates = (
-            trade_cal_df.filter(pl.col("is_open") == 1)
-            .select("trade_date")
-            .unique()
-            .sort("trade_date")["trade_date"]
-            .to_list()
-        )
-    else:
-        cal_dates = (
-            df.select("trade_date").unique().sort("trade_date")["trade_date"].to_list()
-        )
-
-    lag_map_rows = [
-        {
-            "trade_date": d,
-            "_prev1_date": cal_dates[i - 1] if i >= 1 else None,
-            "_prev3_date": cal_dates[i - 3] if i >= 3 else None,
-        }
-        for i, d in enumerate(cal_dates)
-    ]
-    lag_map = pl.DataFrame(
-        lag_map_rows,
-        schema={
-            "trade_date": pl.Date,
-            "_prev1_date": pl.Date,
-            "_prev3_date": pl.Date,
-        },
-    )
+    # 8) 严格按官方交易日历精确匹配前 1 / 前 3 会话计算 RPS5/20 变化
     rps_lookup = df.select(["ts_code", "trade_date", "rps5", "rps20"])
     df = (
         df.sort(["ts_code", "trade_date"])
-        .join(lag_map, on="trade_date", how="left")
         .join(
             rps_lookup.rename(
                 {"trade_date": "_prev1_date", "rps5": "_rps5_p1", "rps20": "_rps20_p1"}
@@ -762,7 +873,7 @@ def build_daily_cross_section(
         )
     )
 
-    # 9) 计算 Seed 与全池每只证券的落选/入围原因
+    # 9) 计算基础多头初筛（叠流动性与乖离基本门控，完整 D0 Seed 待工作项 15）与全池落选/入围原因
     if target_dates is not None:
         df = df.filter(pl.col("trade_date").is_in(list(target_dates)))
 
@@ -779,11 +890,30 @@ def build_daily_cross_section(
             "hfq_atr20",
             "rps20",
             "turnover_pct60",
+            "is_st",
+            "is_delisting_period",
+            "liquidity_mean20",
+            "bias20_atr",
         ]
     ).iter_rows():
-        b_st, is_bj, is_univ, ma_b, dmg, atr20_v, rps20_v, t_pct = row
+        (
+            b_st,
+            is_bj,
+            is_univ,
+            ma_b,
+            dmg,
+            atr20_v,
+            rps20_v,
+            t_pct,
+            is_st_v,
+            is_del_v,
+            liq20_v,
+            bias20_v,
+        ) = row
         atr_c = _clean_float(atr20_v)
         rps_c = _clean_float(rps20_v)
+        liq_c = _clean_float(liq20_v)
+        bias_c = _clean_float(bias20_v)
         seed_ok = bool(
             is_univ
             and not is_bj
@@ -793,6 +923,8 @@ def build_daily_cross_section(
             and atr_c is not None
             and rps_c is not None
             and rps_c >= 70.0
+            and (liq_c is not None and liq_c >= 20_000_000.0)
+            and (bias_c is not None and bias_c < 3.0)
         )
         seed_flags.append(seed_ok)
         reasons.append(
@@ -805,6 +937,10 @@ def build_daily_cross_section(
                 atr20=atr_c,
                 rps20=rps_c,
                 seed_passed=seed_ok,
+                is_st=bool(is_st_v),
+                is_delisting_period=bool(is_del_v),
+                liquidity_mean20=liq_c,
+                bias20_atr=bias_c,
             )
         )
         turn_bands.append(classify_turnover_band(_clean_float(t_pct)))

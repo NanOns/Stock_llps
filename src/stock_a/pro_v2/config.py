@@ -268,10 +268,31 @@ def load_pro_v2_config(
         .get("root", "private")
     )
     private_root = (config_root / str(private_rel)).resolve(strict=True)
-    lake_root = Path(v2["lake_root"])
-    work_root = (
-        Path(v2["work_root"]) if v2.get("work_root") else lake_root.parent / "work_tmp"
-    )
+    lake_root_raw = v2.get("lake_root")
+    if not isinstance(lake_root_raw, str) or not lake_root_raw.strip():
+        raise ProV2ConfigError(
+            "PRO_V2_LAKE_ROOT_MISSING",
+            "runtime.defaults.json 缺少必填项 pro_v2.lake_root",
+        )
+    work_root_raw = v2.get("work_root")
+    if not isinstance(work_root_raw, str) or not work_root_raw.strip():
+        raise ProV2ConfigError(
+            "PRO_V2_WORK_ROOT_MISSING",
+            "runtime.defaults.json 缺少必填项 pro_v2.work_root（严禁静默回退）",
+        )
+    lake_root = Path(lake_root_raw.strip())
+    work_root = Path(work_root_raw.strip())
+    lake_resolved = lake_root.resolve(strict=False)
+    work_resolved = work_root.resolve(strict=False)
+    if (
+        work_resolved == lake_resolved
+        or work_resolved.is_relative_to(lake_resolved)
+        or lake_resolved.is_relative_to(work_resolved)
+    ):
+        raise ProV2ConfigError(
+            "PRO_V2_WORK_ROOT_OVERLAP",
+            f"pro_v2.work_root ({work_root}) 与 pro_v2.lake_root ({lake_root}) 必须物理分离且不得互相包含",
+        )
     derived = lake_root / "derived"
     snapshots_root = derived / "snapshots"
     staging_root = work_root / "_staging"

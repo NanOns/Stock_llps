@@ -18,6 +18,7 @@ const klineBars = ref([]);
 const coord = ref("QFQ");
 const period = ref("daily");
 const coordNotice = ref("");
+const calendarWarning = ref("");
 
 let listCtrl = null;
 let detailCtrl = null;
@@ -86,6 +87,7 @@ async function loadList() {
   } catch (err) {
     if (err?.name === "AbortError" || listCtrl !== ctrl) return false;
     items.value = [];
+    totalCount.value = 0;
     return false;
   } finally {
     if (listCtrl === ctrl) {
@@ -99,6 +101,7 @@ async function loadDetail() {
   if (!sym || !terminalState.initialized || !terminalState.tradeDate) {
     profileData.value = null;
     klineBars.value = [];
+    calendarWarning.value = "";
     return;
   }
   if (detailCtrl) detailCtrl.abort();
@@ -120,7 +123,7 @@ async function loadDetail() {
           trade_date: terminalState.tradeDate,
           coord: coord.value,
           period: period.value,
-          limit: 250,
+          limit: period.value === "daily" ? 750 : period.value === "weekly" ? 360 : 120,
         },
         { signal: ctrl.signal },
       ),
@@ -130,8 +133,13 @@ async function loadDetail() {
     profileData.value = prof;
     klineBars.value = Array.isArray(kline?.bars) ? kline.bars : [];
     coordNotice.value = kline?.coord_notice || "";
+    calendarWarning.value = kline?.calendar_coverage_warning || "";
   } catch (err) {
     if (err?.name === "AbortError" || detailCtrl !== ctrl) return;
+    profileData.value = null;
+    klineBars.value = [];
+    coordNotice.value = "";
+    calendarWarning.value = "";
   } finally {
     if (detailCtrl === ctrl) {
       detailLoading.value = false;
@@ -350,6 +358,7 @@ onBeforeUnmount(() => {
           v-model:period="period"
           :bars="klineBars"
           :coord-notice="coordNotice"
+          :calendar-warning="calendarWarning"
           :loading="klineLoading"
         />
       </div>

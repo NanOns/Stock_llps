@@ -25,6 +25,7 @@ import psycopg
 
 from stock_a.pro_v2.client.tushare_market_fetcher import (
     TushareMarketFetcher,
+    TushareProClient,
     normalize_ts_code,
 )
 from stock_a.pro_v2.compute.core_profile import build_daily_cross_section
@@ -133,8 +134,32 @@ class WaveOrchestrator:
 
     def _get_fetcher(self) -> Any:
         if self._fetcher is None:
-            self._fetcher = TushareMarketFetcher(config=self.config)
+            self._fetcher = TushareMarketFetcher(TushareProClient(config=self.config))
         return self._fetcher
+
+    @staticmethod
+    def _resolve_latest_ready_date(
+        conn: psycopg.Connection[Any],
+        candidate_dates: list[date],
+        fallback: date | None,
+    ) -> date | None:
+        """从 wave_source_status 精确核验同时具备 daily 与 adj_factor READY 的最新交易日，杜绝虚推。"""
+        if not candidate_dates:
+            return fallback
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT trade_date, COUNT(DISTINCT source_name) "
+                "FROM stock.wave_source_status "
+                "WHERE wave_code = 'W1' AND source_name IN ('daily', 'adj_factor') "
+                "AND status = 'READY' AND trade_date = ANY(%s) "
+                "GROUP BY trade_date",
+                (candidate_dates,),
+            )
+            ready_days = [r[0] for r in cur.fetchall() if int(r[1]) == 2]
+        if not ready_days:
+            return fallback
+        best = max(ready_days)
+        return max(fallback, best) if fallback is not None else best
 
     def is_running_async(self) -> bool:
         with self._bg_lock:
@@ -230,9 +255,9 @@ class WaveOrchestrator:
                     ):
                         sw_cls_df = fetcher.fetch_sw_industry_classify()
                         if hasattr(fetcher, "fetch_sw_industry_members"):
-                            sw_mem_df = fetcher.fetch_sw_industry_members()
+                            sw_mem_df = fetcher.fetch_sw_industry_members(sw_cls_df)
 
-                    # 合并维表入 raw/
+                    # 合并维表入 raw/（显式传 api_name 确保申万目录与成分按合同去重）
                     self.snapshot_manager.merge_df_into_raw(conn, "trade_cal", cal_df)
                     self.snapshot_manager.merge_df_into_raw(
                         conn, "stock_basic", stock_basic_df
@@ -243,11 +268,18 @@ class WaveOrchestrator:
                         )
                     if not sw_cls_df.is_empty():
                         self.snapshot_manager.merge_df_into_raw(
-                            conn, "sw_industry_classify", sw_cls_df
+                            conn,
+                            "sw_industry_classify",
+                            sw_cls_df,
+                            api_name="index_classify",
                         )
                     if not sw_mem_df.is_empty():
                         self.snapshot_manager.merge_df_into_raw(
-                            conn, "sw_industry_members", sw_mem_df
+                            conn,
+                            "sw_industry_members",
+                            sw_mem_df,
+                            api_name="index_member_all",
+                            replace_scope="full_table",
                         )
 
                     # 2. 解析目标区间内的官方开市日并逐日执行 W0/W1 采集
@@ -304,7 +336,9 @@ class WaveOrchestrator:
                         trade_cal_df=cal_df,
                     )
 
-                    latest_td = open_dates[-1] if open_dates else None
+                    latest_td = self._resolve_latest_ready_date(
+                        conn, open_dates, fallback=None
+                    )
                     payloads: dict[str, pl.DataFrame] = {
                         "dims/trade_cal": cal_df,
                         "dims/stock_basic": stock_basic_df,
@@ -424,11 +458,27 @@ class WaveOrchestrator:
                             conn, "trade_cal", cal_new
                         )
                     cal_df = _read_raw_single(raw_root, "trade_cal.parquet")
-                    stock_basic_df = _read_raw_single(raw_root, "stock_basic.parquet")
-                    if norm_codes is not None and not stock_basic_df.is_empty():
-                        stock_basic_df = stock_basic_df.filter(
+                    stock_basic_full = _read_raw_single(raw_root, "stock_basic.parquet")
+                    if norm_codes is not None and not stock_basic_full.is_empty():
+                        full_set = set(
+                            stock_basic_full["ts_code"].cast(pl.String).to_list()
+                        )
+                        norm_set = set(norm_codes)
+                        unknown_codes = sorted(norm_set - full_set)
+                        if unknown_codes:
+                            raise ValueError(
+                                f"run_daily_catchup 包含未知证券代码（拒绝局部覆写全市场）：{unknown_codes[:5]}"
+                            )
+                        if not full_set.issubset(norm_set):
+                            raise ValueError(
+                                "run_daily_catchup 禁止传入部分 ts_codes 真子集走 UPSERT_DATES 覆写全市场截面与水印"
+                                "（如需单股补录请显式使用 UPSERT_SYMBOL_DAY）"
+                            )
+                        stock_basic_df = stock_basic_full.filter(
                             pl.col("ts_code").cast(pl.String).is_in(norm_codes)
                         )
+                    else:
+                        stock_basic_df = stock_basic_full
                     namechange_df = _read_raw_single(raw_root, "namechange.parquet")
                     sw_mem_df = _read_raw_single(
                         raw_root, "sw_industry_members.parquet"
@@ -481,10 +531,11 @@ class WaveOrchestrator:
                     still_missing: list[dict[str, Any]] = []
                     new_date_set = set(new_dates)
                     for td in all_target_dates:
+                        # 若该日已有历史缺失登记（含前次未推末日部分源已 READY），仅补拉缺失源，避免重复消耗配额
                         only_src = (
-                            None
-                            if td in new_date_set
-                            else missing_by_date.get(td, set())
+                            missing_by_date[td]
+                            if td in missing_by_date
+                            else (None if td in new_date_set else set())
                         )
                         day_miss = self._fetch_and_record_w0_w1_for_date(
                             conn,
@@ -496,44 +547,68 @@ class WaveOrchestrator:
                         )
                         still_missing.extend(day_miss)
 
-                    # 4) 覆盖 5 年 1250 根 ACTUAL 估值分位与长停牌窗口（>= 2120 自然日），
-                    #    单次计算复用避免重复跑两遍 price_features，防止估值分位与 missing_cumsum 截断失真
+                    # 4) 仅推进到 daily 与 adj_factor 双 READY 的最新交易日（不因末日失败丢弃已成功前序断档日，也不虚推无因子日）
                     earliest_dirty = all_target_dates[0]
-                    # 仅在最新目标日 daily 有效就绪时才推进 latest_trade_date，防核心源全失败/缺 daily 虚推
-                    latest_target_iso = all_target_dates[-1].isoformat()
-                    latest_daily_missing = any(
-                        m["wave_code"] == "W1"
-                        and m["source_name"] == "daily"
-                        and m["trade_date"] == latest_target_iso
-                        for m in still_missing
+                    latest_td = self._resolve_latest_ready_date(
+                        conn, all_target_dates, fallback=active.latest_trade_date
                     )
-                    latest_td = (
-                        active.latest_trade_date
-                        if latest_daily_missing
-                        else max(active.latest_trade_date, all_target_dates[-1])
+                    # 若无历史缺口补齐且新日期无一达到 daily+adj_factor 双 READY（无论 daily_basic/suspend_d 是否也缺失），
+                    # 直接跳过发布空变更/全 DATA_MISSING 快照
+                    if latest_td == active.latest_trade_date and not missing_by_date:
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        summary = (
+                            f"一键补日未推进最新交易日（仍为 {active.latest_trade_date.isoformat()}）："
+                            f"{len(still_missing)} 项来源待补"
+                        )
+                        finish_job_run(
+                            conn,
+                            job_run_id=job_id,
+                            status="WAIT_SOURCE_READY",
+                            elapsed_ms=elapsed_ms,
+                            snapshot_seq_after=active.snapshot_seq,
+                            summary_text=summary,
+                        )
+                        conn.commit()
+                        return OrchestratorRunResult(
+                            job_run_id=job_id,
+                            job_kind="DAILY_CATCHUP",
+                            status="WAIT_SOURCE_READY",
+                            processed_dates=tuple(all_target_dates),
+                            snapshot_seq=active.snapshot_seq,
+                            snapshot_dir=active.active_snapshot_dir,
+                            missing_sources=tuple(still_missing),
+                            elapsed_ms=elapsed_ms,
+                            summary=summary,
+                        )
+                    compute_end_date = max(
+                        all_target_dates[-1], latest_td or all_target_dates[-1]
                     )
-                    warmup_start = earliest_dirty - timedelta(days=2120)
+
+                    warmup_start = earliest_dirty - timedelta(days=2300)
 
                     daily_win = _read_raw_yearly(
-                        raw_root, "daily", start_date=warmup_start, end_date=latest_td
+                        raw_root,
+                        "daily",
+                        start_date=warmup_start,
+                        end_date=compute_end_date,
                     )
                     adj_win = _read_raw_yearly(
                         raw_root,
                         "adj_factor",
                         start_date=warmup_start,
-                        end_date=latest_td,
+                        end_date=compute_end_date,
                     )
                     basic_win = _read_raw_yearly(
                         raw_root,
                         "daily_basic",
                         start_date=warmup_start,
-                        end_date=latest_td,
+                        end_date=compute_end_date,
                     )
                     susp_win = _read_raw_yearly(
                         raw_root,
                         "suspend_d",
                         start_date=warmup_start,
-                        end_date=latest_td,
+                        end_date=compute_end_date,
                     )
 
                     full_base = build_price_panel(
@@ -543,10 +618,53 @@ class WaveOrchestrator:
                         adj_factor_df=adj_win,
                         suspend_d_df=susp_win,
                         start_date=warmup_start,
-                        end_date=latest_td,
+                        end_date=compute_end_date,
                         ts_codes=norm_codes,
                     )
-                    all_feats = compute_price_features_panel(full_base)
+                    # 从活跃快照继承截断点 warmup_start 之前的 missing_cumsum 偏移量，防止 2120 日窗口归零跳变
+                    missing_offsets: dict[str, int] = {}
+                    prev_pf_root = (
+                        self.config.snapshots_root
+                        / active.active_snapshot_dir
+                        / "price_features_by_sym"
+                    )
+                    prev_pf_files = []
+                    if prev_pf_root.is_dir():
+                        for p in sorted(prev_pf_root.glob("year=*/part.parquet")):
+                            y_tag = p.parent.name
+                            if y_tag.startswith("year="):
+                                try:
+                                    if int(y_tag[5:]) > warmup_start.year:
+                                        continue
+                                except ValueError:
+                                    pass
+                            prev_pf_files.append(p)
+                    if prev_pf_files:
+                        prev_pf_hist = (
+                            pl.scan_parquet([str(p) for p in prev_pf_files])
+                            .select(["ts_code", "trade_date", "missing_cumsum"])
+                            .filter(pl.col("trade_date") < warmup_start)
+                            .group_by("ts_code")
+                            .agg(
+                                pl.col("missing_cumsum")
+                                .sort_by("trade_date")
+                                .last()
+                                .alias("mc")
+                            )
+                            .collect()
+                        )
+                        for rec in prev_pf_hist.iter_rows(named=True):
+                            if rec["mc"] is not None:
+                                missing_offsets[str(rec["ts_code"])] = int(rec["mc"])
+
+                    all_feats = compute_price_features_incremental(
+                        prior_base_panel=pl.DataFrame(),
+                        new_base_panel=full_base,
+                        target_start_date=warmup_start,
+                        warmup_sessions=2300,
+                        trade_cal_df=cal_df,
+                        missing_cumsum_offsets=missing_offsets,
+                    )
                     dirty_feats = all_feats.filter(
                         pl.col("trade_date") >= earliest_dirty
                     )
@@ -724,7 +842,7 @@ class WaveOrchestrator:
         if "daily" in target_sources:
             daily_ok = True
             try:
-                d_df = _filter_codes(fetcher.fetch_daily(trade_date))
+                d_df = _filter_codes(fetcher.fetch_daily(trade_date=trade_date))
                 if d_df.is_empty():
                     daily_ok = False
                     upsert_wave_source_status(
@@ -781,7 +899,7 @@ class WaveOrchestrator:
         # Step 2: 在 daily 之后执行 W0_EOD_VERIFY（拉取 suspend_d，合法空记 LEGALLY_EMPTY）
         if "suspend_d" in target_sources and hasattr(fetcher, "fetch_suspend_d"):
             try:
-                s_df = _filter_codes(fetcher.fetch_suspend_d(trade_date))
+                s_df = _filter_codes(fetcher.fetch_suspend_d(trade_date=trade_date))
                 if not s_df.is_empty():
                     self.snapshot_manager.merge_df_into_raw(conn, "suspend_d", s_df)
                     upsert_wave_source_status(
@@ -848,7 +966,7 @@ class WaveOrchestrator:
                 continue
             try:
                 fn = getattr(fetcher, method_name)
-                src_df = _filter_codes(fn(trade_date))
+                src_df = _filter_codes(fn(trade_date=trade_date))
                 if src_df.is_empty():
                     upsert_wave_source_status(
                         conn,

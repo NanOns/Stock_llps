@@ -52,8 +52,9 @@ def compute_rps_cross_section(
         return out
 
     valid_vals = arr[valid_idx]
-    if bucket_precision > 0.0:
-        # 1e-9 量化分桶（B 类量化精度调整：防复权尾差拆散涨停并列；保留 float64 避免 int64 溢出）
+    max_abs = float(np.max(np.abs(valid_vals))) if n_valid > 0 else 0.0
+    if bucket_precision > 0.0 and max_abs < 1e6:
+        # 1e-9 量化分桶（防复权尾差拆散涨停并列；大数域 >=1e6 跳过防 float64 尾数精度溢出）
         quantized = np.rint(valid_vals / bucket_precision)
     else:
         quantized = valid_vals
@@ -301,10 +302,37 @@ def compute_thermometer_pct250_series(
     *,
     window: int = 250,
     min_samples: int = 250,
+    strict_contiguous: bool = False,
 ) -> np.ndarray:
-    """计算市场温度计 250 日中秩分位序列（0–100）。"""
+    """计算市场温度计 250 日中秩分位序列（0–100）。strict_contiguous=True 时遇 NaN 缺口清空缓冲。"""
     arr_v = np.ascontiguousarray(values, dtype=np.float64)
-    return _thermometer_pct250_numba(arr_v, int(window), int(min_samples))
+    if not strict_contiguous:
+        return _thermometer_pct250_numba(arr_v, int(window), int(min_samples))
+    n = arr_v.shape[0]
+    out = np.full(n, np.nan, dtype=np.float64)
+    buf = np.empty(n, dtype=np.float64)
+    buf_len = 0
+    for i in range(n):
+        cur = arr_v[i]
+        if not math.isfinite(cur):
+            buf_len = 0
+            continue
+        buf[buf_len] = cur
+        buf_len += 1
+        if buf_len < min_samples:
+            continue
+        start = buf_len - window if buf_len > window else 0
+        cnt = buf_len - start
+        less = 0
+        equal = 0
+        for k in range(start, buf_len):
+            v = buf[k]
+            if v < cur:
+                less += 1
+            elif v == cur:
+                equal += 1
+        out[i] = 100.0 * (less + 0.5 * equal) / float(cnt)
+    return out
 
 
 def compute_valuation_pct5y_df(

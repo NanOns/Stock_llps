@@ -42,6 +42,7 @@ from stock_a.pro_v2.lake.view_comments import (
 from stock_a.pro_v2.scheduler.pg_state import (
     assert_lock_alive,
     cleanup_expired_leases,
+    connect_v2,
     get_active_snapshot,
     list_active_leased_snapshots,
     set_active_snapshot,
@@ -62,6 +63,60 @@ YEAR_PARTITIONED_SNAPSHOT_TABLES: frozenset[str] = frozenset(
         "symbol_details/top10",
     }
 )
+
+# 派生表显式主日期列注册表（严禁猜测或退化为全表/整分区覆写）
+TABLE_DATE_COL: dict[str, str] = {
+    "dims/trade_cal": "trade_date",
+    "dims/security_alias_map": "effective_start",
+    "dims/namechange": "start_date",
+    "dims/sw_industry_members": "in_date",
+    "price_features_by_sym": "trade_date",
+    "daily_cross_section": "trade_date",
+    "d2_episode_state": "trade_date",
+    "r03_frozen_baskets": "trade_date",
+    "limit_events": "trade_date",
+    "limit_board_coverage_day": "trade_date",
+    "sector_daily_metrics": "trade_date",
+    "tdx_gn_today_only": "observed_date",
+    "market_thermometer": "trade_date",
+    "symbol_details/moneyflow_margin": "trade_date",
+    "symbol_details/top_list_inst": "trade_date",
+    "symbol_details/block_trade": "trade_date",
+    "symbol_details/top10": "end_date",
+    "symbol_details/fundamentals_pit": "pit_ann_date",
+    "symbol_details/dividend": "ann_date",
+    "symbol_details/forecast_express": "pit_ann_date",
+    "symbol_details/holdernumber": "ann_date",
+    "symbol_details/holdertrade": "ann_date",
+    "symbol_details/pledge": "end_date",
+    "symbol_details/repurchase": "ann_date",
+}
+
+# UPSERT_SYMBOL_DAY 显式替换键（复合键表按真实业务键替换，避免误删同股同日他项）
+TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
+    "price_features_by_sym": ("ts_code", "trade_date"),
+    "daily_cross_section": ("ts_code", "trade_date"),
+    "d2_episode_state": ("ts_code", "trade_date", "episode_id"),
+    "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
+    "limit_events": ("ts_code", "trade_date"),
+    "symbol_details/moneyflow_margin": ("ts_code", "trade_date"),
+    "symbol_details/top_list_inst": ("ts_code", "trade_date"),
+    "symbol_details/block_trade": ("ts_code", "trade_date"),
+    "symbol_details/top10": ("ts_code", "end_date"),
+    "symbol_details/fundamentals_pit": ("ts_code", "pit_ann_date", "end_date"),
+    "symbol_details/dividend": ("ts_code", "ann_date", "end_date"),
+    "symbol_details/forecast_express": (
+        "ts_code",
+        "source_kind",
+        "end_date",
+        "pit_ann_date",
+    ),
+    "symbol_details/holdernumber": ("ts_code", "ann_date", "end_date"),
+    "symbol_details/holdertrade": ("ts_code", "ann_date"),
+    "symbol_details/pledge": ("ts_code", "end_date"),
+    "symbol_details/repurchase": ("ts_code", "ann_date"),
+}
+
 
 # 不属于快照目录内的独立冻结表
 EXTERNAL_SNAPSHOT_TABLES: frozenset[str] = frozenset({"w1_core_freeze"})
@@ -363,11 +418,32 @@ class SnapshotManager:
         incoming_df: pl.DataFrame,
         *,
         api_name: str | None = None,
-        replace_scope: str = "auto",
+        replace_scope: str = "dedup_merge",
+        clear_dates: Sequence[date] | None = None,
     ) -> list[Path]:
-        """在 PG 发布锁保护下将新采集数据原子合并进 raw/（支持单文件、年分区、16 哈希分桶与整日/按股日替换）。"""
+        """在 PG 发布锁保护下将新采集数据原子合并进 raw/。
+
+        replace_scope 显式契约：
+        - dedup_merge：普通去重合并域；
+        - full_table：单文件维表全量修订原子替换（撤回上游已删除旧区间）；
+        - full_day / symbol_day：top_inst 与 block_trade 必须显式二选一，严禁隐式 auto 误删全市场；
+        - 若全市场重拉返回合法空日，通过 clear_dates 显式清空指定日期旧脏行。
+        """
         assert_lock_alive(conn)
-        if incoming_df.is_empty():
+        valid_scopes = {"dedup_merge", "full_table", "full_day", "symbol_day"}
+        if replace_scope not in valid_scopes:
+            raise ValueError(
+                f"非法 raw 合并模式：{replace_scope}（已废除隐式 auto），允许值：{sorted(valid_scopes)}"
+            )
+        if domain in {"block_trade", "top_inst"} and replace_scope not in {
+            "full_day",
+            "symbol_day",
+        }:
+            raise ValueError(
+                f"域 {domain} 必须显式指定 replace_scope='full_day' 或 'symbol_day'，拒绝隐式整日覆盖"
+            )
+        clear_list = list(clear_dates or ())
+        if incoming_df.is_empty() and not clear_list:
             return []
         spec_key = api_name or domain
         dedup_keys = (
@@ -379,40 +455,78 @@ class SnapshotManager:
         # 1. 单文件表
         if domain in SINGLE_FILE_RAW_DOMAINS:
             target = self.config.raw_root / SINGLE_FILE_RAW_DOMAINS[domain]
-            merged = self._merge_with_existing(target, incoming_df, dedup_keys)
+            if replace_scope == "full_table":
+                if incoming_df.is_empty():
+                    raise ValueError(
+                        f"单文件维表 {domain} full_table 拒绝传入空表静默清空历史"
+                    )
+                keys = [k for k in dedup_keys if k in incoming_df.columns]
+                merged = (
+                    incoming_df.unique(subset=keys, keep="last", maintain_order=True)
+                    if keys
+                    else incoming_df
+                )
+            else:
+                merged = self._merge_with_existing(target, incoming_df, dedup_keys)
             atomic_write_parquet(merged, target)
             return [target]
 
-        # 2. 年分区表（block_trade 与 top_inst 走显式整日或按股当日替换，杜绝 anti_join 误删与 seq_no 残留）
+        # 2. 年分区表（block_trade 与 top_inst 走显式整日或按股当日替换，杜绝误删与 seq_no 残留）
         if domain in YEAR_PARTITIONED_RAW_DOMAINS:
-            if "trade_date" not in incoming_df.columns:
+            if not incoming_df.is_empty() and "trade_date" not in incoming_df.columns:
                 raise ValueError(f"年分区域 {domain} 缺少 trade_date 列")
-            with_year = incoming_df.with_columns(
-                pl.col("trade_date").dt.year().alias("_part_year")
-            )
             written: list[Path] = []
-            for (year_val,), part_df in with_year.group_by(
-                "_part_year", maintain_order=True
-            ):
-                if year_val is None:
-                    continue
-                clean_part = part_df.drop("_part_year")
-                target = (
-                    self.config.raw_root
-                    / domain
-                    / f"year={int(year_val):04d}"
-                    / "part.parquet"
+            touched_years: set[int] = set(d.year for d in clear_list)
+            grouped: dict[int, pl.DataFrame] = {}
+            if not incoming_df.is_empty():
+                with_year = incoming_df.with_columns(
+                    pl.col("trade_date").dt.year().alias("_part_year")
                 )
+                for (year_val,), part_df in with_year.group_by(
+                    "_part_year", maintain_order=True
+                ):
+                    if year_val is None:
+                        continue
+                    yv = int(year_val)
+                    grouped[yv] = part_df.drop("_part_year")
+                    touched_years.add(yv)
+            clear_by_year: dict[int, list[date]] = {}
+            for d in clear_list:
+                clear_by_year.setdefault(d.year, []).append(d)
+
+            for yv in sorted(touched_years):
+                target = (
+                    self.config.raw_root / domain / f"year={yv:04d}" / "part.parquet"
+                )
+                clean_part = grouped.get(yv)
+                y_clears = clear_by_year.get(yv, [])
                 if domain in {"block_trade", "top_inst"}:
+                    if clean_part is None or clean_part.is_empty():
+                        if target.is_file() and y_clears:
+                            old_df = pl.read_parquet(target)
+                            kept = old_df.filter(~pl.col("trade_date").is_in(y_clears))
+                            atomic_write_parquet(kept, target)
+                            written.append(target)
+                        continue
                     if replace_scope == "symbol_day":
                         merged = self._replace_symbol_days_with_existing(
                             target, clean_part
                         )
                     else:
                         merged = self._replace_days_with_existing(
-                            target, clean_part, day_col="trade_date"
+                            target,
+                            clean_part,
+                            day_col="trade_date",
+                            extra_clear_days=y_clears,
                         )
                 else:
+                    if clean_part is None or clean_part.is_empty():
+                        if target.is_file() and y_clears:
+                            old_df = pl.read_parquet(target)
+                            kept = old_df.filter(~pl.col("trade_date").is_in(y_clears))
+                            atomic_write_parquet(kept, target)
+                            written.append(target)
+                        continue
                     merged = self._merge_with_existing(target, clean_part, dedup_keys)
                 atomic_write_parquet(merged, target)
                 written.append(target)
@@ -455,14 +569,18 @@ class SnapshotManager:
         *,
         api_name: str | None = None,
         delete_inbox_after_merge: bool = True,
-        replace_scope: str = "auto",
+        replace_scope: str = "dedup_merge",
     ) -> list[Path]:
-        """在 PG 发布锁内一次性归并多个 _inbox 小分片至 raw/，消除写放大并按需清理已归并分片。"""
+        """在 PG 发布锁内一次性归并多个 _inbox 小分片至 raw/；缺任何分片文件直接硬报错。"""
         assert_lock_alive(conn)
-        existing_files = [p for p in inbox_files if p.is_file()]
-        if not existing_files:
+        missing_files = [str(p) for p in inbox_files if not p.is_file()]
+        if missing_files:
+            raise FileNotFoundError(
+                f"域 {domain} 归并中止：以下 _inbox 分片物理文件缺失：{missing_files[:5]}"
+            )
+        if not inbox_files:
             return []
-        frames = [pl.read_parquet(p) for p in existing_files]
+        frames = [pl.read_parquet(p) for p in inbox_files]
         non_empty = [f for f in frames if not f.is_empty()]
         written: list[Path] = []
         if non_empty:
@@ -475,7 +593,7 @@ class SnapshotManager:
                 replace_scope=replace_scope,
             )
         if delete_inbox_after_merge:
-            for p in existing_files:
+            for p in inbox_files:
                 try:
                     p.unlink()
                 except OSError:
@@ -502,7 +620,11 @@ class SnapshotManager:
 
     @staticmethod
     def _replace_days_with_existing(
-        target: Path, incoming: pl.DataFrame, *, day_col: str
+        target: Path,
+        incoming: pl.DataFrame,
+        *,
+        day_col: str,
+        extra_clear_days: Sequence[date] = (),
     ) -> pl.DataFrame:
         """按整日先删后插替换（全市场整日拉取时使用，严禁 anti_join 误删合法同笔）。"""
         if not target.is_file():
@@ -510,7 +632,10 @@ class SnapshotManager:
         old_df = pl.read_parquet(target)
         if old_df.is_empty():
             return incoming
-        incoming_days = incoming[day_col].drop_nulls().unique().to_list()
+        incoming_days = list(
+            set(incoming[day_col].drop_nulls().unique().to_list())
+            | set(extra_clear_days)
+        )
         if not incoming_days:
             return old_df
         kept_old = old_df.filter(~pl.col(day_col).is_in(incoming_days))
@@ -542,7 +667,7 @@ class SnapshotManager:
         conn: psycopg.Connection[Any],
         *,
         table_payloads: dict[str, pl.DataFrame | dict[int, pl.DataFrame]] | None = None,
-        write_mode: str = "FULL_PARTITION",
+        write_mode: str = "UPSERT_DATES",
         clear_ranges: dict[str, Sequence[date]] | None = None,
         latest_trade_date: date | None = None,
         job_run_id: int | None = None,
@@ -550,10 +675,10 @@ class SnapshotManager:
     ) -> SnapshotPublishResult:
         """在 PG 发布锁内原子构建、硬链接复用、补 0 行占位并发布新不可变快照。
 
-        write_mode 显式写模式（防止日常日更/断档补日误覆写整年历史）：
-        - FULL_PARTITION：按整表或整年分区替换；
+        write_mode 显式写模式（默认安全模式 UPSERT_DATES，防漏传误覆写整年历史）：
         - UPSERT_DATES：与父快照未触及日期合并后再写（断档日更/跨年更新/单源缺日补齐默认模式）；
-        - UPSERT_SYMBOL_DAY：按 (ts_code, 日期) 精准合并父快照；
+        - FULL_PARTITION：按整表或整年分区替换；
+        - UPSERT_SYMBOL_DAY：按显式业务键（ts_code+日期/复合键）精准合并父快照；
         - CLEAR_RANGE：配合 clear_ranges 显式清除指定日期，空表不静默删旧日。
         """
         assert_lock_alive(conn)
@@ -652,10 +777,31 @@ class SnapshotManager:
 
                 # 年分区表：按脏年份写出新数据，未脏年份通过 safe_hardlink_or_copy 零拷贝复用
                 dirty_years: dict[int, pl.DataFrame] = {}
+                date_col_spec = TABLE_DATE_COL.get(table_name)
                 if isinstance(payload, dict):
-                    dirty_years = {int(y): df for y, df in payload.items()}
+                    for y_key, y_df in payload.items():
+                        yv_int = int(y_key)
+                        sanitized_y = sanitize_df(y_df, table_name)
+                        if (
+                            date_col_spec
+                            and not sanitized_y.is_empty()
+                            and date_col_spec in sanitized_y.columns
+                        ):
+                            years_present = (
+                                sanitized_y[date_col_spec]
+                                .dt.year()
+                                .drop_nulls()
+                                .unique()
+                                .to_list()
+                            )
+                            mismatched = [y for y in years_present if int(y) != yv_int]
+                            if mismatched:
+                                raise ValueError(
+                                    f"表 {table_name} 分区键 year={yv_int} 与 DataFrame 实际年份不符：{mismatched}"
+                                )
+                        dirty_years[yv_int] = sanitized_y
                 elif isinstance(payload, pl.DataFrame):
-                    date_col = (
+                    date_col = date_col_spec or (
                         "trade_date"
                         if "trade_date" in payload.columns
                         else ("end_date" if "end_date" in payload.columns else None)
@@ -756,20 +902,62 @@ class SnapshotManager:
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
             if locals().get("renamed") and target_dir.exists():
-                orphan_trash = (
-                    self.config.trash_root
-                    / f"{snapshot_name}_orphan_{uuid.uuid4().hex[:6]}"
-                )
+                # 严禁在 commit 结果未知（如服务端已提交但客户端断连）时盲删 target_dir 毁湖！
+                commit_state: str = "UNKNOWN"
                 try:
-                    os.rename(target_dir, orphan_trash)
-                    shutil.rmtree(orphan_trash, ignore_errors=True)
-                except OSError:
-                    shutil.rmtree(target_dir, ignore_errors=True)
+                    with connect_v2(config=self.config, read_only=True) as probe_conn:
+                        cur_active = get_active_snapshot(probe_conn)
+                    commit_state = (
+                        "COMMITTED"
+                        if (
+                            cur_active is not None
+                            and cur_active.active_snapshot_dir == snapshot_name
+                        )
+                        else "NOT_COMMITTED"
+                    )
+                except psycopg.Error:
+                    commit_state = "UNKNOWN"
+
+                if commit_state == "COMMITTED":
+                    latest_views_path = self.config.lake_root / "latest_views.sql"
+                    try:
+                        sql_text = render_latest_views_sql(
+                            self.config.snapshots_root, snapshot_name
+                        )
+                        _atomic_write_text(sql_text, latest_views_path)
+                    except OSError:
+                        pass
+                    return SnapshotPublishResult(
+                        snapshot_dir=snapshot_name,
+                        snapshot_seq=next_seq,
+                        latest_trade_date=effective_trade_date,
+                        reused_files=reused_files,
+                        written_files=written_files,
+                        placeholder_files=placeholder_files,
+                        latest_views_sql=latest_views_path,
+                    )
+                if commit_state == "NOT_COMMITTED":
+                    orphan_trash = (
+                        self.config.trash_root
+                        / f"{snapshot_name}_orphan_{uuid.uuid4().hex[:6]}"
+                    )
+                    try:
+                        os.rename(target_dir, orphan_trash)
+                        shutil.rmtree(orphan_trash, ignore_errors=True)
+                    except OSError:
+                        shutil.rmtree(target_dir, ignore_errors=True)
+                # commit_state == "UNKNOWN" 时保留 target_dir，留待下轮核查与 GC，绝不盲删
             raise
 
         latest_views_path = self.config.lake_root / "latest_views.sql"
-        sql_text = render_latest_views_sql(self.config.snapshots_root, snapshot_name)
-        _atomic_write_text(sql_text, latest_views_path)
+        try:
+            sql_text = render_latest_views_sql(
+                self.config.snapshots_root, snapshot_name
+            )
+            _atomic_write_text(sql_text, latest_views_path)
+        except OSError:
+            # 视图文件刷新失败仅保留待刷新态，严禁把已提交 PG 事务的任务标 FAILED
+            pass
 
         return SnapshotPublishResult(
             snapshot_dir=snapshot_name,
@@ -790,7 +978,7 @@ class SnapshotManager:
         write_mode: str,
         clear_dates: Sequence[date] = (),
     ) -> pl.DataFrame:
-        """按显式写模式合并父快照与新数据，防止局部增量误覆写整年/整表。"""
+        """按显式写模式合并父快照与新数据，严禁无键/无日期列时静默退化为全表/整分区覆写。"""
         sanitized_new = (
             sanitize_df(incoming_df, table_name)
             if incoming_df is not None
@@ -804,14 +992,14 @@ class SnapshotManager:
         else:
             old_df = sanitize_df(pl.DataFrame(), table_name)
 
-        date_col = (
-            "trade_date"
-            if "trade_date" in old_df.columns
-            else ("end_date" if "end_date" in old_df.columns else None)
-        )
-
-        if clear_dates and date_col and not old_df.is_empty():
-            old_df = old_df.filter(~pl.col(date_col).is_in(list(clear_dates)))
+        date_col = TABLE_DATE_COL.get(table_name)
+        if clear_dates:
+            if date_col is None or date_col not in old_df.columns:
+                raise ValueError(
+                    f"表 {table_name} 未登记日期列，禁止执行 CLEAR_RANGE / clear_dates"
+                )
+            if not old_df.is_empty():
+                old_df = old_df.filter(~pl.col(date_col).is_in(list(clear_dates)))
 
         if write_mode == "CLEAR_RANGE":
             if sanitized_new.is_empty():
@@ -826,7 +1014,11 @@ class SnapshotManager:
             return old_df
 
         if write_mode == "UPSERT_DATES":
-            if old_df.is_empty() or date_col is None:
+            if date_col is None or date_col not in old_df.columns:
+                raise ValueError(
+                    f"表 {table_name} 未登记主日期列，禁止使用 UPSERT_DATES（防止静默覆写整表）"
+                )
+            if old_df.is_empty():
                 return sanitized_new
             touch_days = sanitized_new[date_col].drop_nulls().unique().to_list()
             kept_old = (
@@ -841,17 +1033,22 @@ class SnapshotManager:
             )
 
         if write_mode == "UPSERT_SYMBOL_DAY":
-            if old_df.is_empty() or date_col is None or "ts_code" not in old_df.columns:
+            key_cols = TABLE_SYMBOL_DAY_KEYS.get(table_name)
+            if key_cols is None or any(c not in old_df.columns for c in key_cols):
+                raise ValueError(
+                    f"表 {table_name} 不支持 UPSERT_SYMBOL_DAY（缺少 ts_code 或显式业务键，禁止退化整分区替换）"
+                )
+            if old_df.is_empty():
                 return sanitized_new
-            key_df = sanitized_new.select(["ts_code", date_col]).unique()
-            kept_old = old_df.join(key_df, on=["ts_code", date_col], how="anti")
+            key_df = sanitized_new.select(list(key_cols)).unique()
+            kept_old = old_df.join(key_df, on=list(key_cols), how="anti")
             return (
                 pl.concat([kept_old, sanitized_new], how="diagonal_relaxed")
                 if not kept_old.is_empty()
                 else sanitized_new
             )
 
-        return sanitized_new
+        raise ValueError(f"未处理的快照写模式：{write_mode}")
 
     # ---------- 跨进程读租约保护与 _trash 安全延迟 GC ----------
     def gc_snapshots(
@@ -919,6 +1116,14 @@ class SnapshotManager:
 
         for name, _, _ in candidates:
             if name in protected:
+                kept.append(name)
+                continue
+            # 移动前二次复核 PG 活跃快照指针与未过期租约，消除 TOCTOU 误删竞态
+            fresh_active = get_active_snapshot(conn)
+            fresh_leases = list_active_leased_snapshots(conn)
+            if (
+                fresh_active is not None and name == fresh_active.active_snapshot_dir
+            ) or (name in fresh_leases):
                 kept.append(name)
                 continue
             src_path = self.config.snapshots_root / name

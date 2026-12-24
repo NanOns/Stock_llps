@@ -16,7 +16,7 @@ from typing import Any
 import polars as pl
 import psycopg
 
-from stock_a.pro_v2.client.rate_limiter import TushareDailyQuotaError
+from stock_a.pro_v2.client.rate_limiter import TushareDailyQuotaError, today_shanghai
 from stock_a.pro_v2.client.tushare_fin_chip_fetcher import TushareFinChipFetcher
 from stock_a.pro_v2.client.tushare_market_fetcher import (
     TushareMarketFetcher,
@@ -161,10 +161,19 @@ def _chunk_list(items: Sequence[str], size: int) -> list[list[str]]:
     return [list(items[i : i + step]) for i in range(0, len(items), step)]
 
 
-def _shard_key_for_batch(idx: int, batch_codes: Sequence[str]) -> str:
-    """将分片键绑定到实际股票成员集合指纹，防止换池或改批大小时盲目跳过旧 b0000。"""
-    canonical = ",".join(sorted(batch_codes))
-    digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()[:8]
+def _shard_key_for_batch(
+    idx: int,
+    batch_codes: Sequence[str],
+    *,
+    domain: str = "",
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> str:
+    """将分片键绑定到域、日期窗口与实际股票成员集合指纹，防止换池/改批大小/改日期范围时盲跳旧 MERGED。"""
+    s_str = start_date.isoformat() if start_date is not None else "OPEN"
+    e_str = end_date.isoformat() if end_date is not None else "OPEN"
+    canonical = f"{domain}|{s_str}|{e_str}|{','.join(sorted(batch_codes))}"
+    digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()[:12]
     return f"b{idx:04d}_{digest}"
 
 
@@ -220,19 +229,23 @@ class BackfillRunner:
         domain: str,
         batch_window_id: str,
         pending_shards: list[tuple[str, Path, int]],
-        replace_scope: str = "auto",
+        replace_scope: str = "dedup_merge",
     ) -> int:
-        """获取发布锁一次性归并 _inbox 分片进 raw/；正行数分片物理文件缺失立即硬报错，绝不静默标 MERGED。"""
+        """获取发布锁一次性归并 _inbox 分片进 raw/；任何分片缺失物理文件或行数失配一律硬报错，严禁标 MERGED。"""
         if not pending_shards:
             return 0
         files: list[Path] = []
         for shard_key, path, row_count in pending_shards:
             if not path.is_file():
-                if row_count > 0:
-                    raise FileNotFoundError(
-                        f"分片 {domain}/{batch_window_id}/{shard_key} 预期 {row_count} 行但物理文件缺失：{path}"
-                    )
-                continue
+                raise FileNotFoundError(
+                    f"分片 {domain}/{batch_window_id}/{shard_key} 预期 {row_count} 行但物理文件缺失（含 0 行完成证据）：{path}"
+                )
+            actual_df = pl.read_parquet(path)
+            if actual_df.height != row_count:
+                raise ValueError(
+                    f"分片 {domain}/{batch_window_id}/{shard_key} 物理行数与账本不符："
+                    f"实际 {actual_df.height} != 预期 {row_count} ({path})"
+                )
             files.append(path)
         with publish_lock_guard(conn):
             self.snapshot_manager.merge_inbox_files_into_raw(
@@ -268,10 +281,16 @@ class BackfillRunner:
         batch_window_id: str,
         ts_codes: Sequence[str],
         fetch_one_fn: Callable[[str], pl.DataFrame],
+        window_start: date | None = None,
+        window_end: date | None = None,
+        replace_scope: str | None = None,
         conn: psycopg.Connection[Any] | None = None,
     ) -> DomainRunStats:
         """对单个按股采集域执行两级刷盘（每 inbox_batch_size 股写 _inbox，每 merge_every_stocks 股锁内合桶）。"""
         t0 = time.monotonic()
+        eff_scope = replace_scope or (
+            "symbol_day" if domain in {"top_inst", "block_trade"} else "dedup_merge"
+        )
         stats = DomainRunStats(domain=domain, status="RUNNING")
         own_conn = conn is None
         pg_conn = (
@@ -291,7 +310,13 @@ class BackfillRunner:
             accumulated_stocks = 0
 
             for idx, batch_codes in enumerate(batches):
-                shard_key = _shard_key_for_batch(idx, batch_codes)
+                shard_key = _shard_key_for_batch(
+                    idx,
+                    batch_codes,
+                    domain=domain,
+                    start_date=window_start,
+                    end_date=window_end,
+                )
                 cp = existing.get(shard_key)
                 if cp is not None and cp.status == "MERGED":
                     stats.batches_skipped_merged += 1
@@ -314,6 +339,7 @@ class BackfillRunner:
                                 domain=domain,
                                 batch_window_id=batch_window_id,
                                 pending_shards=pending_inbox,
+                                replace_scope=eff_scope,
                             )
                             stats.merge_count += 1
                             pending_inbox.clear()
@@ -375,6 +401,7 @@ class BackfillRunner:
                         domain=domain,
                         batch_window_id=batch_window_id,
                         pending_shards=pending_inbox,
+                        replace_scope=eff_scope,
                     )
                     stats.merge_count += 1
                     pending_inbox.clear()
@@ -387,6 +414,7 @@ class BackfillRunner:
                     domain=domain,
                     batch_window_id=batch_window_id,
                     pending_shards=pending_inbox,
+                    replace_scope=eff_scope,
                 )
                 stats.merge_count += 1
                 pending_inbox.clear()
@@ -412,7 +440,7 @@ class BackfillRunner:
         """跨接口交错调度按股域，防单一财务接口连续触发单接口限频；遵循两级刷盘协议。"""
         f_start = start_date or self.config.regime_calendar.fundamentals_start
         m_start = chips_start_date or self.config.regime_calendar.market_daily_start
-        e_dt = end_date or date.today()
+        e_dt = end_date or today_shanghai()
         fetchers: dict[str, Callable[[str], pl.DataFrame]] = {
             "income": lambda c: self.fin_chip_fetcher.fetch_income(
                 c, start_date=f_start, end_date=e_dt
@@ -460,8 +488,22 @@ class BackfillRunner:
             acc_stocks: dict[str, int] = {d: 0 for d in domains}
 
             for idx, batch_codes in enumerate(batches):
-                shard_key = _shard_key_for_batch(idx, batch_codes)
                 for domain in domains:
+                    d_start = (
+                        m_start
+                        if domain == "top10_floatholders"
+                        else (
+                            None if domain in {"dividend", "pledge_stat"} else f_start
+                        )
+                    )
+                    d_end = None if domain in {"dividend", "pledge_stat"} else e_dt
+                    shard_key = _shard_key_for_batch(
+                        idx,
+                        batch_codes,
+                        domain=domain,
+                        start_date=d_start,
+                        end_date=d_end,
+                    )
                     st = results[domain]
                     if st.status == "SUSPENDED_QUOTA":
                         continue
@@ -483,6 +525,17 @@ class BackfillRunner:
                                 (shard_key, inbox_abs, cp.row_count)
                             )
                             acc_stocks[domain] += len(batch_codes)
+                            if acc_stocks[domain] >= self.merge_every_stocks:
+                                self._flush_pending_inbox(
+                                    pg_conn,
+                                    domain=domain,
+                                    batch_window_id=batch_window_id,
+                                    pending_shards=pending_map[domain],
+                                    replace_scope="dedup_merge",
+                                )
+                                st.merge_count += 1
+                                pending_map[domain].clear()
+                                acc_stocks[domain] = 0
                             continue
 
                     fn = fetchers[domain]
@@ -635,7 +688,11 @@ class BackfillRunner:
             sw_mem_df = self.market_fetcher.fetch_sw_industry_members(sw_cls_df)
             with publish_lock_guard(conn):
                 self.snapshot_manager.merge_df_into_raw(
-                    conn, "sw_industry_members", sw_mem_df, api_name="index_member_all"
+                    conn,
+                    "sw_industry_members",
+                    sw_mem_df,
+                    api_name="index_member_all",
+                    replace_scope="full_table",
                 )
             _record("index_member_all", sw_mem_df, int((time.monotonic() - t0) * 1000))
 
@@ -693,6 +750,8 @@ class BackfillRunner:
                     batch_window_id=batch_window_id,
                     ts_codes=codes,
                     fetch_one_fn=fn,
+                    window_start=start_date,
+                    window_end=end_date,
                     conn=conn,
                 )
                 report[dom] = {
@@ -746,7 +805,9 @@ class BackfillRunner:
                 [self.market_fetcher.fetch_top_inst(trade_date=d) for d in recent_open]
             )
             with publish_lock_guard(conn):
-                self.snapshot_manager.merge_df_into_raw(conn, "top_inst", ti_df)
+                self.snapshot_manager.merge_df_into_raw(
+                    conn, "top_inst", ti_df, replace_scope="full_day"
+                )
             _record("top_inst", ti_df, int((time.monotonic() - t0) * 1000))
 
             t0 = time.monotonic()
@@ -757,7 +818,9 @@ class BackfillRunner:
                 ]
             )
             with publish_lock_guard(conn):
-                self.snapshot_manager.merge_df_into_raw(conn, "block_trade", bt_df)
+                self.snapshot_manager.merge_df_into_raw(
+                    conn, "block_trade", bt_df, replace_scope="full_day"
+                )
             _record("block_trade", bt_df, int((time.monotonic() - t0) * 1000))
 
             # 4. 跨接口交错拉取 7 个按股财报/筹码域 (#19, #20, #21, #22, #23, #27, #29)
@@ -816,6 +879,10 @@ class BackfillRunner:
                     batch_window_id=batch_window_id,
                     ts_codes=codes,
                     fetch_one_fn=fn,
+                    window_start=f_start
+                    if dom in {"forecast", "express"}
+                    else start_date,
+                    window_end=end_date,
                     conn=conn,
                 )
                 report[dom] = {

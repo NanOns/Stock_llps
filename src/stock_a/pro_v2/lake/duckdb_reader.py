@@ -23,9 +23,11 @@ from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
 from stock_a.pro_v2.lake.snapshot_manager import YEAR_PARTITIONED_SNAPSHOT_TABLES
 from stock_a.pro_v2.scheduler.pg_state import (
     SnapshotLease,
+    acquire_publish_lock_shared,
     acquire_snapshot_lease,
     connect_v2,
     get_active_snapshot,
+    release_publish_lock_shared,
     release_snapshot_lease,
     renew_snapshot_lease,
 )
@@ -240,25 +242,30 @@ class DuckDBReader:
             pg_conn: psycopg.Connection[Any],
         ) -> tuple[Any, SnapshotLease]:
             for _ in range(2):
-                act = get_active_snapshot(pg_conn)
-                if act is None:
-                    raise LakeUninitializedError("数据湖尚未发布任何不可变快照")
-                ls = acquire_snapshot_lease(
-                    pg_conn,
-                    snapshot_dir=act.active_snapshot_dir,
-                    ttl_seconds=ttl,
-                )
-                pg_conn.commit()
-                # 二次复核：确保租约登记后快照目录真实存在且未被并发 GC 移走
-                snap_root = self.config.snapshots_root / act.active_snapshot_dir
-                if snap_root.is_dir():
-                    return act, ls
-                release_snapshot_lease(
-                    pg_conn,
-                    snapshot_dir=ls.snapshot_dir,
-                    lease_token=ls.lease_token,
-                )
-                pg_conn.commit()
+                # 登记读租约与目录可读复核期间短暂持共享顾问锁，与 GC 排他锁严格互斥且不阻断并发读
+                acquire_publish_lock_shared(pg_conn)
+                try:
+                    act = get_active_snapshot(pg_conn)
+                    if act is None:
+                        raise LakeUninitializedError("数据湖尚未发布任何不可变快照")
+                    ls = acquire_snapshot_lease(
+                        pg_conn,
+                        snapshot_dir=act.active_snapshot_dir,
+                        ttl_seconds=ttl,
+                    )
+                    pg_conn.commit()
+                    snap_root = self.config.snapshots_root / act.active_snapshot_dir
+                    if snap_root.is_dir():
+                        return act, ls
+                    release_snapshot_lease(
+                        pg_conn,
+                        snapshot_dir=ls.snapshot_dir,
+                        lease_token=ls.lease_token,
+                    )
+                    pg_conn.commit()
+                finally:
+                    with suppress(psycopg.Error):
+                        release_publish_lock_shared(pg_conn)
             raise LakeUninitializedError(
                 f"当前活跃快照目录不可读或已被回收：{act.active_snapshot_dir}"
             )
@@ -316,12 +323,12 @@ class DuckDBReader:
         self,
         ts_code: str,
         *,
-        as_of_date: date,
+        as_of_date: date | None = None,
         coord: str = "QFQ",
         period: str = "daily",
         limit: int | None = None,
     ) -> dict[str, Any]:
-        """查询单股 <= as_of_date 的日/周/月 K 线，支持动态 T 日 QFQ 缩放与后端周/月 MA5/10/20/60。"""
+        """查询单股 <= as_of_date 的日/周/月 K 线（as_of_date=None 时在同租约内取快照最新交易日）。"""
         code = normalize_ts_code(ts_code)
         coord_norm = coord.strip().upper()
         period_norm = period.strip().lower()
@@ -331,40 +338,57 @@ class DuckDBReader:
             raise ValueError(f"不支持的 K 线周期：{period}")
 
         with self.leased_cursor() as leased:
+            eff_as_of = as_of_date or leased.latest_trade_date
+            if eff_as_of is None:
+                raise LakeUninitializedError("当前快照暂无交易日数据")
             price_src = leased.read_parquet_sql("price_features_by_sym")
             cal_src = leased.read_parquet_sql("dims/trade_cal")
+            sb_src = leased.read_parquet_sql("dims/stock_basic")
 
+            cal_max_date: date | None = None
+            cal_warning: str | None = None
             if period_norm == "daily":
                 bars, anchor_adj_factor, status = self._query_daily_bars_single_scan(
                     leased.cursor,
                     price_src,
                     code=code,
-                    as_of_date=as_of_date,
+                    as_of_date=eff_as_of,
                     coord=coord_norm,
                     limit=limit,
                 )
             else:
-                bars, anchor_adj_factor, status = self._query_period_bars_single_scan(
+                (
+                    bars,
+                    anchor_adj_factor,
+                    status,
+                    cal_max_date,
+                ) = self._query_period_bars_single_scan(
                     leased.cursor,
                     price_src,
                     cal_src,
+                    sb_src,
                     code=code,
-                    as_of_date=as_of_date,
+                    as_of_date=eff_as_of,
                     coord=coord_norm,
                     period=period_norm,
                     limit=limit,
                 )
+                if any(b.get("period_status") == "CALENDAR_NOT_COVERED" for b in bars):
+                    cal_warning = (
+                        f"交易日历末端（{cal_max_date.isoformat() if cal_max_date else '空'}）"
+                        "尚未覆盖自然周期末日，相关周期状态标为 CALENDAR_NOT_COVERED"
+                    )
 
             scale_factor = (
                 (1.0 / anchor_adj_factor)
                 if (coord_norm == "QFQ" and anchor_adj_factor and anchor_adj_factor > 0)
                 else None
             )
-            return {
+            payload: dict[str, Any] = {
                 "ok": True,
                 "status": status,
                 "ts_code": code,
-                "as_of_date": as_of_date.isoformat(),
+                "as_of_date": eff_as_of.isoformat(),
                 "coord": coord_norm,
                 "period": period_norm,
                 "anchor_adj_factor": anchor_adj_factor,
@@ -373,6 +397,12 @@ class DuckDBReader:
                 "snapshot_dir": leased.snapshot_dir,
                 "bars": bars,
             }
+            if period_norm != "daily":
+                payload["calendar_max_date"] = (
+                    cal_max_date.isoformat() if cal_max_date is not None else None
+                )
+                payload["calendar_coverage_warning"] = cal_warning
+            return payload
 
     @staticmethod
     def _query_daily_bars_single_scan(
@@ -433,14 +463,10 @@ class DuckDBReader:
                 anchor AS (
                     SELECT
                         CASE
-                            WHEN MAX(CASE WHEN trade_date = ? THEN 1 ELSE 0 END) = 1 THEN
-                                CASE
-                                    WHEN MAX(CASE WHEN trade_date = ? THEN adj_factor END) > 0
-                                    THEN MAX(CASE WHEN trade_date = ? THEN adj_factor END)
-                                    ELSE NULL
-                                END
-                            ELSE ARG_MAX(adj_factor, trade_date)
-                                FILTER (WHERE adj_factor IS NOT NULL AND adj_factor > 0)
+                            WHEN MAX(CASE WHEN trade_date = ? THEN 1 ELSE 0 END) = 1
+                                 AND MAX(CASE WHEN trade_date = ? THEN adj_factor END) > 0
+                            THEN MAX(CASE WHEN trade_date = ? THEN adj_factor END)
+                            ELSE NULL
                         END AS anchor_adj
                     FROM base
                 )
@@ -497,9 +523,18 @@ class DuckDBReader:
                 "prior_high20": _clean_float(r[15]),
                 "is_closed": True,
                 "period_status": "CLOSED",
-                "period_integrity": "COMPLETE"
-                if (r[1] is not None and str(r[1]) != "DATA_MISSING")
-                else "INCOMPLETE",
+                "period_integrity": (
+                    "COMPLETE"
+                    if (r[1] is not None and str(r[1]) in {"ACTUAL", "SUSPENDED"})
+                    else (
+                        "NON_TRADING"
+                        if (
+                            r[1] is not None
+                            and str(r[1]) in {"PRE_LISTING", "POST_DELISTING"}
+                        )
+                        else "INCOMPLETE"
+                    )
+                ),
             }
             for r in rows
         ]
@@ -510,13 +545,14 @@ class DuckDBReader:
         cur: duckdb.DuckDBPyConnection,
         price_src: str,
         cal_src: str,
+        sb_src: str,
         *,
         code: str,
         as_of_date: date,
         coord: str,
         period: str,
         limit: int | None,
-    ) -> tuple[list[dict[str, Any]], float | None, str]:
+    ) -> tuple[list[dict[str, Any]], float | None, str, date | None]:
         trunc_unit = "week" if period == "weekly" else "month"
         if coord == "RAW":
             o_col, h_col, l_col, c_col = "raw_open", "raw_high", "raw_low", "raw_close"
@@ -529,15 +565,23 @@ class DuckDBReader:
             scale_expr = "1.0"
         else:
             o_col, h_col, l_col, c_col = "hfq_open", "hfq_high", "hfq_low", "hfq_close"
+            # 仅基于同段（无 INCOMPLETE 缺周阻断）且 COMPLETE 的有效收盘价计算均线；纯停牌周不占槽不打断
             ma_select = """
-                CASE WHEN COUNT(close_px) OVER w5 = 5 THEN AVG(close_px) OVER w5 END AS ma5,
-                CASE WHEN COUNT(close_px) OVER w10 = 10 THEN AVG(close_px) OVER w10 END AS ma10,
-                CASE WHEN COUNT(close_px) OVER w20 = 20 THEN AVG(close_px) OVER w20 END AS ma20,
-                CASE WHEN COUNT(close_px) OVER w60 = 60 THEN AVG(close_px) OVER w60 END AS ma60
+                CASE WHEN is_valid_ma_bar AND COUNT(valid_close_px) OVER w5 = 5 THEN AVG(valid_close_px) OVER w5 END AS ma5,
+                CASE WHEN is_valid_ma_bar AND COUNT(valid_close_px) OVER w10 = 10 THEN AVG(valid_close_px) OVER w10 END AS ma10,
+                CASE WHEN is_valid_ma_bar AND COUNT(valid_close_px) OVER w20 = 20 THEN AVG(valid_close_px) OVER w20 END AS ma20,
+                CASE WHEN is_valid_ma_bar AND COUNT(valid_close_px) OVER w60 = 60 THEN AVG(valid_close_px) OVER w60 END AS ma60
             """
             scale_expr = (
                 "(1.0 / NULLIF(a.anchor_adj, 0.0))" if coord == "QFQ" else "1.0"
             )
+
+        cal_max_row = cur.execute(f"SELECT MAX(trade_date) FROM {cal_src}").fetchone()
+        cal_max_date = (
+            cal_max_row[0]
+            if (cal_max_row and isinstance(cal_max_row[0], date))
+            else None
+        )
 
         sql = f"""
             WITH raw_sym AS (
@@ -551,33 +595,50 @@ class DuckDBReader:
             anchor AS (
                 SELECT
                     CASE
-                        WHEN MAX(CASE WHEN trade_date = ? THEN 1 ELSE 0 END) = 1 THEN
-                            CASE
-                                WHEN MAX(CASE WHEN trade_date = ? THEN adj_factor END) > 0
-                                THEN MAX(CASE WHEN trade_date = ? THEN adj_factor END)
-                                ELSE NULL
-                            END
-                        ELSE ARG_MAX(adj_factor, trade_date)
-                            FILTER (WHERE adj_factor IS NOT NULL AND adj_factor > 0)
+                        WHEN MAX(CASE WHEN trade_date = ? THEN 1 ELSE 0 END) = 1
+                             AND MAX(CASE WHEN trade_date = ? THEN adj_factor END) > 0
+                        THEN MAX(CASE WHEN trade_date = ? THEN adj_factor END)
+                        ELSE NULL
                     END AS anchor_adj
                 FROM raw_sym
             ),
-            bucket_integrity AS (
+            sb_life AS (
                 SELECT
-                    date_trunc('{trunc_unit}', trade_date)::DATE AS bucket_date,
-                    SUM(
-                        CASE
-                            WHEN bar_state IS NULL OR bar_state IN ('DATA_MISSING', 'UNKNOWN') THEN 1
-                            ELSE 0
-                        END
-                    ) AS missing_cnt
-                FROM raw_sym
-                GROUP BY 1
+                    list_date,
+                    delist_date
+                FROM {sb_src}
+                WHERE ts_code = ?
+                LIMIT 1
             ),
-            base AS (
+            eff_span AS (
                 SELECT
-                    date_trunc('{trunc_unit}', r.trade_date)::DATE AS bucket_date,
-                    r.trade_date,
+                    COALESCE(
+                        (SELECT list_date FROM sb_life),
+                        (SELECT MIN(trade_date) FROM raw_sym WHERE bar_state NOT IN ('PRE_LISTING', 'POST_DELISTING'))
+                    ) AS eff_start,
+                    LEAST(
+                        CAST(? AS DATE),
+                        COALESCE((SELECT delist_date FROM sb_life), CAST(? AS DATE))
+                    ) AS eff_end
+            ),
+            expected_days AS (
+                SELECT DISTINCT
+                    c.trade_date,
+                    date_trunc('{trunc_unit}', c.trade_date)::DATE AS bucket_date
+                FROM {cal_src} c
+                CROSS JOIN eff_span es
+                WHERE c.is_open = 1
+                  AND (c.exchange IS NULL OR UPPER(c.exchange) = 'SSE')
+                  AND es.eff_start IS NOT NULL
+                  AND c.trade_date >= es.eff_start
+                  AND c.trade_date <= es.eff_end
+            ),
+            joined AS (
+                SELECT
+                    e.bucket_date,
+                    e.trade_date,
+                    r.trade_date AS sym_trade_date,
+                    r.bar_state,
                     r.o_raw * ({scale_expr}) AS o_px,
                     r.h_raw * ({scale_expr}) AS h_px,
                     r.l_raw * ({scale_expr}) AS l_px,
@@ -585,76 +646,135 @@ class DuckDBReader:
                     r.raw_vol,
                     r.raw_amount,
                     a.anchor_adj
-                FROM raw_sym r
+                FROM expected_days e
+                LEFT JOIN raw_sym r ON e.trade_date = r.trade_date
                 CROSS JOIN anchor a
-                WHERE r.bar_state = 'ACTUAL'
-                  AND r.c_raw IS NOT NULL
             ),
             agg AS (
                 SELECT
-                    b.bucket_date,
-                    MIN(b.trade_date) AS period_start,
-                    MAX(b.trade_date) AS period_end,
-                    ARG_MIN(b.o_px, b.trade_date) AS open_px,
-                    MAX(b.h_px) AS high_px,
-                    MIN(b.l_px) AS low_px,
-                    ARG_MAX(b.c_px, b.trade_date) AS close_px,
-                    SUM(b.raw_vol) AS vol,
-                    SUM(b.raw_amount) AS amount,
-                    MAX(b.anchor_adj) AS anchor_adj,
-                    COALESCE(MAX(bi.missing_cnt), 0) AS missing_cnt
-                FROM base b
-                LEFT JOIN bucket_integrity bi ON b.bucket_date = bi.bucket_date
-                GROUP BY b.bucket_date
+                    bucket_date,
+                    MIN(trade_date) AS period_start,
+                    MAX(trade_date) AS period_end,
+                    MAX(trade_date) FILTER (WHERE bar_state = 'ACTUAL' AND c_px IS NOT NULL) AS actual_end_date,
+                    ARG_MIN(o_px, trade_date) FILTER (WHERE bar_state = 'ACTUAL' AND c_px IS NOT NULL) AS open_px,
+                    MAX(h_px) FILTER (WHERE bar_state = 'ACTUAL' AND c_px IS NOT NULL) AS high_px,
+                    MIN(l_px) FILTER (WHERE bar_state = 'ACTUAL' AND c_px IS NOT NULL) AS low_px,
+                    ARG_MAX(c_px, trade_date) FILTER (WHERE bar_state = 'ACTUAL' AND c_px IS NOT NULL) AS close_px,
+                    SUM(raw_vol) FILTER (WHERE bar_state = 'ACTUAL' AND c_px IS NOT NULL) AS vol_raw_sum,
+                    SUM(raw_amount) FILTER (WHERE bar_state = 'ACTUAL' AND c_px IS NOT NULL) AS amount_raw_sum,
+                    COUNT(*)::BIGINT AS expected_open_days,
+                    SUM(CASE WHEN bar_state = 'ACTUAL' AND c_px IS NOT NULL THEN 1 ELSE 0 END)::BIGINT AS actual_cnt,
+                    SUM(CASE WHEN bar_state = 'SUSPENDED' THEN 1 ELSE 0 END)::BIGINT AS suspend_cnt,
+                    SUM(
+                        CASE
+                            WHEN sym_trade_date IS NULL
+                                 OR bar_state IS NULL
+                                 OR bar_state IN ('DATA_MISSING', 'UNKNOWN')
+                            THEN 1
+                            ELSE 0
+                        END
+                    )::BIGINT AS bad_cnt,
+                    SUM(CASE WHEN bar_state = 'ACTUAL' AND c_px IS NOT NULL AND raw_vol IS NULL THEN 1 ELSE 0 END)::BIGINT AS vol_missing_cnt,
+                    SUM(CASE WHEN bar_state = 'ACTUAL' AND c_px IS NOT NULL AND raw_amount IS NULL THEN 1 ELSE 0 END)::BIGINT AS amt_missing_cnt,
+                    MAX(anchor_adj) AS anchor_adj
+                FROM joined
+                GROUP BY bucket_date
             ),
             cal_span AS (
-                SELECT MAX(trade_date) AS cal_max_date FROM {cal_src}
+                SELECT MAX(trade_date) AS cal_max_date
+                FROM {cal_src}
+                WHERE (exchange IS NULL OR UPPER(exchange) = 'SSE')
             ),
             cal_bounds AS (
                 SELECT
                     date_trunc('{trunc_unit}', trade_date)::DATE AS bucket_date,
                     MAX(trade_date) AS cal_period_last_open
                 FROM {cal_src}
-                WHERE is_open = 1
+                WHERE is_open = 1 AND (exchange IS NULL OR UPPER(exchange) = 'SSE')
                 GROUP BY 1
             ),
-            with_ma AS (
+            classified AS (
                 SELECT
-                    a.period_start,
-                    a.period_end,
-                    a.open_px,
-                    a.high_px,
-                    a.low_px,
-                    a.close_px,
-                    a.vol,
-                    a.amount,
-                    {ma_select},
+                    a.*,
                     CASE
-                        WHEN c.cal_period_last_open IS NOT NULL
-                             AND cs.cal_max_date >= (
-                                 CASE
-                                     WHEN '{trunc_unit}' = 'week'
-                                     THEN (a.bucket_date + INTERVAL 6 DAY)::DATE
-                                     ELSE (a.bucket_date + INTERVAL 1 MONTH - INTERVAL 1 DAY)::DATE
-                                 END
-                             )
-                        THEN (c.cal_period_last_open <= ?)
-                        ELSE FALSE
-                    END AS is_closed,
-                    CASE WHEN a.missing_cnt > 0 THEN 'INCOMPLETE' ELSE 'COMPLETE' END AS period_integrity,
-                    a.anchor_adj
+                        WHEN a.bad_cnt > 0 THEN 'INCOMPLETE'
+                        WHEN a.actual_cnt = 0 AND a.suspend_cnt > 0 THEN 'SUSPENDED'
+                        WHEN a.actual_cnt = 0 THEN 'INCOMPLETE'
+                        ELSE 'COMPLETE'
+                    END AS period_integrity,
+                    CASE
+                        WHEN a.bad_cnt > 0 OR a.vol_missing_cnt > 0 OR a.amt_missing_cnt > 0
+                        THEN 'INCOMPLETE'
+                        ELSE 'COMPLETE'
+                    END AS volume_amount_integrity,
+                    CASE
+                        WHEN cs.cal_max_date IS NULL OR cs.cal_max_date < (
+                            CASE
+                                WHEN '{trunc_unit}' = 'week'
+                                THEN (a.bucket_date + INTERVAL 6 DAY)::DATE
+                                ELSE (a.bucket_date + INTERVAL 1 MONTH - INTERVAL 1 DAY)::DATE
+                            END
+                        ) THEN 'CALENDAR_NOT_COVERED'
+                        WHEN c.cal_period_last_open IS NOT NULL AND c.cal_period_last_open <= ?
+                        THEN 'CLOSED'
+                        ELSE 'UNFINISHED'
+                    END AS period_status
                 FROM agg a
                 LEFT JOIN cal_bounds c ON a.bucket_date = c.bucket_date
                 CROSS JOIN cal_span cs
+            ),
+            segmented AS (
+                SELECT
+                    *,
+                    -- ALG-03：仅 CLOSED 且 COMPLETE 的完整周期进入正式周/月均线；UNFINISHED 末周仅展示不污染正式 MA
+                    (
+                        period_integrity = 'COMPLETE'
+                        AND period_status = 'CLOSED'
+                        AND actual_cnt > 0
+                        AND close_px IS NOT NULL
+                    ) AS is_valid_ma_bar,
+                    CASE
+                        WHEN period_integrity = 'COMPLETE'
+                             AND period_status = 'CLOSED'
+                             AND actual_cnt > 0
+                             AND close_px IS NOT NULL
+                        THEN close_px
+                        ELSE NULL
+                    END AS valid_close_px,
+                    SUM(CASE WHEN period_integrity = 'INCOMPLETE' THEN 1 ELSE 0 END)
+                        OVER (ORDER BY period_end ROWS UNBOUNDED PRECEDING) AS seg_id
+                FROM classified
+            ),
+            with_ma AS (
+                SELECT
+                    s.period_start,
+                    s.period_end,
+                    s.actual_end_date,
+                    s.open_px,
+                    s.high_px,
+                    s.low_px,
+                    s.close_px,
+                    CASE WHEN s.bad_cnt = 0 AND s.vol_missing_cnt = 0 THEN s.vol_raw_sum ELSE NULL END AS vol,
+                    CASE WHEN s.bad_cnt = 0 AND s.amt_missing_cnt = 0 THEN s.amount_raw_sum ELSE NULL END AS amount,
+                    {ma_select},
+                    s.period_status,
+                    s.period_integrity,
+                    s.volume_amount_integrity,
+                    s.expected_open_days,
+                    s.actual_cnt,
+                    s.bad_cnt,
+                    s.anchor_adj
+                FROM segmented s
                 WINDOW
-                    w5 AS (ORDER BY a.period_end ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
-                    w10 AS (ORDER BY a.period_end ROWS BETWEEN 9 PRECEDING AND CURRENT ROW),
-                    w20 AS (ORDER BY a.period_end ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
-                    w60 AS (ORDER BY a.period_end ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)
+                    w5 AS (PARTITION BY s.seg_id, CASE WHEN s.is_valid_ma_bar THEN 1 ELSE 0 END ORDER BY s.period_end ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+                    w10 AS (PARTITION BY s.seg_id, CASE WHEN s.is_valid_ma_bar THEN 1 ELSE 0 END ORDER BY s.period_end ROWS BETWEEN 9 PRECEDING AND CURRENT ROW),
+                    w20 AS (PARTITION BY s.seg_id, CASE WHEN s.is_valid_ma_bar THEN 1 ELSE 0 END ORDER BY s.period_end ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+                    w60 AS (PARTITION BY s.seg_id, CASE WHEN s.is_valid_ma_bar THEN 1 ELSE 0 END ORDER BY s.period_end ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)
             )
             SELECT
-                period_start, period_end, open_px, high_px, low_px, close_px,
-                vol, amount, ma5, ma10, ma20, ma60, is_closed, period_integrity, anchor_adj
+                period_start, period_end, actual_end_date, open_px, high_px, low_px, close_px,
+                vol, amount, ma5, ma10, ma20, ma60, period_status, period_integrity,
+                volume_amount_integrity, expected_open_days, actual_cnt, bad_cnt, anchor_adj
             FROM with_ma
             ORDER BY period_end ASC
         """
@@ -666,15 +786,18 @@ class DuckDBReader:
                 as_of_date,
                 as_of_date,
                 as_of_date,
+                code,
+                as_of_date,
+                as_of_date,
                 as_of_date,
             ],
         ).fetchall()
         if coord == "QFQ":
             if not rows:
-                return [], None, "COORD_SCALE_UNAVAILABLE"
-            anchor_adj = _clean_float(rows[0][14])
+                return [], None, "COORD_SCALE_UNAVAILABLE", cal_max_date
+            anchor_adj = _clean_float(rows[0][19])
             if anchor_adj is None or anchor_adj <= 0.0:
-                return [], None, "COORD_SCALE_UNAVAILABLE"
+                return [], None, "COORD_SCALE_UNAVAILABLE", cal_max_date
         else:
             anchor_adj = None
 
@@ -686,23 +809,32 @@ class DuckDBReader:
                 if isinstance(r[0], date)
                 else str(r[0]),
                 "trade_date": r[1].isoformat() if isinstance(r[1], date) else str(r[1]),
-                "open": _clean_float(r[2]),
-                "high": _clean_float(r[3]),
-                "low": _clean_float(r[4]),
-                "close": _clean_float(r[5]),
-                "vol": _clean_float(r[6]),
-                "amount": _clean_float(r[7]),
-                "ma5": _clean_float(r[8]),
-                "ma10": _clean_float(r[9]),
-                "ma20": _clean_float(r[10]),
-                "ma60": _clean_float(r[11]),
-                "is_closed": bool(r[12]),
-                "period_status": "CLOSED" if r[12] else "UNFINISHED",
-                "period_integrity": str(r[13]),
+                "actual_end_date": r[2].isoformat()
+                if isinstance(r[2], date)
+                else (str(r[2]) if r[2] is not None else None),
+                "open": _clean_float(r[3]),
+                "high": _clean_float(r[4]),
+                "low": _clean_float(r[5]),
+                "close": _clean_float(r[6]),
+                "vol": _clean_float(r[7]),
+                "amount": _clean_float(r[8]),
+                "ma5": _clean_float(r[9]),
+                "ma10": _clean_float(r[10]),
+                "ma20": _clean_float(r[11]),
+                "ma60": _clean_float(r[12]),
+                "atr20": None,
+                "prior_high20": None,
+                "is_closed": str(r[13]) == "CLOSED",
+                "period_status": str(r[13]),
+                "period_integrity": str(r[14]),
+                "volume_amount_integrity": str(r[15]),
+                "expected_open_days": int(r[16]) if r[16] is not None else 0,
+                "actual_open_days": int(r[17]) if r[17] is not None else 0,
+                "missing_open_days": int(r[18]) if r[18] is not None else 0,
             }
             for r in rows
         ]
-        return bars, anchor_adj, "OK"
+        return bars, anchor_adj, "OK", cal_max_date
 
 
 __all__ = [

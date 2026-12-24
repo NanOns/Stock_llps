@@ -8,6 +8,7 @@ const props = defineProps({
   coord: { type: String, default: "QFQ" },
   period: { type: String, default: "daily" },
   coordNotice: { type: String, default: "" },
+  calendarWarning: { type: String, default: "" },
   loading: { type: Boolean, default: false },
 });
 
@@ -16,6 +17,27 @@ const emit = defineEmits(["update:coord", "update:period"]);
 const chartHost = ref(null);
 const showMA = reactive({ ma5: true, ma10: true, ma20: true, ma60: true });
 const hoverBar = ref(null);
+const activeRange = ref(60);
+
+const RANGE_PRESETS = {
+  daily: [
+    { label: "30日", bars: 30 },
+    { label: "60日", bars: 60 },
+    { label: "90日", bars: 90 },
+    { label: "1年", bars: 250 },
+    { label: "3年", bars: 750 },
+  ],
+  weekly: [
+    { label: "30周", bars: 30 },
+    { label: "60周", bars: 60 },
+    { label: "全部", bars: 0 },
+  ],
+  monthly: [
+    { label: "24月", bars: 24 },
+    { label: "48月", bars: 48 },
+    { label: "全部", bars: 0 },
+  ],
+};
 
 let chart = null;
 let candleSeries = null;
@@ -23,6 +45,7 @@ let volumeSeries = null;
 const maSeries = {};
 let resizeObserver = null;
 let barByTime = new Map();
+let renderedCount = 0;
 
 function themePalette() {
   const dark = terminalState.theme === "dark";
@@ -139,10 +162,37 @@ function applyThemeToChart() {
   for (const key of ["ma5", "ma10", "ma20", "ma60"]) {
     maSeries[key]?.applyOptions({ color: p[key] });
   }
-  applyData();
+  applyData(false);
 }
 
-function applyData() {
+function isFiniteNum(v) {
+  if (v === null || v === undefined || v === "") return false;
+  const n = Number(v);
+  return Number.isFinite(n);
+}
+
+function barStatusBadge(b) {
+  if (!b) return null;
+  if (b.period_status === "CALENDAR_NOT_COVERED") {
+    return { text: "日历未覆盖", cls: "warn" };
+  }
+  if (b.period_status === "UNFINISHED") {
+    return { text: "未闭合(无正式MA)", cls: "warn" };
+  }
+  if (b.period_integrity === "INCOMPLETE") {
+    const miss = b.missing_open_days ? `缺${b.missing_open_days}日` : "缺口";
+    return { text: `不完整(${miss})`, cls: "warn" };
+  }
+  if (b.period_integrity === "SUSPENDED") {
+    return { text: "全期停牌", cls: "neutral" };
+  }
+  if (b.volume_amount_integrity === "INCOMPLETE") {
+    return { text: "量额不完整", cls: "warn" };
+  }
+  return null;
+}
+
+function applyData(resetRange = true) {
   if (!candleSeries || !volumeSeries) return;
   const p = themePalette();
   const isRaw = props.coord === "RAW";
@@ -152,27 +202,32 @@ function applyData() {
   barByTime = new Map();
 
   for (const b of props.bars) {
-    const t = String(b.trade_date || "");
+    const t = String(b?.trade_date || "");
     if (!t) continue;
     barByTime.set(t, b);
+    const hasOhlc =
+      isFiniteNum(b.open) &&
+      isFiniteNum(b.high) &&
+      isFiniteNum(b.low) &&
+      isFiniteNum(b.close);
+    const o = Number(b.open);
+    const h = Number(b.high);
+    const l = Number(b.low);
+    const c = Number(b.close);
     const valid =
-      b.open !== null &&
-      b.high !== null &&
-      b.low !== null &&
-      b.close !== null &&
-      b.open > 0 &&
+      hasOhlc &&
+      o > 0 &&
+      h > 0 &&
+      l > 0 &&
+      c > 0 &&
+      l <= h &&
       b.bar_state !== "DATA_MISSING" &&
-      b.bar_state !== "SUSPENDED";
+      b.bar_state !== "SUSPENDED" &&
+      b.period_integrity !== "SUSPENDED";
     if (!valid) continue;
-    const isUp = b.close >= b.open;
-    candles.push({
-      time: t,
-      open: Number(b.open),
-      high: Number(b.high),
-      low: Number(b.low),
-      close: Number(b.close),
-    });
-    if (b.vol !== null && b.vol !== undefined) {
+    const isUp = c >= o;
+    candles.push({ time: t, open: o, high: h, low: l, close: c });
+    if (isFiniteNum(b.vol) && Number(b.vol) >= 0) {
       vols.push({
         time: t,
         value: Number(b.vol),
@@ -181,7 +236,7 @@ function applyData() {
     }
     if (!isRaw) {
       for (const key of ["ma5", "ma10", "ma20", "ma60"]) {
-        if (b[key] !== null && b[key] !== undefined && showMA[key]) {
+        if (isFiniteNum(b[key]) && showMA[key]) {
           maData[key].push({ time: t, value: Number(b[key]) });
         }
       }
@@ -193,8 +248,24 @@ function applyData() {
   for (const key of ["ma5", "ma10", "ma20", "ma60"]) {
     maSeries[key]?.setData(isRaw ? [] : maData[key]);
   }
+  renderedCount = candles.length;
   hoverBar.value = props.bars.length ? props.bars[props.bars.length - 1] : null;
-  if (candles.length > 0) chart?.timeScale().fitContent();
+  if (resetRange && candles.length > 0) {
+    applyVisibleRange(activeRange.value);
+  }
+}
+
+function applyVisibleRange(barsCount) {
+  activeRange.value = barsCount;
+  if (!chart || renderedCount <= 0) return;
+  if (!barsCount || barsCount >= renderedCount) {
+    chart.timeScale().fitContent();
+    return;
+  }
+  chart.timeScale().setVisibleLogicalRange({
+    from: Math.max(0, renderedCount - barsCount),
+    to: renderedCount + 4,
+  });
 }
 
 function fmt(v, d = 2) {
@@ -209,8 +280,24 @@ function fmtAmt(v) {
   return n.toFixed(0);
 }
 
-watch(() => [props.bars, props.coord], applyData, { deep: false });
-watch(showMA, applyData);
+let lastPeriod = props.period;
+watch(
+  () => props.bars,
+  () => {
+    const periodChanged = lastPeriod !== props.period;
+    lastPeriod = props.period;
+    applyData(periodChanged || renderedCount === 0);
+  },
+  { deep: false },
+);
+watch(
+  () => props.period,
+  (p) => {
+    activeRange.value = p === "daily" ? 60 : p === "weekly" ? 60 : 24;
+  },
+);
+watch(() => props.coord, () => applyData(false));
+watch(showMA, () => applyData(false));
 watch(() => terminalState.theme, applyThemeToChart);
 
 onMounted(initChart);
@@ -246,6 +333,17 @@ onBeforeUnmount(() => {
             @click="emit('update:period', 'monthly')"
           >
             月K
+          </button>
+        </div>
+
+        <div class="m-pill-group" id="v2-range-tabs">
+          <button
+            v-for="item in RANGE_PRESETS[period] || RANGE_PRESETS.daily"
+            :key="item.label"
+            :class="{ active: activeRange === item.bars }"
+            @click="applyVisibleRange(item.bars)"
+          >
+            {{ item.label }}
           </button>
         </div>
 
@@ -288,7 +386,22 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="hoverBar" class="kc-hud num">
-        <span class="hud-d">{{ hoverBar.trade_date }}</span>
+        <span class="hud-d">
+          {{ hoverBar.trade_date }}
+          <span
+            v-if="hoverBar.actual_end_date && hoverBar.actual_end_date !== hoverBar.trade_date"
+            class="c-muted"
+          >
+            (实至 {{ hoverBar.actual_end_date }})
+          </span>
+        </span>
+        <span
+          v-if="barStatusBadge(hoverBar)"
+          class="hud-badge"
+          :class="barStatusBadge(hoverBar).cls"
+        >
+          {{ barStatusBadge(hoverBar).text }}
+        </span>
         <span>开 <b>{{ fmt(hoverBar.open) }}</b></span>
         <span>高 <b class="c-up">{{ fmt(hoverBar.high) }}</b></span>
         <span>低 <b class="c-down">{{ fmt(hoverBar.low) }}</b></span>
@@ -300,6 +413,14 @@ onBeforeUnmount(() => {
     <div class="kc-stage">
       <div v-if="coord === 'RAW' && coordNotice" id="v2-coord-notice" class="kc-raw-pill">
         {{ coordNotice }}
+      </div>
+      <div
+        v-if="calendarWarning"
+        id="v2-cal-warning"
+        class="kc-raw-pill"
+        :style="{ top: coord === 'RAW' && coordNotice ? '44px' : '10px' }"
+      >
+        {{ calendarWarning }}
       </div>
       <div v-if="loading" class="kc-loading">加载行情中…</div>
       <div ref="chartHost" class="kc-canvas"></div>
@@ -366,6 +487,20 @@ onBeforeUnmount(() => {
 .hud-d {
   color: var(--text-primary);
   font-weight: 600;
+}
+.hud-badge {
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.hud-badge.warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.hud-badge.neutral {
+  background: var(--bg-pill);
+  color: var(--text-secondary);
 }
 .kc-stage {
   position: relative;

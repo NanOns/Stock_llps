@@ -1,11 +1,12 @@
 <script setup>
-import { onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 import { apiGet, apiPost } from "../api/client.js";
 import { loadCatalog, navigateTo, terminalState } from "../stores/terminal.js";
 
 function isoOffset(days) {
-  const d = new Date(Date.now() - days * 86400 * 1000);
-  return d.toISOString().slice(0, 10);
+  // 按北京时间（UTC+8，无夏令时）生成自然日 YYYY-MM-DD，避免 00:00–08:00 跨日偏差
+  const bjMs = Date.now() + 8 * 3600 * 1000 - days * 86400 * 1000;
+  return new Date(bjMs).toISOString().slice(0, 10);
 }
 
 const initStart = ref(isoOffset(45));
@@ -18,6 +19,29 @@ const feedback = ref("");
 const diagData = ref(null);
 const runs = ref([]);
 const missingSources = ref([]);
+const runningAsync = ref(false);
+
+let pollTimer = null;
+let disposed = false;
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+function startPolling(left = 20) {
+  stopPolling();
+  if (disposed) return;
+  pollTimer = setTimeout(async () => {
+    if (disposed) return;
+    await loadCatalog();
+    if (disposed) return;
+    await refreshAll();
+    if (!disposed && left > 1 && runningAsync.value) {
+      startPolling(left - 1);
+    }
+  }, 2000);
+}
 
 async function refreshAll() {
   try {
@@ -26,10 +50,14 @@ async function refreshAll() {
       apiGet("/api/v2/diagnostics"),
     ]);
     diagData.value = diag;
+    runningAsync.value = Boolean(initSt?.running_async);
     runs.value = Array.isArray(initSt?.recent_runs) ? initSt.recent_runs : [];
     missingSources.value = Array.isArray(diag?.missing_sources)
       ? diag.missing_sources
       : [];
+    if (initSt?.last_async_error) {
+      feedback.value = `后台任务异常：${initSt.last_async_error}`;
+    }
   } catch (err) {
     feedback.value = `状态刷新失败：${err?.message || err}`;
   }
@@ -50,10 +78,7 @@ async function runInit() {
       sync: false,
     });
     feedback.value = resp?.message || "初始化任务已启动";
-    setTimeout(async () => {
-      await loadCatalog();
-      await refreshAll();
-    }, 1500);
+    startPolling();
   } catch (err) {
     feedback.value = `初始化失败：${err?.message || err}`;
   } finally {
@@ -70,10 +95,7 @@ async function runDaily() {
       sync: false,
     });
     feedback.value = resp?.message || "一键补日任务已启动";
-    setTimeout(async () => {
-      await loadCatalog();
-      await refreshAll();
-    }, 1500);
+    startPolling();
   } catch (err) {
     feedback.value = `补日失败：${err?.message || err}`;
   } finally {
@@ -82,6 +104,10 @@ async function runDaily() {
 }
 
 onMounted(refreshAll);
+onBeforeUnmount(() => {
+  disposed = true;
+  stopPolling();
+});
 </script>
 
 <template>

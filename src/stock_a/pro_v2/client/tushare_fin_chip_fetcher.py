@@ -8,6 +8,7 @@ from typing import Any
 
 import polars as pl
 
+from stock_a.pro_v2.client.rate_limiter import today_shanghai
 from stock_a.pro_v2.client.rate_limiter import split_date_range
 from stock_a.pro_v2.client.tushare_market_fetcher import (
     TushareProClient,
@@ -109,7 +110,7 @@ class TushareFinChipFetcher:
         report_type: str = "1",
     ) -> pl.DataFrame:
         s_dt = start_date or self.config.regime_calendar.fundamentals_start
-        e_dt = end_date or date.today()
+        e_dt = end_date or today_shanghai()
         df = self.client.query_date_range_safe(
             api_name,
             s_dt,
@@ -172,7 +173,7 @@ class TushareFinChipFetcher:
     ) -> pl.DataFrame:
         """按双时间窗 + >=90% 自动二分拆窗拉取财务指标，仅对显式百分数白名单 / 100.0。"""
         s_dt = start_date or self.config.regime_calendar.fundamentals_start
-        e_dt = end_date or date.today()
+        e_dt = end_date or today_shanghai()
         code = normalize_ts_code(ts_code)
         limit = TUSHARE_31_UNIT_SPECS["fina_indicator"].row_limit
         # 首次长窗主动一分为二，触及 >=90 行再递归二分防 100 行静默截断
@@ -251,7 +252,7 @@ class TushareFinChipFetcher:
             )
         elif ts_code is not None:
             s_dt = start_date or self.config.regime_calendar.fundamentals_start
-            e_dt = end_date or date.today()
+            e_dt = end_date or today_shanghai()
             df = self.client.query_date_range_safe(
                 "forecast",
                 s_dt,
@@ -286,7 +287,7 @@ class TushareFinChipFetcher:
             )
         elif ts_code is not None:
             s_dt = start_date or self.config.regime_calendar.fundamentals_start
-            e_dt = end_date or date.today()
+            e_dt = end_date or today_shanghai()
             df = self.client.query_date_range_safe(
                 "express",
                 s_dt,
@@ -314,7 +315,7 @@ class TushareFinChipFetcher:
     ) -> pl.DataFrame:
         """拉取股东人数变化（支持按股或按公告日区间二分拉取）。"""
         s_dt = start_date or self.config.regime_calendar.market_daily_start
-        e_dt = end_date or date.today()
+        e_dt = end_date or today_shanghai()
         extra = {"ts_code": normalize_ts_code(ts_code)} if ts_code is not None else None
         df = self.client.query_date_range_safe(
             "stk_holdernumber", s_dt, e_dt, extra_params=extra
@@ -335,7 +336,7 @@ class TushareFinChipFetcher:
     ) -> pl.DataFrame:
         """按股拉取前十大流通股东（比例->小数，按 4 键去重）。"""
         s_dt = start_date or self.config.regime_calendar.market_daily_start
-        e_dt = end_date or date.today()
+        e_dt = end_date or today_shanghai()
         df = self.client.query_date_range_safe(
             "top10_floatholders",
             s_dt,
@@ -358,7 +359,7 @@ class TushareFinChipFetcher:
     ) -> pl.DataFrame:
         """拉取重要股东增减持（change_ratio/after_ratio->小数，缺失列强转 Float64）。"""
         s_dt = start_date or self.config.regime_calendar.market_daily_start
-        e_dt = end_date or date.today()
+        e_dt = end_date or today_shanghai()
         extra = {"ts_code": normalize_ts_code(ts_code)} if ts_code is not None else None
         df = self.client.query_date_range_safe(
             "stk_holdertrade", s_dt, e_dt, extra_params=extra
@@ -401,7 +402,7 @@ class TushareFinChipFetcher:
     ) -> pl.DataFrame:
         """拉取股票回购公告（按季/安全二分或按股拉取）。"""
         s_dt = start_date or self.config.regime_calendar.market_daily_start
-        e_dt = end_date or date.today()
+        e_dt = end_date or today_shanghai()
         if ts_code is not None:
             df = self.client.query_date_range_safe(
                 "repurchase",

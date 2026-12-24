@@ -74,7 +74,24 @@ onBeforeUnmount(() => {
       <div class="bento kpi-card">
         <span class="kpi-lbl">研究交易日</span>
         <strong class="kpi-big num">{{ terminalState.tradeDate || "空湖" }}</strong>
-        <span class="chip chip-ok" style="align-self: flex-start">{{ terminalState.dayStatus }}</span>
+        <span
+          class="chip"
+          :class="
+            terminalState.dayStatus === 'READY' ||
+            terminalState.dayStatus === 'CORE_READY'
+              ? 'chip-ok'
+              : terminalState.dayStatus === 'PARTIAL' ||
+                  terminalState.dayStatus === 'WAIT_SOURCE_READY'
+                ? 'chip-warn'
+                : terminalState.dayStatus === 'FAILED' ||
+                    terminalState.dayStatus === 'ERROR'
+                  ? 'chip-down'
+                  : 'chip-neutral'
+          "
+          style="align-self: flex-start"
+        >
+          {{ terminalState.dayStatus }}
+        </span>
       </div>
       <div class="bento kpi-card">
         <span class="kpi-lbl">独立新库与快照</span>
