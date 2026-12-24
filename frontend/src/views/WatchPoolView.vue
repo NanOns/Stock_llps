@@ -1,0 +1,542 @@
+<script setup>
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NEmpty,
+  NInput,
+  NModal,
+  NSelect,
+  NSpace,
+  NSpin,
+  NTag,
+  useMessage,
+} from "naive-ui";
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { useRouter } from "vue-router";
+import { apiDelete, apiGet, apiPost } from "../api/client.js";
+import { useTerminalStore } from "../stores/terminal.js";
+import { fmtNum, fmtPct, colorClass } from "../utils/format.js";
+
+const store = useTerminalStore();
+const router = useRouter();
+const message = useMessage();
+
+const loading = ref(false);
+const errorText = ref("");
+const statusFilter = ref("ACTIVE");
+const groupedList = ref([]);
+const totalCount = ref(0);
+let abortCtrl = null;
+
+// 入池弹窗
+const createOpen = ref(false);
+const createForm = reactive({
+  ts_code: "",
+  entry_source: "MANUAL",
+  strategy_id: "",
+  entry_reason: "",
+  note: "",
+});
+const submitting = ref(false);
+
+// 退出归档弹窗
+const exitOpen = ref(false);
+const exitTarget = ref(null);
+const exitReason = ref("");
+
+// 笔记弹窗
+const noteOpen = ref(false);
+const noteTarget = ref(null);
+const noteContent = ref("");
+
+const statusOptions = [
+  { label: "观察中 (ACTIVE)", value: "ACTIVE" },
+  { label: "已退出 (EXITED)", value: "EXITED" },
+  { label: "全部状态", value: "" },
+];
+
+const sourceOptions = [
+  { label: "手工入池 (MANUAL)", value: "MANUAL" },
+  { label: "系统选股 (SYSTEM_SCREEN)", value: "SYSTEM_SCREEN" },
+  { label: "因子信号 (FACTOR_SIGNAL)", value: "FACTOR_SIGNAL" },
+  { label: "AGY_V4", value: "AGY_V4" },
+  { label: "ASTRA_V4", value: "ASTRA_V4" },
+];
+
+async function loadWatchPool() {
+  if (abortCtrl) abortCtrl.abort();
+  const ctrl = new AbortController();
+  abortCtrl = ctrl;
+  loading.value = true;
+  errorText.value = "";
+  try {
+    const res = await apiGet(
+      "/api/v2/watch-pool",
+      {
+        trade_date: store.tradeDate || undefined,
+        status: statusFilter.value || undefined,
+      },
+      { signal: ctrl.signal },
+    );
+    if (abortCtrl !== ctrl) return;
+    groupedList.value = Array.isArray(res?.grouped_by_symbol)
+      ? res.grouped_by_symbol
+      : [];
+    totalCount.value = Number(res?.total || 0);
+  } catch (err) {
+    if (err?.name === "AbortError" || abortCtrl !== ctrl) return;
+    errorText.value = err?.message || "加载观察池失败";
+  } finally {
+    if (abortCtrl === ctrl) loading.value = false;
+  }
+}
+
+async function handleCreate() {
+  if (!createForm.ts_code.trim()) {
+    message.warning("请输入股票代码（如 000001.SZ）");
+    return;
+  }
+  submitting.value = true;
+  try {
+    await apiPost("/api/v2/watch-pool", {
+      ts_code: createForm.ts_code.trim(),
+      entry_source: createForm.entry_source,
+      strategy_id: createForm.strategy_id.trim(),
+      entry_date: store.tradeDate || undefined,
+      entry_reason: createForm.entry_reason.trim(),
+      note: createForm.note.trim() || undefined,
+    });
+    message.success("已冻结入池基准价与理由并加入观察池");
+    createOpen.value = false;
+    createForm.ts_code = "";
+    createForm.strategy_id = "";
+    createForm.entry_reason = "";
+    createForm.note = "";
+    await loadWatchPool();
+  } catch (err) {
+    message.error(err?.message || "入池失败");
+  } finally {
+    submitting.value = false;
+  }
+}
+
+function openExitModal(entry) {
+  exitTarget.value = entry;
+  exitReason.value = "";
+  exitOpen.value = true;
+}
+
+async function handleExit() {
+  if (!exitTarget.value || !exitReason.value.trim()) {
+    message.warning("请填写退出归档原因");
+    return;
+  }
+  submitting.value = true;
+  try {
+    await apiPost(`/api/v2/watch-pool/${exitTarget.value.watch_id}/exit`, {
+      exit_date: store.tradeDate || undefined,
+      exit_reason: exitReason.value.trim(),
+    });
+    message.success("已完成策略退出归档（保留完整历史）");
+    exitOpen.value = false;
+    await loadWatchPool();
+  } catch (err) {
+    message.error(err?.message || "退出归档失败");
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function handleUndo(entry) {
+  try {
+    await apiDelete(`/api/v2/watch-pool/${entry.watch_id}`, { mode: "undo" });
+    message.success("已撤销当日入池记录");
+    await loadWatchPool();
+  } catch (err) {
+    message.error(err?.message || "撤销失败（跨日记录仅允许退出归档）");
+  }
+}
+
+function openNoteModal(entry) {
+  noteTarget.value = entry;
+  noteContent.value = "";
+  noteOpen.value = true;
+}
+
+async function handleAddNote() {
+  if (!noteTarget.value || !noteContent.value.trim()) {
+    message.warning("请输入复盘笔记正文");
+    return;
+  }
+  submitting.value = true;
+  try {
+    await apiPost(`/api/v2/watch-pool/${noteTarget.value.watch_id}/notes`, {
+      note_date: store.tradeDate || undefined,
+      content: noteContent.value.trim(),
+    });
+    message.success("已记录日期化复盘笔记（原入池理由保持冻结）");
+    noteOpen.value = false;
+    await loadWatchPool();
+  } catch (err) {
+    message.error(err?.message || "写入笔记失败");
+  } finally {
+    submitting.value = false;
+  }
+}
+
+function openStockDetail(tsCode) {
+  store.selectedSymbol = tsCode;
+  router.push({ path: "/stocks", query: { symbol: tsCode } });
+}
+
+watch(
+  () => [store.tradeDate, store.snapshotSeq, statusFilter.value],
+  () => {
+    loadWatchPool();
+  },
+);
+
+onMounted(() => {
+  loadWatchPool();
+});
+
+onBeforeUnmount(() => {
+  if (abortCtrl) abortCtrl.abort();
+});
+</script>
+
+<template>
+  <div class="watch-page">
+    <div class="page-head">
+      <div>
+        <h2 class="page-title">持续观察池（Focus）</h2>
+        <p class="page-sub">
+          按查看日 <span class="mono">{{ store.tradeDate || "最新日" }}</span> 严格历史截断 · 入池价与理由永久冻结 ·
+          观察收益与交易仿真净收益分列 · 共 {{ totalCount }} 笔观察记录
+        </p>
+      </div>
+      <NSpace align="center">
+        <NSelect
+          v-model:value="statusFilter"
+          :options="statusOptions"
+          size="small"
+          style="width: 170px"
+        />
+        <NButton size="small" @click="loadWatchPool">刷新</NButton>
+        <NButton type="primary" size="small" @click="createOpen = true">
+          + 加入观察池
+        </NButton>
+      </NSpace>
+    </div>
+
+    <NAlert v-if="errorText" type="error" :bordered="false" style="margin-bottom: 12px">
+      {{ errorText }}
+    </NAlert>
+
+    <NSpin :show="loading">
+      <NEmpty
+        v-if="!loading && groupedList.length === 0"
+        description="当前查看日下暂无观察池记录"
+        style="padding: 48px 0"
+      />
+
+      <div v-else class="sym-grid">
+        <NCard
+          v-for="grp in groupedList"
+          :key="grp.ts_code"
+          size="small"
+          class="sym-card"
+        >
+          <template #header>
+            <div class="sym-header">
+              <div class="sym-title" @click="openStockDetail(grp.ts_code)">
+                <span class="mono sym-code">{{ grp.ts_code }}</span>
+                <span class="sym-name">{{ grp.name || "" }}</span>
+              </div>
+              <NSpace size="small">
+                <NTag size="small" type="info" :bordered="false">
+                  在观 {{ grp.active_count }}
+                </NTag>
+                <NTag v-if="grp.exited_count > 0" size="small" :bordered="false">
+                  已退 {{ grp.exited_count }}
+                </NTag>
+              </NSpace>
+            </div>
+          </template>
+
+          <div class="entry-list">
+            <div v-for="item in grp.entries" :key="item.watch_id" class="entry-row">
+              <div class="entry-top">
+                <NSpace size="small" align="center">
+                  <NTag
+                    size="small"
+                    :type="item.watch_status === 'ACTIVE' ? 'success' : 'default'"
+                  >
+                    {{ item.watch_status }}
+                  </NTag>
+                  <NTag size="small" :bordered="false">{{ item.entry_source }}</NTag>
+                  <NTag v-if="item.strategy_id" size="small" type="warning" :bordered="false">
+                    {{ item.strategy_id }}
+                  </NTag>
+                  <span class="mono muted">入池 {{ item.entry_date }}</span>
+                  <span v-if="item.exit_date" class="mono muted">
+                    退出 {{ item.exit_date }}
+                  </span>
+                </NSpace>
+                <NSpace size="small">
+                  <NButton size="tiny" quaternary @click="openNoteModal(item)">
+                    写笔记
+                  </NButton>
+                  <NButton
+                    v-if="item.watch_status === 'ACTIVE'"
+                    size="tiny"
+                    quaternary
+                    type="warning"
+                    @click="openExitModal(item)"
+                  >
+                    退出归档
+                  </NButton>
+                  <NButton
+                    v-if="item.watch_status === 'ACTIVE'"
+                    size="tiny"
+                    quaternary
+                    type="error"
+                    @click="handleUndo(item)"
+                  >
+                    当日撤销
+                  </NButton>
+                </NSpace>
+              </div>
+
+              <div class="metrics-strip">
+                <div class="m-cell">
+                  <span class="m-lbl">入池真价</span>
+                  <span class="m-val mono">
+                    {{ item.observation_metrics.price_pending ? "待定(无报价)" : fmtNum(item.entry_raw_close, 2) }}
+                  </span>
+                </div>
+                <div class="m-cell">
+                  <span class="m-lbl">持有交易日</span>
+                  <span class="m-val mono">{{ item.observation_metrics.holding_sessions }} 日</span>
+                </div>
+                <div class="m-cell">
+                  <span class="m-lbl">观察累计收益(HFQ)</span>
+                  <span
+                    class="m-val mono"
+                    :class="colorClass(item.observation_metrics.cum_return_hfq)"
+                  >
+                    {{ fmtPct(item.observation_metrics.cum_return_hfq) }}
+                  </span>
+                </div>
+                <div class="m-cell">
+                  <span class="m-lbl">最大浮盈 / 回撤</span>
+                  <span class="m-val mono">
+                    {{ fmtPct(item.observation_metrics.max_gain_hfq) }} /
+                    {{ fmtPct(item.observation_metrics.max_drawdown_hfq) }}
+                  </span>
+                </div>
+                <div class="m-cell">
+                  <span class="m-lbl">相对沪深300超额</span>
+                  <span
+                    class="m-val mono"
+                    :class="colorClass(item.observation_metrics.excess_return_hs300)"
+                  >
+                    {{ fmtPct(item.observation_metrics.excess_return_hs300) }}
+                  </span>
+                </div>
+                <div class="m-cell">
+                  <span class="m-lbl">交易仿真净收益</span>
+                  <span class="m-val muted">未仿真(独立核算)</span>
+                </div>
+              </div>
+
+              <div v-if="item.entry_reason" class="reason-line">
+                <strong>入池理由（冻结）：</strong>{{ item.entry_reason }}
+              </div>
+              <div v-if="item.exit_reason" class="reason-line muted">
+                <strong>退出理由：</strong>{{ item.exit_reason }}
+              </div>
+
+              <div v-if="item.notes && item.notes.length > 0" class="notes-box">
+                <div v-for="n in item.notes" :key="n.note_id" class="note-item">
+                  <span class="mono muted">{{ n.note_date }}</span>
+                  <span>{{ n.content }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </NCard>
+      </div>
+    </NSpin>
+
+    <!-- 加入观察池弹窗 -->
+    <NModal v-model:show="createOpen" preset="card" title="加入观察池" style="width: 460px">
+      <NSpace vertical>
+        <NInput v-model:value="createForm.ts_code" placeholder="股票代码，如 000001.SZ" />
+        <NSelect v-model:value="createForm.entry_source" :options="sourceOptions" />
+        <NInput
+          v-model:value="createForm.strategy_id"
+          placeholder="策略标识 strategy_id（FACTOR_SIGNAL 必填，同股多策略不撞键）"
+        />
+        <NInput
+          v-model:value="createForm.entry_reason"
+          type="textarea"
+          placeholder="入池理由（冻结留痕，晚到数据不倒改；非 MANUAL 必填）"
+        />
+        <NInput v-model:value="createForm.note" placeholder="首日复盘笔记（可选）" />
+        <NSpace justify="end">
+          <NButton @click="createOpen = false">取消</NButton>
+          <NButton type="primary" :loading="submitting" @click="handleCreate">
+            确认入池
+          </NButton>
+        </NSpace>
+      </NSpace>
+    </NModal>
+
+    <!-- 退出归档弹窗 -->
+    <NModal v-model:show="exitOpen" preset="card" title="策略退出归档" style="width: 440px">
+      <NSpace vertical>
+        <div class="muted">
+          退出归档会保留完整历史与观察轨迹（历史回看退出日前仍显示为观察中）。
+        </div>
+        <NInput
+          v-model:value="exitReason"
+          type="textarea"
+          placeholder="请输入退出理由（必填）"
+        />
+        <NSpace justify="end">
+          <NButton @click="exitOpen = false">取消</NButton>
+          <NButton type="warning" :loading="submitting" @click="handleExit">
+            确认退出
+          </NButton>
+        </NSpace>
+      </NSpace>
+    </NModal>
+
+    <!-- 写日期化笔记弹窗 -->
+    <NModal v-model:show="noteOpen" preset="card" title="新增日期化复盘笔记" style="width: 440px">
+      <NSpace vertical>
+        <div class="muted">归属日期：{{ store.tradeDate || "最新日" }}</div>
+        <NInput
+          v-model:value="noteContent"
+          type="textarea"
+          placeholder="输入当日复盘观察笔记"
+        />
+        <NSpace justify="end">
+          <NButton @click="noteOpen = false">取消</NButton>
+          <NButton type="primary" :loading="submitting" @click="handleAddNote">
+            保存笔记
+          </NButton>
+        </NSpace>
+      </NSpace>
+    </NModal>
+  </div>
+</template>
+
+<style scoped>
+.watch-page {
+  padding: 16px 20px;
+  overflow-y: auto;
+  height: 100%;
+}
+.page-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.page-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+.page-sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.sym-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sym-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.sym-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.sym-code {
+  font-weight: 700;
+  color: var(--accent-text);
+}
+.sym-name {
+  font-weight: 600;
+}
+.entry-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.entry-row {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-glass);
+}
+.entry-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.m-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.m-lbl {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.m-val {
+  font-size: 13px;
+  font-weight: 600;
+}
+.reason-line {
+  font-size: 12.5px;
+  margin-top: 4px;
+}
+.notes-box {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-glass);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.note-item {
+  display: flex;
+  gap: 10px;
+  font-size: 12px;
+}
+.muted {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+</style>

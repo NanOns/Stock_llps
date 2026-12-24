@@ -199,6 +199,19 @@ def create_pro_v2_app(
             400, {"ok": False, "code": "V2_PARAM_INVALID", "message": str(exc)}
         )
 
+    @api_app.exception_handler(KeyError)
+    async def _on_key_error(_request: Request, exc: KeyError) -> Response:
+        msg = exc.args[0] if exc.args else str(exc)
+        return _json_response(
+            404, {"ok": False, "code": "V2_NOT_FOUND", "message": str(msg)}
+        )
+
+    @api_app.exception_handler(PermissionError)
+    async def _on_permission_error(_request: Request, exc: PermissionError) -> Response:
+        return _json_response(
+            409, {"ok": False, "code": "V2_ACTION_FORBIDDEN", "message": str(exc)}
+        )
+
     @api_app.exception_handler(RequestValidationError)
     async def _on_validation_error(
         _request: Request, exc: RequestValidationError

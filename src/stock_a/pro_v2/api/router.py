@@ -12,10 +12,12 @@ from stock_a.pro_v2.api.queries import (
     stock_queries,
     stock_tab_queries,
     system_queries,
+    watch_pool_queries,
 )
 from stock_a.pro_v2.api.routes.market import build_market_routes
 from stock_a.pro_v2.api.routes.stocks import build_stocks_routes
 from stock_a.pro_v2.api.routes.system import build_system_routes
+from stock_a.pro_v2.api.routes.watch_pool import build_watch_pool_routes
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
 from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader
 from stock_a.pro_v2.scheduler.wave_orchestrator import WaveOrchestrator
@@ -83,8 +85,48 @@ class ProV2ApiRouter:
     def _post_jobs_trigger(self, body: dict[str, Any]) -> dict[str, Any]:
         return system_queries.post_jobs_trigger(self, body)
 
+    def _get_jobs_plan(self, query: dict[str, str]) -> dict[str, Any]:
+        return system_queries.get_jobs_plan(self, query)
+
+    def _post_jobs_cancel(self) -> dict[str, Any]:
+        return system_queries.post_jobs_cancel(self)
+
+    def _post_jobs_recover(self) -> dict[str, Any]:
+        return system_queries.post_jobs_recover(self)
+
     def _get_diagnostics(self) -> dict[str, Any]:
         return system_queries.get_diagnostics(self)
+
+    def _get_watch_pool(self, query: dict[str, str]) -> dict[str, Any]:
+        return watch_pool_queries.get_watch_pool(self, query)
+
+    def _post_watch_pool(self, body: dict[str, Any]) -> dict[str, Any]:
+        return watch_pool_queries.post_watch_pool_entry(self, body)
+
+    def _post_watch_pool_exit(
+        self, watch_id: int, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        return watch_pool_queries.post_watch_pool_exit(self, watch_id, body)
+
+    def _delete_watch_pool(
+        self, watch_id: int, query: dict[str, str]
+    ) -> dict[str, Any]:
+        return watch_pool_queries.delete_watch_pool_entry(self, watch_id, query)
+
+    def _get_watch_notes(self, watch_id: int, query: dict[str, str]) -> dict[str, Any]:
+        return watch_pool_queries.get_watch_notes(self, watch_id, query)
+
+    def _post_watch_note(self, watch_id: int, body: dict[str, Any]) -> dict[str, Any]:
+        return watch_pool_queries.post_watch_note(self, watch_id, body)
+
+    def _get_watchlist(self, query: dict[str, str]) -> dict[str, Any]:
+        return watch_pool_queries.get_watchlist(self, query)
+
+    def _post_watchlist(self, body: dict[str, Any]) -> dict[str, Any]:
+        return watch_pool_queries.post_watchlist_item(self, body)
+
+    def _delete_watchlist(self, query: dict[str, str]) -> dict[str, Any]:
+        return watch_pool_queries.delete_watchlist_item(self, query)
 
 
 def build_fastapi_router(
@@ -97,6 +139,7 @@ def build_fastapi_router(
     api.include_router(build_system_routes(get_router))
     api.include_router(build_stocks_routes(get_router))
     api.include_router(build_market_routes(get_router))
+    api.include_router(build_watch_pool_routes(get_router))
     return api
 
 

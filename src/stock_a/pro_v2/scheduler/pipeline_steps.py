@@ -17,6 +17,7 @@ from stock_a.pro_v2.compute.risk_priority_engine import (
 )
 from stock_a.pro_v2.compute.sector_r03_engine import build_sector_r03_and_loo
 from stock_a.pro_v2.lake.schemas import sanitize_df
+from stock_a.pro_v2.scheduler.m4_materializer import materialize_m4_domain
 
 
 def run_limit_and_sector_pipeline(
@@ -36,6 +37,12 @@ def run_limit_and_sector_pipeline(
     prior_d1_anchors_df: pl.DataFrame | None = None,
     prior_d2_states_df: pl.DataFrame | None = None,
     target_dates: list[date] | None,
+    daily_df: pl.DataFrame | None = None,
+    daily_basic_df: pl.DataFrame | None = None,
+    warmup_start: date | None = None,
+    include_empty_m4: bool = False,
+    top_inst_tier_status: str = "READY",
+    source_ready_flags: dict[str, bool] | None = None,
 ) -> tuple[
     pl.DataFrame,
     pl.DataFrame,
@@ -46,8 +53,9 @@ def run_limit_and_sector_pipeline(
     pl.DataFrame,
     pl.DataFrame,
     pl.DataFrame,
+    dict[str, pl.DataFrame],
 ]:
-    """统一执行工作项 10-18：涨停/共性/R03/LOO + D0/D1/D2/风险/Priority/Radar/Near-Miss，并回填日截面。"""
+    """统一执行工作项 10-25：涨停/共性/R03/LOO + D0/D1/D2/风险/Priority/Radar/Near-Miss + M4全域物化，并回填日截面。"""
     daily_states, limit_events, limit_cov = build_limit_events_and_coverage(
         price_features_df=price_features_df,
         stock_basic_df=stock_basic_df,
@@ -152,6 +160,9 @@ def run_limit_and_sector_pipeline(
         target_dates=target_dates,
     )
 
+    full_cs_enriched = cs
+    full_limit_events = limit_events
+
     if target_dates is not None:
         t_list = list(target_dates)
         if not cs.is_empty():
@@ -215,6 +226,36 @@ def run_limit_and_sector_pipeline(
                 "limit_board_coverage_day",
             )
 
+    # 串接工作项 20-25：M4 全域流式物化（使用完整预热窗口计算温度计 250 日分位，按 target_dates 落盘）
+    eff_warmup = warmup_start
+    if eff_warmup is None:
+        if (
+            not price_features_df.is_empty()
+            and "trade_date" in price_features_df.columns
+        ):
+            min_d = price_features_df["trade_date"].min()
+            eff_warmup = min_d if isinstance(min_d, date) else as_of_date
+        else:
+            eff_warmup = as_of_date
+    cs, m4_payloads = materialize_m4_domain(
+        raw_root=orch.config.raw_root,
+        price_features_df=price_features_df,
+        full_cross_section_df=full_cs_enriched,
+        target_cross_section_df=cs,
+        full_limit_events_df=full_limit_events,
+        extended_cs_df=extended_cs_df,
+        stock_basic_df=stock_basic_df,
+        trade_cal_df=trade_cal_df,
+        daily_df=daily_df if daily_df is not None else pl.DataFrame(),
+        daily_basic_df=daily_basic_df,
+        as_of_date=as_of_date,
+        warmup_start=eff_warmup,
+        target_dates=target_dates,
+        include_empty_tables=include_empty_m4,
+        top_inst_tier_status=top_inst_tier_status,
+        source_ready_flags=source_ready_flags,
+    )
+
     return (
         cs,
         limit_events,
@@ -225,4 +266,5 @@ def run_limit_and_sector_pipeline(
         d2_states_df,
         radar_events_df,
         near_miss_df,
+        m4_payloads,
     )

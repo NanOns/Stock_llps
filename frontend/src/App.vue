@@ -104,6 +104,7 @@ function renderIcon(symbol) {
 
 const menuOptions = computed(() => [
   { label: "行情与 K 线", key: "/stocks", icon: renderIcon("K") },
+  { label: "持续观察池", key: "/focus", icon: renderIcon("F") },
   { label: "申万行业板块", key: "/sectors", icon: renderIcon("S") },
   { label: "涨停复盘", key: "/limit-up", icon: renderIcon("L") },
   { label: "研究驾驶舱", key: "/overview", icon: renderIcon("O") },

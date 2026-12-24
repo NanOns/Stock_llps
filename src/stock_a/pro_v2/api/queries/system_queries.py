@@ -6,13 +6,11 @@ from datetime import date, timedelta
 from typing import Any
 
 from stock_a.pro_v2.api.common import (
-    _clean_num,
     _parse_bool_param,
     _parse_date_param,
     _parse_int_param,
-    _pure_code,
 )
-from stock_a.pro_v2.api.serializers import build_v2_envelope, sanitize_json_value
+from stock_a.pro_v2.api.serializers import build_v2_envelope
 from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
 from stock_a.pro_v2.config import PRO_V2_TARGET_DB
 from stock_a.pro_v2.scheduler.pg_state import (
@@ -134,13 +132,20 @@ def get_status(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         # 严格按所请求的历史日/目标日查询，绝不拿今日状态冒充历史日
         waves = list_wave_watermarks_for_date(conn, trade_date=eff_date)
         sources = list_wave_source_statuses_for_date(conn, trade_date=eff_date)
-        w1_row = next((w for w in waves if w["wave_code"] == "W1"), None)
-        if w1_row is None:
+        wave_map = {w["wave_code"]: w["status"] for w in waves}
+        w1_st = wave_map.get("W1")
+        w2_st = wave_map.get("W2")
+        w3_st = wave_map.get("W3")
+        if w1_st is None:
             day_status = "NOT_COMPUTED"
-        elif w1_row["status"] == "READY":
+        elif w1_st == "READY" and w2_st == "READY" and w3_st == "READY":
+            day_status = "ALL_READY"
+        elif w1_st == "READY" and w2_st == "READY":
+            day_status = "SENTIMENT_READY"
+        elif w1_st == "READY":
             day_status = "CORE_READY"
         else:
-            day_status = w1_row["status"]
+            day_status = w1_st
         return build_v2_envelope(
             {
                 "initialized": True,
@@ -247,6 +252,36 @@ def post_jobs_trigger(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             trade_date=res.processed_dates[-1] if res.processed_dates else end_d,
         )
     return ctx.orchestrator.start_async(mode="DAILY_CATCHUP", kwargs=kwargs)
+
+
+def get_jobs_plan(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
+    end_d = (
+        _parse_date_param(
+            query.get("target_end_date") or query.get("end_date"), "target_end_date"
+        )
+        or date.today()
+    )
+    plan = ctx.orchestrator.plan_daily_catchup(target_end_date=end_d)
+    with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
+        active = get_active_snapshot(conn)
+    return build_v2_envelope(
+        plan,
+        snapshot_seq=active.snapshot_seq if active else 0,
+        trade_date=end_d,
+    )
+
+
+def post_jobs_cancel(ctx: Any) -> dict[str, Any]:
+    return ctx.orchestrator.request_cancel()
+
+
+def post_jobs_recover(ctx: Any) -> dict[str, Any]:
+    recovered = ctx.orchestrator.recover_interrupted_jobs()
+    return {
+        "ok": True,
+        "recovered_count": recovered,
+        "message": f"已完成跨重启任务扫描，收敛 {recovered} 条残留 RUNNING 记录",
+    }
 
 
 def get_diagnostics(ctx: Any) -> dict[str, Any]:

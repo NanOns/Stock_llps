@@ -68,3 +68,20 @@ export async function apiPost(path, body = {}, { signal = null } = {}) {
   }
   return data;
 }
+
+export async function apiDelete(path, params = null, { signal = null } = {}) {
+  const url = buildUrl(path, params);
+  const t0 = performance.now();
+  const resp = await fetch(url, { method: "DELETE", signal });
+  networkMetrics.lastLatencyMs = Math.round(performance.now() - t0);
+  networkMetrics.totalCalls += 1;
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || (data && data.ok === false)) {
+    throw new ApiError(data?.message || `请求失败 (${resp.status})`, {
+      status: resp.status,
+      code: data?.code || `HTTP_${resp.status}`,
+      payload: data,
+    });
+  }
+  return data;
+}

@@ -49,6 +49,24 @@ def build_system_routes(get_router: Callable[[], Any]) -> APIRouter:
         body = payload.model_dump(exclude_unset=True) if payload is not None else {}
         return strict_json(get_router()._post_jobs_trigger(body))
 
+    @sub.get("/jobs/plan", tags=["调度与运维"], summary="日更与补缺计划预览（干跑）")
+    def jobs_plan(
+        target_end_date: str | None = Query(
+            default=None, description="目标截止日 YYYY-MM-DD"
+        ),
+    ) -> Response:
+        return strict_json(
+            get_router()._get_jobs_plan(q_dict(target_end_date=target_end_date))
+        )
+
+    @sub.post("/jobs/cancel", tags=["调度与运维"], summary="协作式取消运行中任务")
+    def jobs_cancel() -> Response:
+        return strict_json(get_router()._post_jobs_cancel())
+
+    @sub.post("/jobs/recover", tags=["调度与运维"], summary="跨重启恢复残留任务")
+    def jobs_recover() -> Response:
+        return strict_json(get_router()._post_jobs_recover())
+
     @sub.get("/diagnostics", tags=["调度与运维"], summary="环境与单源缺口诊断")
     def diagnostics() -> Response:
         return strict_json(get_router()._get_diagnostics())
