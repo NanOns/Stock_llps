@@ -29,16 +29,18 @@ from stock_a.pro_v2.compute._common import (
 )
 from stock_a.pro_v2.compute.financial_pit_engine import PitPeriodRecord
 from stock_a.pro_v2.compute.fund_flow_engine import is_deep_discount_exact
-from stock_a.pro_v2.lake.schemas import POSITIVE_BIT_SPEC, RISK_BIT_SPEC
-
-_REPURCHASE_TERMINATED_KEYWORDS: tuple[str, ...] = (
-    "停止",
-    "终止",
-    "未通过",
-    "取消",
-    "撤回",
-    "失败",
+from stock_a.pro_v2.compute.thresholds import (
+    BLOCK_DISCOUNT_WINDOW_DAYS,
+    HEAVY_REDUCTION_RATIO_THRESHOLD,
+    HEAVY_REDUCTION_WINDOW_DAYS,
+    HOLDER_NUM_MIN_PERIODS,
+    INST_NET_BUY_LOOKBACK_SESSIONS,
+    PLEDGE_MAX_AGE_DAYS,
+    PLEDGE_RISK_RATIO_THRESHOLD,
+    REPURCHASE_TERMINATED_KEYWORDS as _REPURCHASE_TERMINATED_KEYWORDS,
+    REPURCHASE_WINDOW_DAYS,
 )
+from stock_a.pro_v2.lake.schemas import POSITIVE_BIT_SPEC, RISK_BIT_SPEC
 
 
 def _light_entry(
@@ -120,7 +122,7 @@ def evaluate_high_pledge(
     age_days = (as_of_date - end_dt).days
     ratio = _safe_float(latest.get("pledge_ratio"))
 
-    if age_days > 10:
+    if age_days > PLEDGE_MAX_AGE_DAYS:
         return _light_entry(
             key="high_pledge",
             label="高比例质押",
@@ -148,7 +150,7 @@ def evaluate_high_pledge(
             },
         )
 
-    status = "HIT" if ratio >= 0.30 else "CLEAR"
+    status = "HIT" if ratio >= PLEDGE_RISK_RATIO_THRESHOLD else "CLEAR"
     return _light_entry(
         key="high_pledge",
         label="高比例质押",
@@ -184,7 +186,7 @@ def evaluate_heavy_reduction(
             reason="股东增减持数据源未就绪",
         )
 
-    window_start = as_of_date - timedelta(days=89)
+    window_start = as_of_date - timedelta(days=HEAVY_REDUCTION_WINDOW_DAYS - 1)
     in_win = [
         r
         for r in holdertrade_rows
@@ -272,7 +274,7 @@ def evaluate_heavy_reduction(
         if latest_ann is None or row["ann_date"] > latest_ann:
             latest_ann = row["ann_date"]
 
-    status = "HIT" if net_de_ratio >= 0.01 else "CLEAR"
+    status = "HIT" if net_de_ratio >= HEAVY_REDUCTION_RATIO_THRESHOLD else "CLEAR"
     return _light_entry(
         key="heavy_reduction",
         label="近90日大额减持",
@@ -343,7 +345,7 @@ def evaluate_block_discount(
             reason="大宗交易数据源未就绪",
         )
 
-    window_start = as_of_date - timedelta(days=29)
+    window_start = as_of_date - timedelta(days=BLOCK_DISCOUNT_WINDOW_DAYS - 1)
     in_win = [
         r
         for r in block_rows
@@ -544,7 +546,7 @@ def evaluate_active_repurchase(
             plans.setdefault(plan_key, []).append(row)
 
     latest_orphan_term = max(orphan_terminations) if orphan_terminations else None
-    window_start = as_of_date - timedelta(days=89)
+    window_start = as_of_date - timedelta(days=REPURCHASE_WINDOW_DAYS - 1)
     active_plans: list[dict[str, Any]] = []
     for _, p_rows in plans.items():
         # 按 ann_date 升序演进，同日若有终止关键词则终止优先防复活
@@ -617,7 +619,7 @@ def evaluate_inst_net_buy_5d(
             status="UNKNOWN",
             reason=f"龙虎榜机构席位源状态异常({tier_status})",
         )
-    if len(recent_5_trade_dates) < 5:
+    if len(recent_5_trade_dates) < INST_NET_BUY_LOOKBACK_SESSIONS:
         return _light_entry(
             key="inst_net_buy_5d",
             label="近5日机构净买",
@@ -691,7 +693,7 @@ def evaluate_holder_num_decline_2q(
             by_end[end_dt] = {"end_date": end_dt, "ann_date": ann_dt, "holder_num": num}
 
     ordered = sorted(by_end.values(), key=lambda x: x["end_date"], reverse=True)
-    if len(ordered) < 3:
+    if len(ordered) < HOLDER_NUM_MIN_PERIODS:
         return _light_entry(
             key="holder_num_decline_2q",
             label="股东户数连降2期",

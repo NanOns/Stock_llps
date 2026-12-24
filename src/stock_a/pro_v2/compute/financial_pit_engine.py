@@ -30,6 +30,13 @@ from stock_a.pro_v2.compute._common import (
     safe_float as _safe_float,
     to_decimal as _to_decimal,
 )
+from stock_a.pro_v2.compute.thresholds import (
+    DIV_CANCELLED_KEYWORDS as _DIV_CANCELLED_KEYWORDS,
+    F_SCORE_DILUTION_MAX_RATIO,
+    FORECAST_UNCERTAIN_KEYWORDS as _FORECAST_UNCERTAIN_KEYWORDS,
+    HIGH_GROWTH_YOY_THRESHOLD,
+    SUE_MEDIAN_FLOOR_RATIO,
+)
 from stock_a.research.fundamental import compare_reports
 
 # 标准会计报告期月日 -> 季度序号
@@ -52,8 +59,6 @@ _DIV_STAGE_PRIORITY: dict[str, int] = {
     "股东大会通过": 2,
     "预案": 1,
 }
-_DIV_CANCELLED_KEYWORDS: tuple[str, ...] = ("未通过", "取消", "终止", "撤回", "不分配")
-_FORECAST_UNCERTAIN_KEYWORDS: tuple[str, ...] = ("不确定", "撤回", "取消")
 
 
 def _quarter_index(d: date) -> int | None:
@@ -433,7 +438,7 @@ def build_forecast_express_panel(
     express_df: pl.DataFrame | None,
     *,
     as_of_date: date,
-    high_growth_threshold: float = 0.30,
+    high_growth_threshold: float = HIGH_GROWTH_YOY_THRESHOLD,
 ) -> list[dict[str, Any]]:
     """构建严格 PIT 预告与快报统一视图（同公司同报告期快报优先，移除 yoy_dedu_np 依赖）。
 
@@ -891,7 +896,7 @@ def compute_f_score_for_symbol(
             {
                 "key": "no_equity_dilution",
                 "label": "未显著稀释股本(<=1.005x)",
-                "passed": sh_t <= adj_prev_share * 1.005,
+                "passed": sh_t <= adj_prev_share * F_SCORE_DILUTION_MAX_RATIO,
                 "value": sh_t,
                 "prev_value": adj_prev_share,
                 "reason": f"送转还原系数={split_factor:.6f} ({split_note}); 回购抵消增发不解释为未融资",
@@ -1033,7 +1038,7 @@ def compute_sue_for_symbol(
         hist_8 = dq[1:9]
         std_hist = statistics.stdev(hist_8)  # ddof=1
         med_abs = statistics.median(abs(x) for x in hist_8)
-        denom = max(std_hist, 0.05 * med_abs)
+        denom = max(std_hist, SUE_MEDIAN_FLOOR_RATIO * med_abs)
         pit_dt = src_periods[latest_end].pit_ann_date
         stale_days = (as_of_date - pit_dt).days
         if denom <= 1e-18:

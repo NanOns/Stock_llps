@@ -30,6 +30,13 @@ from stock_a.domain.market_presentation import (
     reduce_market_environment_display_series,
 )
 from stock_a.pro_v2.compute._common import safe_float as _safe_float
+from stock_a.pro_v2.compute.thresholds import (
+    THERMOMETER_HEAVY_DROP_PCT,
+    THERMOMETER_PRESSURE_ELEVATED,
+    THERMOMETER_PRESSURE_HIGH,
+    THERMOMETER_TREND_STRONG,
+    THERMOMETER_TREND_WEAK,
+)
 from stock_a.pro_v2.compute.fund_flow_engine import (
     compute_market_margin_delta,
     evaluate_hsgt_series,
@@ -61,9 +68,9 @@ def _arr_val(arr: np.ndarray, idx: int) -> float | None:
 def _classify_trend_axis(hs300_trend: float | None) -> str:
     if hs300_trend is None:
         return "UNKNOWN"
-    if hs300_trend >= 0.02:
+    if hs300_trend >= THERMOMETER_TREND_STRONG:
         return "STRONG"
-    if hs300_trend <= -0.02:
+    if hs300_trend <= THERMOMETER_TREND_WEAK:
         return "WEAK"
     return "NEUTRAL"
 
@@ -71,9 +78,9 @@ def _classify_trend_axis(hs300_trend: float | None) -> str:
 def _classify_pressure_axis(pressure_ratio: float | None) -> str:
     if pressure_ratio is None:
         return "UNKNOWN"
-    if pressure_ratio >= 0.05:
+    if pressure_ratio >= THERMOMETER_PRESSURE_HIGH:
         return "HIGH"
-    if pressure_ratio >= 0.01:
+    if pressure_ratio >= THERMOMETER_PRESSURE_ELEVATED:
         return "ELEVATED"
     return "LOW"
 
@@ -239,7 +246,7 @@ def _compute_daily_market_aggregates(
                     down_cnt += 1
                 else:
                     flat_cnt += 1
-                if pc <= -0.07:
+                if pc <= THERMOMETER_HEAVY_DROP_PCT:
                     heavy_drop_cnt += 1
             if amt is not None and amt >= 0:
                 amt_sum += amt

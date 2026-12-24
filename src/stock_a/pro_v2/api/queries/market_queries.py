@@ -15,6 +15,13 @@ from stock_a.pro_v2.api.common import (
 from stock_a.pro_v2.api.serializers import build_v2_envelope, sanitize_json_value
 from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
+from stock_a.pro_v2.compute.thresholds import (
+    HIGH_GROWTH_YOY_THRESHOLD,
+    OVERVIEW_MAX_HIGH_GROWTH,
+    OVERVIEW_MAX_INST_TOP,
+    OVERVIEW_MAX_RADAR_SECTORS,
+    OVERVIEW_MAX_RADAR_STOCKS,
+)
 
 
 def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
@@ -325,13 +332,18 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 WHERE p.rn = 1
                   AND p.pit_ann_date = ?
                   AND COALESCE(sb.is_bj, FALSE) = FALSE
-                  AND (COALESCE(p.is_turnaround, FALSE) = TRUE OR COALESCE(p.recomputed_yoy, -999) >= 0.30)
+                  AND (COALESCE(p.is_turnaround, FALSE) = TRUE OR COALESCE(p.recomputed_yoy, -999) >= ?)
                 ORDER BY COALESCE(p.is_turnaround, FALSE) DESC,
                          COALESCE(p.recomputed_yoy, -999) DESC,
                          p.ts_code ASC
-                LIMIT 30
+                LIMIT ?
                 """,
-                [eff_date, eff_date],
+                [
+                    eff_date,
+                    eff_date,
+                    HIGH_GROWTH_YOY_THRESHOLD,
+                    OVERVIEW_MAX_HIGH_GROWTH,
+                ],
             ).fetchall():
                 high_growth_turnaround.append(
                     {
@@ -348,7 +360,11 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
         return build_v2_envelope(
             {
-                "limits": {"max_sectors": 15, "max_stocks": 30},
+                "limits": {
+                    "max_sectors": OVERVIEW_MAX_RADAR_SECTORS,
+                    "max_stocks": OVERVIEW_MAX_RADAR_STOCKS,
+                    "max_inst_top": OVERVIEW_MAX_INST_TOP,
+                },
                 "thermometer": thermometer,
                 "inst_net_buy_top10": inst_net_buy_top10,
                 "high_growth_turnaround": high_growth_turnaround,
