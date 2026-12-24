@@ -200,6 +200,8 @@ class BackfillRunner:
         *,
         config: ProV2Config | None = None,
         client: TushareProClient | None = None,
+        market_fetcher: Any | None = None,
+        fin_chip_fetcher: Any | None = None,
         snapshot_manager: SnapshotManager | None = None,
         dsn: str | None = None,
         inbox_batch_size: int = 100,
@@ -208,9 +210,16 @@ class BackfillRunner:
         self.config = config or load_pro_v2_config(
             ensure_lake_dirs=True, validate_volume=True
         )
-        self.client = client or TushareProClient(config=self.config)
-        self.market_fetcher = TushareMarketFetcher(self.client)
-        self.fin_chip_fetcher = TushareFinChipFetcher(self.client)
+        if market_fetcher is not None and fin_chip_fetcher is not None:
+            self.client = client
+            self.market_fetcher = market_fetcher
+            self.fin_chip_fetcher = fin_chip_fetcher
+        else:
+            self.client = client or TushareProClient(config=self.config)
+            self.market_fetcher = market_fetcher or TushareMarketFetcher(self.client)
+            self.fin_chip_fetcher = fin_chip_fetcher or TushareFinChipFetcher(
+                self.client
+            )
         self.snapshot_manager = snapshot_manager or SnapshotManager(config=self.config)
         self.dsn = dsn
         self.inbox_batch_size = max(1, int(inbox_batch_size))

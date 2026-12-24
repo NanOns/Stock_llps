@@ -1382,10 +1382,52 @@ def run_d0_d1_d2_risk_priority_pipeline(
     date_to_ord = {d: idx for idx, d in enumerate(cal)}
     ord_to_date = {idx: d for idx, d in enumerate(cal)}
 
-    # 2. 按股索引行情与扩展截面
+    # 2. 按股索引行情与扩展截面（P0-11：仅投影实际消费的少数列，彻底消除 39/59 键全宽字典 OOM）
+    _PF_NEEDED_COLS = (
+        "ts_code",
+        "trade_date",
+        "bar_state",
+        "hfq_open",
+        "hfq_high",
+        "hfq_low",
+        "hfq_close",
+        "raw_amount",
+        "adj_factor",
+        "hfq_prior_high20",
+        "hfq_atr20_prev",
+        "hfq_atr20",
+        "atr20",
+        "d0_ols20_slope",
+        "hfq_ma20",
+        "raw_open",
+        "raw_high",
+        "raw_low",
+        "raw_close",
+        "raw_pre_close",
+        "raw_vol",
+    )
+    _PF_META_COLS = (
+        "hfq_prior_high20",
+        "hfq_atr20_prev",
+        "hfq_atr20",
+        "atr20",
+        "d0_ols20_slope",
+        "hfq_ma20",
+        "raw_open",
+        "raw_high",
+        "raw_low",
+        "raw_close",
+        "raw_pre_close",
+        "raw_vol",
+    )
+    pf_present_cols = [c for c in _PF_NEEDED_COLS if c in price_features_df.columns]
+    pf_meta_present = [c for c in _PF_META_COLS if c in price_features_df.columns]
+
     bars_by_sym: dict[str, list[D0BarRow]] = {}
     pf_meta: dict[tuple[str, date], dict[str, Any]] = {}
-    pf_sorted = price_features_df.sort(["ts_code", "trade_date"])
+    pf_sorted = price_features_df.select(pf_present_cols).sort(
+        ["ts_code", "trade_date"]
+    )
     for row in pf_sorted.iter_rows(named=True):
         td = row["trade_date"]
         if td not in date_to_ord:
@@ -1403,10 +1445,32 @@ def run_d0_d1_d2_risk_priority_pipeline(
             adj_factor=to_fraction(row.get("adj_factor"), positive=True),
         )
         bars_by_sym.setdefault(code, []).append(bar)
-        pf_meta[(code, td)] = row
+        pf_meta[(code, td)] = {k: row.get(k) for k in pf_meta_present}
 
+    _EXT_NEEDED_COLS = (
+        "ts_code",
+        "trade_date",
+        "is_research_universe",
+        "is_bj",
+        "is_st",
+        "rps5_chg3",
+        "rps20",
+        "ma_slope20_atr",
+        "amount_ratio5",
+        "amount_ratio20",
+        "rel_market_1",
+        "pos60",
+        "liquidity_mean20",
+        "bias20_atr",
+        "is_seed",
+        "ma_bull",
+    )
+    ext_present_cols = [c for c in _EXT_NEEDED_COLS if c in extended_cs_df.columns]
     ext_meta: dict[tuple[str, date], dict[str, Any]] = {}
-    for row in extended_cs_df.iter_rows(named=True):
+    ext_src = extended_cs_df.select(ext_present_cols)
+    if target_dates is not None:
+        ext_src = ext_src.filter(pl.col("trade_date").is_in(list(target_dates)))
+    for row in ext_src.iter_rows(named=True):
         ext_meta[(str(row["ts_code"]), row["trade_date"])] = row
 
     lim_meta: dict[tuple[str, date], dict[str, Any]] = {}
@@ -1418,14 +1482,6 @@ def run_d0_d1_d2_risk_priority_pipeline(
     if stock_loo_df is not None and not stock_loo_df.is_empty():
         for row in stock_loo_df.iter_rows(named=True):
             loo_meta[(str(row["ts_code"]), row["trade_date"])] = row
-
-    # 3. 恢复跨年/断档前态
-    anchors_by_sym, obs_by_id = restore_anchors_from_polars_df(
-        prior_d1_anchors_df, date_to_ord
-    )
-    d2_by_sym = restore_d2_states_from_polars_df(
-        prior_d2_states_df, date_to_ord, rules=rules
-    )
 
     # 确定待推进交易日列表（若给定 target_dates 则仅推进目标日，否则推进截面全部日）
     all_cs_dates = sorted(cross_section_df["trade_date"].unique().to_list())
@@ -1443,6 +1499,26 @@ def run_d0_d1_d2_risk_priority_pipeline(
             create_empty_polars_df("stock_near_miss"),
         )
 
+    first_run_dt = run_dates[0]
+    first_run_ord = date_to_ord[first_run_dt]
+
+    # 3. 恢复跨年/断档前态（P0-09：严格传入 as_of_before=first_run_dt，并对 prior_d2_states_df 显式截断 < first_run_dt）
+    anchors_by_sym, obs_by_id = restore_anchors_from_polars_df(
+        prior_d1_anchors_df, date_to_ord, as_of_before=first_run_dt
+    )
+    safe_prior_d2 = (
+        prior_d2_states_df.filter(pl.col("trade_date") < first_run_dt)
+        if (
+            prior_d2_states_df is not None
+            and not prior_d2_states_df.is_empty()
+            and "trade_date" in prior_d2_states_df.columns
+        )
+        else prior_d2_states_df
+    )
+    d2_by_sym = restore_d2_states_from_polars_df(
+        safe_prior_d2, date_to_ord, rules=rules
+    )
+
     # 预构建每只股票的 bar 索引表（date -> idx）
     sym_date_idx: dict[str, dict[date, int]] = {
         code: {b.trade_date: idx for idx, b in enumerate(blist)}
@@ -1453,26 +1529,120 @@ def run_d0_d1_d2_risk_priority_pipeline(
         for code, blist in bars_by_sym.items()
     }
 
+    # P0-09 历史锚点无污染回放：对被未来日推进过（因此未直接恢复 obs_by_id）的历史 SUPPORT 锚点，
+    # 利用已有 price_features_df 严格沿 [anchor.test_from_ordinal .. first_run_ord - 1] 逐日重放，
+    # 重建与“截断到 first_run_dt - 1 从头算”逐字段一致的合法前态！
+    for code, sym_ancs in anchors_by_sym.items():
+        blist = bars_by_sym.get(code, [])
+        if not blist:
+            continue
+        bar_by_ord = {b.ordinal: b for b in blist}
+        for anc in sym_ancs:
+            if anc.relation != "SUPPORT":
+                continue
+            if anc.anchor_id in obs_by_id:
+                continue
+            if anc.test_from_ordinal >= first_run_ord:
+                continue
+            cur_obs: D1SupportObservation | None = None
+            for replay_ord in range(anc.test_from_ordinal, first_run_ord):
+                r_bar = bar_by_ord.get(replay_ord)
+                if r_bar is None:
+                    # 缺 Bar 时必须推进/初始化为 STALE/UNKNOWN 占位，严禁 cur_obs 留 None 导致后续崩溃
+                    r_td_fallback = ord_to_date.get(replay_ord, anc.created_date)
+                    if cur_obs is None:
+                        cur_obs = D1SupportObservation(
+                            anchor_id=anc.anchor_id,
+                            ordinal=replay_ord,
+                            obs_date=r_td_fallback,
+                            state="UNKNOWN",
+                            acceptance="UNKNOWN",
+                            freshness="STALE",
+                            breach_streak=0,
+                            acceptance_streak=0,
+                            test_count=0,
+                            separated_sessions=0,
+                            retest_qualified=False,
+                            reason="SUPPORT_OBS_SESSION_GAP",
+                        )
+                    elif cur_obs.state != "BROKEN":
+                        cur_obs = replace(
+                            cur_obs,
+                            ordinal=replay_ord,
+                            obs_date=r_td_fallback,
+                            state="UNKNOWN",
+                            acceptance="UNKNOWN",
+                            freshness="STALE",
+                            breach_streak=0,
+                            acceptance_streak=0,
+                            separated_sessions=0,
+                            retest_qualified=False,
+                            reason="SUPPORT_OBS_SESSION_GAP",
+                        )
+                    continue
+                r_td = r_bar.trade_date
+                r_pf_prev = pf_meta.get((code, ord_to_date.get(replay_ord - 1)))
+                r_atr_prev = (
+                    to_fraction(r_pf_prev.get("atr20"), positive=True)
+                    if r_pf_prev is not None
+                    else None
+                )
+                r_clv: Fraction | None = None
+                if r_bar.is_valid_actual_ohlc and r_bar.hfq_high != r_bar.hfq_low:
+                    assert (
+                        r_bar.hfq_close is not None
+                        and r_bar.hfq_low is not None
+                        and r_bar.hfq_high is not None
+                    )
+                    r_clv = (r_bar.hfq_close - r_bar.hfq_low) / (
+                        r_bar.hfq_high - r_bar.hfq_low
+                    )
+                if cur_obs is None and replay_ord == anc.test_from_ordinal:
+                    cur_obs = observe_support_anchor(
+                        anc,
+                        today=r_bar,
+                        prior=None,
+                        atr_previous=r_atr_prev,
+                        clv=r_clv,
+                    )
+                elif cur_obs is not None and cur_obs.ordinal == replay_ord - 1:
+                    cur_obs = observe_support_anchor(
+                        anc,
+                        today=r_bar,
+                        prior=cur_obs,
+                        atr_previous=r_atr_prev,
+                        clv=r_clv,
+                    )
+                elif (
+                    cur_obs is not None
+                    and cur_obs.ordinal < replay_ord - 1
+                    and cur_obs.state != "BROKEN"
+                ):
+                    cur_obs = replace(
+                        cur_obs,
+                        ordinal=replay_ord,
+                        obs_date=r_td,
+                        state="UNKNOWN",
+                        acceptance="UNKNOWN",
+                        freshness="STALE",
+                        breach_streak=0,
+                        acceptance_streak=0,
+                        separated_sessions=0,
+                        retest_qualified=False,
+                        reason="SUPPORT_OBS_SESSION_GAP",
+                    )
+            if cur_obs is not None:
+                obs_by_id[anc.anchor_id] = cur_obs
+
     # 跨日追踪器（增量续算时从前态完整恢复，防止首日重复建 RANGE 锚或误标 FIRST_OBSERVED）
     prior_risk_by_sym: dict[str, StockRiskResult] = {}
     prior_primary_id_by_sym: dict[str, str | None] = {}
     prior_range_anchor_by_sym: dict[tuple[str, str], D1Anchor] = {}
     prior_range_qual_by_sym: dict[tuple[str, str], bool] = {}
 
-    first_run_dt = run_dates[0]
-    first_run_ord = date_to_ord[first_run_dt]
-    prior_anchor_last_obs_ord: dict[str, int] = {}
-    if prior_d1_anchors_df is not None and not prior_d1_anchors_df.is_empty():
-        if (
-            "anchor_id" in prior_d1_anchors_df.columns
-            and "last_obs_date" in prior_d1_anchors_df.columns
-        ):
-            for a_r in prior_d1_anchors_df.select(
-                ["anchor_id", "last_obs_date"]
-            ).iter_rows(named=True):
-                lod = a_r.get("last_obs_date")
-                if lod is not None and lod in date_to_ord:
-                    prior_anchor_last_obs_ord[str(a_r["anchor_id"])] = date_to_ord[lod]
+    prior_anchor_last_obs_ord: dict[str, int] = {
+        aid: obs.ordinal for aid, obs in obs_by_id.items()
+    }
     for sym_k, a_list in anchors_by_sym.items():
         for a_item in sorted(a_list, key=lambda x: x.created_ordinal):
             if a_item.anchor_type in {"RANGE_FLOOR", "RANGE_CEILING"}:
@@ -1487,8 +1657,8 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 )
 
     prior_primary_has_anchor_by_sym: dict[str, bool] = {}
-    if prior_d2_states_df is not None and not prior_d2_states_df.is_empty():
-        latest_prior_d2 = prior_d2_states_df.filter(
+    if safe_prior_d2 is not None and not safe_prior_d2.is_empty():
+        latest_prior_d2 = safe_prior_d2.filter(
             pl.col("trade_date") == pl.col("trade_date").max().over("ts_code")
         )
         for d2_r in latest_prior_d2.iter_rows(named=True):
@@ -1776,16 +1946,24 @@ def run_d0_d1_d2_risk_priority_pipeline(
             d0_signal_str = "|".join(hit_scenarios) if hit_scenarios else None
 
             # --- Step C: D1 十类结构锚生成 ---
-            # 收集最近 20 根前态 ACTUAL、最近 5 根 ACTUAL 与前 1 根 ACTUAL
-            actual_before_today = [b for b in blist[:b_idx] if b.bar_state == "ACTUAL"]
-            actual_upto_today = [
-                b for b in blist[: b_idx + 1] if b.bar_state == "ACTUAL"
-            ]
-            prior20_act = (
-                actual_before_today[-20:] if len(actual_before_today) >= 20 else ()
-            )
-            pivot5_act = actual_upto_today[-5:] if len(actual_upto_today) >= 5 else ()
-            prev_act = actual_before_today[-1] if actual_before_today else None
+            # P0-12：倒序有界回溯最多取 20 根前态 ACTUAL 与 5 根含当日 ACTUAL，彻底消除 O(N×T²) 前缀全扫
+            prior20_rev: list[D0BarRow] = []
+            for k in range(b_idx - 1, -1, -1):
+                bk = blist[k]
+                if bk.bar_state == "ACTUAL":
+                    prior20_rev.append(bk)
+                    if len(prior20_rev) == 20:
+                        break
+            prior20_act = tuple(reversed(prior20_rev)) if len(prior20_rev) == 20 else ()
+            prev_act = prior20_rev[0] if prior20_rev else None
+            pivot5_rev: list[D0BarRow] = []
+            for k in range(b_idx, -1, -1):
+                bk = blist[k]
+                if bk.bar_state == "ACTUAL":
+                    pivot5_rev.append(bk)
+                    if len(pivot5_rev) == 5:
+                        break
+            pivot5_act = tuple(reversed(pivot5_rev)) if len(pivot5_rev) == 5 else ()
             prev_pf_r = pf_meta.get((code, prev_td), {}) if prev_td is not None else {}
             slope_prev = to_fraction(prev_pf_r.get("d0_ols20_slope"))
 

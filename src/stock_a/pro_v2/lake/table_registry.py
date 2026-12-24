@@ -55,6 +55,10 @@ TABLE_DATE_COL: dict[str, str] = {
 
 # UPSERT_SYMBOL_DAY 显式替换键（复合键表按真实业务键替换，避免误删同股同日他项）
 TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
+    "dims/stock_basic": ("ts_code",),
+    "dims/namechange": ("ts_code", "start_date", "name"),
+    "dims/sw_industry_classify": ("index_code",),
+    "dims/sw_industry_members": ("ts_code", "l1_code", "l2_code", "l3_code", "in_date"),
     "price_features_by_sym": ("ts_code", "trade_date"),
     "daily_cross_section": ("ts_code", "trade_date"),
     "d1_structure_anchors": ("ts_code", "anchor_id"),
@@ -91,9 +95,17 @@ TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
 # 不属于快照目录内的独立冻结表
 EXTERNAL_SNAPSHOT_TABLES: frozenset[str] = frozenset({"w1_core_freeze"})
 
-# 按实体生命周期原地演化的窄事件表：在 UPSERT_DATES 模式下强制改用业务主键 anti-join，
-# 绝不按 created_date 整日抹除同日其他股票未触及的锚点。
-ENTITY_KEY_UPSERT_TABLES: frozenset[str] = frozenset({"d1_structure_anchors"})
+# 按实体生命周期原地演化的窄事件表与基础维表：在 UPSERT_DATES 模式下强制改用业务主键 anti-join，
+# 绝不按日期整日抹除同日其他股票未触及的锚点或历史名录记录。
+ENTITY_KEY_UPSERT_TABLES: frozenset[str] = frozenset(
+    {
+        "d1_structure_anchors",
+        "dims/stock_basic",
+        "dims/namechange",
+        "dims/sw_industry_classify",
+        "dims/sw_industry_members",
+    }
+)
 
 # 各派生表的显式排序键与 RowGroup 大小契约
 TABLE_SORT_AND_ROWGROUP: dict[str, tuple[tuple[str, ...], int]] = {

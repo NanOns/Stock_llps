@@ -31,11 +31,13 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         cs_src = leased.read_parquet_sql("daily_cross_section")
         nc_src = leased.read_parquet_sql("dims/namechange")
 
+        # P1-10：历史搜索严格按截至 eff_date 的历史名称与当日截面资格，
+        # 移除 OR UPPER(sb.name) 防未来新名穿越，缺截面时研究资格与 ST 诚实返回 None（UNKNOWN）
         q_upper = q.upper()
         like_pat = f"%{q_upper}%"
         sql = f"""
             WITH sb AS (
-                SELECT ts_code, symbol, name, market, exchange, list_status, is_bj
+                SELECT ts_code, symbol, name, market, exchange, list_status, is_bj, list_date
                 FROM {sb_src}
             ),
             nc AS (
@@ -60,9 +62,9 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 sb.exchange,
                 sb.list_status,
                 COALESCE(sb.is_bj, FALSE) AS is_bj,
-                COALESCE(cs.is_research_universe, NOT COALESCE(sb.is_bj, FALSE)) AS is_research_universe,
+                cs.is_research_universe AS is_research_universe,
                 COALESCE(cs.bar_state, 'UNKNOWN') AS bar_state,
-                COALESCE(cs.is_st, FALSE) AS is_st,
+                cs.is_st AS is_st,
                 cs.raw_close,
                 cs.pct_chg,
                 cs.exclusion_reason,
@@ -76,10 +78,12 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             FROM sb
             LEFT JOIN nc ON sb.ts_code = nc.ts_code
             LEFT JOIN cs ON sb.ts_code = cs.ts_code
-            WHERE UPPER(sb.ts_code) LIKE ?
-               OR UPPER(sb.symbol) LIKE ?
-               OR UPPER(COALESCE(nc.eff_name, sb.name)) LIKE ?
-               OR UPPER(sb.name) LIKE ?
+            WHERE (? IS NULL OR sb.list_date IS NULL OR sb.list_date <= ?)
+              AND (
+                  UPPER(sb.ts_code) LIKE ?
+                  OR UPPER(sb.symbol) LIKE ?
+                  OR UPPER(COALESCE(nc.eff_name, sb.name)) LIKE ?
+              )
             ORDER BY match_rank ASC, sb.ts_code ASC
             LIMIT ?
         """
@@ -96,7 +100,8 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 q_upper,
                 q_upper,
                 prefix_pat,
-                like_pat,
+                eff_date,
+                eff_date,
                 like_pat,
                 like_pat,
                 like_pat,
@@ -115,11 +120,11 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 "exchange": str(r[4] or ""),
                 "list_status": str(r[5] or ""),
                 "is_bj": bool(r[6]),
-                "is_research_universe": bool(r[7]),
-                "formal_research_eligible": bool(r[7]),
+                "is_research_universe": bool(r[7]) if r[7] is not None else None,
+                "formal_research_eligible": bool(r[7]) if r[7] is not None else None,
                 "bar_state": str(r[8]),
                 "target_bar_present": str(r[8]) == "ACTUAL",
-                "is_st": bool(r[9]),
+                "is_st": bool(r[9]) if r[9] is not None else None,
                 "raw_close": _clean_num(r[10]),
                 "pct_chg": _clean_num(r[11]),
                 "exclusion_reason": r[12],

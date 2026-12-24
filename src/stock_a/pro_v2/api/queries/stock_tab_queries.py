@@ -38,6 +38,22 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             raise LakeUninitializedError("当前快照暂无交易日数据")
 
         if tab_name == "fund":
+            # P1-08：加载截至 eff_date 的官方交易日历，用于资金滚动窗口按会话对齐与两融严格相邻差分
+            official_sessions: list[date] = []
+            if leased.has_table("dims/trade_cal"):
+                cal_src = leased.read_parquet_sql("dims/trade_cal")
+                cal_rows = leased.cursor.execute(
+                    f"""
+                    SELECT DISTINCT CAST(trade_date AS DATE) AS td
+                    FROM {cal_src}
+                    WHERE is_open = 1 AND CAST(trade_date AS DATE) <= ?
+                    ORDER BY td ASC
+                    """,
+                    [eff_date],
+                ).fetchall()
+                official_sessions = [r[0] for r in cal_rows if isinstance(r[0], date)]
+            sess_pos = {d: i for i, d in enumerate(official_sessions)}
+
             mf_rows: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/moneyflow_margin"):
                 mf_src = leased.read_parquet_sql("symbol_details/moneyflow_margin")
@@ -47,6 +63,8 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     cs_src = leased.read_parquet_sql("daily_cross_section")
                     cs_join = f"LEFT JOIN {cs_src} cs ON cs.ts_code = m.ts_code AND cs.trade_date = m.trade_date"
                     amt_sel = "cs.raw_amount"
+                # 预热行数至少取 max(limit, 25)，确保 limit=1 时 5/10/20 日滚动汇总仍基于完整官方窗
+                query_limit = max(limit, 25)
                 raw_rows = leased.cursor.execute(
                     f"""
                     SELECT m.trade_date, m.moneyflow_net_yuan, m.moneyflow_net_ratio,
@@ -58,13 +76,15 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     ORDER BY m.trade_date DESC
                     LIMIT ?
                     """,
-                    [ts_code, eff_date, limit],
+                    [ts_code, eff_date, query_limit],
                 ).fetchall()
-                # 按升序补算余额差交叉核验列
+                # 按升序补算余额差交叉核验列：严格仅当与前一行在官方交易日历中相邻时才计算 rzye_diff（P1-08）
                 asc_rows = list(reversed(raw_rows))
                 prev_rzye: float | None = None
+                prev_td: date | None = None
                 enriched: list[dict[str, Any]] = []
                 for r in asc_rows:
+                    cur_td = r[0] if isinstance(r[0], date) else None
                     rzye = _clean_num(r[4])
                     rzmre = _clean_num(r[5])
                     rzche = _clean_num(r[6])
@@ -73,15 +93,23 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         if (rzmre is not None and rzche is not None)
                         else None
                     )
+                    is_adjacent = (
+                        cur_td is not None
+                        and prev_td is not None
+                        and cur_td in sess_pos
+                        and prev_td in sess_pos
+                        and sess_pos[cur_td] == sess_pos[prev_td] + 1
+                    )
                     rzye_diff = (
                         (rzye - prev_rzye)
-                        if (rzye is not None and prev_rzye is not None)
+                        if (rzye is not None and prev_rzye is not None and is_adjacent)
                         else None
                     )
                     prev_rzye = rzye
+                    prev_td = cur_td
                     enriched.append(
                         {
-                            "trade_date": r[0].isoformat() if r[0] else None,
+                            "trade_date": cur_td.isoformat() if cur_td else None,
                             "moneyflow_net_yuan": _clean_num(r[1]),
                             "moneyflow_net_ratio": _clean_num(r[2]),
                             "raw_amount": _clean_num(r[3]),
@@ -103,16 +131,33 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         }
                         for x in enriched
                         if x["trade_date"] is not None
-                    ]
+                    ],
+                    official_trade_dates=official_sessions[-25:]
+                    if official_sessions
+                    else None,
                 )
-                mf_rows = list(reversed(enriched))
+                mf_rows = list(reversed(enriched))[:limit]
             else:
-                rolling_summary = compute_rolling_moneyflow_summary([])
+                rolling_summary = compute_rolling_moneyflow_summary(
+                    [],
+                    official_trade_dates=official_sessions[-25:]
+                    if official_sessions
+                    else None,
+                )
 
             top_inst_rows: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/top_list_inst"):
                 ti_src = leased.read_parquet_sql("symbol_details/top_list_inst")
-                start_60 = eff_date - timedelta(days=95)
+                # 按官方 60 个交易日定位起点（不再写死 95 自然日，P1-08）
+                start_60 = (
+                    official_sessions[-60]
+                    if len(official_sessions) >= 60
+                    else (
+                        official_sessions[0]
+                        if official_sessions
+                        else eff_date - timedelta(days=95)
+                    )
+                )
                 for tr in leased.cursor.execute(
                     f"""
                     SELECT trade_date, board_span, seq_no, exalter, side, buy, sell, net_buy, reason
@@ -152,26 +197,63 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             )
 
         if tab_name == "finance":
+            # P0-07：从当日 daily_cross_section 读取严格无前视污染的复合因子（f_score/sue/sloan_accrual）
+            as_of_factors: dict[str, Any] = {
+                "f_score": None,
+                "sue": None,
+                "sloan_accrual": None,
+            }
+            if leased.has_table("daily_cross_section"):
+                cs_src = leased.read_parquet_sql("daily_cross_section")
+                f_row = leased.cursor.execute(
+                    f"""
+                    SELECT f_score, sue, sloan_accrual
+                    FROM {cs_src}
+                    WHERE ts_code = ? AND trade_date = ?
+                    LIMIT 1
+                    """,
+                    [ts_code, eff_date],
+                ).fetchone()
+                if f_row is not None:
+                    as_of_factors = {
+                        "f_score": int(f_row[0]) if f_row[0] is not None else None,
+                        "sue": _clean_num(f_row[1]),
+                        "sloan_accrual": _clean_num(f_row[2]),
+                    }
+
             periods: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/fundamentals_pit"):
                 fp_src = leased.read_parquet_sql("symbol_details/fundamentals_pit")
-                for fr in leased.cursor.execute(
-                    f"""
-                    SELECT end_date, pit_ann_date, update_flag, revenue, n_income_attr_p,
-                           n_cashflow_act, total_assets, roe, debt_to_assets,
-                           current_ratio, grossprofit_margin, f_score, sue, sloan_accrual
-                    FROM {fp_src}
-                    WHERE ts_code = ? AND pit_ann_date <= ?
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY end_date
-                        ORDER BY pit_ann_date DESC,
-                                 CASE WHEN update_flag = '1' THEN 1 WHEN update_flag = '0' THEN 0 ELSE -1 END DESC
-                    ) = 1
-                    ORDER BY end_date DESC
-                    LIMIT ?
-                    """,
-                    [ts_code, eff_date, min(limit, 40)],
-                ).fetchall():
+                for idx_p, fr in enumerate(
+                    leased.cursor.execute(
+                        f"""
+                        SELECT end_date, pit_ann_date, update_flag, revenue, n_income_attr_p,
+                               n_cashflow_act, total_assets, roe, debt_to_assets,
+                               current_ratio, grossprofit_margin, f_score, sue, sloan_accrual
+                        FROM {fp_src}
+                        WHERE ts_code = ? AND pit_ann_date <= ?
+                        QUALIFY ROW_NUMBER() OVER (
+                            PARTITION BY end_date
+                            ORDER BY pit_ann_date DESC,
+                                     CASE WHEN update_flag = '1' THEN 1 WHEN update_flag = '0' THEN 0 ELSE -1 END DESC
+                        ) = 1
+                        ORDER BY end_date DESC
+                        LIMIT ?
+                        """,
+                        [ts_code, eff_date, min(limit, 40)],
+                    ).fetchall()
+                ):
+                    row_f = int(fr[11]) if fr[11] is not None else None
+                    row_sue = _clean_num(fr[12])
+                    row_sloan = _clean_num(fr[13])
+                    # 最新可见期自动补齐当日截面无前视复合因子（绝不因历史明细置 None 而丢失消费）
+                    if idx_p == 0:
+                        if row_f is None:
+                            row_f = as_of_factors["f_score"]
+                        if row_sue is None:
+                            row_sue = as_of_factors["sue"]
+                        if row_sloan is None:
+                            row_sloan = as_of_factors["sloan_accrual"]
                     periods.append(
                         {
                             "end_date": fr[0].isoformat() if fr[0] else None,
@@ -185,9 +267,9 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                             "debt_to_assets": _clean_num(fr[8]),
                             "current_ratio": _clean_num(fr[9]),
                             "grossprofit_margin": _clean_num(fr[10]),
-                            "f_score": int(fr[11]) if fr[11] is not None else None,
-                            "sue": _clean_num(fr[12]),
-                            "sloan_accrual": _clean_num(fr[13]),
+                            "f_score": row_f,
+                            "sue": row_sue,
+                            "sloan_accrual": row_sloan,
                         }
                     )
 
@@ -269,7 +351,9 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     f"""
                     SELECT source_kind, end_date, pit_ann_date, forecast_type,
                            p_change_min, p_change_max, revenue, n_income,
-                           prior_net_profit, recomputed_yoy, is_turnaround, dedu_status
+                           prior_net_profit, recomputed_yoy, is_turnaround,
+                           is_high_growth, basis_status, is_preferred_for_summary,
+                           dedu_status
                     FROM {fe_src}
                     WHERE ts_code = ? AND pit_ann_date <= ?
                     ORDER BY pit_ann_date DESC, end_date DESC
@@ -290,7 +374,14 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                             "prior_net_profit": _clean_num(er[8]),
                             "recomputed_yoy": _clean_num(er[9]),
                             "is_turnaround": bool(er[10]),
-                            "dedu_status": er[11],
+                            "is_high_growth": bool(er[11])
+                            if er[11] is not None
+                            else False,
+                            "basis_status": er[12],
+                            "is_preferred_for_summary": bool(er[13])
+                            if er[13] is not None
+                            else False,
+                            "dedu_status": er[14],
                         }
                     )
 

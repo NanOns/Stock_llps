@@ -590,6 +590,7 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "market_env_label:cat raw_env_label:cat env_display_status:cat "
         "trend_axis:cat breadth_axis:cat participation_axis:cat pressure_axis:cat "
         "hsgt_channel_closed:bool hsgt_status:cat eod_ready:bool full_ready:bool "
+        "pct_sample_count:i32 warmup_status:cat "
         "raw_hs300_trend:f64 raw_style_scissor:f64 raw_amount_ma20_yuan:f64 "
         "raw_advance_ratio:f64 raw_seal_rate:f64 raw_max_streak:f64 "
         "max_streak_is_lower_bound:bool raw_hsgt_net_m:f64 raw_margin_delta_rzye:f64 "
@@ -617,7 +618,8 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
     ),
     "symbol_details/forecast_express": _s(
         "ts_code:cat source_kind:cat end_date:date pit_ann_date:date forecast_type:str p_change_min:f64 p_change_max:f64 "
-        "revenue:f64 n_income:f64 prior_net_profit:f64 recomputed_yoy:f64 is_turnaround:bool dedu_status:cat"
+        "revenue:f64 n_income:f64 prior_net_profit:f64 recomputed_yoy:f64 is_turnaround:bool "
+        "is_high_growth:bool basis_status:cat is_preferred_for_summary:bool dedu_status:cat"
     ),
     "symbol_details/holdernumber": _s(
         "ts_code:cat end_date:date ann_date:date holder_num:i64"

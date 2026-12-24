@@ -17,6 +17,67 @@ from stock_a.pro_v2.scheduler.pg_state import (
 W1_CORE_SOURCES: tuple[str, ...] = ("daily", "adj_factor", "daily_basic")
 
 
+def compute_expected_listed_codes(
+    stock_basic_df: pl.DataFrame | None,
+    trade_date: date,
+    *,
+    ts_codes: list[str] | None = None,
+) -> set[str]:
+    """按当日日期有效证据（list_date <= trade_date 且未提前退市）计算当日应有在市证券集合。"""
+    if stock_basic_df is None or stock_basic_df.is_empty():
+        return set(ts_codes) if ts_codes else set()
+    if "ts_code" not in stock_basic_df.columns:
+        return set(ts_codes) if ts_codes else set()
+
+    df = stock_basic_df
+    if ts_codes is not None:
+        df = df.filter(pl.col("ts_code").cast(pl.String).is_in(ts_codes))
+    if "list_date" in df.columns:
+        df = df.filter(
+            pl.col("list_date").is_null() | (pl.col("list_date") <= trade_date)
+        )
+    if "delist_date" in df.columns:
+        # 正式摘牌当日（delist_date == trade_date）已无日线交易，必须严格 > trade_date
+        df = df.filter(
+            pl.col("delist_date").is_null() | (pl.col("delist_date") > trade_date)
+        )
+    return {str(c) for c in df["ts_code"].cast(pl.String).drop_nulls().to_list()}
+
+
+def _evaluate_code_set_coverage(
+    actual_codes: set[str],
+    expected_codes: set[str],
+    *,
+    source_name: str,
+) -> tuple[str, int, int, str | None]:
+    """按精确集合差集核验单源覆盖率（绝不以非空或仅行数相等冒充 READY，P0-02）。"""
+    if not expected_codes:
+        return (
+            "WAIT_SOURCE_READY",
+            0,
+            len(actual_codes),
+            f"缺少当日有效证券名录基线，无法核验 {source_name} 完整覆盖集合",
+        )
+    if not actual_codes:
+        return (
+            "WAIT_SOURCE_READY",
+            len(expected_codes),
+            0,
+            f"当日 {source_name} 尚未返回有效数据",
+        )
+    missing_codes = sorted(expected_codes - actual_codes)
+    matched_count = len(expected_codes & actual_codes)
+    if missing_codes:
+        preview = ", ".join(missing_codes[:5])
+        return (
+            "TRUNCATED",
+            len(expected_codes),
+            matched_count,
+            f"当日 {source_name} 缺失 {len(missing_codes)}/{len(expected_codes)} 只证券（示例：{preview}）",
+        )
+    return ("READY", len(expected_codes), matched_count, None)
+
+
 def fetch_and_record_w0_w1_for_date(
     orch: Any,
     conn: psycopg.Connection[Any],
@@ -26,8 +87,9 @@ def fetch_and_record_w0_w1_for_date(
     expected_pool: int,
     ts_codes: list[str] | None,
     only_sources: set[str] | None,
+    stock_basic_df: pl.DataFrame | None = None,
 ) -> list[dict[str, Any]]:
-    """严格按顺序执行单日采集：先取 daily → 再 W0_EOD_VERIFY（suspend_d）→ adj_factor / daily_basic。"""
+    """严格按顺序执行单日采集：W0_EOD_VERIFY（suspend_d）辅助判定停牌 + daily / adj_factor / daily_basic / stk_limit 集合核验。"""
     t_day = time.perf_counter()
     missing: list[dict[str, Any]] = []
     target_sources = (
@@ -36,88 +98,39 @@ def fetch_and_record_w0_w1_for_date(
         else {"daily", "suspend_d", "adj_factor", "daily_basic", "stk_limit"}
     )
 
+    listed_codes = compute_expected_listed_codes(
+        stock_basic_df, trade_date, ts_codes=ts_codes
+    )
+    fallback_expected = len(listed_codes) if listed_codes else expected_pool
+
     def _filter_codes(df: pl.DataFrame) -> pl.DataFrame:
         if ts_codes is not None and not df.is_empty() and "ts_code" in df.columns:
             return df.filter(pl.col("ts_code").cast(pl.String).is_in(ts_codes))
         return df
 
-    # Step 1: 先取 daily；若本轮仅补其他单源，从库内回读已有 daily 状态与行数，防清零或误标 W0_EOD_VERIFY
-    daily_ok = False
-    daily_count = 0
-    if "daily" not in target_sources:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT status, actual_count FROM stock.wave_source_status "
-                "WHERE trade_date = %s AND wave_code = 'W1' AND source_name = 'daily'",
-                (trade_date,),
-            )
-            prev_daily = cur.fetchone()
-        if prev_daily is not None:
-            daily_ok = str(prev_daily[0]) == "READY"
-            daily_count = int(prev_daily[1] or 0)
-    if "daily" in target_sources:
-        daily_ok = True
-        try:
-            d_df = _filter_codes(fetcher.fetch_daily(trade_date=trade_date))
-            if d_df.is_empty():
-                daily_ok = False
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W1",
-                    source_name="daily",
-                    status="WAIT_SOURCE_READY",
-                    expected_count=expected_pool,
-                    actual_count=0,
-                    missing_summary="当日 daily 尚未返回有效行情",
-                )
-                missing.append(
-                    {
-                        "trade_date": trade_date.isoformat(),
-                        "wave_code": "W1",
-                        "source_name": "daily",
-                        "status": "WAIT_SOURCE_READY",
-                    }
-                )
-            else:
-                orch.snapshot_manager.merge_df_into_raw(conn, "daily", d_df)
-                daily_count = d_df.height
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W1",
-                    source_name="daily",
-                    status="READY",
-                    expected_count=expected_pool,
-                    actual_count=daily_count,
-                )
-        except Exception as err:
-            daily_ok = False
-            upsert_wave_source_status(
-                conn,
-                trade_date=trade_date,
-                wave_code="W1",
-                source_name="daily",
-                status="FAILED",
-                expected_count=expected_pool,
-                actual_count=0,
-                missing_summary=str(err)[:300],
-            )
-            missing.append(
-                {
-                    "trade_date": trade_date.isoformat(),
-                    "wave_code": "W1",
-                    "source_name": "daily",
-                    "status": "FAILED",
-                }
-            )
+    def _extract_codes(df: pl.DataFrame) -> set[str]:
+        if df.is_empty() or "ts_code" not in df.columns:
+            return set()
+        return {str(c) for c in df["ts_code"].cast(pl.String).drop_nulls().to_list()}
 
-    # Step 2: 在 daily 之后执行 W0_EOD_VERIFY（拉取 suspend_d，合法空记 LEGALLY_EMPTY）
+    # 先收集当日已知停牌集合（若本轮采集 suspend_d 则先拉取，否则从 raw 读取已有 suspend_d），用于精确界定 daily 应有交易池
+    suspended_codes: set[str] = set()
+    suspend_fetched_ok = False
+    suspend_row_count = 0
     if "suspend_d" in target_sources and hasattr(fetcher, "fetch_suspend_d"):
         try:
             s_df = _filter_codes(fetcher.fetch_suspend_d(trade_date=trade_date))
+            suspend_fetched_ok = True
             if not s_df.is_empty():
                 orch.snapshot_manager.merge_df_into_raw(conn, "suspend_d", s_df)
+                suspend_row_count = s_df.height
+                if "suspend_type" in s_df.columns:
+                    s_only = s_df.filter(
+                        pl.col("suspend_type").cast(pl.String).str.to_uppercase() == "S"
+                    )
+                    suspended_codes = _extract_codes(s_only)
+                else:
+                    suspended_codes = _extract_codes(s_df)
                 upsert_wave_source_status(
                     conn,
                     trade_date=trade_date,
@@ -128,6 +141,13 @@ def fetch_and_record_w0_w1_for_date(
                     actual_count=s_df.height,
                 )
             else:
+                # 合法空日必须显式清空同日旧 suspend_d 残留（P0-03）
+                orch.snapshot_manager.merge_df_into_raw(
+                    conn,
+                    "suspend_d",
+                    pl.DataFrame(),
+                    clear_dates=[trade_date],
+                )
                 upsert_wave_source_status(
                     conn,
                     trade_date=trade_date,
@@ -137,14 +157,6 @@ def fetch_and_record_w0_w1_for_date(
                     expected_count=0,
                     actual_count=0,
                 )
-            upsert_wave_watermark(
-                conn,
-                trade_date=trade_date,
-                wave_code="W0_EOD_VERIFY",
-                status="READY" if daily_ok else "WAIT_SOURCE_READY",
-                row_count=s_df.height,
-                elapsed_ms=int((time.perf_counter() - t_day) * 1000),
-            )
         except Exception as err:
             upsert_wave_source_status(
                 conn,
@@ -172,8 +184,109 @@ def fetch_and_record_w0_w1_for_date(
                     "status": "FAILED",
                 }
             )
+    else:
+        # 从 raw 读取同日已有停牌记录，避免补拉 daily 时误把合法停牌股判缺口
+        susp_part = (
+            orch.config.raw_root
+            / "suspend_d"
+            / f"year={trade_date.year:04d}"
+            / "part.parquet"
+        )
+        if susp_part.is_file():
+            try:
+                s_old = pl.read_parquet(susp_part).filter(
+                    pl.col("trade_date") == trade_date
+                )
+                if not s_old.is_empty():
+                    if "suspend_type" in s_old.columns:
+                        s_old = s_old.filter(
+                            pl.col("suspend_type").cast(pl.String).str.to_uppercase()
+                            == "S"
+                        )
+                    suspended_codes = _extract_codes(s_old)
+            except Exception:
+                suspended_codes = set()
 
-    # Step 3: 拉取 adj_factor 与 daily_basic（独立状态，单项缺失不阻塞另一项，也不虚标 W1=READY）
+    expected_trading_codes = listed_codes - suspended_codes
+
+    # Step 1: 拉取 daily 并按当日应有交易集合核验（不以非空或行数相等冒充 READY）
+    daily_ok = False
+    daily_count = 0
+    if "daily" not in target_sources:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status, actual_count FROM stock.wave_source_status "
+                "WHERE trade_date = %s AND wave_code = 'W1' AND source_name = 'daily'",
+                (trade_date,),
+            )
+            prev_daily = cur.fetchone()
+        if prev_daily is not None:
+            daily_ok = str(prev_daily[0]) == "READY"
+            daily_count = int(prev_daily[1] or 0)
+    if "daily" in target_sources:
+        try:
+            d_df = _filter_codes(fetcher.fetch_daily(trade_date=trade_date))
+            actual_daily_codes = _extract_codes(d_df)
+            if not d_df.is_empty():
+                orch.snapshot_manager.merge_df_into_raw(conn, "daily", d_df)
+            d_status, d_exp, d_act, d_msg = _evaluate_code_set_coverage(
+                actual_daily_codes,
+                expected_trading_codes,
+                source_name="daily",
+            )
+            daily_ok = d_status == "READY"
+            daily_count = d_act
+            upsert_wave_source_status(
+                conn,
+                trade_date=trade_date,
+                wave_code="W1",
+                source_name="daily",
+                status=d_status,
+                expected_count=d_exp if listed_codes else fallback_expected,
+                actual_count=d_act,
+                missing_summary=d_msg,
+            )
+            if d_status != "READY":
+                missing.append(
+                    {
+                        "trade_date": trade_date.isoformat(),
+                        "wave_code": "W1",
+                        "source_name": "daily",
+                        "status": d_status,
+                    }
+                )
+        except Exception as err:
+            daily_ok = False
+            upsert_wave_source_status(
+                conn,
+                trade_date=trade_date,
+                wave_code="W1",
+                source_name="daily",
+                status="FAILED",
+                expected_count=len(expected_trading_codes) or fallback_expected,
+                actual_count=0,
+                missing_summary=str(err)[:300],
+            )
+            missing.append(
+                {
+                    "trade_date": trade_date.isoformat(),
+                    "wave_code": "W1",
+                    "source_name": "daily",
+                    "status": "FAILED",
+                }
+            )
+
+    if suspend_fetched_ok:
+        upsert_wave_watermark(
+            conn,
+            trade_date=trade_date,
+            wave_code="W0_EOD_VERIFY",
+            status="READY" if daily_ok else "WAIT_SOURCE_READY",
+            row_count=suspend_row_count,
+            elapsed_ms=int((time.perf_counter() - t_day) * 1000),
+        )
+
+    # Step 3: 拉取 adj_factor 与 daily_basic（按当日应有交易集合精确核对，绝不非空即 READY）
     for src_name, method_name in (
         ("adj_factor", "fetch_adj_factor"),
         ("daily_basic", "fetch_daily_basic"),
@@ -183,35 +296,33 @@ def fetch_and_record_w0_w1_for_date(
         try:
             fn = getattr(fetcher, method_name)
             src_df = _filter_codes(fn(trade_date=trade_date))
-            if src_df.is_empty():
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W1",
-                    source_name=src_name,
-                    status="WAIT_SOURCE_READY",
-                    expected_count=expected_pool,
-                    actual_count=0,
-                    missing_summary=f"当日 {src_name} 尚未就绪（返回 0 行）",
-                )
+            actual_codes = _extract_codes(src_df)
+            if not src_df.is_empty():
+                orch.snapshot_manager.merge_df_into_raw(conn, src_name, src_df)
+            # adj_factor 与 daily_basic 至少必须覆盖当日全部非停牌应交易证券集合
+            s_status, s_exp, s_act, s_msg = _evaluate_code_set_coverage(
+                actual_codes,
+                expected_trading_codes,
+                source_name=src_name,
+            )
+            upsert_wave_source_status(
+                conn,
+                trade_date=trade_date,
+                wave_code="W1",
+                source_name=src_name,
+                status=s_status,
+                expected_count=s_exp if listed_codes else fallback_expected,
+                actual_count=s_act,
+                missing_summary=s_msg,
+            )
+            if s_status != "READY":
                 missing.append(
                     {
                         "trade_date": trade_date.isoformat(),
                         "wave_code": "W1",
                         "source_name": src_name,
-                        "status": "WAIT_SOURCE_READY",
+                        "status": s_status,
                     }
-                )
-            else:
-                orch.snapshot_manager.merge_df_into_raw(conn, src_name, src_df)
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W1",
-                    source_name=src_name,
-                    status="READY",
-                    expected_count=expected_pool,
-                    actual_count=src_df.height,
                 )
         except Exception as err:
             upsert_wave_source_status(
@@ -220,7 +331,7 @@ def fetch_and_record_w0_w1_for_date(
                 wave_code="W1",
                 source_name=src_name,
                 status="FAILED",
-                expected_count=expected_pool,
+                expected_count=len(expected_trading_codes) or fallback_expected,
                 actual_count=0,
                 missing_summary=str(err)[:300],
             )
@@ -233,31 +344,36 @@ def fetch_and_record_w0_w1_for_date(
                 }
             )
 
-    # Step 4: 增量拉取官方涨跌停价 stk_limit（可选增强源，不阻断 W1_CORE_SOURCES，但异常/缺失如实落库）
+    # Step 4: 增量拉取官方涨跌停价 stk_limit（缺股/空/异常一律入库并加入 missing 列表，不静默忽略）
     if "stk_limit" in target_sources and hasattr(fetcher, "fetch_stk_limit"):
         try:
             sl_df = _filter_codes(fetcher.fetch_stk_limit(trade_date=trade_date))
+            actual_sl = _extract_codes(sl_df)
             if not sl_df.is_empty():
                 orch.snapshot_manager.merge_df_into_raw(conn, "stk_limit", sl_df)
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W1",
-                    source_name="stk_limit",
-                    status="READY",
-                    expected_count=expected_pool,
-                    actual_count=sl_df.height,
-                )
-            else:
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W1",
-                    source_name="stk_limit",
-                    status="WAIT_SOURCE_READY",
-                    expected_count=expected_pool,
-                    actual_count=0,
-                    missing_summary="当日 stk_limit 尚未就绪（返回 0 行）",
+            sl_status, sl_exp, sl_act, sl_msg = _evaluate_code_set_coverage(
+                actual_sl,
+                expected_trading_codes,
+                source_name="stk_limit",
+            )
+            upsert_wave_source_status(
+                conn,
+                trade_date=trade_date,
+                wave_code="W1",
+                source_name="stk_limit",
+                status=sl_status,
+                expected_count=sl_exp if listed_codes else fallback_expected,
+                actual_count=sl_act,
+                missing_summary=sl_msg,
+            )
+            if sl_status != "READY":
+                missing.append(
+                    {
+                        "trade_date": trade_date.isoformat(),
+                        "wave_code": "W1",
+                        "source_name": "stk_limit",
+                        "status": sl_status,
+                    }
                 )
         except Exception as err:
             upsert_wave_source_status(
@@ -266,9 +382,17 @@ def fetch_and_record_w0_w1_for_date(
                 wave_code="W1",
                 source_name="stk_limit",
                 status="FAILED",
-                expected_count=expected_pool,
+                expected_count=len(expected_trading_codes) or fallback_expected,
                 actual_count=0,
                 missing_summary=str(err)[:300],
+            )
+            missing.append(
+                {
+                    "trade_date": trade_date.isoformat(),
+                    "wave_code": "W1",
+                    "source_name": "stk_limit",
+                    "status": "FAILED",
+                }
             )
 
     # 汇总当日 W1 水印：查询当日 W1 核心三源真实状态，绝不虚标 READY

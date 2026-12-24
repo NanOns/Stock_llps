@@ -13,7 +13,8 @@
 
 from __future__ import annotations
 
-from datetime import date
+from bisect import bisect_left, bisect_right
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -176,6 +177,7 @@ def materialize_m4_domain(
     top_inst_tier_status: str = "READY",
     source_ready_flags: dict[str, bool] | None = None,
     top_inst_missing_dates: set[date] | None = None,
+    ready_dates_by_source: dict[str, set[date]] | None = None,
 ) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
     """统一物化工作项 20–24 全域表，并逐日严格 PIT 回填 target_cross_section_df。
 
@@ -374,17 +376,17 @@ def materialize_m4_domain(
         for df in (income_df, balancesheet_df, cashflow_df, fina_indicator_df)
     )
     if has_fin_raw:
-        fund_pit_df, _ = build_fundamentals_pit_table(
+        # P0-07：保留每个 (ts_code, end_date, pit_ann_date) 历史公告与修订版本，不覆盖旧版亦不贴回未来复合因子
+        from stock_a.pro_v2.compute.financial_pit_engine import (
+            build_fundamentals_pit_history_table,
+        )
+
+        fund_pit_df = build_fundamentals_pit_history_table(
             as_of_date=as_of_date,
             income_df=income_df,
             balancesheet_df=balancesheet_df,
             cashflow_df=cashflow_df,
             fina_indicator_df=fina_indicator_df,
-            dividend_df=dividend_df,
-            sw_l1_by_symbol=latest_sw_l1_map,
-            dividend_data_available=ready_map.get(
-                "dividend", not dividend_df.is_empty()
-            ),
         )
         if not fund_pit_df.is_empty() or include_empty_tables:
             payloads["symbol_details/fundamentals_pit"] = sanitize_df(
@@ -446,6 +448,7 @@ def materialize_m4_domain(
         top_inst_tier_status=top_inst_tier_status,
         top_inst_missing_dates=top_inst_missing_dates,
         ready_map=ready_map,
+        ready_dates_by_source=ready_dates_by_source,
     )
     return cs_out, payloads
 
@@ -473,6 +476,7 @@ def _backfill_cross_section_m4_columns(
     top_inst_tier_status: str,
     top_inst_missing_dates: set[date] | None,
     ready_map: dict[str, bool],
+    ready_dates_by_source: dict[str, set[date]] | None = None,
 ) -> pl.DataFrame:
     """逐日严格 PIT 回填 daily_cross_section 的资金流、财务三维与五灯三正向掩码。"""
     if target_cs_df.is_empty():
@@ -587,8 +591,47 @@ def _backfill_cross_section_m4_columns(
             ):
                 delist_map[(td_v, sym_v)] = bool(rec["is_delisting_period"])
 
+    # P0-12：按股预构建有序 (dates, vals) 索引 + 财报公告日集合，彻底消灭 O(N×T²) 全历史字典复制与无公告日重扫
+    close_sorted_by_sym: dict[str, tuple[list[date], list[float]]] = {}
+    for sym, dmap in close_by_sym.items():
+        if dmap:
+            s_dates = sorted(dmap.keys())
+            close_sorted_by_sym[sym] = (s_dates, [dmap[d] for d in s_dates])
+    close_by_sym.clear()
+
+    fs_sorted_by_sym: dict[str, tuple[list[date], list[float]]] = {}
+    for sym, dmap in float_share_by_sym.items():
+        if dmap:
+            s_dates = sorted(dmap.keys())
+            fs_sorted_by_sym[sym] = (s_dates, [dmap[d] for d in s_dates])
+    float_share_by_sym.clear()
+
+    fin_change_dates: set[date] = set()
+    if has_fin:
+        for fdf in (
+            income_df,
+            balancesheet_df,
+            cashflow_df,
+            fina_indicator_df,
+            dividend_df,
+        ):
+            if fdf is None or fdf.is_empty():
+                continue
+            for col_c in ("f_ann_date", "ann_date", "imp_ann_date", "pit_ann_date"):
+                if col_c in fdf.columns:
+                    for dv in fdf[col_c].drop_nulls().unique().to_list():
+                        if isinstance(dv, date):
+                            fin_change_dates.add(dv)
+
     cs_dates = sorted(cs["trade_date"].unique().to_list())
     backfill_rows: list[dict[str, Any]] = []
+
+    fin_details: dict[str, dict[str, Any]] = {}
+    by_sym_inc: dict[str, dict[date, Any]] = {}
+    by_sym_bs: dict[str, dict[date, Any]] = {}
+    by_sym_cf: dict[str, dict[date, Any]] = {}
+    last_fin_eval_td: date | None = None
+    last_sw_l1_map: dict[str, str | None] | None = None
 
     for td in cs_dates:
         day_cs = cs.filter(pl.col("trade_date") == td)
@@ -598,11 +641,17 @@ def _backfill_cross_section_m4_columns(
             for r in day_rows
         }
 
-        fin_details: dict[str, dict[str, Any]] = {}
-        by_sym_inc: dict[str, dict[date, Any]] = {}
-        by_sym_bs: dict[str, dict[date, Any]] = {}
-        by_sym_cf: dict[str, dict[date, Any]] = {}
-        if has_fin:
+        # 仅在首次评估、期间出现新财报/分红公告、或当日行业分类变更时重算财报 PIT，其余交易日零成本复用缓存
+        need_fin_refresh = has_fin and (
+            last_fin_eval_td is None
+            or sw_l1_map != last_sw_l1_map
+            or any(last_fin_eval_td < ad <= td for ad in fin_change_dates)
+        )
+        if need_fin_refresh:
+            fin_details = {}
+            by_sym_inc = {}
+            by_sym_bs = {}
+            by_sym_cf = {}
             _, fin_details = build_fundamentals_pit_table(
                 as_of_date=td,
                 income_df=income_df,
@@ -646,12 +695,48 @@ def _backfill_cross_section_m4_columns(
                 by_sym_bs.setdefault(sym, {})[ed] = rec
             for (sym, ed), rec in cf_sel.items():
                 by_sym_cf.setdefault(sym, {})[ed] = rec
+            last_fin_eval_td = td
+            last_sw_l1_map = sw_l1_map
 
         idx = open_idx.get(td)
         if idx is not None:
             recent_5 = ordered_open[max(0, idx - 4) : idx + 1]
         else:
             recent_5 = [d for d in ordered_open if d <= td][-5:] or [td]
+
+        # P0-08：按当前历史日 td 的真实历史窗口源覆盖计算 source_status 与 top_inst_missing，
+        # 绝不拿最终日水印或全表非空兜底套用于历史日（无法证明否定时一律 False -> UNKNOWN）
+        if ready_dates_by_source is not None:
+            win30_start = td - timedelta(days=30)
+            win30_open = [d for d in ordered_open if win30_start <= d <= td]
+            bt_ready_dates = ready_dates_by_source.get("block_trade", set())
+            bt_day_ready = bool(win30_open) and all(
+                d in bt_ready_dates for d in win30_open
+            )
+            ti_ready_dates = ready_dates_by_source.get("top_inst", set())
+            # 仅按当前历史日 td 自己的 recent_5 判定缺口，绝不混入末日全局 top_inst_missing_dates
+            td_top_inst_missing = {d for d in recent_5 if d not in ti_ready_dates}
+            ht_ready_dates = ready_dates_by_source.get("stk_holdertrade", set())
+            rep_ready_dates = ready_dates_by_source.get("repurchase", set())
+            hn_ready_dates = ready_dates_by_source.get("stk_holdernumber", set())
+            plg_ready_dates = ready_dates_by_source.get("pledge_stat", set())
+            # pledge_stat 严格按历史日 td 就绪证据判定，绝不用末日 ready_map 覆盖历史未采日（P0-08）
+            day_source_status = {
+                "pledge_stat": td in plg_ready_dates,
+                "stk_holdertrade": td in ht_ready_dates,
+                "block_trade": bt_day_ready,
+                "repurchase": td in rep_ready_dates,
+                "stk_holdernumber": td in hn_ready_dates,
+            }
+        else:
+            td_top_inst_missing = top_inst_missing_dates
+            day_source_status = {
+                "pledge_stat": ready_map.get("pledge_stat", False),
+                "stk_holdertrade": ready_map.get("stk_holdertrade", False),
+                "block_trade": ready_map.get("block_trade", False),
+                "repurchase": ready_map.get("repurchase", False),
+                "stk_holdernumber": ready_map.get("stk_holdernumber", False),
+            }
 
         for r in day_rows:
             sym = str(r["ts_code"])
@@ -668,12 +753,25 @@ def _backfill_cross_section_m4_columns(
                 sue_v = det["sue_detail"].get("sue")
                 sloan_v = det["sloan_detail"].get("sloan_accrual")
 
-            sym_close_pit = {
-                d: v for d, v in close_by_sym.get(sym, {}).items() if d <= td
-            }
-            sym_fs_pit = {
-                d: v for d, v in float_share_by_sym.get(sym, {}).items() if d <= td
-            }
+            # P0-12：仅按 bisect 切片 [td - 100d .. td] 供 30/90 日窗口使用，将 O(N×T²) 降至 O(N×T)
+            win_lo = td - timedelta(days=100)
+            c_pair = close_sorted_by_sym.get(sym)
+            if c_pair is not None:
+                c_ds, c_vs = c_pair
+                i_lo = bisect_left(c_ds, win_lo)
+                i_hi = bisect_right(c_ds, td)
+                sym_close_pit = {c_ds[k]: c_vs[k] for k in range(i_lo, i_hi)}
+            else:
+                sym_close_pit = {}
+
+            f_pair = fs_sorted_by_sym.get(sym)
+            if f_pair is not None:
+                f_ds, f_vs = f_pair
+                j_lo = bisect_left(f_ds, win_lo)
+                j_hi = bisect_right(f_ds, td)
+                sym_fs_pit = {f_ds[k]: f_vs[k] for k in range(j_lo, j_hi)}
+            else:
+                sym_fs_pit = {}
 
             lights = evaluate_symbol_five_lights_and_three_positives(
                 ts_code=sym,
@@ -696,25 +794,9 @@ def _backfill_cross_section_m4_columns(
                 inst_1d_agg=inst_1d_agg,
                 recent_5_trade_dates=recent_5,
                 holdernumber_rows=hn_by_sym.get(sym, []),
-                source_status={
-                    "pledge_stat": ready_map.get(
-                        "pledge_stat", not pledge_df.is_empty()
-                    ),
-                    "stk_holdertrade": ready_map.get(
-                        "stk_holdertrade", not holdertrade_df.is_empty()
-                    ),
-                    "block_trade": ready_map.get(
-                        "block_trade", not block_trade_df.is_empty()
-                    ),
-                    "repurchase": ready_map.get(
-                        "repurchase", not repurchase_df.is_empty()
-                    ),
-                    "stk_holdernumber": ready_map.get(
-                        "stk_holdernumber", not holdernumber_df.is_empty()
-                    ),
-                },
+                source_status=day_source_status,
                 top_inst_tier_status=top_inst_tier_status,
-                top_inst_missing_dates=top_inst_missing_dates,
+                top_inst_missing_dates=td_top_inst_missing,
             )
             backfill_rows.append(
                 {

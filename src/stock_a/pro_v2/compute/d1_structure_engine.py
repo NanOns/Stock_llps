@@ -644,8 +644,16 @@ def anchors_to_polars_df(
 def restore_anchors_from_polars_df(
     df: pl.DataFrame | None,
     date_to_ordinal: Mapping[date, int],
+    *,
+    as_of_before: date | None = None,
 ) -> tuple[dict[str, list[D1Anchor]], dict[str, D1SupportObservation]]:
-    """从 d1_structure_anchors 窄事件表无损恢复各股锚点与观察前态。"""
+    """从 d1_structure_anchors 窄事件表无损恢复各股锚点与观察前态。
+
+    P0-09 防未来态泄漏：若提供 as_of_before（即 earliest_dirty），
+    仅当 last_obs_date < as_of_before 时才恢复观察前态；
+    若 last_obs_date >= as_of_before（说明快照已被未来日推进过），绝不恢复该未来态，
+    仅保留锚点出生结构交由调用方从合法前置日回放至 as_of_before - 1。
+    """
     anchors_by_sym: dict[str, list[D1Anchor]] = {}
     obs_by_id: dict[str, D1SupportObservation] = {}
     if df is None or df.is_empty():
@@ -653,6 +661,8 @@ def restore_anchors_from_polars_df(
     for row in df.iter_rows(named=True):
         c_date = row.get("created_date")
         if c_date is None or c_date not in date_to_ordinal:
+            continue
+        if as_of_before is not None and c_date >= as_of_before:
             continue
         c_ord = date_to_ordinal[c_date]
         lo = to_fraction(row.get("lower_bound"), positive=True)
@@ -684,6 +694,7 @@ def restore_anchors_from_polars_df(
             anchor.relation == "SUPPORT"
             and l_date is not None
             and l_date in date_to_ordinal
+            and (as_of_before is None or l_date < as_of_before)
         ):
             obs_by_id[anchor.anchor_id] = D1SupportObservation(
                 anchor_id=anchor.anchor_id,

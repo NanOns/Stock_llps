@@ -500,18 +500,27 @@ def build_forecast_express_panel(
                 if fc_type == "扭亏" or (np_min is not None and np_min > 0):
                     is_turnaround = True
             elif last_np is not None and last_np == 0:
+                # P1-03：零基数正利润不属于负→正的扭亏，同比不可定义
                 basis_status = "ZERO_BASE"
-                if fc_type == "扭亏" or (np_min is not None and np_min > 0):
+                is_turnaround = False
+                is_high_growth = False
+            elif last_np is None:
+                # P1-03：未知基数绝不进入正基数高增长分支
+                if fc_type == "扭亏":
                     is_turnaround = True
+                    basis_status = "TURNAROUND_DECLARED"
+                else:
+                    basis_status = "UNKNOWN_BASE"
+                    is_high_growth = False
             else:
-                # 正基数（或未提供 last_parent_net 但显式非扭亏/负基数）
+                # 严格已证实正基数（last_np > 0）才允许判定 >= high_growth_threshold
                 if fc_type == "扭亏":
                     is_turnaround = True
                     basis_status = "TURNAROUND_DECLARED"
                 else:
                     if p_min is not None:
                         recomputed_yoy = p_min
-                    elif last_np is not None and last_np > 0 and np_min is not None:
+                    elif np_min is not None:
                         recomputed_yoy = np_min / last_np - 1.0
                     if recomputed_yoy is not None:
                         is_high_growth = recomputed_yoy >= high_growth_threshold
@@ -576,8 +585,8 @@ def build_forecast_express_panel(
                 basis_status = "MISSING_PROFIT_OR_BASE"
             elif prior_np == 0:
                 basis_status = "ZERO_BASE"
-                if n_inc > 0:
-                    is_turnaround = True
+                is_turnaround = False
+                is_high_growth = False
             elif prior_np < 0:
                 basis_status = "NEGATIVE_BASE"
                 if n_inc > 0:
@@ -1649,3 +1658,196 @@ def build_fundamentals_pit_table(
         return create_empty_polars_df("symbol_details/fundamentals_pit"), details_by_sym
 
     return pl.DataFrame(out_rows), details_by_sym
+
+
+def build_fundamentals_pit_history_table(
+    *,
+    as_of_date: date,
+    income_df: pl.DataFrame | None = None,
+    balancesheet_df: pl.DataFrame | None = None,
+    cashflow_df: pl.DataFrame | None = None,
+    fina_indicator_df: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """按真实公告/修订事件时点生成保留历史版本的 fundamentals_pit 明细表（P0-07）。
+
+    每当同一 (ts_code, end_date) 在新的 pit_ann_date <= as_of_date 出现首次披露或修订，
+    均保留该 pit_ann_date 当时可见的完整报表值，绝不覆盖抹除早期公告版本，亦不贴回未来复合因子。
+    """
+    from stock_a.pro_v2.lake.schemas import create_empty_polars_df, sanitize_df
+
+    raw_frames = (
+        ("inc", income_df, ("revenue", "oper_cost", "n_income", "n_income_attr_p")),
+        (
+            "bs",
+            balancesheet_df,
+            (
+                "total_assets",
+                "total_liab",
+                "total_cur_assets",
+                "total_cur_liab",
+                "total_share",
+            ),
+        ),
+        (
+            "cf",
+            cashflow_df,
+            ("n_cashflow_act", "stot_out_inv_act", "n_incr_cash_cash_equ"),
+        ),
+        (
+            "fi",
+            fina_indicator_df,
+            ("roe", "debt_to_assets", "current_ratio", "grossprofit_margin"),
+        ),
+    )
+    ann_dates_by_key: dict[tuple[str, date], set[date]] = {}
+    rows_by_table_key: dict[str, dict[tuple[str, date], list[dict[str, Any]]]] = {
+        tag: {} for tag, _, _ in raw_frames
+    }
+    for tag, df, _ in raw_frames:
+        if df is None or df.is_empty():
+            continue
+        for row in df.iter_rows(named=True):
+            sym = row.get("ts_code")
+            ed = row.get("end_date")
+            pit_dt = _resolve_pit_ann_date(row)
+            if (
+                not sym
+                or not isinstance(ed, date)
+                or pit_dt is None
+                or pit_dt > as_of_date
+            ):
+                continue
+            rt = row.get("report_type")
+            if rt is not None and str(rt).strip() not in ("", "1"):
+                continue
+            key = (str(sym), ed)
+            ann_dates_by_key.setdefault(key, set()).add(pit_dt)
+            rows_by_table_key[tag].setdefault(key, []).append({**row, "_pit": pit_dt})
+
+    if not ann_dates_by_key:
+        return create_empty_polars_df("symbol_details/fundamentals_pit")
+
+    def _pick_at(cands: list[dict[str, Any]], cutoff: date, val_cols: tuple[str, ...]):
+        elig = [c for c in cands if c["_pit"] <= cutoff]
+        if not elig:
+            return None
+        latest_p = max(c["_pit"] for c in elig)
+        same_day = [c for c in elig if c["_pit"] == latest_p]
+        chosen, conflict, _ = _resolve_same_day_candidates(same_day, val_cols)
+        return chosen, conflict
+
+    out_rows: list[dict[str, Any]] = []
+    for (sym, ed), pit_set in sorted(ann_dates_by_key.items()):
+        for pit_dt in sorted(pit_set):
+            r_inc = _pick_at(
+                rows_by_table_key["inc"].get((sym, ed), []),
+                pit_dt,
+                ("revenue", "oper_cost", "n_income", "n_income_attr_p"),
+            )
+            r_bs = _pick_at(
+                rows_by_table_key["bs"].get((sym, ed), []),
+                pit_dt,
+                (
+                    "total_assets",
+                    "total_liab",
+                    "total_cur_assets",
+                    "total_cur_liab",
+                    "total_share",
+                ),
+            )
+            r_cf = _pick_at(
+                rows_by_table_key["cf"].get((sym, ed), []),
+                pit_dt,
+                ("n_cashflow_act", "stot_out_inv_act", "n_incr_cash_cash_equ"),
+            )
+            r_fi = _pick_at(
+                rows_by_table_key["fi"].get((sym, ed), []),
+                pit_dt,
+                ("roe", "debt_to_assets", "current_ratio", "grossprofit_margin"),
+            )
+            uf = next(
+                (
+                    str(r[0].get("update_flag"))
+                    for r in (r_inc, r_bs, r_cf, r_fi)
+                    if r is not None and r[0].get("update_flag") is not None
+                ),
+                None,
+            )
+            liab = (
+                _safe_float(r_bs[0].get("total_liab"))
+                if (r_bs and not r_bs[1])
+                else None
+            )
+            assets = (
+                _safe_float(r_bs[0].get("total_assets"))
+                if (r_bs and not r_bs[1])
+                else None
+            )
+            ca = (
+                _safe_float(r_bs[0].get("total_cur_assets"))
+                if (r_bs and not r_bs[1])
+                else None
+            )
+            cl = (
+                _safe_float(r_bs[0].get("total_cur_liab"))
+                if (r_bs and not r_bs[1])
+                else None
+            )
+            debt_ratio = (
+                (liab / assets)
+                if (liab is not None and assets is not None and assets > 0)
+                else (
+                    _safe_float(r_fi[0].get("debt_to_assets"))
+                    if (r_fi and not r_fi[1])
+                    else None
+                )
+            )
+            cur_ratio = (
+                (ca / cl)
+                if (ca is not None and cl is not None and cl > 0)
+                else (
+                    _safe_float(r_fi[0].get("current_ratio"))
+                    if (r_fi and not r_fi[1])
+                    else None
+                )
+            )
+            out_rows.append(
+                {
+                    "ts_code": sym,
+                    "end_date": ed,
+                    "pit_ann_date": pit_dt,
+                    "update_flag": uf,
+                    "revenue": (
+                        _safe_float(r_inc[0].get("revenue"))
+                        if (r_inc and not r_inc[1])
+                        else None
+                    ),
+                    "n_income_attr_p": (
+                        _safe_float(r_inc[0].get("n_income_attr_p"))
+                        if (r_inc and not r_inc[1])
+                        else None
+                    ),
+                    "n_cashflow_act": (
+                        _safe_float(r_cf[0].get("n_cashflow_act"))
+                        if (r_cf and not r_cf[1])
+                        else None
+                    ),
+                    "total_assets": assets,
+                    "roe": (
+                        _safe_float(r_fi[0].get("roe"))
+                        if (r_fi and not r_fi[1])
+                        else None
+                    ),
+                    "debt_to_assets": debt_ratio,
+                    "current_ratio": cur_ratio,
+                    "grossprofit_margin": (
+                        _safe_float(r_fi[0].get("grossprofit_margin"))
+                        if (r_fi and not r_fi[1])
+                        else None
+                    ),
+                    "f_score": None,
+                    "sue": None,
+                    "sloan_accrual": None,
+                }
+            )
+    return sanitize_df(pl.DataFrame(out_rows), "symbol_details/fundamentals_pit")

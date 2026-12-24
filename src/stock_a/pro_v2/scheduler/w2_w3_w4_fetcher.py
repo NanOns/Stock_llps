@@ -83,36 +83,58 @@ def _sync_wave_watermark_from_sources(
     wave_code: str,
     elapsed_ms: int,
     detail_prefix: str,
+    expected_sources: tuple[str, ...] | None = None,
     include_coverage_ratio: bool = False,
 ) -> None:
-    """回查 stock.wave_source_status 汇总同日同波段全部来源真实状态与总行数，杜绝单源补缺覆写已 READY 水印。"""
+    """回查 stock.wave_source_status 按应有源集合汇总同日同波段状态，杜绝未登记源被漏算（P0-02）。"""
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT status, actual_count
+            SELECT source_name, status, actual_count
             FROM stock.wave_source_status
             WHERE trade_date = %s AND wave_code = %s
             """,
             (trade_date, wave_code),
         )
         rows = cur.fetchall()
-    if not rows:
+    if not rows and not expected_sources:
         return
-    done_statuses = {"READY", "LEGALLY_EMPTY", "UNSUPPORTED_TIER"}
-    total_sources = len(rows)
-    done_count = sum(1 for st, _ in rows if st in done_statuses)
-    total_rows = sum(max(0, int(cnt or 0)) for _, cnt in rows)
-    has_failed = any(st in {"FAILED", "TRUNCATED"} for st, _ in rows)
+    status_by_src = {str(src): str(st) for src, st, _ in rows}
+    total_rows = sum(max(0, int(cnt or 0)) for _, _, cnt in rows)
+
+    source_universe = (
+        tuple(expected_sources)
+        if expected_sources
+        else tuple(sorted(status_by_src.keys()))
+    )
+    total_sources = len(source_universe)
+    done_statuses = {"READY", "LEGALLY_EMPTY"}
+    tier_excluded = {
+        s for s in source_universe if status_by_src.get(s) == "UNSUPPORTED_TIER"
+    }
+    done_count = sum(
+        1 for s in source_universe if status_by_src.get(s) in done_statuses
+    )
+    effective_done = done_count + len(tier_excluded)
+    has_failed = any(
+        status_by_src.get(s) in {"FAILED", "TRUNCATED"} for s in source_universe
+    )
 
     if done_count == total_sources:
         w_status = "READY"
-    elif done_count > 0:
+    elif effective_done > 0:
+        # 若存在 UNSUPPORTED_TIER 降级源导致 done_count < total_sources，诚实标 PARTIAL 而非 READY
         w_status = "PARTIAL"
     elif has_failed:
         w_status = "FAILED"
     else:
         w_status = "WAIT_SOURCE_READY"
 
+    tier_note = (
+        f"（含 {len(tier_excluded)} 项无权限降级：{', '.join(sorted(tier_excluded))}）"
+        if tier_excluded
+        else ""
+    )
     upsert_wave_watermark(
         conn,
         trade_date=trade_date,
@@ -123,7 +145,7 @@ def _sync_wave_watermark_from_sources(
             (done_count / total_sources) if include_coverage_ratio else None
         ),
         elapsed_ms=elapsed_ms,
-        detail_note=f"{detail_prefix} {done_count}/{total_sources} 项就绪",
+        detail_note=f"{detail_prefix} {done_count}/{total_sources} 项就绪{tier_note}",
     )
 
 
@@ -142,19 +164,53 @@ def fetch_w1_index_for_date(
         return []
 
     missing: list[dict[str, Any]] = []
+    expected_codes = set(orch.config.core_index_codes or ())
     try:
         idx_df = fetcher.fetch_index_daily(trade_date, trade_date)
         if idx_df is not None and not idx_df.is_empty():
             orch.snapshot_manager.merge_df_into_raw(conn, "index_daily", idx_df)
-            upsert_wave_source_status(
-                conn,
-                trade_date=trade_date,
-                wave_code="W1",
-                source_name="index_daily",
-                status="READY",
-                expected_count=len(orch.config.core_index_codes or ()),
-                actual_count=idx_df.height,
+            actual_codes = (
+                {
+                    str(c)
+                    for c in idx_df["ts_code"].cast(pl.String).drop_nulls().to_list()
+                }
+                if "ts_code" in idx_df.columns
+                else set()
             )
+            missing_idx = sorted(expected_codes - actual_codes)
+            matched = (
+                len(expected_codes & actual_codes) if expected_codes else idx_df.height
+            )
+            if missing_idx:
+                upsert_wave_source_status(
+                    conn,
+                    trade_date=trade_date,
+                    wave_code="W1",
+                    source_name="index_daily",
+                    status="TRUNCATED",
+                    expected_count=len(expected_codes),
+                    actual_count=matched,
+                    missing_summary=f"基准指数缺 {len(missing_idx)}/{len(expected_codes)} 只：{', '.join(missing_idx[:4])}",
+                    next_probe_at=_next_probe_time(30),
+                )
+                missing.append(
+                    {
+                        "trade_date": trade_date.isoformat(),
+                        "wave_code": "W1",
+                        "source_name": "index_daily",
+                        "status": "TRUNCATED",
+                    }
+                )
+            else:
+                upsert_wave_source_status(
+                    conn,
+                    trade_date=trade_date,
+                    wave_code="W1",
+                    source_name="index_daily",
+                    status="READY",
+                    expected_count=len(expected_codes) or idx_df.height,
+                    actual_count=matched,
+                )
         else:
             upsert_wave_source_status(
                 conn,
@@ -162,7 +218,7 @@ def fetch_w1_index_for_date(
                 wave_code="W1",
                 source_name="index_daily",
                 status="WAIT_SOURCE_READY",
-                expected_count=len(orch.config.core_index_codes or ()),
+                expected_count=len(expected_codes),
                 actual_count=0,
                 missing_summary="基准指数当日尚未发布（通常 18:00 后就绪）",
                 next_probe_at=_next_probe_time(30),
@@ -208,6 +264,7 @@ def fetch_w2_for_date(
     fin_fetcher: Any | None,
     trade_date: date,
     only_sources: set[str] | None = None,
+    expected_trading_codes: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Wave 2（20:30 资金/北向/龙虎榜 + 21:05 大宗）：逐源独立落盘与点亮，不阻塞 W4。"""
     t0 = time.perf_counter()
@@ -270,18 +327,71 @@ def fetch_w2_for_date(
                     )
                 else:
                     orch.snapshot_manager.merge_df_into_raw(conn, src_name, df)
+                # P0-02/P1-5：moneyflow 按当日应有交易集合核验，绝不非空即 READY
+                if (
+                    src_name == "moneyflow"
+                    and expected_trading_codes
+                    and "ts_code" in df.columns
+                ):
+                    actual_mf = {
+                        str(c)
+                        for c in df["ts_code"].cast(pl.String).drop_nulls().to_list()
+                    }
+                    missing_mf = sorted(expected_trading_codes - actual_mf)
+                    matched_mf = len(expected_trading_codes & actual_mf)
+                    if missing_mf:
+                        upsert_wave_source_status(
+                            conn,
+                            trade_date=trade_date,
+                            wave_code="W2",
+                            source_name=src_name,
+                            status="TRUNCATED",
+                            expected_count=len(expected_trading_codes),
+                            actual_count=matched_mf,
+                            missing_summary=f"当日 moneyflow 缺失 {len(missing_mf)}/{len(expected_trading_codes)} 只证券（示例：{', '.join(missing_mf[:4])}）",
+                            next_probe_at=_next_probe_time(30),
+                        )
+                        missing.append(
+                            {
+                                "trade_date": trade_date.isoformat(),
+                                "wave_code": "W2",
+                                "source_name": src_name,
+                                "status": "TRUNCATED",
+                            }
+                        )
+                        continue
                 upsert_wave_source_status(
                     conn,
                     trade_date=trade_date,
                     wave_code="W2",
                     source_name=src_name,
                     status="READY",
-                    expected_count=df.height,
+                    expected_count=(
+                        len(expected_trading_codes)
+                        if (src_name == "moneyflow" and expected_trading_codes)
+                        else df.height
+                    ),
                     actual_count=df.height,
                 )
                 ready_count += 1
                 total_rows += df.height
             elif empty_is_legal:
+                # 确认完整查询返回合法空日时，必须显式清除同日旧 raw 残留（P0-03）
+                if src_name in {"top_inst", "block_trade"}:
+                    orch.snapshot_manager.merge_df_into_raw(
+                        conn,
+                        src_name,
+                        pl.DataFrame(),
+                        replace_scope="full_day",
+                        clear_dates=[trade_date],
+                    )
+                else:
+                    orch.snapshot_manager.merge_df_into_raw(
+                        conn,
+                        src_name,
+                        pl.DataFrame(),
+                        clear_dates=[trade_date],
+                    )
                 upsert_wave_source_status(
                     conn,
                     trade_date=trade_date,
@@ -290,7 +400,7 @@ def fetch_w2_for_date(
                     status="LEGALLY_EMPTY",
                     expected_count=0,
                     actual_count=0,
-                    missing_summary="接口正常返回空记录（当日合法空日）",
+                    missing_summary="接口正常返回空记录（当日合法空日，已清理旧残留）",
                 )
                 ready_count += 1
             else:
@@ -345,6 +455,7 @@ def fetch_w2_for_date(
             wave_code="W2",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             detail_prefix="W2 汇总",
+            expected_sources=W2_SOURCES,
         )
     return missing
 
@@ -379,13 +490,41 @@ def fetch_w3_for_date(
             )
             if df is not None and not df.is_empty():
                 orch.snapshot_manager.merge_df_into_raw(conn, src_name, df)
+                if src_name == "margin" and "exchange_id" in df.columns:
+                    expected_ex = {"SSE", "SZSE"}
+                    actual_ex = {
+                        str(x).strip().upper()
+                        for x in df["exchange_id"].drop_nulls().to_list()
+                    }
+                    missing_ex = sorted(expected_ex - actual_ex)
+                    if missing_ex:
+                        upsert_wave_source_status(
+                            conn,
+                            trade_date=trade_date,
+                            wave_code="W3",
+                            source_name=src_name,
+                            status="TRUNCATED",
+                            expected_count=2,
+                            actual_count=len(expected_ex & actual_ex),
+                            missing_summary=f"两融汇总缺交易所：{', '.join(missing_ex)}",
+                            next_probe_at=_next_probe_time(60),
+                        )
+                        missing.append(
+                            {
+                                "trade_date": trade_date.isoformat(),
+                                "wave_code": "W3",
+                                "source_name": src_name,
+                                "status": "TRUNCATED",
+                            }
+                        )
+                        continue
                 upsert_wave_source_status(
                     conn,
                     trade_date=trade_date,
                     wave_code="W3",
                     source_name=src_name,
                     status="READY",
-                    expected_count=df.height,
+                    expected_count=2 if src_name == "margin" else df.height,
                     actual_count=df.height,
                 )
                 ready_count += 1
@@ -442,6 +581,7 @@ def fetch_w3_for_date(
             wave_code="W3",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             detail_prefix="W3 两融汇总",
+            expected_sources=W3_SOURCES,
         )
     return missing
 
@@ -578,6 +718,7 @@ def fetch_w4_for_date_range(
             wave_code="W4",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             detail_prefix=f"W4 公告域({ann_start_date.isoformat()}..{ann_end_date.isoformat()})汇总",
+            expected_sources=W4_ANN_SOURCES,
             include_coverage_ratio=True,
         )
     return missing

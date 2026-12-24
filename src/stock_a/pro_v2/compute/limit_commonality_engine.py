@@ -1250,6 +1250,7 @@ def refresh_limit_events_maturity(
     price_features_df: pl.DataFrame,
     trade_cal_df: pl.DataFrame,
     as_of_date: date,
+    dirty_dates: Sequence[date] | None = None,
 ) -> pl.DataFrame:
     """跨年/增量补写未成熟涨停事件的远期收益，严格冻结出生事实列（绝不篡改）。"""
     if existing_events_df.is_empty():
@@ -1271,16 +1272,30 @@ def refresh_limit_events_maturity(
         rows_by_sym[str(row["ts_code"])][row["trade_date"]] = row
 
     all_matured_mask = (1 << len(OUTCOME_HORIZONS)) - 1
+    dirty_set = set(dirty_dates) if dirty_dates else set()
     updated_rows: list[dict[str, Any]] = []
     for row in existing_events_df.iter_rows(named=True):
         rec = dict(row)
         td = rec["trade_date"]
         cur_mask = int(rec.get("fwd_maturity_mask") or 0)
+        # P0-10：拆分“已到期”与“已结算成功”——哪怕 mask==63，只要存在到期日之前缺价（None）
+        # 或 dirty_dates 命中 [T0 .. T0+30] 窗口（补价/源纠错/中间停牌补价），仍须重算结算值
+        has_unsettled_due = any(
+            bool(cur_mask & (1 << bit_idx)) and rec.get(f"fwd_ret_{h}d") is None
+            for bit_idx, h in enumerate(OUTCOME_HORIZONS)
+        )
+        t0_i = sess_idx.get(td)
+        window_hit_dirty = False
+        if dirty_set and t0_i is not None:
+            win_end_i = min(len(sessions) - 1, t0_i + max(OUTCOME_HORIZONS))
+            window_hit_dirty = any(
+                sessions[k] in dirty_set for k in range(t0_i, win_end_i + 1)
+            )
         if (
             rec.get("is_limit_up") is True
             and td <= as_of_date
-            and cur_mask < all_matured_mask
-            and td in sess_idx
+            and t0_i is not None
+            and (cur_mask < all_matured_mask or has_unsettled_due or window_hit_dirty)
         ):
             sym_rows = rows_by_sym.get(str(rec["ts_code"]), {})
             t0_row = sym_rows.get(td)
@@ -1294,17 +1309,32 @@ def refresh_limit_events_maturity(
                 fwd_rets, new_mask, new_status, new_last = (
                     _compute_forward_outcomes_for_birth(
                         sessions=sessions,
-                        t0_idx=sess_idx[td],
+                        t0_idx=t0_i,
                         as_of_idx=as_of_idx,
                         sym_rows=sym_rows,
                     )
                 )
-                # 仅补写尚未成熟的期限位，已成熟位严格冻结绝不覆盖清空
                 merged_mask = cur_mask | new_mask
                 for bit_idx, h in enumerate(OUTCOME_HORIZONS):
                     bit_val = 1 << bit_idx
-                    if not (cur_mask & bit_val) and (new_mask & bit_val):
-                        rec[f"fwd_ret_{h}d"] = fwd_rets[h]
+                    if not (new_mask & bit_val):
+                        continue
+                    col_k = f"fwd_ret_{h}d"
+                    due_i = t0_i + h
+                    due_in_dirty = bool(
+                        dirty_set
+                        and due_i < len(sessions)
+                        and any(
+                            sessions[k] in dirty_set for k in range(t0_i, due_i + 1)
+                        )
+                    )
+                    # 新到期、之前缺价未结算（None）或到期/估价窗口命中 dirty 补价/纠错 -> 精确更新
+                    if (
+                        not (cur_mask & bit_val)
+                        or rec.get(col_k) is None
+                        or due_in_dirty
+                    ):
+                        rec[col_k] = fwd_rets[h]
                 rec["fwd_maturity_mask"] = merged_mask
                 rec["fwd_maturity_status"] = (
                     "ALL_MATURED"

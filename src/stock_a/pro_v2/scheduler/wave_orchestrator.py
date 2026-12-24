@@ -223,8 +223,8 @@ class WaveOrchestrator:
         *,
         as_of_date: date,
         open_dates: list[date],
-    ) -> tuple[str, dict[str, bool], set[date]]:
-        """从 stock.wave_source_status 汇总 M4 各源真实就绪态，严禁把失败/失权源误判为 CLEAR。"""
+    ) -> tuple[str, dict[str, bool], set[date], dict[str, set[date]]]:
+        """从 stock.wave_source_status 按日期汇总 M4 各源真实就绪态，严禁拿末日水印套用历史（P0-08）。"""
         tracked_m4 = (
             "pledge_stat",
             "stk_holdertrade",
@@ -235,6 +235,8 @@ class WaveOrchestrator:
             "top_inst",
         )
         recent_5 = [d for d in sorted(open_dates) if d <= as_of_date][-5:]
+        ready_ok = {"READY", "LEGALLY_EMPTY"}
+        ready_dates_by_source: dict[str, set[date]] = {s: set() for s in tracked_m4}
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -247,6 +249,20 @@ class WaveOrchestrator:
                 (list(tracked_m4), as_of_date),
             )
             latest_by_src = {str(r[0]): str(r[1]).upper() for r in cur.fetchall()}
+
+            cur.execute(
+                """
+                SELECT source_name, trade_date
+                FROM stock.wave_source_status
+                WHERE source_name = ANY(%s)
+                  AND trade_date <= %s
+                  AND status IN ('READY', 'LEGALLY_EMPTY')
+                """,
+                (list(tracked_m4), as_of_date),
+            )
+            for s_name, td_val in cur.fetchall():
+                if isinstance(td_val, date):
+                    ready_dates_by_source.setdefault(str(s_name), set()).add(td_val)
 
             top_inst_statuses: dict[date, str] = {}
             if recent_5:
@@ -261,7 +277,6 @@ class WaveOrchestrator:
                 )
                 top_inst_statuses = {r[0]: str(r[1]).upper() for r in cur.fetchall()}
 
-        ready_ok = {"READY", "LEGALLY_EMPTY"}
         source_ready_flags: dict[str, bool] = {}
         for src in (
             "pledge_stat",
@@ -284,19 +299,111 @@ class WaveOrchestrator:
             top_inst_tier_status = "READY"
             for d in recent_5:
                 st = top_inst_statuses.get(d)
-                if st is not None and st not in ready_ok:
+                if st is None or st not in ready_ok:
                     top_inst_missing.add(d)
-            if (
-                not top_inst_statuses
-                and latest_by_src.get("top_inst") is not None
-                and latest_by_src["top_inst"] not in ready_ok
-            ):
-                top_inst_missing.update(recent_5)
 
-        return top_inst_tier_status, source_ready_flags, top_inst_missing
+        return (
+            top_inst_tier_status,
+            source_ready_flags,
+            top_inst_missing,
+            ready_dates_by_source,
+        )
 
-    def plan_daily_catchup(self, *, target_end_date: date) -> dict[str, Any]:
-        """纯只读日更计划预览（不发网络请求、不改库）：展示断档日、跨年标记与单源缺口清单。"""
+    def _find_unregistered_expected_sources(
+        self,
+        conn: psycopg.Connection[Any],
+        *,
+        cal_df: pl.DataFrame,
+        end_date: date,
+        include_extended_waves: bool,
+        fetcher: Any | None = None,
+        fin_fetcher: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """扫描已初始化区间内根本未登记水印的历史日×预期源，防止无水印行永不补采（P0-01）。"""
+        from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import (
+            W2_SOURCES,
+            W3_SOURCES,
+            W4_ANN_SOURCES,
+        )
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT MIN(trade_date) FROM stock.wave_source_status WHERE wave_code = 'W1'"
+            )
+            min_row = cur.fetchone()
+            min_date = min_row[0] if min_row and min_row[0] is not None else None
+            if min_date is None or min_date > end_date:
+                return []
+            cur.execute(
+                """
+                SELECT trade_date, wave_code, source_name
+                FROM stock.wave_source_status
+                WHERE trade_date >= %s AND trade_date <= %s
+                """,
+                (min_date, end_date),
+            )
+            existing_keys = {(r[0], str(r[1]), str(r[2])) for r in cur.fetchall()}
+
+        covered_dates = self._extract_open_dates(cal_df, min_date, end_date)
+        if not covered_dates:
+            return []
+
+        expected_pairs: list[tuple[str, str]] = [("W1", s) for s in W1_CORE_SOURCES]
+        if include_extended_waves:
+            if fetcher is None or hasattr(fetcher, "fetch_index_daily"):
+                expected_pairs.append(("W1", "index_daily"))
+            w2_methods = {
+                "moneyflow": (fetcher, "fetch_moneyflow"),
+                "moneyflow_hsgt": (fetcher, "fetch_moneyflow_hsgt"),
+                "top_list": (fetcher, "fetch_top_list"),
+                "top_inst": (fetcher, "fetch_top_inst"),
+                "block_trade": (fin_fetcher or fetcher, "fetch_block_trade"),
+            }
+            for s in W2_SOURCES:
+                obj, mname = w2_methods[s]
+                if (fetcher is None and fin_fetcher is None) or (
+                    obj is not None and hasattr(obj, mname)
+                ):
+                    expected_pairs.append(("W2", s))
+            w3_methods = {
+                "margin": (fetcher, "fetch_margin"),
+                "margin_detail": (fetcher, "fetch_margin_detail"),
+            }
+            for s in W3_SOURCES:
+                obj, mname = w3_methods[s]
+                if fetcher is None or (obj is not None and hasattr(obj, mname)):
+                    expected_pairs.append(("W3", s))
+            if fin_fetcher is not None or fetcher is None:
+                for s in W4_ANN_SOURCES:
+                    mname = f"fetch_{s}"
+                    if fin_fetcher is None or hasattr(fin_fetcher, mname):
+                        expected_pairs.append(("W4", s))
+
+        unregistered: list[dict[str, Any]] = []
+        for td in covered_dates:
+            for w_code, src_name in expected_pairs:
+                if (td, w_code, src_name) not in existing_keys:
+                    unregistered.append(
+                        {
+                            "trade_date": td,
+                            "wave_code": w_code,
+                            "source_name": src_name,
+                            "status": "PENDING",
+                            "expected_count": 0,
+                            "actual_count": 0,
+                            "missing_summary": "历史交易日尚未登记该预期数据源",
+                            "next_probe_at": None,
+                        }
+                    )
+        return unregistered
+
+    def plan_daily_catchup(
+        self,
+        *,
+        target_end_date: date,
+        include_extended_waves: bool = True,
+    ) -> dict[str, Any]:
+        """纯只读日更计划预览（不发网络请求、不改库）：展示断档日、跨年标记与单源缺口清单（含历史未登记源）。"""
         from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import ALL_TRACKED_WAVE_CODES
 
         with connect_v2(config=self.config, dsn=self.dsn, read_only=True) as conn:
@@ -323,8 +430,17 @@ class WaveOrchestrator:
             missing_rows = list_missing_wave_sources(
                 conn, end_date=target_end_date, wave_codes=ALL_TRACKED_WAVE_CODES
             )
+            hist_unreg = self._find_unregistered_expected_sources(
+                conn,
+                cal_df=cal_df,
+                end_date=min(active.latest_trade_date, target_end_date),
+                include_extended_waves=include_extended_waves,
+                fetcher=self._fetcher,
+                fin_fetcher=self._fin_fetcher,
+            )
+            all_missing = list(missing_rows) + hist_unreg
             missing_by_date: dict[date, list[dict[str, str]]] = {}
-            for m in missing_rows:
+            for m in all_missing:
                 missing_by_date.setdefault(m["trade_date"], []).append(
                     {
                         "wave_code": str(m["wave_code"]),
@@ -358,13 +474,13 @@ class WaveOrchestrator:
                 {"trade_date": d.isoformat(), "sources": srcs}
                 for d, srcs in sorted(missing_by_date.items())
             ],
-            "missing_source_count": len(missing_rows),
+            "missing_source_count": len(all_missing),
             "skipped_ready_sources_count": skipped_ready,
             "waves_covered": list(ALL_TRACKED_WAVE_CODES),
             "summary": (
                 f"预计补齐 {len(new_dates)} 个断档新日"
                 f"{'（含跨年）' if crosses_year else ''}、"
-                f"{len(missing_by_date)} 个历史单源缺口日（共 {len(missing_rows)} 项），"
+                f"{len(missing_by_date)} 个历史单源缺口日（共 {len(all_missing)} 项），"
                 f"自动跳过 {skipped_ready} 项已就绪源"
             ),
         }
@@ -436,28 +552,68 @@ class WaveOrchestrator:
         end_date: date,
         ts_codes: list[str] | None = None,
         fetch_sw_industry: bool = False,
+        include_extended_waves: bool = False,
+        include_stock_domains: bool = False,
+        allow_overwrite_active: bool = False,
+        user_confirmed_g3: bool = False,
+        stage2_verified: bool = False,
     ) -> OrchestratorRunResult:
-        """执行空湖最小初始化路径（支持小样本与指定区间）：拉取基础维表 + W0/W1 行情 → 计算 → 原子发布。"""
+        """执行空湖最小/全波段初始化路径：带活跃湖保护与 G3 大范围门禁，拉取基础维表 + 行情/扩展波段 → 计算 → 原子发布。"""
+        from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import (
+            fetch_w1_index_for_date,
+            fetch_w2_for_date,
+            fetch_w3_for_date,
+            fetch_w4_for_date_range,
+        )
+
         t0 = time.perf_counter()
         if start_date > end_date:
             raise ValueError(f"初始化日期区间非法：{start_date} > {end_date}")
         norm_codes = (
             sorted({normalize_ts_code(c) for c in ts_codes}) if ts_codes else None
         )
+        # P0-01 门禁：普通入口禁止绕过 G3 授权直接发起大范围全市场历史拉取（> 120 自然日且全池）
+        if (end_date - start_date).days > 120 and norm_codes is None:
+            if user_confirmed_g3 is not True or stage2_verified is not True:
+                raise PermissionError(
+                    "G3_USER_CONFIRMATION_REQUIRED: 大范围全市场历史初始化（超过 120 自然日）"
+                    "必须先通过 Stage 2 全池短窗实测（stage2_verified=True）并经用户显式确认（user_confirmed_g3=True）"
+                )
         fetcher = self._get_fetcher()
+        fin_fetcher = (
+            self._get_fin_fetcher()
+            if (include_extended_waves or include_stock_domains)
+            else None
+        )
 
         with connect_v2(config=self.config, dsn=self.dsn, read_only=False) as conn:
-            job_id = create_job_run(
-                conn,
-                job_kind="MINIMAL_INIT",
-                wave_code="W1",
-                target_trade_date=end_date,
-                summary_text=f"最小初始化 {start_date.isoformat()}..{end_date.isoformat()}",
-            )
-            conn.commit()
-
+            job_id: int | None = None
             try:
                 with publish_lock_guard(conn):
+                    # P0-05 门禁：已有活跃快照时禁止重复初始化覆写同年历史与名录
+                    existing_active = get_active_snapshot(conn)
+                    if existing_active is not None:
+                        if not allow_overwrite_active:
+                            raise RuntimeError(
+                                f"ACTIVE_LAKE_PROTECTED: 当前数据湖已存在活跃快照 {existing_active.active_snapshot_dir} "
+                                f"(seq={existing_active.snapshot_seq})，禁止重复初始化覆写历史与名录；"
+                                "请改用一键补日（run_daily_catchup）或在独立空湖目录小试"
+                            )
+                        if norm_codes is not None:
+                            raise ValueError(
+                                "ACTIVE_LAKE_SUBSET_FORBIDDEN: 禁止在活跃湖上以部分股票子集执行初始化覆写全市场名录与历史分区"
+                            )
+
+                    job_id = create_job_run(
+                        conn,
+                        job_kind="FULL_INIT"
+                        if (include_extended_waves or include_stock_domains)
+                        else "MINIMAL_INIT",
+                        wave_code="W1",
+                        target_trade_date=end_date,
+                        summary_text=f"初始化 {start_date.isoformat()}..{end_date.isoformat()}",
+                    )
+                    conn.commit()
                     # 1. 拉取基础维表：trade_cal 超前 40 天以覆盖周/月闭合性校验
                     cal_end = end_date + timedelta(days=40)
                     cal_df = fetcher.fetch_trade_cal(start_date, cal_end)
@@ -519,10 +675,11 @@ class WaveOrchestrator:
                             replace_scope="full_table",
                         )
 
-                    # 2. 解析目标区间内的官方开市日并逐日执行 W0/W1 采集
+                    # 2. 解析目标区间内的官方开市日并逐日执行 W0/W1（及可选扩展五波段）采集
                     open_dates = self._extract_open_dates(cal_df, start_date, end_date)
                     expected_pool = stock_basic_df.height
                     missing_records: list[dict[str, Any]] = []
+                    prev_open_td: date | None = None
 
                     for td in open_dates:
                         day_missing = self._fetch_and_record_w0_w1_for_date(
@@ -532,8 +689,120 @@ class WaveOrchestrator:
                             expected_pool=expected_pool,
                             ts_codes=norm_codes,
                             only_sources=None,
+                            stock_basic_df=stock_basic_df,
                         )
                         missing_records.extend(day_missing)
+                        if include_extended_waves:
+                            missing_records.extend(
+                                fetch_w1_index_for_date(
+                                    self,
+                                    conn,
+                                    fetcher=fetcher,
+                                    trade_date=td,
+                                    only_sources=None,
+                                )
+                            )
+                            from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
+                                compute_expected_listed_codes,
+                            )
+
+                            td_listed_init = compute_expected_listed_codes(
+                                stock_basic_df, td, ts_codes=norm_codes
+                            )
+                            missing_records.extend(
+                                fetch_w2_for_date(
+                                    self,
+                                    conn,
+                                    market_fetcher=fetcher,
+                                    fin_fetcher=fin_fetcher,
+                                    trade_date=td,
+                                    only_sources=None,
+                                    expected_trading_codes=td_listed_init,
+                                )
+                            )
+                            missing_records.extend(
+                                fetch_w3_for_date(
+                                    self,
+                                    conn,
+                                    market_fetcher=fetcher,
+                                    trade_date=td,
+                                    only_sources=None,
+                                )
+                            )
+                            ann_start = (
+                                (prev_open_td + timedelta(days=1))
+                                if prev_open_td is not None
+                                else td
+                            )
+                            missing_records.extend(
+                                fetch_w4_for_date_range(
+                                    self,
+                                    conn,
+                                    fin_fetcher=fin_fetcher,
+                                    trade_date=td,
+                                    ann_start_date=ann_start,
+                                    ann_end_date=td,
+                                    only_sources=None,
+                                )
+                            )
+                        prev_open_td = td
+
+                    # 2.5 若开启按股财报/筹码域（P0-01），复用 BackfillRunner 交错拉取并合入 raw/
+                    if include_stock_domains and fin_fetcher is not None:
+                        from stock_a.pro_v2.client.backfill_runner import BackfillRunner
+
+                        target_codes = (
+                            stock_basic_df["ts_code"]
+                            .cast(pl.String)
+                            .drop_nulls()
+                            .to_list()
+                            if not stock_basic_df.is_empty()
+                            else []
+                        )
+                        if target_codes:
+                            runner = BackfillRunner(
+                                config=self.config,
+                                dsn=self.dsn,
+                                market_fetcher=fetcher,
+                                fin_chip_fetcher=fin_fetcher,
+                                snapshot_manager=self.snapshot_manager,
+                            )
+                            batch_id = f"INIT_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}"
+                            stock_stats = runner.run_interleaved_stock_domains(
+                                batch_window_id=batch_id,
+                                ts_codes=target_codes,
+                                start_date=start_date,
+                                chips_start_date=start_date,
+                                end_date=end_date,
+                                conn=conn,
+                            )
+                            for dom_name, st in stock_stats.items():
+                                if st.status != "SUCCESS":
+                                    missing_records.append(
+                                        {
+                                            "trade_date": end_date.isoformat(),
+                                            "wave_code": "W4",
+                                            "source_name": dom_name,
+                                            "status": st.status,
+                                        }
+                                    )
+                            if hasattr(fetcher, "fetch_disclosure_date"):
+                                try:
+                                    runner.run_disclosure_date_backfill(
+                                        batch_window_id=batch_id,
+                                        start_date=start_date,
+                                        end_date=end_date,
+                                        conn=conn,
+                                    )
+                                except Exception as disc_exc:
+                                    missing_records.append(
+                                        {
+                                            "trade_date": end_date.isoformat(),
+                                            "wave_code": "W4",
+                                            "source_name": "disclosure_date",
+                                            "status": f"FAILED:{type(disc_exc).__name__}",
+                                        }
+                                    )
 
                     # 3. 从 raw/ 读取并执行 07 + 08 计算引擎
                     raw_root = self.config.raw_root
@@ -579,6 +848,7 @@ class WaveOrchestrator:
                         m4_top_inst_tier,
                         m4_ready_flags,
                         m4_top_inst_missing,
+                        m4_ready_dates_by_src,
                     ) = self._resolve_m4_source_readiness(
                         conn, as_of_date=end_date, open_dates=open_dates
                     )
@@ -611,6 +881,7 @@ class WaveOrchestrator:
                         top_inst_tier_status=m4_top_inst_tier,
                         source_ready_flags=m4_ready_flags or None,
                         top_inst_missing_dates=m4_top_inst_missing or None,
+                        ready_dates_by_source=m4_ready_dates_by_src,
                     )
 
                     latest_td = self._resolve_latest_ready_date(
@@ -644,6 +915,7 @@ class WaveOrchestrator:
                         write_mode="FULL_PARTITION",
                         latest_trade_date=latest_td,
                         job_run_id=job_id,
+                        probe_dsn=self.dsn,
                     )
 
                     elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -681,7 +953,7 @@ class WaveOrchestrator:
                     )
             except Exception as exc:
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                if not conn.closed:
+                if job_id is not None and not conn.closed:
                     with suppress(Exception):
                         conn.rollback()
                         finish_job_run(
@@ -742,7 +1014,7 @@ class WaveOrchestrator:
                     conn.commit()
 
                     raw_root = self.config.raw_root
-                    # 1) 刷新日历（确保覆盖到 target_end_date + 40 天）
+                    # 1) 刷新日历与基础维表（P1-12：日更同步更新新上市/退市/更名ST/申万行业，杜绝维表停滞）
                     cal_existing = _read_raw_single(raw_root, "trade_cal.parquet")
                     cal_start = (
                         active.latest_trade_date - timedelta(days=10)
@@ -757,6 +1029,109 @@ class WaveOrchestrator:
                             conn, "trade_cal", cal_new
                         )
                     cal_df = _read_raw_single(raw_root, "trade_cal.parquet")
+
+                    # 仅在全市场模式（norm_codes is None）下刷新 stock_basic / namechange / 申万维表；
+                    # 异常显式记录到 dim_refresh_errors 并汇总进 still_missing，绝不静默吞没（A09/P1-12）
+                    dim_refresh_errors: list[dict[str, Any]] = []
+                    if norm_codes is None and hasattr(fetcher, "fetch_stock_basic"):
+                        try:
+                            sb_new = fetcher.fetch_stock_basic()
+                            if sb_new is not None and not sb_new.is_empty():
+                                self.snapshot_manager.merge_df_into_raw(
+                                    conn,
+                                    "stock_basic",
+                                    sb_new,
+                                    replace_scope="dedup_merge",
+                                )
+                        except Exception as dim_exc:
+                            dim_refresh_errors.append(
+                                {
+                                    "trade_date": target_end_date.isoformat(),
+                                    "wave_code": "W0_PREOPEN",
+                                    "source_name": "stock_basic",
+                                    "status": f"FAILED:{type(dim_exc).__name__}",
+                                }
+                            )
+                    if norm_codes is None and hasattr(fetcher, "fetch_namechange"):
+                        try:
+                            nc_new = fetcher.fetch_namechange()
+                            if nc_new is not None and not nc_new.is_empty():
+                                self.snapshot_manager.merge_df_into_raw(
+                                    conn, "namechange", nc_new
+                                )
+                        except Exception as dim_exc:
+                            dim_refresh_errors.append(
+                                {
+                                    "trade_date": target_end_date.isoformat(),
+                                    "wave_code": "W0_PREOPEN",
+                                    "source_name": "namechange",
+                                    "status": f"FAILED:{type(dim_exc).__name__}",
+                                }
+                            )
+                    sw_cls_refreshed = pl.DataFrame()
+                    sw_mem_refreshed = pl.DataFrame()
+                    if (
+                        norm_codes is None
+                        and (raw_root / "sw_industry_classify.parquet").is_file()
+                        and hasattr(fetcher, "fetch_sw_industry_classify")
+                    ):
+                        try:
+                            sw_cls_new = fetcher.fetch_sw_industry_classify()
+                            if sw_cls_new is not None and not sw_cls_new.is_empty():
+                                self.snapshot_manager.merge_df_into_raw(
+                                    conn,
+                                    "sw_industry_classify",
+                                    sw_cls_new,
+                                    api_name="index_classify",
+                                )
+                                sw_cls_refreshed = sw_cls_new
+                                if hasattr(fetcher, "fetch_sw_industry_members"):
+                                    sw_mem_new = fetcher.fetch_sw_industry_members(
+                                        sw_cls_new
+                                    )
+                                    old_sw_mem = _read_raw_single(
+                                        raw_root, "sw_industry_members.parquet"
+                                    )
+                                    # 防局部失败导致 full_table 覆写清空旧行业成分：新成分数异常暴跌超过 50% 拒绝整表替换
+                                    if (
+                                        sw_mem_new is not None
+                                        and not sw_mem_new.is_empty()
+                                        and (
+                                            old_sw_mem.is_empty()
+                                            or sw_mem_new.height
+                                            >= int(old_sw_mem.height * 0.5)
+                                        )
+                                    ):
+                                        self.snapshot_manager.merge_df_into_raw(
+                                            conn,
+                                            "sw_industry_members",
+                                            sw_mem_new,
+                                            api_name="index_member_all",
+                                            replace_scope="full_table",
+                                        )
+                                        sw_mem_refreshed = sw_mem_new
+                                    elif (
+                                        sw_mem_new is not None
+                                        and not old_sw_mem.is_empty()
+                                    ):
+                                        dim_refresh_errors.append(
+                                            {
+                                                "trade_date": target_end_date.isoformat(),
+                                                "wave_code": "W0_PREOPEN",
+                                                "source_name": "sw_industry_members",
+                                                "status": "TRUNCATED",
+                                            }
+                                        )
+                        except Exception as dim_exc:
+                            dim_refresh_errors.append(
+                                {
+                                    "trade_date": target_end_date.isoformat(),
+                                    "wave_code": "W0_PREOPEN",
+                                    "source_name": "sw_industry",
+                                    "status": f"FAILED:{type(dim_exc).__name__}",
+                                }
+                            )
+
                     stock_basic_full = _read_raw_single(raw_root, "stock_basic.parquet")
                     if norm_codes is not None and not stock_basic_full.is_empty():
                         full_set = set(
@@ -783,9 +1158,10 @@ class WaveOrchestrator:
                         raw_root, "sw_industry_members.parquet"
                     )
 
-                    # 2) 识别两类待处理日期：
+                    # 2) 识别三类待处理日期：
                     #    A. latest_trade_date 之后的断档新交易日（含跨年）
                     #    B. wave_source_status 中历史未齐单源所在交易日
+                    #    C. 已覆盖历史日中根本未登记预期波段源的缺口日（P0-01）
                     new_dates = self._extract_open_dates(
                         cal_df,
                         active.latest_trade_date + timedelta(days=1),
@@ -801,9 +1177,17 @@ class WaveOrchestrator:
                         end_date=target_end_date,
                         wave_codes=wave_scope,
                     )
+                    unreg_rows = self._find_unregistered_expected_sources(
+                        conn,
+                        cal_df=cal_df,
+                        end_date=min(active.latest_trade_date, target_end_date),
+                        include_extended_waves=include_extended_waves,
+                        fetcher=fetcher,
+                        fin_fetcher=fin_fetcher,
+                    )
                     missing_by_date: dict[date, set[str]] = {}
                     missing_by_date_wave: dict[tuple[date, str], set[str]] = {}
-                    for m in missing_rows:
+                    for m in list(missing_rows) + unreg_rows:
                         missing_by_date.setdefault(m["trade_date"], set()).add(
                             m["source_name"]
                         )
@@ -838,7 +1222,7 @@ class WaveOrchestrator:
 
                     # 3) 按日期升序逐日补拉：历史缺口日仅补拉缺失源，不重拉无缺源
                     expected_pool = stock_basic_df.height
-                    still_missing: list[dict[str, Any]] = []
+                    still_missing: list[dict[str, Any]] = list(dim_refresh_errors)
                     new_date_set = set(new_dates)
                     cancelled = False
                     prev_cal_anchor = active.latest_trade_date
@@ -865,6 +1249,7 @@ class WaveOrchestrator:
                                 expected_pool=expected_pool,
                                 ts_codes=norm_codes,
                                 only_sources=only_w0_w1,
+                                stock_basic_df=stock_basic_df,
                             )
                             still_missing.extend(day_miss)
 
@@ -882,9 +1267,16 @@ class WaveOrchestrator:
                                         else None,
                                     )
                                 )
-                            # W2 资金/北向/龙虎榜/大宗
+                            # W2 资金/北向/龙虎榜/大宗（透传当日应有在市集合供 moneyflow 集合核验）
                             w2_miss = missing_by_date_wave.get((td, "W2"), set())
                             if is_new_day or w2_miss:
+                                from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
+                                    compute_expected_listed_codes,
+                                )
+
+                                td_listed = compute_expected_listed_codes(
+                                    stock_basic_df, td, ts_codes=norm_codes
+                                )
                                 still_missing.extend(
                                     fetch_w2_for_date(
                                         self,
@@ -895,6 +1287,7 @@ class WaveOrchestrator:
                                         only_sources=w2_miss
                                         if not is_new_day
                                         else None,
+                                        expected_trading_codes=td_listed,
                                     )
                                 )
                             # W3 两融
@@ -944,8 +1337,11 @@ class WaveOrchestrator:
                             prev_cal_anchor = td
 
                     if cancelled:
+                        # P0-06：取消时必须先回滚未发布快照的 READY 水印，防止下次日更跳过未物化日期！
+                        # （已下载落盘的 raw/ 物理文件不受回滚影响，重试时安全复用）
+                        conn.rollback()
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                        summary = "一键补日已按用户请求在安全边界取消"
+                        summary = "一键补日已按用户请求在安全边界取消（未发布水印已回滚，下次补日将自动续算）"
                         finish_job_run(
                             conn,
                             job_run_id=job_id,
@@ -1122,8 +1518,7 @@ class WaveOrchestrator:
                                 .filter(pl.col("trade_date") < earliest_dirty)
                                 .collect()
                             )
-                    # 读取上一快照中未全成熟的历史涨停事件（跨年支持），同时保留同日全部事件（跌停/炸板/已成熟），
-                    # 防止 UPSERT_DATES 按 trade_date 覆盖时误抹除同日其他事件（P0 防护）
+                    # P0-10：读取上一快照中未全成熟、或处于 dirty-60自然日 窗口内可能受补价/纠错影响的历史涨停事件
                     prior_unmatured_events: pl.DataFrame | None = None
                     prior_touched_full_events: pl.DataFrame | None = None
                     prev_ev_root = (
@@ -1134,12 +1529,33 @@ class WaveOrchestrator:
                     if prev_ev_root.is_dir():
                         ev_files = sorted(prev_ev_root.glob("year=*/part.parquet"))
                         if ev_files:
+                            # P0-10：按官方交易日历回溯 50 个交易日（覆盖 30 成熟期 + 20 停牌估价窗），杜绝跨双长假漏读
+                            cal_before_dirty = self._extract_open_dates(
+                                cal_df,
+                                earliest_dirty - timedelta(days=150),
+                                earliest_dirty - timedelta(days=1),
+                            )
+                            recheck_start = (
+                                cal_before_dirty[-50]
+                                if len(cal_before_dirty) >= 50
+                                else (
+                                    cal_before_dirty[0]
+                                    if cal_before_dirty
+                                    else earliest_dirty - timedelta(days=90)
+                                )
+                            )
                             prior_unmatured_events = (
                                 pl.scan_parquet([str(p) for p in ev_files])
                                 .filter(
                                     (pl.col("trade_date") < earliest_dirty)
                                     & (pl.col("is_limit_up") == True)  # noqa: E712
-                                    & (pl.col("fwd_maturity_mask") < _ALL_MATURED_MASK)
+                                    & (
+                                        (
+                                            pl.col("fwd_maturity_mask")
+                                            < _ALL_MATURED_MASK
+                                        )
+                                        | (pl.col("trade_date") >= recheck_start)
+                                    )
                                 )
                                 .collect()
                             )
@@ -1195,6 +1611,7 @@ class WaveOrchestrator:
                         m4_top_inst_tier,
                         m4_ready_flags,
                         m4_top_inst_missing,
+                        m4_ready_dates_by_src,
                     ) = self._resolve_m4_source_readiness(
                         conn,
                         as_of_date=compute_end_date,
@@ -1233,6 +1650,7 @@ class WaveOrchestrator:
                         top_inst_tier_status=m4_top_inst_tier,
                         source_ready_flags=m4_ready_flags or None,
                         top_inst_missing_dates=m4_top_inst_missing or None,
+                        ready_dates_by_source=m4_ready_dates_by_src,
                     )
 
                     catchup_payloads: dict[str, pl.DataFrame] = {
@@ -1249,13 +1667,37 @@ class WaveOrchestrator:
                         "stock_near_miss": dirty_near_miss,
                         **dirty_m4_payloads,
                     }
+                    if norm_codes is None and not stock_basic_df.is_empty():
+                        catchup_payloads["dims/stock_basic"] = stock_basic_df
+                    if norm_codes is None and not namechange_df.is_empty():
+                        catchup_payloads["dims/namechange"] = namechange_df
+                    if not sw_cls_refreshed.is_empty():
+                        catchup_payloads["dims/sw_industry_classify"] = sw_cls_refreshed
+                    if not sw_mem_refreshed.is_empty():
+                        catchup_payloads["dims/sw_industry_members"] = sw_mem_refreshed
+
+                    # P0-04：对所有按 dirty_dates_list 完整重算的日级稀疏派生表显式声明 clear_ranges；
+                    # 注意：d1_structure_anchors 为 ENTITY_KEY_UPSERT_TABLES 实体演进表，严禁放进 clear_ranges 整日删行！
+                    sparse_clear_ranges: dict[str, list[date]] = {
+                        "limit_events": dirty_dates_list,
+                        "limit_board_coverage_day": dirty_dates_list,
+                        "sector_daily_metrics": dirty_dates_list,
+                        "r03_frozen_baskets": dirty_dates_list,
+                        "d2_episode_state": dirty_dates_list,
+                        "stock_radar_events": dirty_dates_list,
+                        "stock_near_miss": dirty_dates_list,
+                        "symbol_details/moneyflow_margin": dirty_dates_list,
+                        "symbol_details/top_list_inst": dirty_dates_list,
+                        "symbol_details/block_trade": dirty_dates_list,
+                    }
                     pub = self.snapshot_manager.publish_snapshot(
                         conn,
                         table_payloads=catchup_payloads,
                         write_mode="UPSERT_DATES",
-                        clear_ranges={"d1_structure_anchors": dirty_dates_list},
+                        clear_ranges=sparse_clear_ranges,
                         latest_trade_date=latest_td,
                         job_run_id=job_id,
+                        probe_dsn=self.dsn,
                     )
 
                     elapsed_ms = int((time.perf_counter() - t0) * 1000)
@@ -1414,6 +1856,7 @@ class WaveOrchestrator:
         expected_pool: int,
         ts_codes: list[str] | None,
         only_sources: set[str] | None,
+        stock_basic_df: pl.DataFrame | None = None,
     ) -> list[dict[str, Any]]:
         from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
             fetch_and_record_w0_w1_for_date,
@@ -1427,6 +1870,7 @@ class WaveOrchestrator:
             expected_pool=expected_pool,
             ts_codes=ts_codes,
             only_sources=only_sources,
+            stock_basic_df=stock_basic_df,
         )
 
 

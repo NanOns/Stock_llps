@@ -411,6 +411,7 @@ class SnapshotManager:
         latest_trade_date: date | None = None,
         job_run_id: int | None = None,
         now: datetime | None = None,
+        probe_dsn: str | None = None,
     ) -> SnapshotPublishResult:
         """在 PG 发布锁内原子构建、硬链接复用、补 0 行占位并发布新不可变快照。
 
@@ -642,20 +643,47 @@ class SnapshotManager:
                 shutil.rmtree(staging_dir, ignore_errors=True)
             if locals().get("renamed") and target_dir.exists():
                 # 严禁在 commit 结果未知（如服务端已提交但客户端断连）时盲删 target_dir 毁湖！
+                # P1-09：优先绑定显式 probe_dsn；若未传 probe_dsn，仅当写连接 host/port/dbname 与默认配置一致时
+                # 复用默认凭据文件认证（dsn=None），否则恒定 UNKNOWN 绝不跨库误删
                 commit_state: str = "UNKNOWN"
-                try:
-                    with connect_v2(config=self.config, read_only=True) as probe_conn:
-                        cur_active = get_active_snapshot(probe_conn)
-                    commit_state = (
-                        "COMMITTED"
+                can_probe = False
+                effective_probe_dsn: str | None = probe_dsn
+                if effective_probe_dsn:
+                    can_probe = True
+                else:
+                    try:
+                        info = getattr(conn, "info", None)
+                        c_host = getattr(info, "host", None)
+                        c_port = getattr(info, "port", None)
+                        c_db = getattr(info, "dbname", None)
+                        pg_cfg = self.config.pg
                         if (
-                            cur_active is not None
-                            and cur_active.active_snapshot_dir == snapshot_name
+                            c_host == pg_cfg.host
+                            and int(c_port) == int(pg_cfg.port)
+                            and c_db == pg_cfg.database
+                        ):
+                            can_probe = True
+                            effective_probe_dsn = None
+                    except Exception:
+                        can_probe = False
+                if can_probe:
+                    try:
+                        with connect_v2(
+                            config=self.config,
+                            dsn=effective_probe_dsn,
+                            read_only=True,
+                        ) as probe_conn:
+                            cur_active = get_active_snapshot(probe_conn)
+                        commit_state = (
+                            "COMMITTED"
+                            if (
+                                cur_active is not None
+                                and cur_active.active_snapshot_dir == snapshot_name
+                            )
+                            else "NOT_COMMITTED"
                         )
-                        else "NOT_COMMITTED"
-                    )
-                except psycopg.Error:
-                    commit_state = "UNKNOWN"
+                    except (psycopg.Error, ValueError, OSError):
+                        commit_state = "UNKNOWN"
 
                 if commit_state == "COMMITTED":
                     latest_views_path = self.config.lake_root / "latest_views.sql"
@@ -733,6 +761,10 @@ class SnapshotManager:
 
         date_col = TABLE_DATE_COL.get(table_name)
         if clear_dates:
+            if table_name in ENTITY_KEY_UPSERT_TABLES and write_mode != "CLEAR_RANGE":
+                raise ValueError(
+                    f"实体演进表 {table_name} 禁止在 {write_mode} 下通过 clear_ranges 按日期整日删行（防误伤同日未重算实体）"
+                )
             if date_col is None or date_col not in old_df.columns:
                 raise ValueError(
                     f"表 {table_name} 未登记日期列，禁止执行 CLEAR_RANGE / clear_dates"

@@ -472,10 +472,21 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             [eff_as_of],
         ).fetchall()
         open_dates = [r[0] for r in cal_rows]
+        # P1-02：严禁 eff_as_of < eff_date 返回未来出生事件，亦严禁超出快照最新交易日虚构未来到期
+        if (
+            leased.latest_trade_date is not None
+            and eff_as_of > leased.latest_trade_date
+        ):
+            eff_as_of = leased.latest_trade_date
+        if eff_as_of < eff_date:
+            raise ValueError(
+                f"观察截止日 as_of({eff_as_of.isoformat()}) 不得早于事件出生日 trade_date({eff_date.isoformat()})"
+            )
         sess_idx = {d: i for i, d in enumerate(open_dates)}
         as_of_idx = sess_idx.get(eff_as_of)
         if as_of_idx is None and open_dates:
-            as_of_idx = len(open_dates) - 1
+            eligible_idx = [i for i, d in enumerate(open_dates) if d <= eff_as_of]
+            as_of_idx = eligible_idx[-1] if eligible_idx else None
 
         where_parts = ["CAST(e.trade_date AS DATE) = ?"]
         params: list[Any] = [eff_date]
@@ -508,6 +519,27 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             params,
         ).fetchall()
 
+        # P1-02：按需读取 price_features_by_sym 计算所选任意 horizon（1..30）的真实逐日观察收益与状态
+        pf_by_sym_date: dict[tuple[str, date], tuple[str, float | None]] = {}
+        ev_codes = sorted({str(r[1]) for r in ev_rows if r[10] is True})
+        if ev_codes and leased.has_table("price_features_by_sym"):
+            pf_src = leased.read_parquet_sql("price_features_by_sym")
+            placeholders = ",".join("?" for _ in ev_codes)
+            pf_rows = leased.cursor.execute(
+                f"""
+                SELECT ts_code, trade_date, bar_state, hfq_close
+                FROM {pf_src}
+                WHERE ts_code IN ({placeholders})
+                  AND trade_date >= ? AND trade_date <= ?
+                """,
+                [*ev_codes, eff_date, eff_as_of],
+            ).fetchall()
+            for p_code, p_td, p_st, p_cl in pf_rows:
+                pf_by_sym_date[(str(p_code), p_td)] = (
+                    str(p_st or "DATA_MISSING"),
+                    _clean_num(p_cl),
+                )
+
         events = []
         for r in ev_rows:
             ev_dt = r[0]
@@ -517,27 +549,88 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 if (as_of_idx is not None and ev_idx is not None)
                 else 0
             )
+            is_lu = r[10] is True
+            persisted_mask = int(r[26]) if r[26] is not None else 0
             fwd_map = {
-                1: _clean_num(r[20]) if avail_sessions >= 1 else None,
-                3: _clean_num(r[21]) if avail_sessions >= 3 else None,
-                5: _clean_num(r[22]) if avail_sessions >= 5 else None,
-                10: _clean_num(r[23]) if avail_sessions >= 10 else None,
-                20: _clean_num(r[24]) if avail_sessions >= 20 else None,
-                30: _clean_num(r[25]) if avail_sessions >= 30 else None,
+                1: _clean_num(r[20])
+                if (is_lu and avail_sessions >= 1 and (persisted_mask & 1))
+                else None,
+                3: _clean_num(r[21])
+                if (is_lu and avail_sessions >= 3 and (persisted_mask & 2))
+                else None,
+                5: _clean_num(r[22])
+                if (is_lu and avail_sessions >= 5 and (persisted_mask & 4))
+                else None,
+                10: _clean_num(r[23])
+                if (is_lu and avail_sessions >= 10 and (persisted_mask & 8))
+                else None,
+                20: _clean_num(r[24])
+                if (is_lu and avail_sessions >= 20 and (persisted_mask & 16))
+                else None,
+                30: _clean_num(r[25])
+                if (is_lu and avail_sessions >= 30 and (persisted_mask & 32))
+                else None,
             }
-            vis_mask = 0
-            for bit_i, h_val in enumerate((1, 3, 5, 10, 20, 30)):
-                if avail_sessions >= h_val:
-                    vis_mask |= 1 << bit_i
+            cal_mask = 0
+            if is_lu:
+                for bit_i, h_val in enumerate((1, 3, 5, 10, 20, 30)):
+                    if avail_sessions >= h_val:
+                        cal_mask |= 1 << bit_i
+            # 必须与持久化 fwd_maturity_mask 相交，非涨停事件强制归 0
+            vis_mask = (cal_mask & persisted_mask) if is_lu else 0
             vis_status = (
                 "NOT_APPLICABLE"
-                if r[10] is not True
+                if not is_lu
                 else "NOT_DUE"
                 if vis_mask == 0
                 else "ALL_MATURED"
                 if vis_mask == 63
                 else "PARTIAL_MATURED"
             )
+            # 任意 1..30 交易日独立逐日观察（第 2/7/29 日等均真实可读，严守 eff_as_of 截断）
+            sel_ret: float | None = None
+            sel_state = "NOT_APPLICABLE"
+            if is_lu and ev_idx is not None:
+                due_i = ev_idx + horizon
+                if as_of_idx is None or due_i > as_of_idx or due_i >= len(open_dates):
+                    sel_state = "NOT_DUE"
+                else:
+                    t0_info = pf_by_sym_date.get((str(r[1]), ev_dt))
+                    due_dt = open_dates[due_i]
+                    due_info = pf_by_sym_date.get((str(r[1]), due_dt))
+                    t0_c = (
+                        t0_info[1]
+                        if (
+                            t0_info
+                            and t0_info[0] == "ACTUAL"
+                            and t0_info[1]
+                            and t0_info[1] > 0
+                        )
+                        else None
+                    )
+                    if t0_c is None or due_info is None:
+                        sel_state = "DATA_MISSING"
+                    elif due_info[0] == "ACTUAL" and due_info[1] and due_info[1] > 0:
+                        sel_ret = float(due_info[1] / t0_c - 1.0)
+                        sel_state = "ACTUAL"
+                    elif due_info[0] == "SUSPENDED":
+                        sel_state = "SUSPENDED"
+                        # 停牌 <= 20 会话回溯最近 ACTUAL 价估价
+                        for age in range(1, 21):
+                            bi = due_i - age
+                            if bi < ev_idx:
+                                break
+                            b_info = pf_by_sym_date.get((str(r[1]), open_dates[bi]))
+                            if b_info is None:
+                                break
+                            if b_info[0] == "SUSPENDED":
+                                continue
+                            if b_info[0] == "ACTUAL" and b_info[1] and b_info[1] > 0:
+                                sel_ret = float(b_info[1] / t0_c - 1.0)
+                                sel_state = "SUSPENDED_ESTIMATED"
+                            break
+                    else:
+                        sel_state = due_info[0]
             events.append(
                 {
                     "trade_date": ev_dt.isoformat() if ev_dt else None,
@@ -570,6 +663,8 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     "fwd_maturity_mask": vis_mask,
                     "fwd_maturity_status": vis_status,
                     "selected_horizon": horizon,
+                    "selected_horizon_ret": sel_ret,
+                    "selected_horizon_state": sel_state,
                 }
             )
 

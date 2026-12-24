@@ -153,37 +153,168 @@ def _compute_daily_market_aggregates(
     open_trade_dates: list[date],
 ) -> dict[date, dict[str, Any]]:
     """聚合每日沪深三板市场级原始指标：成交额、涨跌家数、封板率、连板高度、MKT-02 共同池与参与/压力轴。"""
-    by_day_stocks: dict[date, dict[str, dict[str, Any]]] = {}
-    if daily_cross_section_df is not None and not daily_cross_section_df.is_empty():
-        for row in daily_cross_section_df.to_dicts():
-            td = row.get("trade_date")
-            code = str(row.get("ts_code") or "")
-            if not isinstance(td, date) or not code:
-                continue
-            is_bj = bool(row.get("is_bj")) or code.endswith(".BJ")
-            if is_bj:
-                continue
-            bar_state = str(row.get("bar_state") or "")
-            if bar_state and bar_state != "ACTUAL":
-                continue
-            by_day_stocks.setdefault(td, {})[code] = {
-                "pct_chg": _safe_float(row.get("pct_chg")),
-                "raw_amount": _safe_float(row.get("raw_amount")),
-            }
+    # P0-11 & P1-05：纯 Polars 列式聚合每日沪深三板指标（彻底消除 825 万行 Python 宽字典 OOM）
+    day_basic_agg: dict[date, dict[str, Any]] = {}
+    mkt02_delta3_by_day: dict[date, float | None] = {}
+    amr_med_by_day: dict[date, Fraction | None] = {}
+    eligible_pairs_df: pl.DataFrame | None = None
 
-    # 补充 d0_amr20（成交参与中位数）
-    amr_by_day: dict[date, list[Fraction]] = {}
-    if price_features_df is not None and not price_features_df.is_empty():
-        for row in price_features_df.to_dicts():
-            td = row.get("trade_date")
-            code = str(row.get("ts_code") or "")
-            if not isinstance(td, date) or not code or code.endswith(".BJ"):
-                continue
-            if str(row.get("bar_state") or "") not in ("", "ACTUAL"):
-                continue
-            amr = _safe_float(row.get("d0_amr20"))
-            if amr is not None and amr >= 0:
-                amr_by_day.setdefault(td, []).append(Fraction(str(round(amr, 8))))
+    if daily_cross_section_df is not None and not daily_cross_section_df.is_empty():
+        has_ru_col = "is_research_universe" in daily_cross_section_df.columns
+        has_delist_col = "is_delisting_period" in daily_cross_section_df.columns
+        sel_cols = [
+            c
+            for c in (
+                "trade_date",
+                "ts_code",
+                "is_bj",
+                "bar_state",
+                "pct_chg",
+                "raw_amount",
+                "is_research_universe",
+                "is_delisting_period",
+            )
+            if c in daily_cross_section_df.columns
+        ]
+        cs_f = daily_cross_section_df.select(sel_cols).with_columns(
+            pl.col("ts_code").cast(pl.String)
+        )
+        if has_ru_col:
+            cs_f = cs_f.filter(pl.col("is_research_universe") == True)  # noqa: E712
+        else:
+            cs_f = cs_f.filter(
+                ~pl.col("ts_code").str.ends_with(".BJ")
+                & (
+                    (pl.col("is_bj") == False)  # noqa: E712
+                    if "is_bj" in cs_f.columns
+                    else pl.lit(True)
+                )
+            )
+            if has_delist_col:
+                cs_f = cs_f.filter(
+                    pl.col("is_delisting_period").is_null()
+                    | (pl.col("is_delisting_period") == False)  # noqa: E712
+                )
+        if "bar_state" in cs_f.columns:
+            cs_f = cs_f.filter(
+                pl.col("bar_state").is_null()
+                | (pl.col("bar_state").cast(pl.String) == "")
+                | (pl.col("bar_state").cast(pl.String) == "ACTUAL")
+            )
+
+        eligible_pairs_df = cs_f.select(["trade_date", "ts_code"]).unique()
+
+        # 1) 单次 Polars group_by 聚合每日上涨/下跌/重挫家数与三板成交额
+        agg_df = cs_f.group_by("trade_date").agg(
+            [
+                pl.len().alias("active_count"),
+                (pl.col("pct_chg").is_not_null() & (pl.col("pct_chg") > 0))
+                .sum()
+                .alias("up_cnt"),
+                (pl.col("pct_chg").is_not_null() & (pl.col("pct_chg") < 0))
+                .sum()
+                .alias("down_cnt"),
+                pl.col("pct_chg").is_not_null().sum().alias("pct_valid_cnt"),
+                (
+                    pl.col("pct_chg").is_not_null()
+                    & (pl.col("pct_chg") <= THERMOMETER_HEAVY_DROP_PCT)
+                )
+                .sum()
+                .alias("heavy_drop_cnt"),
+                pl.when(
+                    pl.col("raw_amount").is_not_null() & (pl.col("raw_amount") >= 0)
+                )
+                .then(pl.col("raw_amount"))
+                .otherwise(None)
+                .sum()
+                .alias("amt_sum"),
+                (pl.col("raw_amount").is_not_null() & (pl.col("raw_amount") >= 0))
+                .sum()
+                .alias("amt_valid_cnt"),
+            ]
+        )
+        for rec in agg_df.iter_rows(named=True):
+            td = rec["trade_date"]
+            if isinstance(td, date):
+                day_basic_agg[td] = rec
+
+        # 2) MKT-02 共同池正收益 3 日状态差：使用 Polars 映射官方日序号 t vs t-3 直接内连接聚合，零大字典
+        if len(open_trade_dates) >= 4:
+            cal_map_df = pl.DataFrame(
+                {
+                    "trade_date": open_trade_dates,
+                    "sess_idx": list(range(len(open_trade_dates))),
+                }
+            )
+            cs_pos = (
+                cs_f.select(["trade_date", "ts_code", "pct_chg"])
+                .filter(pl.col("pct_chg").is_not_null())
+                .join(cal_map_df, on="trade_date", how="inner")
+                .with_columns(
+                    (pl.col("pct_chg") > 0.0).cast(pl.Int8).alias("is_pos"),
+                    (pl.col("sess_idx") - 3).alias("prev3_idx"),
+                )
+            )
+            prev_view = cs_pos.select(
+                [
+                    pl.col("ts_code"),
+                    pl.col("sess_idx").alias("prev3_idx"),
+                    pl.col("is_pos").alias("prev_pos"),
+                ]
+            )
+            m2_df = (
+                cs_pos.join(prev_view, on=["ts_code", "prev3_idx"], how="inner")
+                .group_by("trade_date")
+                .agg(
+                    [
+                        pl.len().alias("common_n"),
+                        (pl.col("is_pos") - pl.col("prev_pos")).sum().alias("pos_diff"),
+                    ]
+                )
+            )
+            for rec in m2_df.iter_rows(named=True):
+                td = rec["trade_date"]
+                cn = int(rec["common_n"] or 0)
+                if isinstance(td, date) and cn > 0:
+                    mkt02_delta3_by_day[td] = float(rec["pos_diff"]) / cn
+
+    # 3) 成交参与中位数（d0_amr20）：纯 Polars 过滤 + group_by median，彻底消除 825 万个 Fraction 对象
+    if (
+        price_features_df is not None
+        and not price_features_df.is_empty()
+        and "d0_amr20" in price_features_df.columns
+    ):
+        pf_sel = [
+            c
+            for c in ("trade_date", "ts_code", "bar_state", "d0_amr20")
+            if c in price_features_df.columns
+        ]
+        pf_f = price_features_df.select(pf_sel).with_columns(
+            pl.col("ts_code").cast(pl.String)
+        )
+        pf_f = pf_f.filter(
+            ~pl.col("ts_code").str.ends_with(".BJ")
+            & pl.col("d0_amr20").is_not_null()
+            & (pl.col("d0_amr20") >= 0)
+        )
+        if "bar_state" in pf_f.columns:
+            pf_f = pf_f.filter(
+                pl.col("bar_state").is_null()
+                | (pl.col("bar_state").cast(pl.String) == "")
+                | (pl.col("bar_state").cast(pl.String) == "ACTUAL")
+            )
+        if eligible_pairs_df is not None:
+            pf_f = pf_f.join(
+                eligible_pairs_df, on=["trade_date", "ts_code"], how="semi"
+            )
+        amr_df = pf_f.group_by("trade_date").agg(
+            pl.col("d0_amr20").median().alias("med_amr")
+        )
+        for rec in amr_df.iter_rows(named=True):
+            td = rec["trade_date"]
+            mv = _safe_float(rec["med_amr"])
+            if isinstance(td, date) and mv is not None:
+                amr_med_by_day[td] = Fraction(str(round(mv, 8)))
 
     # 聚合涨跌停与封板率/连板高度（排除 .BJ，仅可限价触板为分母）
     limit_by_day: dict[date, dict[str, Any]] = {}
@@ -224,65 +355,27 @@ def _compute_daily_market_aggregates(
                 if is_dn:
                     st["limit_down_count"] += 1
 
-    # 按官方交易日计算 MKT-02 共同池正收益 3 日状态差与每日聚合
+    # 按官方交易日组装聚合结果
     result: dict[date, dict[str, Any]] = {}
-    for idx, td in enumerate(open_trade_dates):
-        cur_map = by_day_stocks.get(td, {})
-        active_count = len(cur_map)
-        up_cnt = 0
-        down_cnt = 0
-        flat_cnt = 0
-        pct_valid_cnt = 0
-        amt_sum = 0.0
-        amt_valid_cnt = 0
-        heavy_drop_cnt = 0
-
-        for _, info in cur_map.items():
-            pc = info["pct_chg"]
-            amt = info["raw_amount"]
-            if pc is not None:
-                pct_valid_cnt += 1
-                if pc > 0:
-                    up_cnt += 1
-                elif pc < 0:
-                    down_cnt += 1
-                else:
-                    flat_cnt += 1
-                if pc <= THERMOMETER_HEAVY_DROP_PCT:
-                    heavy_drop_cnt += 1
-            if amt is not None and amt >= 0:
-                amt_sum += amt
-                amt_valid_cnt += 1
+    for td in open_trade_dates:
+        rec = day_basic_agg.get(td)
+        active_count = int(rec["active_count"]) if rec is not None else 0
+        up_cnt = int(rec["up_cnt"]) if rec is not None else 0
+        down_cnt = int(rec["down_cnt"]) if rec is not None else 0
+        pct_valid_cnt = int(rec["pct_valid_cnt"]) if rec is not None else 0
+        flat_cnt = max(0, pct_valid_cnt - up_cnt - down_cnt)
+        heavy_drop_cnt = int(rec["heavy_drop_cnt"]) if rec is not None else 0
+        amt_valid_cnt = int(rec["amt_valid_cnt"]) if rec is not None else 0
+        amt_sum = (
+            float(rec["amt_sum"])
+            if (rec is not None and rec["amt_sum"] is not None)
+            else 0.0
+        )
 
         adv_ratio = (up_cnt / (up_cnt + down_cnt)) if (up_cnt + down_cnt) > 0 else None
         total_amount = amt_sum if amt_valid_cnt > 0 else None
-
-        # MKT-02：共同池正收益状态差 (t vs t-3)
-        mkt02_delta3: float | None = None
-        if idx >= 3:
-            prev3_map = by_day_stocks.get(open_trade_dates[idx - 3], {})
-            common_codes = [
-                c
-                for c in (set(cur_map) & set(prev3_map))
-                if cur_map[c]["pct_chg"] is not None
-                and prev3_map[c]["pct_chg"] is not None
-            ]
-            if common_codes:
-                pos_cur = sum(
-                    1
-                    for c in common_codes
-                    if float(cur_map[c]["pct_chg"]) > 0.0  # type: ignore[arg-type]
-                )
-                pos_prev = sum(
-                    1
-                    for c in common_codes
-                    if float(prev3_map[c]["pct_chg"]) > 0.0  # type: ignore[arg-type]
-                )
-                mkt02_delta3 = (pos_cur - pos_prev) / len(common_codes)
-
-        # 成交参与中位数
-        amrs = amr_by_day.get(td, [])
-        part_med = exact_median(amrs) if amrs else None
+        mkt02_delta3 = mkt02_delta3_by_day.get(td)
+        part_med = amr_med_by_day.get(td)
 
         # 封板率与最高连板
         lim = limit_by_day.get(td)
@@ -505,6 +598,17 @@ def compute_market_thermometer_series(
         displayed_env = disp.get("displayed_label") or "UNKNOWN"
         disp_status = str(disp.get("display_status") or "UNKNOWN")
 
+        # P1-04：按 250 日窗口内实际非空样本数（以关键序列 adv_raw / amt_ma20 实有非空数为准）判定，
+        # 绝不用日期下标 min(i + 1, window) 冒充实际有效样本数！
+        win_start_i = max(0, i - window + 1)
+        adv_valid_n = sum(1 for v in adv_raw[win_start_i : i + 1] if v is not None)
+        amt_valid_n = sum(1 for v in amt_ma20[win_start_i : i + 1] if v is not None)
+        sample_n = min(adv_valid_n, amt_valid_n) if amt_valid_n > 0 else adv_valid_n
+        warmup_st = (
+            "FULL_WINDOW"
+            if sample_n >= window
+            else ("PARTIAL_WARMUP" if sample_n >= min_periods else "NOT_READY")
+        )
         cur_row: dict[str, Any] = {
             "trade_date": td,
             "regime_period": regime_period,
@@ -524,6 +628,8 @@ def compute_market_thermometer_series(
             "hsgt_status": hsgt_info["status"],
             "eod_ready": thermometer_eod is not None,
             "full_ready": thermometer_full is not None,
+            "pct_sample_count": sample_n,
+            "warmup_status": warmup_st,
             # 6 项原值与子项原值
             "raw_hs300_trend": hs300_trend[i],
             "raw_style_scissor": style_scissor[i],

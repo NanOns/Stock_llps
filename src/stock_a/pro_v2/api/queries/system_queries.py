@@ -43,20 +43,96 @@ def get_catalog(ctx: Any) -> dict[str, Any]:
                 """,
                 [leased.latest_trade_date, leased.latest_trade_date],
             ).fetchall()
+            cal_src = leased.read_parquet_sql("dims/trade_cal")
+            cal_open_dates: list[date] = []
+            try:
+                if rows:
+                    first_d = rows[0][0]
+                    last_d = rows[-1][0]
+                    cal_rows = leased.cursor.execute(
+                        f"""
+                        SELECT trade_date
+                        FROM {cal_src}
+                        WHERE is_open = 1 AND trade_date >= ? AND trade_date <= ?
+                        ORDER BY trade_date ASC
+                        """,
+                        [first_d, last_d],
+                    ).fetchall()
+                    cal_open_dates = [r[0] for r in cal_rows if isinstance(r[0], date)]
+            except Exception:
+                cal_open_dates = []
+
+            # P1-01：联合 PG wave_source_status 精确区分价格就绪（daily+adj）与核心研究全就绪（+daily_basic）
+            w1_status_by_day: dict[str, dict[str, str]] = {}
+            with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as pg_conn:
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT trade_date, source_name, status
+                        FROM stock.wave_source_status
+                        WHERE wave_code = 'W1'
+                          AND source_name IN ('daily', 'adj_factor', 'daily_basic')
+                        """
+                    )
+                    for td_v, s_name, st_v in cur.fetchall():
+                        d_iso = (
+                            td_v.isoformat() if isinstance(td_v, date) else str(td_v)
+                        )
+                        w1_status_by_day.setdefault(d_iso, {})[str(s_name)] = str(st_v)
+
             dates = [
                 r[0].isoformat() if isinstance(r[0], date) else str(r[0]) for r in rows
             ]
-            versions = [
-                {
-                    "session_date": d,
-                    "total_count": int(r[1]),
-                    "actual_count": int(r[2]),
-                    "universe_count": int(r[3]),
-                    "raw_coverage_status": "COMPLETE" if int(r[2]) > 0 else "EMPTY",
-                    "qfq_coverage_status": "COMPLETE" if int(r[2]) > 0 else "EMPTY",
-                }
-                for d, r in zip(dates, rows, strict=True)
+            date_set = set(dates)
+            gap_dates = [
+                d.isoformat() for d in cal_open_dates if d.isoformat() not in date_set
             ]
+            versions = []
+            core_ready_dates: list[str] = []
+            for d, r in zip(dates, rows, strict=True):
+                day_src = w1_status_by_day.get(d, {})
+                daily_st = day_src.get("daily")
+                adj_st = day_src.get("adj_factor")
+                basic_st = day_src.get("daily_basic")
+                if day_src:
+                    price_ready = daily_st == "READY" and adj_st == "READY"
+                    core_ready = price_ready and basic_st == "READY"
+                    raw_cov = (
+                        "COMPLETE"
+                        if daily_st == "READY"
+                        else ("PARTIAL" if int(r[2]) > 0 else "EMPTY")
+                    )
+                    qfq_cov = (
+                        "COMPLETE"
+                        if price_ready
+                        else ("PARTIAL" if int(r[2]) > 0 else "EMPTY")
+                    )
+                    missing_w1 = [
+                        s
+                        for s in ("daily", "adj_factor", "daily_basic")
+                        if day_src.get(s) != "READY"
+                    ]
+                else:
+                    price_ready = int(r[2]) > 0
+                    core_ready = False
+                    raw_cov = "PARTIAL" if int(r[2]) > 0 else "EMPTY"
+                    qfq_cov = "PARTIAL" if int(r[2]) > 0 else "EMPTY"
+                    missing_w1 = ["daily", "adj_factor", "daily_basic"]
+                if core_ready:
+                    core_ready_dates.append(d)
+                versions.append(
+                    {
+                        "session_date": d,
+                        "total_count": int(r[1]),
+                        "actual_count": int(r[2]),
+                        "universe_count": int(r[3]),
+                        "price_ready": price_ready,
+                        "core_ready": core_ready,
+                        "raw_coverage_status": raw_cov,
+                        "qfq_coverage_status": qfq_cov,
+                        "missing_w1_sources": missing_w1,
+                    }
+                )
             latest_td = (
                 dates[-1]
                 if dates
@@ -74,7 +150,8 @@ def get_catalog(ctx: Any) -> dict[str, Any]:
                     "database": PRO_V2_TARGET_DB,
                     "latest_trade_date": latest_td,
                     "dates": dates,
-                    "core_ready_dates": dates,
+                    "core_ready_dates": core_ready_dates,
+                    "gap_dates": gap_dates,
                     "versions": versions,
                     "snapshot_dir": leased.snapshot_dir,
                 },
@@ -183,11 +260,37 @@ def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         else None
     )
     sync = _parse_bool_param(body.get("sync"), False)
+    user_confirmed_g3 = _parse_bool_param(body.get("user_confirmed_g3"), False)
+    stage2_verified = False
+    if (end_d - start_d).days > 120 and ts_codes is None:
+        # P0-01/P1-6：服务端查库核实 Stage 2 成功记录，绝不轻信请求体自报 stage2_verified=True
+        with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT 1 FROM stock.job_runs
+                    WHERE job_kind = 'STAGE2_SHORT_WINDOW' AND status = 'SUCCESS'
+                    LIMIT 1
+                    """
+                )
+                stage2_verified = cur.fetchone() is not None
+        if not (user_confirmed_g3 and stage2_verified):
+            raise ValueError(
+                "G3_USER_CONFIRMATION_REQUIRED: 普通初始化入口禁止绕过 G3 门禁直接发起超过 120 自然日的全市场历史拉取（需先完成库内可查的 Stage 2 实测并经用户显式授权）"
+            )
     kwargs = {
         "start_date": start_d,
         "end_date": end_d,
         "ts_codes": ts_codes,
         "fetch_sw_industry": _parse_bool_param(body.get("fetch_sw_industry"), False),
+        "include_extended_waves": _parse_bool_param(
+            body.get("include_extended_waves"), False
+        ),
+        "include_stock_domains": _parse_bool_param(
+            body.get("include_stock_domains"), False
+        ),
+        "user_confirmed_g3": user_confirmed_g3,
+        "stage2_verified": stage2_verified,
     }
     if sync:
         res = ctx.orchestrator.run_minimal_init(**kwargs)

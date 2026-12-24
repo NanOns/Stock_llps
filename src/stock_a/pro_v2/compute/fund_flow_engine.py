@@ -165,19 +165,38 @@ def compute_rolling_moneyflow_summary(
     rows: list[dict[str, Any]],
     *,
     windows: tuple[int, ...] = (5, 10, 20),
+    official_trade_dates: list[date] | None = None,
 ) -> dict[str, Any]:
     """计算单股滚动 N 日主力资金汇总：严格按「区间总净额 / 区间总成交额」（严禁对日占比求均值）。
 
-    rows 需按 trade_date 升序排列，每项包含 trade_date, moneyflow_net_yuan, raw_amount。
+    P1-08：若传入 official_trade_dates，先左连接官方交易日历占位，按最近 w 个官方会话统计，
+    严禁在缺日时往前多抓凑满 w 行。
     """
-    ordered = sorted(rows, key=lambda x: x["trade_date"])
+    by_date: dict[Any, dict[str, Any]] = {}
+    for r in rows:
+        td = r.get("trade_date")
+        if td is not None:
+            key = td.isoformat() if isinstance(td, date) else str(td)
+            by_date[key] = r
+
+    if official_trade_dates:
+        ordered_keys = [
+            d.isoformat() if isinstance(d, date) else str(d)
+            for d in sorted(official_trade_dates)
+        ]
+        aligned = [by_date.get(k) for k in ordered_keys]
+    else:
+        ordered = sorted(rows, key=lambda x: str(x["trade_date"]))
+        aligned = list(ordered)
+
     result: dict[str, Any] = {}
     for w in windows:
-        tail = ordered[-w:] if len(ordered) >= w else ordered
+        tail = aligned[-w:] if len(aligned) >= w else aligned
         valid = [
             r
             for r in tail
-            if _safe_float(r.get("moneyflow_net_yuan")) is not None
+            if r is not None
+            and _safe_float(r.get("moneyflow_net_yuan")) is not None
             and _safe_float(r.get("raw_amount")) is not None
             and float(r["raw_amount"]) > 0
         ]

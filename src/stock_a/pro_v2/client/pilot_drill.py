@@ -506,20 +506,72 @@ class FullInitG3Controller:
             ],
         }
 
+    def run_stage2_short_window(
+        self,
+        *,
+        start_date: date,
+        end_date: date,
+        fetcher: Any | None = None,
+        fin_fetcher: Any | None = None,
+        include_extended_waves: bool = True,
+        include_stock_domains: bool = False,
+    ) -> dict[str, Any]:
+        """执行 Stage 2 全池短窗（10–20 交易日）实测，真实记录覆盖、耗时与磁盘体积作为 Stage 3 前置证据。"""
+        if (end_date - start_date).days > 45:
+            raise ValueError(
+                f"Stage 2 短窗实测区间不得超过 45 自然日（当前 {start_date}..{end_date}）"
+            )
+        orch = WaveOrchestrator(
+            config=self.config, dsn=self.dsn, fetcher=fetcher, fin_fetcher=fin_fetcher
+        )
+        res = orch.run_minimal_init(
+            start_date=start_date,
+            end_date=end_date,
+            ts_codes=None,
+            fetch_sw_industry=True,
+            include_extended_waves=include_extended_waves,
+            include_stock_domains=include_stock_domains,
+        )
+        raw_bytes = _dir_size_bytes(self.config.raw_root)
+        snap_bytes = _dir_size_bytes(self.config.snapshots_root)
+        stage2_ok = res.status == "SUCCESS" and len(res.missing_sources) == 0
+        return {
+            "ok": stage2_ok,
+            "stage": "short_window_full_pool",
+            "stage2_verified": stage2_ok,
+            "job_run_id": res.job_run_id,
+            "status": res.status,
+            "processed_dates_count": len(res.processed_dates),
+            "missing_sources_count": len(res.missing_sources),
+            "snapshot_seq": res.snapshot_seq,
+            "elapsed_ms": res.elapsed_ms,
+            "raw_bytes": raw_bytes,
+            "snapshots_bytes": snap_bytes,
+            "summary": res.summary,
+        }
+
     def run_stage3_full_history(
         self,
         *,
         user_confirmed_g3: bool = False,
+        stage2_verified: bool = False,
         fetcher: Any | None = None,
         fin_fetcher: Any | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        include_extended_waves: bool = True,
+        include_stock_domains: bool = True,
+        allow_overwrite_active: bool = False,
     ) -> dict[str, Any]:
-        """执行 Stage 3 全量历史初始化（未显式确认 user_confirmed_g3=True 一律硬拒绝）。"""
+        """执行 Stage 3 全量历史初始化（未完成 Stage 2 或未显式确认 user_confirmed_g3=True 一律硬拒绝）。"""
         if user_confirmed_g3 is not True:
             raise PermissionError(
                 "G3_USER_CONFIRMATION_REQUIRED: 工作项 29 全量 5 年真实历史初始化需耗时 5–6+ 小时并消耗大量 Tushare 配额，"
                 "必须先完成 50 股小试与短窗容量测算并经用户明确确认（user_confirmed_g3=True）方可放行。"
+            )
+        if stage2_verified is not True:
+            raise PermissionError(
+                "G3_STAGE2_REQUIRED: 必须先通过 Stage 2 全池短窗实测（stage2_verified=True）方可放行 Stage 3 全量历史初始化。"
             )
         cal = get_default_regime_calendar()
         s_d = start_date or cal.market_daily_start
@@ -532,13 +584,20 @@ class FullInitG3Controller:
             end_date=e_d,
             ts_codes=None,
             fetch_sw_industry=True,
+            include_extended_waves=include_extended_waves,
+            include_stock_domains=include_stock_domains,
+            allow_overwrite_active=allow_overwrite_active,
+            user_confirmed_g3=True,
+            stage2_verified=True,
         )
+        ok_flag = res.status == "SUCCESS" and len(res.missing_sources) == 0
         return {
-            "ok": True,
+            "ok": ok_flag,
             "stage": "full_5y_history",
             "job_run_id": res.job_run_id,
             "status": res.status,
             "processed_dates_count": len(res.processed_dates),
+            "missing_sources_count": len(res.missing_sources),
             "snapshot_seq": res.snapshot_seq,
             "elapsed_ms": res.elapsed_ms,
             "summary": res.summary,

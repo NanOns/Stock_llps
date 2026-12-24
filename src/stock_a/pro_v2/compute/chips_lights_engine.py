@@ -353,15 +353,11 @@ def evaluate_block_discount(
     close_by_date: dict[date, float] | None = None,
     source_ready: bool = True,
 ) -> dict[str, Any]:
-    """风险灯 4：近 30 自然日（含当日）高折价大宗交易（整数分 10 * price <= 9 * raw_close 命中）。"""
-    if not source_ready:
-        return _light_entry(
-            key="block_discount",
-            label="近30日大宗深折价",
-            status="UNKNOWN",
-            reason="大宗交易数据源未就绪",
-        )
+    """风险灯 4：近 30 自然日（含当日）高折价大宗交易（整数分 10 * price <= 9 * raw_close 命中）。
 
+    P0-08 诚实五态：窗口内已有已证实深折价记录直接 HIT；无命中时仅当全窗口 source_ready=True 才 CLEAR，
+    否则无法证明否定一律 UNKNOWN。
+    """
     window_start = as_of_date - timedelta(days=BLOCK_DISCOUNT_WINDOW_DAYS - 1)
     in_win = [
         r
@@ -370,6 +366,13 @@ def evaluate_block_discount(
         and window_start <= r["trade_date"] <= as_of_date
     ]
     if not in_win:
+        if not source_ready:
+            return _light_entry(
+                key="block_discount",
+                label="近30日大宗深折价",
+                status="UNKNOWN",
+                reason="大宗交易窗口存在未就绪/未采集日，无法证明无深折价大宗",
+            )
         return _light_entry(
             key="block_discount",
             label="近30日大宗深折价",
@@ -416,14 +419,14 @@ def evaluate_block_discount(
             reason=f"近30自然日命中 {hit_count} 笔折价 >= 10% 大宗交易，合计规模 {hit_amount / 1e4:.2f} 万元",
             extra={"hit_count": hit_count, "hit_amount_yuan": hit_amount},
         )
-    if has_unverifiable:
+    if has_unverifiable or not source_ready:
         return _light_entry(
             key="block_discount",
             label="近30日大宗深折价",
             status="UNKNOWN",
             value=max_disc,
             evidence_date=as_of_date,
-            reason="窗口内存在缺少收盘价或成交价的大宗交易，无法完整排除深折价",
+            reason="窗口内存在未采集日或缺少收盘价/成交价的大宗交易，无法完整排除深折价",
             extra={"hit_count": 0, "hit_amount_yuan": 0.0},
         )
     return _light_entry(

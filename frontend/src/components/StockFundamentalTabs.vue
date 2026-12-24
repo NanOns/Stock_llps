@@ -123,72 +123,132 @@ onBeforeUnmount(() => {
         @update:value="onDetailTabChange"
       >
         <NTabPane name="fund" tab="资金与杠杆">
-          <div v-if="tabData.fund" class="core-kv num">
-            <div>
-              <span>5日主力净额 / 占比</span>
-              <b>
-                {{ fmtAmt(tabData.fund.rolling_moneyflow?.w5?.net_yuan_sum) }} /
-                {{ fmtPct(tabData.fund.rolling_moneyflow?.w5?.net_ratio, 2, true) }}
-              </b>
+          <div v-if="tabData.fund" class="num">
+            <div class="core-kv">
+              <div>
+                <span>5日主力净额 / 占比（覆盖 {{ tabData.fund.rolling_moneyflow?.w5?.covered_days ?? 0 }}/5 日）</span>
+                <b>
+                  {{ fmtAmt(tabData.fund.rolling_moneyflow?.w5?.net_yuan_sum) }} /
+                  {{ fmtPct(tabData.fund.rolling_moneyflow?.w5?.net_ratio, 2, true) }}
+                </b>
+              </div>
+              <div>
+                <span>20日主力净额 / 占比（覆盖 {{ tabData.fund.rolling_moneyflow?.w20?.covered_days ?? 0 }}/20 日）</span>
+                <b>
+                  {{ fmtAmt(tabData.fund.rolling_moneyflow?.w20?.net_yuan_sum) }} /
+                  {{ fmtPct(tabData.fund.rolling_moneyflow?.w20?.net_ratio, 2, true) }}
+                </b>
+              </div>
+              <div>
+                <span>近60交易日龙虎榜明细</span>
+                <b>{{ tabData.fund.top_list_inst?.length || 0 }} 条</b>
+              </div>
             </div>
-            <div>
-              <span>20日主力净额 / 占比</span>
-              <b>
-                {{ fmtAmt(tabData.fund.rolling_moneyflow?.w20?.net_yuan_sum) }} /
-                {{ fmtPct(tabData.fund.rolling_moneyflow?.w20?.net_ratio, 2, true) }}
-              </b>
-            </div>
-            <div>
-              <span>近60日龙虎榜明细条数</span>
-              <b>{{ tabData.fund.top_list_inst?.length || 0 }} 条</b>
-            </div>
+            <table v-if="tabData.fund.moneyflow_margin?.length" class="mini-detail-tbl" style="width: 100%; font-size: 11px; margin-top: 6px">
+              <thead>
+                <tr><th>日期</th><th>主力净额</th><th>占比</th><th>融资余额</th><th>余额日变</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in tabData.fund.moneyflow_margin.slice(0, 8)" :key="row.trade_date">
+                  <td>{{ row.trade_date }}</td>
+                  <td>{{ fmtAmt(row.moneyflow_net_yuan) }}</td>
+                  <td>{{ fmtPct(row.moneyflow_net_ratio, 2, true) }}</td>
+                  <td>{{ fmtAmt(row.rzye) }}</td>
+                  <td>{{ fmtAmt(row.rzye_diff) }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <div v-else class="c-muted" style="font-size: 12px">点击标签按需加载资金与两融明细</div>
         </NTabPane>
         <NTabPane name="finance" tab="财务与业绩">
-          <div v-if="tabData.finance" class="core-kv num">
-            <div>
-              <span>PIT 财报期数 / 预告快报</span>
-              <b>
-                {{ tabData.finance.fundamentals_pit?.length || 0 }} 期 /
-                {{ tabData.finance.forecast_express?.length || 0 }} 条
-              </b>
+          <div v-if="tabData.finance" class="num">
+            <div class="core-kv">
+              <div>
+                <span>PIT 财报期数 / 预告快报</span>
+                <b>
+                  {{ tabData.finance.fundamentals_pit?.length || 0 }} 期 /
+                  {{ tabData.finance.forecast_express?.length || 0 }} 条
+                </b>
+              </div>
+              <div>
+                <span>FUND_CHANGE 最近完整期</span>
+                <b>{{ tabData.finance.fund_change?.latest_complete_period || "—" }}</b>
+              </div>
+              <div>
+                <span>分红送转可见记录</span>
+                <b>{{ tabData.finance.dividends?.length || 0 }} 条</b>
+              </div>
             </div>
-            <div>
-              <span>FUND_CHANGE 最近完整期</span>
-              <b>{{ tabData.finance.fund_change?.latest_complete_period || "—" }}</b>
-            </div>
-            <div>
-              <span>分红送转可见记录</span>
-              <b>{{ tabData.finance.dividends?.length || 0 }} 条</b>
-            </div>
+            <table v-if="tabData.finance.fund_change?.metrics?.length" class="mini-detail-tbl" style="width: 100%; font-size: 11px; margin-top: 6px">
+              <thead>
+                <tr><th>指标</th><th>本期</th><th>上年同期</th><th>同比/变动</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="m in tabData.finance.fund_change.metrics" :key="m.key">
+                  <td>{{ m.label }}</td>
+                  <td>{{ fmtAmt(m.current) }}</td>
+                  <td>{{ fmtAmt(m.previous) }}</td>
+                  <td>{{ m.relative_change != null ? fmtPct(m.relative_change, 1, true) : (m.profit_transition || "—") }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <table v-if="tabData.finance.forecast_express?.length" class="mini-detail-tbl" style="width: 100%; font-size: 11px; margin-top: 6px">
+              <thead>
+                <tr><th>类型</th><th>报告期</th><th>公告日</th><th>重算增速</th><th>口径</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="(fe, idx) in tabData.finance.forecast_express.slice(0, 6)" :key="idx">
+                  <td>{{ fe.source_kind }} · {{ fe.forecast_type }}</td>
+                  <td>{{ fe.end_date }}</td>
+                  <td>{{ fe.pit_ann_date }}</td>
+                  <td>{{ fe.recomputed_yoy != null ? fmtPct(fe.recomputed_yoy, 1, true) : "—" }}</td>
+                  <td>{{ fe.basis_status || "—" }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <div v-else class="c-muted" style="font-size: 12px">点击标签按需加载 PIT 财报与 FUND_CHANGE</div>
         </NTabPane>
         <NTabPane name="chips" tab="筹码与股东">
-          <div v-if="tabData.chips" class="core-kv num">
-            <div>
-              <span>股东户数 / 十大流通股东</span>
-              <b>
-                {{ tabData.chips.holdernumber?.length || 0 }} 期 /
-                {{ tabData.chips.top10_floatholders?.length || 0 }} 条
-              </b>
+          <div v-if="tabData.chips" class="num">
+            <div class="core-kv">
+              <div>
+                <span>股东户数 / 十大流通股东</span>
+                <b>
+                  {{ tabData.chips.holdernumber?.length || 0 }} 期 /
+                  {{ tabData.chips.top10_floatholders?.length || 0 }} 条
+                </b>
+              </div>
+              <div>
+                <span>增减持 / 回购 / 大宗</span>
+                <b>
+                  {{ tabData.chips.holdertrade?.length || 0 }} /
+                  {{ tabData.chips.repurchase?.length || 0 }} /
+                  {{ tabData.chips.block_trade?.length || 0 }}
+                </b>
+              </div>
+              <div>
+                <span>质押记录</span>
+                <b>
+                  {{ tabData.chips.pledge?.length || 0 }} 条
+                  <span v-if="tabData.chips.pledge_pit_caveat">({{ tabData.chips.pledge_pit_caveat }})</span>
+                </b>
+              </div>
             </div>
-            <div>
-              <span>增减持 / 回购 / 大宗</span>
-              <b>
-                {{ tabData.chips.holdertrade?.length || 0 }} /
-                {{ tabData.chips.repurchase?.length || 0 }} /
-                {{ tabData.chips.block_trade?.length || 0 }}
-              </b>
-            </div>
-            <div>
-              <span>质押记录</span>
-              <b>
-                {{ tabData.chips.pledge?.length || 0 }} 条
-                <span v-if="tabData.chips.pledge_pit_caveat">({{ tabData.chips.pledge_pit_caveat }})</span>
-              </b>
-            </div>
+            <table v-if="tabData.chips.block_trade?.length" class="mini-detail-tbl" style="width: 100%; font-size: 11px; margin-top: 6px">
+              <thead>
+                <tr><th>大宗日期</th><th>成交价</th><th>成交额</th><th>折价率</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="(bt, idx) in tabData.chips.block_trade.slice(0, 6)" :key="idx">
+                  <td>{{ bt.trade_date }}</td>
+                  <td>{{ bt.price ?? "—" }}</td>
+                  <td>{{ fmtAmt(bt.amount) }}</td>
+                  <td>{{ fmtPct(bt.discount_ratio, 2, true) }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <div v-else class="c-muted" style="font-size: 12px">点击标签按需加载股东、质押、回购与大宗明细</div>
         </NTabPane>

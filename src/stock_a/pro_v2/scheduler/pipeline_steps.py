@@ -44,6 +44,7 @@ def run_limit_and_sector_pipeline(
     top_inst_tier_status: str = "READY",
     source_ready_flags: dict[str, bool] | None = None,
     top_inst_missing_dates: set[date] | None = None,
+    ready_dates_by_source: dict[str, set[date]] | None = None,
 ) -> tuple[
     pl.DataFrame,
     pl.DataFrame,
@@ -202,6 +203,7 @@ def run_limit_and_sector_pipeline(
                 price_features_df=price_features_df,
                 trade_cal_df=trade_cal_df,
                 as_of_date=as_of_date,
+                dirty_dates=t_list,
             )
             hist_parts: list[pl.DataFrame] = []
             if (
@@ -256,6 +258,7 @@ def run_limit_and_sector_pipeline(
         top_inst_tier_status=top_inst_tier_status,
         source_ready_flags=source_ready_flags,
         top_inst_missing_dates=top_inst_missing_dates,
+        ready_dates_by_source=ready_dates_by_source,
     )
 
     return (
