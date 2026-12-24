@@ -136,22 +136,41 @@ def compute_symbol_core_metrics(
         "ma_bull": np.full(n, -1, dtype=np.int8),
     }
 
-    # 管道 B 固定会话端点收益 ret1/3/5/20/60/120
+    # 管道 B 固定会话端点收益 ret1/3/5/20/60/120（同步校验 OHLC 合法性）
     barrier_cs = np.zeros(n + 1, dtype=np.int32)
+    valid_actual = np.zeros(n, dtype=np.bool_)
     for i in range(n):
-        barrier_cs[i + 1] = barrier_cs[i] + (
-            1 if states[i] in (STATE_MISSING_OR_UNKNOWN, STATE_OUTSIDE_LISTING) else 0
-        )
+        if states[i] == STATE_ACTUAL:
+            o_i, h_i, l_i, c_i = hfq_open[i], hfq_high[i], hfq_low[i], hfq_close[i]
+            ok_ohlc = (
+                math.isfinite(o_i)
+                and math.isfinite(h_i)
+                and math.isfinite(l_i)
+                and math.isfinite(c_i)
+                and o_i > 0.0
+                and h_i > 0.0
+                and l_i > 0.0
+                and c_i > 0.0
+                and l_i <= h_i
+                and l_i <= o_i
+                and l_i <= c_i
+                and o_i <= h_i
+                and c_i <= h_i
+            )
+            valid_actual[i] = ok_ohlc
+            barrier_cs[i + 1] = barrier_cs[i] + (0 if ok_ohlc else 1)
+        elif states[i] == STATE_SUSPENDED:
+            barrier_cs[i + 1] = barrier_cs[i]
+        else:
+            barrier_cs[i + 1] = barrier_cs[i] + 1
     for p in (1, 3, 5, 20, 60, 120):
         arr = out[f"ret{p}"]
         for i in range(p, n):
-            if states[i] != STATE_ACTUAL or states[i - p] != STATE_ACTUAL:
+            if not valid_actual[i] or not valid_actual[i - p]:
                 continue
             if barrier_cs[i + 1] - barrier_cs[i - p] != 0:
                 continue
-            c0, c1 = hfq_close[i - p], hfq_close[i]
-            if math.isfinite(c0) and c0 > 0.0 and math.isfinite(c1) and c1 > 0.0:
-                arr[i] = c1 / c0 - 1.0
+            arr[i] = hfq_close[i] / hfq_close[i - p] - 1.0
 
     # 管道 A（TECH_ACTUAL_R1）无缺口 ACTUAL 缓冲
     act_c = np.empty(n, dtype=np.float64)
@@ -385,6 +404,7 @@ def build_daily_cross_section(
     daily_basic_df: pl.DataFrame | None = None,
     namechange_df: pl.DataFrame | None = None,
     sw_members_df: pl.DataFrame | None = None,
+    trade_cal_df: pl.DataFrame | None = None,
     target_dates: list[date] | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """构建全池日截面（daily_cross_section）与扩展画像诊断视图。
@@ -470,7 +490,10 @@ def build_daily_cross_section(
                 .join(nc, on="ts_code", how="inner")
                 .filter(
                     (pl.col("trade_date") >= pl.col("start_date"))
-                    & (pl.col("trade_date") <= pl.col("end_date"))
+                    & (
+                        pl.col("end_date").is_null()
+                        | (pl.col("trade_date") <= pl.col("end_date"))
+                    )
                 )
                 .select(["ts_code", "trade_date"])
                 .unique()
@@ -501,9 +524,21 @@ def build_daily_cross_section(
             .join(sw, on="ts_code", how="inner")
             .filter(
                 (pl.col("trade_date") >= pl.col("in_date"))
-                & (pl.col("trade_date") <= pl.col("out_date"))
+                & (
+                    pl.col("out_date").is_null()
+                    | (pl.col("trade_date") <= pl.col("out_date"))
+                )
             )
-            .sort(["ts_code", "trade_date", "in_date"])
+            .sort(
+                [
+                    "ts_code",
+                    "trade_date",
+                    "in_date",
+                    "sw_l1_code",
+                    "sw_l2_code",
+                    "sw_l3_code",
+                ]
+            )
             .unique(subset=["ts_code", "trade_date"], keep="last")
             .select(["ts_code", "trade_date", "sw_l1_code", "sw_l2_code", "sw_l3_code"])
         )
@@ -596,9 +631,31 @@ def build_daily_cross_section(
     )
 
     # 7) 按 trade_date 横截面计算 RPS5/20/60/120 与相对市场收益 rel_market_1/3/5/20
+    #    相对市场 Universe 严格排除 PRE_LISTING/POST_DELISTING（且要求收益起点 T-p 已在市）
+    df = df.sort(["ts_code", "trade_date"]).with_columns(
+        [
+            (
+                ~pl.col("bar_state")
+                .cast(pl.String)
+                .is_in(["PRE_LISTING", "POST_DELISTING"])
+            ).alias("_is_listed_cur"),
+        ]
+    )
+    df = df.with_columns(
+        [
+            (
+                pl.col("is_research_universe")
+                & pl.col("_is_listed_cur")
+                & pl.col("_is_listed_cur").shift(p).over("ts_code").fill_null(False)
+            ).alias(f"_rel_elig_{p}")
+            for p in (1, 3, 5, 20)
+        ]
+    )
+
     df = df.sort(["trade_date", "ts_code"])
     dates_arr = df["trade_date"].to_numpy()
-    elig_arr = df["is_research_universe"].to_numpy()
+    elig_arr = df["is_research_universe"].to_numpy() & df["_is_listed_cur"].to_numpy()
+    rel_elig_arrays = {p: df[f"_rel_elig_{p}"].to_numpy() for p in (1, 3, 5, 20)}
     d_change = np.flatnonzero(dates_arr[1:] != dates_arr[:-1]) + 1
     d_starts = np.concatenate(([0], d_change))
     d_ends = np.concatenate((d_change, [n]))
@@ -617,7 +674,7 @@ def build_daily_cross_section(
             rps_cols[p][s:e] = compute_rps_cross_section(r_slice)
         for p in (1, 3, 5, 20):
             rel_cols[p][s:e] = compute_relative_market_returns(
-                ret_arrays[p][s:e], elig_slice
+                ret_arrays[p][s:e], rel_elig_arrays[p][s:e]
             )
 
     df = df.with_columns(
@@ -633,24 +690,76 @@ def build_daily_cross_section(
                 for p in (1, 3, 5, 20)
             ],
         ]
+    ).drop(
+        ["_is_listed_cur", "_rel_elig_1", "_rel_elig_3", "_rel_elig_5", "_rel_elig_20"]
     )
 
-    # 8) 按股票在官方交易日历上计算 RPS5/20 的 1 日与 3 日变化
-    df = df.sort(["ts_code", "trade_date"]).with_columns(
-        [
-            (pl.col("rps5") - pl.col("rps5").shift(1).over("ts_code")).alias(
-                "rps5_chg1"
+    # 8) 严格按官方交易日历精确匹配前 1 / 前 3 会话计算 RPS5/20 变化（杜绝单股缺行时 shift 错位）
+    if trade_cal_df is not None and not trade_cal_df.is_empty():
+        cal_dates = (
+            trade_cal_df.filter(pl.col("is_open") == 1)
+            .select("trade_date")
+            .unique()
+            .sort("trade_date")["trade_date"]
+            .to_list()
+        )
+    else:
+        cal_dates = (
+            df.select("trade_date").unique().sort("trade_date")["trade_date"].to_list()
+        )
+
+    lag_map_rows = [
+        {
+            "trade_date": d,
+            "_prev1_date": cal_dates[i - 1] if i >= 1 else None,
+            "_prev3_date": cal_dates[i - 3] if i >= 3 else None,
+        }
+        for i, d in enumerate(cal_dates)
+    ]
+    lag_map = pl.DataFrame(
+        lag_map_rows,
+        schema={
+            "trade_date": pl.Date,
+            "_prev1_date": pl.Date,
+            "_prev3_date": pl.Date,
+        },
+    )
+    rps_lookup = df.select(["ts_code", "trade_date", "rps5", "rps20"])
+    df = (
+        df.sort(["ts_code", "trade_date"])
+        .join(lag_map, on="trade_date", how="left")
+        .join(
+            rps_lookup.rename(
+                {"trade_date": "_prev1_date", "rps5": "_rps5_p1", "rps20": "_rps20_p1"}
             ),
-            (pl.col("rps5") - pl.col("rps5").shift(3).over("ts_code")).alias(
-                "rps5_chg3"
+            on=["ts_code", "_prev1_date"],
+            how="left",
+        )
+        .join(
+            rps_lookup.rename(
+                {"trade_date": "_prev3_date", "rps5": "_rps5_p3", "rps20": "_rps20_p3"}
             ),
-            (pl.col("rps20") - pl.col("rps20").shift(1).over("ts_code")).alias(
-                "rps20_chg1"
-            ),
-            (pl.col("rps20") - pl.col("rps20").shift(3).over("ts_code")).alias(
-                "rps20_chg3"
-            ),
-        ]
+            on=["ts_code", "_prev3_date"],
+            how="left",
+        )
+        .with_columns(
+            [
+                (pl.col("rps5") - pl.col("_rps5_p1")).alias("rps5_chg1"),
+                (pl.col("rps5") - pl.col("_rps5_p3")).alias("rps5_chg3"),
+                (pl.col("rps20") - pl.col("_rps20_p1")).alias("rps20_chg1"),
+                (pl.col("rps20") - pl.col("_rps20_p3")).alias("rps20_chg3"),
+            ]
+        )
+        .drop(
+            [
+                "_prev1_date",
+                "_prev3_date",
+                "_rps5_p1",
+                "_rps20_p1",
+                "_rps5_p3",
+                "_rps20_p3",
+            ]
+        )
     )
 
     # 9) 计算 Seed 与全池每只证券的落选/入围原因

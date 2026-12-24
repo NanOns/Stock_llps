@@ -53,8 +53,8 @@ def compute_rps_cross_section(
 
     valid_vals = arr[valid_idx]
     if bucket_precision > 0.0:
-        # 1e-9 量化分桶（B 类量化精度调整：防复权尾差拆散涨停并列）
-        quantized = np.rint(valid_vals / bucket_precision).astype(np.int64)
+        # 1e-9 量化分桶（B 类量化精度调整：防复权尾差拆散涨停并列；保留 float64 避免 int64 溢出）
+        quantized = np.rint(valid_vals / bucket_precision)
     else:
         quantized = valid_vals
 
@@ -337,7 +337,7 @@ def compute_valuation_pct5y_df(
     for col in value_cols:
         out_name = f"{col}_pct5y"
         if col not in sorted_df.columns:
-            new_cols.append(pl.Series(out_name, np.full(n, np.nan), dtype=pl.Float64))
+            new_cols.append(pl.Series(out_name, [None] * n, dtype=pl.Float64))
             continue
         raw_vals = sorted_df[col].cast(pl.Float64).fill_null(np.nan).to_numpy()
         res = np.full(n, np.nan, dtype=np.float64)

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -128,6 +129,7 @@ class WaveOrchestrator:
         self.snapshot_manager = SnapshotManager(self.config)
         self._bg_lock = threading.Lock()
         self._bg_thread: threading.Thread | None = None
+        self._last_async_error: str | None = None
 
     def _get_fetcher(self) -> Any:
         if self._fetcher is None:
@@ -155,6 +157,7 @@ class WaveOrchestrator:
                 else None
             ),
             "running_async": self.is_running_async(),
+            "last_async_error": self._last_async_error,
             "missing_source_count": len(missing),
             "missing_sources_preview": [
                 {
@@ -298,6 +301,7 @@ class WaveOrchestrator:
                         daily_basic_df=basic_all,
                         namechange_df=namechange_df,
                         sw_members_df=sw_mem_df,
+                        trade_cal_df=cal_df,
                     )
 
                     latest_td = open_dates[-1] if open_dates else None
@@ -358,16 +362,17 @@ class WaveOrchestrator:
             except Exception as exc:
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 if not conn.closed:
-                    conn.rollback()
-                    finish_job_run(
-                        conn,
-                        job_run_id=job_id,
-                        status="FAILED",
-                        elapsed_ms=elapsed_ms,
-                        error_code=type(exc).__name__,
-                        error_message=str(exc)[:500],
-                    )
-                    conn.commit()
+                    with suppress(Exception):
+                        conn.rollback()
+                        finish_job_run(
+                            conn,
+                            job_run_id=job_id,
+                            status="FAILED",
+                            elapsed_ms=elapsed_ms,
+                            error_code=type(exc).__name__,
+                            error_message=str(exc)[:500],
+                        )
+                        conn.commit()
                 raise
 
     def run_daily_catchup(
@@ -384,21 +389,25 @@ class WaveOrchestrator:
         fetcher = self._get_fetcher()
 
         with connect_v2(config=self.config, dsn=self.dsn, read_only=False) as conn:
-            active = get_active_snapshot(conn)
-            if active is None or active.latest_trade_date is None:
-                raise RuntimeError("数据湖尚未初始化，请先执行初始化后再运行一键补日")
-
-            job_id = create_job_run(
-                conn,
-                job_kind="DAILY_CATCHUP",
-                wave_code="W1",
-                target_trade_date=target_end_date,
-                summary_text=f"一键补日至 {target_end_date.isoformat()}",
-            )
-            conn.commit()
-
+            job_id: int | None = None
             try:
                 with publish_lock_guard(conn):
+                    # 必须在发布锁内读取 active_snapshot，彻底消除跨进程 TOCTOU 竞态
+                    active = get_active_snapshot(conn)
+                    if active is None or active.latest_trade_date is None:
+                        raise RuntimeError(
+                            "数据湖尚未初始化，请先执行初始化后再运行一键补日"
+                        )
+
+                    job_id = create_job_run(
+                        conn,
+                        job_kind="DAILY_CATCHUP",
+                        wave_code="W1",
+                        target_trade_date=target_end_date,
+                        summary_text=f"一键补日至 {target_end_date.isoformat()}",
+                    )
+                    conn.commit()
+
                     raw_root = self.config.raw_root
                     # 1) 刷新日历（确保覆盖到 target_end_date + 40 天）
                     cal_existing = _read_raw_single(raw_root, "trade_cal.parquet")
@@ -487,10 +496,23 @@ class WaveOrchestrator:
                         )
                         still_missing.extend(day_miss)
 
-                    # 4) 增量重算受影响起点至最新日（带尾段预热窗口，跨年不断链）
+                    # 4) 覆盖 5 年 1250 根 ACTUAL 估值分位与长停牌窗口（>= 2120 自然日），
+                    #    单次计算复用避免重复跑两遍 price_features，防止估值分位与 missing_cumsum 截断失真
                     earliest_dirty = all_target_dates[0]
-                    latest_td = max(active.latest_trade_date, all_target_dates[-1])
-                    warmup_start = earliest_dirty - timedelta(days=560)
+                    # 仅在最新目标日 daily 有效就绪时才推进 latest_trade_date，防核心源全失败/缺 daily 虚推
+                    latest_target_iso = all_target_dates[-1].isoformat()
+                    latest_daily_missing = any(
+                        m["wave_code"] == "W1"
+                        and m["source_name"] == "daily"
+                        and m["trade_date"] == latest_target_iso
+                        for m in still_missing
+                    )
+                    latest_td = (
+                        active.latest_trade_date
+                        if latest_daily_missing
+                        else max(active.latest_trade_date, all_target_dates[-1])
+                    )
+                    warmup_start = earliest_dirty - timedelta(days=2120)
 
                     daily_win = _read_raw_yearly(
                         raw_root, "daily", start_date=warmup_start, end_date=latest_td
@@ -524,25 +546,20 @@ class WaveOrchestrator:
                         end_date=latest_td,
                         ts_codes=norm_codes,
                     )
-                    prior_base = full_base.filter(pl.col("trade_date") < earliest_dirty)
-                    new_base = full_base.filter(pl.col("trade_date") >= earliest_dirty)
-                    dirty_feats = compute_price_features_incremental(
-                        prior_base_panel=prior_base,
-                        new_base_panel=new_base,
-                        target_start_date=earliest_dirty,
-                        warmup_sessions=DEFAULT_INCREMENTAL_WARMUP_SESSIONS,
+                    all_feats = compute_price_features_panel(full_base)
+                    dirty_feats = all_feats.filter(
+                        pl.col("trade_date") >= earliest_dirty
                     )
-                    # cross_section 计算需要前 3 日 RPS 差分与 60/1250 窗，用完整窗口算完后截断回 dirty_dates
-                    all_feats_for_cs = compute_price_features_panel(full_base)
                     dirty_dates_list = sorted(
                         dirty_feats["trade_date"].unique().to_list()
                     )
                     dirty_cs, _ = build_daily_cross_section(
-                        price_features_df=all_feats_for_cs,
+                        price_features_df=all_feats,
                         stock_basic_df=stock_basic_df,
                         daily_basic_df=basic_win,
                         namechange_df=namechange_df,
                         sw_members_df=sw_mem_df,
+                        trade_cal_df=cal_df,
                         target_dates=dirty_dates_list,
                     )
 
@@ -594,17 +611,18 @@ class WaveOrchestrator:
                     )
             except Exception as exc:
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                if not conn.closed:
-                    conn.rollback()
-                    finish_job_run(
-                        conn,
-                        job_run_id=job_id,
-                        status="FAILED",
-                        elapsed_ms=elapsed_ms,
-                        error_code=type(exc).__name__,
-                        error_message=str(exc)[:500],
-                    )
-                    conn.commit()
+                if job_id is not None and not conn.closed:
+                    with suppress(Exception):
+                        conn.rollback()
+                        finish_job_run(
+                            conn,
+                            job_run_id=job_id,
+                            status="FAILED",
+                            elapsed_ms=elapsed_ms,
+                            error_code=type(exc).__name__,
+                            error_message=str(exc)[:500],
+                        )
+                        conn.commit()
                 raise
 
     def start_async(
@@ -627,12 +645,13 @@ class WaveOrchestrator:
                 else self.run_daily_catchup
             )
 
+            self._last_async_error = None
+
             def _runner() -> None:
                 try:
                     target_fn(**kwargs)
-                except Exception:
-                    # 异常已由 run_* 写入 stock.job_runs
-                    pass
+                except Exception as exc:
+                    self._last_async_error = f"{type(exc).__name__}: {str(exc)[:400]}"
 
             th = threading.Thread(
                 target=_runner, name=f"pro_v2_{mode.lower()}", daemon=True
@@ -688,10 +707,22 @@ class WaveOrchestrator:
                 return df.filter(pl.col("ts_code").cast(pl.String).is_in(ts_codes))
             return df
 
-        # Step 1: 先取 daily
-        daily_ok = True
+        # Step 1: 先取 daily；若本轮仅补其他单源，从库内回读已有 daily 状态与行数，防清零或误标 W0_EOD_VERIFY
+        daily_ok = False
         daily_count = 0
+        if "daily" not in target_sources:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT status, actual_count FROM stock.wave_source_status "
+                    "WHERE trade_date = %s AND wave_code = 'W1' AND source_name = 'daily'",
+                    (trade_date,),
+                )
+                prev_daily = cur.fetchone()
+            if prev_daily is not None:
+                daily_ok = str(prev_daily[0]) == "READY"
+                daily_count = int(prev_daily[1] or 0)
         if "daily" in target_sources:
+            daily_ok = True
             try:
                 d_df = _filter_codes(fetcher.fetch_daily(trade_date))
                 if d_df.is_empty():
@@ -879,10 +910,15 @@ class WaveOrchestrator:
 
         all_w1_ready = all(w1_states.get(s) == "READY" for s in W1_CORE_SOURCES)
         any_w1_ready = any(w1_states.get(s) == "READY" for s in W1_CORE_SOURCES)
+        all_w1_failed = all(w1_states.get(s) == "FAILED" for s in W1_CORE_SOURCES)
         w1_status = (
             "READY"
             if all_w1_ready
-            else ("PARTIAL" if any_w1_ready else "WAIT_SOURCE_READY")
+            else (
+                "PARTIAL"
+                if any_w1_ready
+                else ("FAILED" if all_w1_failed else "WAIT_SOURCE_READY")
+            )
         )
         not_ready_list = [s for s in W1_CORE_SOURCES if w1_states.get(s) != "READY"]
         upsert_wave_watermark(

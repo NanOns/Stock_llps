@@ -55,6 +55,8 @@ def _parse_int_param(
 ) -> int:
     if raw is None or str(raw).strip() == "":
         return default
+    if isinstance(raw, bool):
+        raise ValueError(f"整数参数不接受布尔值：{raw}")
     try:
         val = int(raw)
     except (TypeError, ValueError) as err:
@@ -62,6 +64,20 @@ def _parse_int_param(
     if val < min_value or val > max_value:
         raise ValueError(f"参数超出允许范围 [{min_value}, {max_value}]：{val}")
     return val
+
+
+def _parse_bool_param(raw: Any, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"true", "1"}:
+            return True
+        if low in {"false", "0", ""}:
+            return False
+    raise ValueError(f"布尔参数非法：{raw}")
 
 
 def _clean_num(val: Any) -> float | None:
@@ -327,7 +343,10 @@ class ProV2ApiRouter:
                 nc AS (
                     SELECT ts_code, name AS eff_name
                     FROM {nc_src}
-                    WHERE ? IS NOT NULL AND start_date <= ? AND end_date >= ?
+                    WHERE ? IS NOT NULL
+                      AND start_date <= ?
+                      AND (end_date IS NULL OR end_date >= ?)
+                      AND (ann_date IS NULL OR ann_date <= ?)
                     QUALIFY ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY start_date DESC, ann_date DESC) = 1
                 ),
                 cs AS (
@@ -370,6 +389,7 @@ class ProV2ApiRouter:
             rows = leased.cursor.execute(
                 sql,
                 [
+                    eff_date,
                     eff_date,
                     eff_date,
                     eff_date,
@@ -485,9 +505,11 @@ class ProV2ApiRouter:
 
             nc_row = leased.cursor.execute(
                 f"SELECT name, is_st, is_delisting_period FROM {nc_src} "
-                f"WHERE ts_code = ? AND start_date <= ? AND end_date >= ? "
+                f"WHERE ts_code = ? AND start_date <= ? "
+                f"AND (end_date IS NULL OR end_date >= ?) "
+                f"AND (ann_date IS NULL OR ann_date <= ?) "
                 f"ORDER BY start_date DESC, ann_date DESC LIMIT 1",
-                [ts_code, eff_date, eff_date],
+                [ts_code, eff_date, eff_date, eff_date],
             ).fetchone()
 
             cs_row = leased.cursor.execute(
@@ -643,8 +665,8 @@ class ProV2ApiRouter:
         page_size = _parse_int_param(
             body.get("page_size"), 50, min_value=1, max_value=200
         )
-        only_universe = bool(body.get("only_research_universe", False))
-        only_ma_bull = bool(body.get("only_ma_bull", False))
+        only_universe = _parse_bool_param(body.get("only_research_universe"), False)
+        only_ma_bull = _parse_bool_param(body.get("only_ma_bull"), False)
         sort_by = str(body.get("sort_by") or "rps20").strip()
         sort_dir = (
             "ASC"
@@ -758,27 +780,29 @@ class ProV2ApiRouter:
             if isinstance(raw_codes, list) and raw_codes
             else None
         )
-        sync = bool(body.get("sync", False))
+        sync = _parse_bool_param(body.get("sync"), False)
         kwargs = {
             "start_date": start_d,
             "end_date": end_d,
             "ts_codes": ts_codes,
-            "fetch_sw_industry": bool(body.get("fetch_sw_industry", False)),
+            "fetch_sw_industry": _parse_bool_param(
+                body.get("fetch_sw_industry"), False
+            ),
         }
         if sync:
             res = self.orchestrator.run_minimal_init(**kwargs)
-            return sanitize_json_value(
+            return build_v2_envelope(
                 {
-                    "ok": True,
                     "job_run_id": res.job_run_id,
                     "status": res.status,
                     "processed_dates": [d.isoformat() for d in res.processed_dates],
-                    "snapshot_seq": res.snapshot_seq,
                     "snapshot_dir": res.snapshot_dir,
                     "missing_sources": list(res.missing_sources),
                     "elapsed_ms": res.elapsed_ms,
                     "summary": res.summary,
-                }
+                },
+                snapshot_seq=res.snapshot_seq or 0,
+                trade_date=res.processed_dates[-1] if res.processed_dates else end_d,
             )
         return self.orchestrator.start_async(mode="INITIALIZE", kwargs=kwargs)
 
@@ -811,22 +835,22 @@ class ProV2ApiRouter:
             if isinstance(raw_codes, list) and raw_codes
             else None
         )
-        sync = bool(body.get("sync", False))
+        sync = _parse_bool_param(body.get("sync"), False)
         kwargs = {"target_end_date": end_d, "ts_codes": ts_codes}
         if sync:
             res = self.orchestrator.run_daily_catchup(**kwargs)
-            return sanitize_json_value(
+            return build_v2_envelope(
                 {
-                    "ok": True,
                     "job_run_id": res.job_run_id,
                     "status": res.status,
                     "processed_dates": [d.isoformat() for d in res.processed_dates],
-                    "snapshot_seq": res.snapshot_seq,
                     "snapshot_dir": res.snapshot_dir,
                     "missing_sources": list(res.missing_sources),
                     "elapsed_ms": res.elapsed_ms,
                     "summary": res.summary,
-                }
+                },
+                snapshot_seq=res.snapshot_seq or 0,
+                trade_date=res.processed_dates[-1] if res.processed_dates else end_d,
             )
         return self.orchestrator.start_async(mode="DAILY_CATCHUP", kwargs=kwargs)
 

@@ -4413,11 +4413,22 @@ class _PreviewHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return True
-            req_body = (
+            parsed_body = (
                 json.loads(self.rfile.read(length).decode("utf-8"))
                 if length > 0
                 else {}
             )
+            if not isinstance(parsed_body, dict):
+                self._send_json(
+                    400,
+                    {
+                        "ok": False,
+                        "code": "V2_BAD_REQUEST",
+                        "message": "请求体必须为 JSON 对象",
+                    },
+                )
+                return True
+            req_body = parsed_body
         router = self.preview_server.state.get_pro_v2_router()
         status, payload = router.handle(method, parsed.path, query, req_body)
         self._send_json(status, payload)

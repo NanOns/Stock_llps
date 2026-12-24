@@ -54,6 +54,11 @@ function isNextDisabled() {
 }
 
 function closeSearch() {
+  if (searchCtrl) {
+    searchCtrl.abort();
+    searchCtrl = null;
+  }
+  searching.value = false;
   dropdownOpen.value = false;
   candidates.value = [];
   activeIdx.value = -1;
@@ -66,27 +71,36 @@ async function runSearch(raw) {
     return;
   }
   if (!terminalState.initialized) {
+    if (searchCtrl) {
+      searchCtrl.abort();
+      searchCtrl = null;
+    }
+    searching.value = false;
     dropdownOpen.value = true;
     candidates.value = [];
     return;
   }
   if (searchCtrl) searchCtrl.abort();
-  searchCtrl = new AbortController();
+  const ctrl = new AbortController();
+  searchCtrl = ctrl;
   searching.value = true;
   dropdownOpen.value = true;
   try {
     const res = await apiGet(
       "/api/v2/stocks/resolve",
       { query: text, trade_date: terminalState.tradeDate, limit: 12 },
-      { signal: searchCtrl.signal },
+      { signal: ctrl.signal },
     );
+    if (searchCtrl !== ctrl) return;
     candidates.value = Array.isArray(res?.candidates) ? res.candidates : [];
     activeIdx.value = candidates.value.length > 0 ? 0 : -1;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || searchCtrl !== ctrl) return;
     candidates.value = [];
   } finally {
-    searching.value = false;
+    if (searchCtrl === ctrl) {
+      searching.value = false;
+    }
   }
 }
 

@@ -1,11 +1,12 @@
 <script setup>
-import { onMounted, ref, watch } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { apiPost } from "../api/client.js";
-import { navigateTo, terminalState } from "../stores/terminal.js";
+import { navigateTo, reconcileSnapshotSeq, terminalState } from "../stores/terminal.js";
 
 const topItems = ref([]);
 const totalStocks = ref(0);
 const loading = ref(false);
+let topCtrl = null;
 
 function fmtNum(v, d = 2) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
@@ -23,26 +24,48 @@ async function loadTop() {
     totalStocks.value = 0;
     return;
   }
+  if (topCtrl) topCtrl.abort();
+  const ctrl = new AbortController();
+  topCtrl = ctrl;
   loading.value = true;
   try {
-    const res = await apiPost("/api/v2/stocks/screen", {
-      trade_date: terminalState.tradeDate,
-      page: 1,
-      page_size: 20,
-      sort_by: "rps20",
-      sort_dir: "desc",
-    });
+    const res = await apiPost(
+      "/api/v2/stocks/screen",
+      {
+        trade_date: terminalState.tradeDate,
+        page: 1,
+        page_size: 20,
+        sort_by: "rps20",
+        sort_dir: "desc",
+      },
+      { signal: ctrl.signal },
+    );
+    if (topCtrl !== ctrl) return;
+    reconcileSnapshotSeq(res?.snapshot_seq);
     topItems.value = Array.isArray(res?.items) ? res.items : [];
     totalStocks.value = Number(res?.total ?? topItems.value.length);
-  } catch {
+  } catch (err) {
+    if (err?.name === "AbortError" || topCtrl !== ctrl) return;
     topItems.value = [];
   } finally {
-    loading.value = false;
+    if (topCtrl === ctrl) {
+      loading.value = false;
+    }
   }
 }
 
-watch(() => [terminalState.initialized, terminalState.tradeDate], loadTop);
+watch(
+  () => [
+    terminalState.initialized,
+    terminalState.tradeDate,
+    terminalState.snapshotVersion,
+  ],
+  loadTop,
+);
 onMounted(loadTop);
+onBeforeUnmount(() => {
+  topCtrl?.abort();
+});
 </script>
 
 <template>

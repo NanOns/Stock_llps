@@ -373,31 +373,31 @@ def compute_symbol_three_pipelines(
             last_atr20_val = np.nan
 
     # --- 2) 管道 B（CROSS_SESSION_R1）：固定官方会话端点收益 ---
-    # 前缀不可越过障碍（DATA_MISSING / UNKNOWN / PRE_LISTING / POST_DELISTING）计数
+    # 前缀不可越过障碍（DATA_MISSING / UNKNOWN / PRE_LISTING / POST_DELISTING / 非法 OHLC）计数
     barrier_cumsum = np.zeros(n + 1, dtype=np.int32)
+    valid_actual = np.zeros(n, dtype=np.bool_)
     for i in range(n):
-        is_barrier = (
-            1 if states[i] in (STATE_MISSING_OR_UNKNOWN, STATE_OUTSIDE_LISTING) else 0
-        )
+        if states[i] == STATE_ACTUAL:
+            ok_ohlc = _is_valid_ohlc(hfq_open[i], hfq_high[i], hfq_low[i], hfq_close[i])
+            valid_actual[i] = ok_ohlc
+            is_barrier = 0 if ok_ohlc else 1
+        elif states[i] == STATE_SUSPENDED:
+            is_barrier = 0
+        else:
+            is_barrier = 1
         barrier_cumsum[i + 1] = barrier_cumsum[i] + is_barrier
 
     for p in ret_periods:
         arr_ret = ret_out[p]
         for i in range(p, n):
-            if states[i] != STATE_ACTUAL or states[i - p] != STATE_ACTUAL:
+            if not valid_actual[i] or not valid_actual[i - p]:
                 continue
-            # 区间 [i-p, i] 内不允许任何缺口或未上市边界（允许中间 SUSPENDED）
+            # 区间 [i-p, i] 内不允许任何缺口、非法 OHLC 或未上市边界（允许中间 SUSPENDED）
             if barrier_cumsum[i + 1] - barrier_cumsum[i - p] != 0:
                 continue
             c_prev = hfq_close[i - p]
             c_cur = hfq_close[i]
-            if (
-                math.isfinite(c_prev)
-                and c_prev > 0.0
-                and math.isfinite(c_cur)
-                and c_cur > 0.0
-            ):
-                arr_ret[i] = c_cur / c_prev - 1.0
+            arr_ret[i] = c_cur / c_prev - 1.0
 
     # --- 3) 管道 C（D0_SESSION_R2）：固定会话窗 D0 特征 ---
     # 沿用管道 A 的无缺口 ACTUAL 序列做 D0 所需 MA/前高/OLS/流动中位数（停牌不阻断，缺口阻断）
@@ -593,6 +593,7 @@ def compute_price_features_incremental(
 
     if prior_base_panel.is_empty():
         combined = new_clean
+        base_missing_offsets: dict[str, int] = {}
     else:
         prior_filtered = (
             prior_base_panel.select(
@@ -600,33 +601,88 @@ def compute_price_features_incremental(
             )
             .with_columns(pl.col("ts_code").cast(pl.String))
             .filter(pl.col("trade_date") < target_start_date)
+            .sort(["ts_code", "trade_date"])
         )
         if not prior_filtered.is_empty():
-            # 取最近 warmup_sessions 个唯一交易日作为预热尾段
-            recent_dates = (
-                prior_filtered.select("trade_date")
-                .unique()
-                .sort("trade_date")
-                .tail(max(1, int(warmup_sessions)))
-            )
-            prior_tail = prior_filtered.join(recent_dates, on="trade_date", how="semi")
+            # 按每只股票动态保留至少 max(warmup_sessions, 260 根 ACTUAL) 的预热尾段，兼容超长停牌；
+            # 同时精确继承每只股截断点之前的历史 missing_cumsum，保证增量与全量逐字段一致。
+            min_actual_needed = max(260, int(warmup_sessions))
+            parts: list[pl.DataFrame] = []
+            base_missing_offsets = {}
+            for (sym,), grp in prior_filtered.group_by("ts_code", maintain_order=True):
+                grp_s = grp.sort("trade_date")
+                st_arr = grp_s["bar_state"].cast(pl.String).to_list()
+                # 从末尾倒数找到覆盖 min_actual_needed 根 ACTUAL 的起点
+                act_seen = 0
+                cut_idx = 0
+                for idx in range(len(st_arr) - 1, -1, -1):
+                    if st_arr[idx] == "ACTUAL":
+                        act_seen += 1
+                        if act_seen >= min_actual_needed:
+                            cut_idx = idx
+                            break
+                if cut_idx > 0:
+                    if (
+                        "missing_cumsum" in grp_s.columns
+                        and grp_s["missing_cumsum"][cut_idx - 1] is not None
+                    ):
+                        base_missing_offsets[str(sym)] = int(
+                            grp_s["missing_cumsum"][cut_idx - 1]
+                        )
+                    else:
+                        base_missing_offsets[str(sym)] = sum(
+                            1
+                            for s in st_arr[:cut_idx]
+                            if s in ("DATA_MISSING", "UNKNOWN")
+                        )
+                    parts.append(grp_s.slice(cut_idx))
+                else:
+                    # 取全部历史时，继承首行之前的历史偏移（若 prior 本身已有非零起点）
+                    first_cs = (
+                        int(grp_s["missing_cumsum"][0])
+                        if (
+                            "missing_cumsum" in grp_s.columns
+                            and grp_s["missing_cumsum"][0] is not None
+                        )
+                        else 0
+                    )
+                    first_is_miss = 1 if st_arr[0] in ("DATA_MISSING", "UNKNOWN") else 0
+                    base_missing_offsets[str(sym)] = max(0, first_cs - first_is_miss)
+                    parts.append(grp_s)
+            prior_tail = pl.concat(parts, how="diagonal_relaxed")
             combined = pl.concat([prior_tail, new_clean], how="diagonal_relaxed")
         else:
             combined = new_clean
+            base_missing_offsets = {}
 
-    # 重新连续累加 missing_cumsum（基于预热起点即可保证窗口内差值一致）
+    # 连续累加 missing_cumsum 并叠加上游截断点之前的历史偏移量
+    offset_df = (
+        pl.DataFrame(
+            {
+                "ts_code": list(base_missing_offsets.keys()),
+                "_missing_offset": list(base_missing_offsets.values()),
+            },
+            schema={"ts_code": pl.String, "_missing_offset": pl.Int32},
+        )
+        if base_missing_offsets
+        else pl.DataFrame(schema={"ts_code": pl.String, "_missing_offset": pl.Int32})
+    )
     combined = (
         combined.unique(subset=["ts_code", "trade_date"], keep="last")
         .sort(["ts_code", "trade_date"])
+        .join(offset_df, on="ts_code", how="left")
         .with_columns(
-            pl.col("bar_state")
-            .cast(pl.String)
-            .is_in(["DATA_MISSING", "UNKNOWN"])
-            .cast(pl.Int32)
-            .cum_sum()
-            .over("ts_code")
-            .alias("missing_cumsum")
+            (
+                pl.col("_missing_offset").fill_null(0)
+                + pl.col("bar_state")
+                .cast(pl.String)
+                .is_in(["DATA_MISSING", "UNKNOWN"])
+                .cast(pl.Int32)
+                .cum_sum()
+                .over("ts_code")
+            ).alias("missing_cumsum")
         )
+        .drop("_missing_offset")
     )
     computed = compute_price_features_panel(combined)
     return computed.filter(pl.col("trade_date") >= target_start_date)

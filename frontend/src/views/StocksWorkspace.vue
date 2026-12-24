@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { apiGet, apiPost } from "../api/client.js";
 import TradingKlineChart from "../components/TradingKlineChart.vue";
-import { navigateTo, terminalState } from "../stores/terminal.js";
+import { navigateTo, reconcileSnapshotSeq, terminalState } from "../stores/terminal.js";
 
 const filterText = ref("");
 const onlyUniverse = ref(false);
@@ -55,10 +55,11 @@ async function loadList() {
   if (!terminalState.initialized || !terminalState.tradeDate) {
     items.value = [];
     totalCount.value = 0;
-    return;
+    return false;
   }
   if (listCtrl) listCtrl.abort();
-  listCtrl = new AbortController();
+  const ctrl = new AbortController();
+  listCtrl = ctrl;
   listLoading.value = true;
   try {
     const res = await apiPost(
@@ -72,18 +73,24 @@ async function loadList() {
         sort_by: sortBy.value,
         sort_dir: "desc",
       },
-      { signal: listCtrl.signal },
+      { signal: ctrl.signal },
     );
+    if (listCtrl !== ctrl) return false;
+    reconcileSnapshotSeq(res?.snapshot_seq);
     items.value = Array.isArray(res?.items) ? res.items : [];
     totalCount.value = Number(res?.total ?? items.value.length);
     if (!terminalState.selectedSymbol && items.value.length > 0) {
       terminalState.selectedSymbol = items.value[0].ts_code;
     }
+    return true;
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || listCtrl !== ctrl) return false;
     items.value = [];
+    return false;
   } finally {
-    listLoading.value = false;
+    if (listCtrl === ctrl) {
+      listLoading.value = false;
+    }
   }
 }
 
@@ -95,7 +102,8 @@ async function loadDetail() {
     return;
   }
   if (detailCtrl) detailCtrl.abort();
-  detailCtrl = new AbortController();
+  const ctrl = new AbortController();
+  detailCtrl = ctrl;
   detailLoading.value = true;
   klineLoading.value = true;
   try {
@@ -103,7 +111,7 @@ async function loadDetail() {
       apiGet(
         "/api/v2/stock/profile",
         { ts_code: sym, trade_date: terminalState.tradeDate },
-        { signal: detailCtrl.signal },
+        { signal: ctrl.signal },
       ),
       apiGet(
         "/api/v2/stock/kline",
@@ -114,17 +122,21 @@ async function loadDetail() {
           period: period.value,
           limit: 250,
         },
-        { signal: detailCtrl.signal },
+        { signal: ctrl.signal },
       ),
     ]);
+    if (detailCtrl !== ctrl) return;
+    reconcileSnapshotSeq(prof?.snapshot_seq ?? kline?.snapshot_seq);
     profileData.value = prof;
     klineBars.value = Array.isArray(kline?.bars) ? kline.bars : [];
     coordNotice.value = kline?.coord_notice || "";
   } catch (err) {
-    if (err?.name === "AbortError") return;
+    if (err?.name === "AbortError" || detailCtrl !== ctrl) return;
   } finally {
-    detailLoading.value = false;
-    klineLoading.value = false;
+    if (detailCtrl === ctrl) {
+      detailLoading.value = false;
+      klineLoading.value = false;
+    }
   }
 }
 
@@ -134,10 +146,14 @@ function selectStock(tsCode) {
 }
 
 watch(
-  () => [terminalState.initialized, terminalState.tradeDate],
+  () => [
+    terminalState.initialized,
+    terminalState.tradeDate,
+    terminalState.snapshotVersion,
+  ],
   async () => {
-    await loadList();
-    await loadDetail();
+    const ok = await loadList();
+    if (ok) await loadDetail();
   },
 );
 watch(() => [terminalState.selectedSymbol, coord.value, period.value], loadDetail);

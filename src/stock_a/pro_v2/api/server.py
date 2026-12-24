@@ -113,9 +113,25 @@ class _ProV2RequestHandler(BaseHTTPRequestHandler):
         raw = dumps_strict_json(payload)
         self._send_bytes(status, raw, "application/json; charset=utf-8")
 
+    def _is_local_host_allowed(self) -> bool:
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        return host_hdr in {
+            "",
+            f"{_HOST}:{_PORT}",
+            f"localhost:{_PORT}",
+            _HOST,
+            "localhost",
+        }
+
     def _read_json_body(self, path: str) -> dict[str, Any]:
-        raw_len = self.headers.get("Content-Length", "0").strip()
-        length = int(raw_len) if raw_len.isdigit() else 0
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len.strip() == "":
+            length = 0
+        else:
+            cleaned = raw_len.strip()
+            if not cleaned.isdigit():
+                raise ValueError(f"非法 Content-Length 头：{raw_len}")
+            length = int(cleaned)
         limit = _MAX_BODY_BY_PATH.get(path, _MAX_BODY_DEFAULT)
         if length > limit:
             raise ValueError(f"请求体大小超出上限（最大 {limit} 字节）")
@@ -128,6 +144,16 @@ class _ProV2RequestHandler(BaseHTTPRequestHandler):
         return parsed
 
     def _dispatch(self, method: str) -> None:
+        if not self._is_local_host_allowed():
+            self._send_json(
+                403,
+                {
+                    "ok": False,
+                    "code": "FORBIDDEN_HOST",
+                    "message": "仅允许本机 127.0.0.1 / localhost 访问",
+                },
+            )
+            return
         srv: ProV2HTTPServer = self.server  # type: ignore[assignment]
         if not srv._sem.acquire(blocking=False):
             self._send_json(

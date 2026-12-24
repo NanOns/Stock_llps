@@ -23,6 +23,7 @@ export const terminalState = reactive({
   initialized: false,
   database: "stock_a_v2",
   snapshotSeq: 0,
+  snapshotVersion: 0,
   snapshotDir: null,
   availableDates: [],
   versions: [],
@@ -153,6 +154,19 @@ export async function selectTradeDate(dateStr) {
     if (err?.name === "AbortError") return;
     terminalState.dayStatus = "ERROR";
   }
+}
+
+export function reconcileSnapshotSeq(nextSeq) {
+  const num = Number(nextSeq || 0);
+  if (num > 0 && terminalState.snapshotSeq > 0 && num !== terminalState.snapshotSeq) {
+    terminalState.snapshotSeq = num;
+    terminalState.snapshotVersion += 1;
+    return true;
+  }
+  if (num > 0 && terminalState.snapshotSeq === 0) {
+    terminalState.snapshotSeq = num;
+  }
+  return false;
 }
 
 export function stepTradeDate(delta) {
