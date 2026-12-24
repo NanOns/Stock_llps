@@ -738,6 +738,12 @@ def path_error(path: str) -> str | None:
         ):
             return None
         return "文档仅允许正式需求、设计和明确需求变更"
+    if parts[0] == ".agents":
+        if len(parts) == 3 and parts[1] == "rules" and p.suffix == ".md":
+            return None
+        if len(parts) == 4 and parts[1] == "skills" and parts[3] == "SKILL.md":
+            return None
+        return ".agents 仅允许 rules/*.md 与 skills/<name>/SKILL.md"
     if parts[0] in EXTENSIONS and len(parts) >= 2 and p.suffix in EXTENSIONS[parts[0]]:
         return None
     return "不在业务与正式规范白名单内"

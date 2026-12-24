@@ -83,7 +83,7 @@
 
 ## A22 Git 白名单、分支授权与禁止 LFS
 - 日常开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`。EXT01、EXT02 按用户授权仅在独立 `G:/codex work/Stock A_ext` 工作树施工并提交、推送 `dev-ext`，合并另行授权。禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
-- 白名单仅限：`src/`、`web/`、`migrations/`、`resources/`、`config/` 无密生产内容，根 `AGENTS.md / GEMINI.md / PROJECT_SPEC.md / README.md`，`docs/requirements|design|changes/` 正式规范，必要业务依赖/锁定/打包清单，最小 `.gitignore / .gitattributes` 及唯一守卫 `devtools/stock_a_git_guard.py`（其它 `devtools/` 不开放）。测试、fixture、任务卡、`RESULT_*.md`、回执、日志、截图、缓存、快照、安装包、密钥及 IDE 状态严禁入 Git。
+- 白名单仅限：`src/`、`web/`、`frontend/`、`migrations/`、`migrations_v2/`、`resources/`、`config/` 无密生产内容，根 `AGENTS.md / GEMINI.md / PROJECT_SPEC.md / README.md`，`docs/requirements|design|changes/` 正式规范，`.agents/rules/*.md` 与 `.agents/skills/*/SKILL.md`，必要业务依赖/锁定/打包清单，最小 `.gitignore / .gitattributes` 及唯一守卫 `devtools/stock_a_git_guard.py`。测试、fixture、任务卡、`RESULT_*.md`、回执、日志、截图、缓存、快照、安装包、密钥及 IDE 状态严禁入 Git。
 - 保持本地 `pre-commit / pre-push` 守卫有效，守卫不入业务依赖；禁 `git add -f`、`--no-verify` 或关钩子。提交前逐文件查 `git diff --cached`，误暂存仅撤索引不删用户文件。全面禁 Git LFS（`.gitattributes` 禁 `lfs`），不恢复已删旧仓。
 
 ## A23 已知问题追踪
@@ -99,7 +99,7 @@
 - 复杂任务最多拆 5 个并行工作包，主执行者统一接口与合并验证，保持唯一 PG 写者。核心算法、跨模块编排与 PG 变更做实质核查与必要独立复核（无独立条件时明示“仅完成开发者自审”）。
 
 ## A27 线上线下协作、预审、多工具接力与交付
-- 协作与接力：线上 ChatGPT 独立审计、发卡与最终裁定；线下 Codex 主开发、Antigravity 可同工作区接力或独立复核，共享 `dev`、唯一 PG 与任务内授权，线下不自批下一批。开工仅核 `dev` 与当前状态，同批不重复刷远端或旧报告。跨工具接力先确认原执行者停写，盘点未提交改动、已测结果与断点续推，保留有效成果，不重跑无影响测试、不另起工作区/库/Runner。
+- 协作与分工：Antigravity 负责主力开发、验证与本地独立复核；Codex 暂不进入开发写代码，仅用于只读代码审计或文档审计；线上 ChatGPT 负责独立审计与终审。开工仅核分支与当前看板，不重复刷远端或旧报告，线下不自批下一批。
 - 实质预审：按指定任务与本地同步副本核对目标、合同、现役代码、依赖与预期，报告开头记 `可执行` / `有非阻断疑问，继续` / `局部阻断` 及依据。歧义或未来依赖写疑问说明并按最窄合同口径继续；仅真实权限/安全拒绝、不可逆风险、核心语义不明、缺不可替代输入或硬合同冲突才局部暂停对应项，其余继续。禁悄改目标、阈值或数学。
 - 逐项核验：任务目标与测试 ID 逐一交代（`PASS / FAIL / BLOCKED / NOT_RUN`），列场景、独立预期、实际与复核命令/位置；Mock、静态、真实 PG、API、浏览器、来源与 PIT 证据分层标注不冒充；禁跑被禁重建时如实注真实数据未验收。
 - 脚本先自检后执行：新增/修改测试脚本优先复用 `preflight_check.py` 完成自检（通读、`py_compile`/`ruff F821`、签名绑定、现役 PG 列/约束与只读 `EXPLAIN`、清理范围），禁边跑耗时测试边修低级错；失败先分类再定点复验分段，接力必核 `runtime/` 残留句柄；耗时测试在 `RESULT` 简记各段耗时与瓶颈，禁无分析重跑长任务或超时判 `PASS`（主 Agent 统管共享 fixture 与 PG 写入）。
@@ -109,12 +109,9 @@
 - 来源级日/周/月 K、MA/ATR、趋势、量能、突破、搜索与比较仅依赖合法供应方、来源代码、业务日与独立价格坐标（来源捕获仅作溯源元数据）；全市场横截面、严格 PIT、权威上市总体、实体关系及历史板块成员按消费者所需证据独立评价，缺证据仅局部降级并标 `UNKNOWN / NOT_COMPUTED / NON_PIT`，不拿代码池或后验成员冒充历史真实分母。
 - 真实初始化按显式截止与动态 N 个官方会话执行（区分预热输入与选定研究输出窗，不写死 60/200/250，不假定每股每日有 Bar）。真实清理重建须专门授权，先证实 BaoStock 双坐标、TDX 成员来源及可重建路径完好再按事务执行，禁来源不可用时盲清。普通修复按真实依赖有界重算，禁顺带清第一层来源或整库。
 
-## A29 Tushare Pro V2 独立新库与数据湖分支授权（R15 草案，仅 `feat/tushare-pro-v2` 生效）
-- 独立分支与物理隔离：本分支 `feat/tushare-pro-v2` 为 Stock A × Tushare Pro V2.3 独立研发分支，全程严禁触碰 `dev`/`main` 分支、老库 `stock_a`（`127.0.0.1:5432/stock_a`）与生产服务 `28765`。Phase 0–5 期间严禁删除旧路由与现役算法纯核，须经 Phase 2 Parity、Phase 3 全量初始化与 Phase 5 浏览器全页验收获线上裁定 `CHATGPT_AUDIT_PASS` 后方可在 Phase 6 执行退役。
-- 独立新库与迁移：`src/stock_a/pro_v2/` 唯一连接 `127.0.0.1:5432/stock_a_v2`（schema `stock`，非超管账号 `stock_a`），凭据优先 `STOCK_A_V2_PG_DSN`，否则读 `config/private/postgresql.credentials.json` 并强制覆写 `dbname="stock_a_v2"`，建连强校验 `SELECT current_database() = 'stock_a_v2'`；独立前向迁移置于 `migrations_v2/`（从 `0001_pro_v2_init.sql` 起算），全部正式表与列须附原生中文注释。
-- Tushare 2000 档主源与双引擎：`src/stock_a/pro_v2/` 获准使用 Tushare Pro 2000 积分 31 接口（100% 原生，不依赖 `akshare`），Token 仅存 `config/private/tushare.credentials.json`（不入 Git、禁打印）；TDX `D:/new_tdx` 永久只读仅提供最新交易日当日 GN 参考（历史日/R03/回测物理排除）；获准在 `src/stock_a/pro_v2/` 使用 `polars`、`numba`、`pyarrow`、进程唯一纯内存 `duckdb` 游标池与受控 Parquet 数据湖（`pro_v2.lake_root`），仍严禁创建持久化 `.duckdb`、SQLite 或未登记旁路文件。
+## A29 Tushare Pro V2 独立新库与数据湖分支授权（仅 `feat/tushare-pro-v2` 生效）
+- 本分支为 Pro V2 独立研发分支：严禁触碰 `dev`/`main`、老库 `stock_a` 与生产 `28765`；`src/stock_a/pro_v2/` 唯一连接 `127.0.0.1:5432/stock_a_v2`（`migrations_v2/`）与受控 Parquet 湖（`pro_v2.lake_root`），使用 Tushare 2000 档 31 接口与 `polars/numba/pyarrow/纯内存 duckdb`。完整隔离与 G1–G5 门禁细则见 [.agents/rules/pro-v2-isolation.md](.agents/rules/pro-v2-isolation.md)。
 
 ## A30 长期开发质量与独立验收规范（Pro V2 及后续全周期强制生效）
-- **唯一规范引用**：全面执行 [Stock_A_开发与独立验收通用清单_含双端提示词.md](docs/design/Stock_A_开发与独立验收通用清单_含双端提示词.md)（纳入 Git 长期受控），适用于 Pro V2 全部后续开发、算法、修复与重构，不改变已定业务需求、金融算法与阶段划分。
-- **核心强制项（按业务风险选用，禁机械全套执行）**：① 外部金融规则与数据字段须核验权威出处、生效日与单位；② 独立数学预期与参考计算，**严禁由被测代码自身或共用错误上游清洗生成预期**；③ 边界反例与异常数据（等号临界、停牌 vs 缺口、非法值、合法零行）；④ 关键计算须有隔离变异测试或等价错误识别验证（或修复前失败记录）；⑤ 未来函数与数据泄漏检查（未来截断与未来极端值篡改）；⑥ 增量计算与全量计算等价性；⑦ 正常生产→落盘→读取→API→正式消费端逐层数值与单位对账；⑧ 重要 Bug 必须沉淀为永久自动回归测试；⑨ 新增/修改测试脚本运行前须先完成通读、语法、导入、签名、字段、单位、日期、独立预期与清理范围自检。
-- **务实衔接与独立判断**：禁重复全量测试、过度工程化或建立第二套正式生产链；若清单条款与现行拍板口径冲突，须指明依据并按上位实用方案执行（如 Pro V2 仅冻结观察池实录，行情/特征历史静默错值走区间重刷或重初始化，未处理存量时严禁写“历史已恢复”）。交付 `RESULT` 开头用五行摘要交代：能用什么、会错什么、答案依据、如何抓错、当前限制。
+- 全面执行 [Stock_A_开发与独立验收通用清单_含双端提示词.md](docs/design/Stock_A_开发与独立验收通用清单_含双端提示词.md)（Antigravity 执行细则已封装为原生技能 `.agents/skills/stock-a-quality-acceptance/SKILL.md`），按业务风险选用，不改变已定需求、金融算法与阶段划分。
+- 核心强制项：① 外部规则与数据字段查权威依据/生效日/单位；② 独立手算预期，**禁由被测代码自身生成预期**；③ 边界反例与异常数据；④ 关键计算隔离变异或修复前失败验证；⑤ 未来截断与未来极端值篡改防泄漏；⑥ 增量与全量等价；⑦ 生产→落盘→读回→API→消费端逐层对账；⑧ 重要 Bug 沉淀永久自动回归；⑨ 测试脚本运行前强制自检。禁机械全检或建第二套生产链；交付 `RESULT` 开头用五行摘要交代能用什么、会错什么、答案依据、如何抓错与当前限制。

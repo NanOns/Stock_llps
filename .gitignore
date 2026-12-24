@@ -83,6 +83,12 @@
 !/docs/changes/
 !/docs/changes/**/
 !/docs/changes/**/*.md
+!/.agents/
+!/.agents/rules/
+!/.agents/rules/*.md
+!/.agents/skills/
+!/.agents/skills/*/
+!/.agents/skills/*/SKILL.md
 
 # 禁止项最后覆盖；不能借允许目录放行测试和产物。
 **/tests/
