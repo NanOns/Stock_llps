@@ -1061,7 +1061,7 @@ def d2_states_to_polars_df(
         )
     if not rows:
         return create_empty_polars_df("d2_episode_state")
-    return sanitize_df(pl.DataFrame(rows), "d2_episode_state")
+    return sanitize_df(pl.DataFrame(rows, infer_schema_length=None), "d2_episode_state")
 
 
 def restore_d2_states_from_polars_df(

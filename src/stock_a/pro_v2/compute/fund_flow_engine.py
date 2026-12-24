@@ -527,7 +527,7 @@ def build_top_inst_raw_and_1d_summary(
 
     if not detail_rows:
         return create_empty_polars_df("symbol_details/top_list_inst"), {}
-    return pl.DataFrame(detail_rows), inst_1d_agg
+    return pl.DataFrame(detail_rows, infer_schema_length=None), inst_1d_agg
 
 
 def compute_inst_net_buy_top_n(

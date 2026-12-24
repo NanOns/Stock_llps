@@ -86,10 +86,21 @@ def read_raw_domain(
     if not files:
         return pl.DataFrame()
 
-    frames = [pl.read_parquet(p) for p in files]
-    if not frames:
-        return pl.DataFrame()
-    df = pl.concat(frames, how="vertical_relaxed")
+    if len(files) == 1:
+        df = pl.read_parquet(files[0])
+    else:
+        try:
+            lf = pl.scan_parquet(files, hive_partitioning=False)
+            if date_col and date_col in lf.collect_schema().names():
+                if start_date is not None:
+                    lf = lf.filter(pl.col(date_col) >= start_date)
+                if end_date is not None:
+                    lf = lf.filter(pl.col(date_col) <= end_date)
+            return lf.collect()
+        except Exception:
+            frames = [pl.read_parquet(p) for p in files]
+            df = pl.concat(frames, how="vertical_relaxed")
+
     if date_col and date_col in df.columns:
         if start_date is not None:
             df = df.filter(pl.col(date_col) >= start_date)
@@ -405,7 +416,10 @@ def materialize_m4_domain(
         forecast_df, express_df, as_of_date=as_of_date
     )
     fe_proj = (
-        sanitize_df(pl.DataFrame(fe_rows), "symbol_details/forecast_express")
+        sanitize_df(
+            pl.DataFrame(fe_rows, infer_schema_length=None),
+            "symbol_details/forecast_express",
+        )
         if fe_rows
         else create_empty_polars_df("symbol_details/forecast_express")
     )
@@ -598,8 +612,9 @@ def _backfill_cross_section_m4_columns(
             pl.lit(None, dtype=pl.Boolean).alias("_is_delisting_period")
         )
 
-    fin_change_dates: set[date] = set()
-    if has_fin:
+    cs_symbols = set(cs["ts_code"].drop_nulls().unique().to_list())
+    fin_change_syms_by_date: dict[date, set[str]] = {}
+    if has_fin and cs_symbols:
         for fdf in (
             income_df,
             balancesheet_df,
@@ -607,13 +622,37 @@ def _backfill_cross_section_m4_columns(
             fina_indicator_df,
             dividend_df,
         ):
-            if fdf is None or fdf.is_empty():
+            if fdf is None or fdf.is_empty() or "ts_code" not in fdf.columns:
                 continue
-            for col_c in ("f_ann_date", "ann_date", "imp_ann_date", "pit_ann_date"):
-                if col_c in fdf.columns:
-                    for dv in fdf[col_c].drop_nulls().unique().to_list():
-                        if isinstance(dv, date):
-                            fin_change_dates.add(dv)
+            date_cols_present = [
+                c
+                for c in (
+                    "f_ann_date",
+                    "ann_date",
+                    "imp_ann_date",
+                    "pit_ann_date",
+                    "ex_date",
+                )
+                if c in fdf.columns
+            ]
+            if not date_cols_present:
+                continue
+            sub_fdf = fdf.select(
+                [pl.col("ts_code").cast(pl.String), *date_cols_present]
+            ).filter(pl.col("ts_code").is_in(cs_symbols))
+            if sub_fdf.is_empty():
+                continue
+            for col_c in date_cols_present:
+                pairs = (
+                    sub_fdf.select(["ts_code", col_c])
+                    .filter(pl.col(col_c).is_not_null())
+                    .unique()
+                )
+                for sym_v, dv in zip(
+                    pairs["ts_code"].to_list(), pairs[col_c].to_list()
+                ):
+                    if isinstance(dv, date):
+                        fin_change_syms_by_date.setdefault(dv, set()).add(sym_v)
 
     cs_dates = sorted(cs["trade_date"].unique().to_list())
     backfill_rows: list[dict[str, Any]] = []
@@ -623,7 +662,23 @@ def _backfill_cross_section_m4_columns(
     by_sym_bs: dict[str, dict[date, Any]] = {}
     by_sym_cf: dict[str, dict[date, Any]] = {}
     last_fin_eval_td: date | None = None
-    last_sw_l1_map: dict[str, str | None] | None = None
+    last_sw_l1_map: dict[str, str | None] = {}
+
+    def _slice_fin_df(fdf: pl.DataFrame, syms: set[str]) -> pl.DataFrame:
+        if fdf is None or fdf.is_empty() or "ts_code" not in fdf.columns:
+            return fdf
+        return fdf.filter(pl.col("ts_code").cast(pl.String).is_in(syms))
+
+    # 首次评估前先将财报/分红表按目标股集合裁小，避免无关全市场股票干扰
+    inc_scoped = _slice_fin_df(income_df, cs_symbols) if has_fin else income_df
+    bs_scoped = (
+        _slice_fin_df(balancesheet_df, cs_symbols) if has_fin else balancesheet_df
+    )
+    cf_scoped = _slice_fin_df(cashflow_df, cs_symbols) if has_fin else cashflow_df
+    fi_scoped = (
+        _slice_fin_df(fina_indicator_df, cs_symbols) if has_fin else fina_indicator_df
+    )
+    div_scoped = _slice_fin_df(dividend_df, cs_symbols) if has_fin else dividend_df
 
     for td in cs_dates:
         day_cs = cs.filter(pl.col("trade_date") == td)
@@ -635,60 +690,93 @@ def _backfill_cross_section_m4_columns(
             for r in day_rows
         }
 
-        # 仅在首次评估、期间出现新财报/分红公告、或当日行业分类变更时重算财报 PIT，其余交易日零成本复用缓存
-        need_fin_refresh = has_fin and (
-            last_fin_eval_td is None
-            or sw_l1_map != last_sw_l1_map
-            or any(last_fin_eval_td < ad <= td for ad in fin_change_dates)
-        )
-        if need_fin_refresh:
-            fin_details = {}
-            by_sym_inc = {}
-            by_sym_bs = {}
-            by_sym_cf = {}
-            _, fin_details = build_fundamentals_pit_table(
-                as_of_date=td,
-                income_df=income_df,
-                balancesheet_df=balancesheet_df,
-                cashflow_df=cashflow_df,
-                fina_indicator_df=fina_indicator_df,
-                dividend_df=dividend_df,
-                sw_l1_by_symbol=sw_l1_map,
-                dividend_data_available=ready_map.get(
-                    "dividend", not dividend_df.is_empty()
-                ),
-            )
-            inc_sel = select_pit_statement_periods(
-                income_df,
-                as_of_date=td,
-                value_cols=("revenue", "oper_cost", "n_income", "n_income_attr_p"),
-            )
-            bs_sel = select_pit_statement_periods(
-                balancesheet_df,
-                as_of_date=td,
-                value_cols=(
-                    "total_assets",
-                    "total_liab",
-                    "total_cur_assets",
-                    "total_cur_liab",
-                    "total_share",
-                ),
-            )
-            cf_sel = select_pit_statement_periods(
-                cashflow_df,
-                as_of_date=td,
-                value_cols=(
-                    "n_cashflow_act",
-                    "stot_out_inv_act",
-                    "n_incr_cash_cash_equ",
-                ),
-            )
-            for (sym, ed), rec in inc_sel.items():
-                by_sym_inc.setdefault(sym, {})[ed] = rec
-            for (sym, ed), rec in bs_sel.items():
-                by_sym_bs.setdefault(sym, {})[ed] = rec
-            for (sym, ed), rec in cf_sel.items():
-                by_sym_cf.setdefault(sym, {})[ed] = rec
+        # 按股增量刷新财报 PIT：严格对齐当日 sw_l1_map.keys()（防止未入池股提前混入或离池股残留污染 SUE 缩尾），
+        # 并直接复用 build_fundamentals_pit_table 内部已选定的期间字典（消除重复 3 次全表扫描）
+        if has_fin:
+            day_syms = set(sw_l1_map.keys())
+            dropped_syms = set(fin_details.keys()) - day_syms
+            for s_drop in dropped_syms:
+                fin_details.pop(s_drop, None)
+                by_sym_inc.pop(s_drop, None)
+                by_sym_bs.pop(s_drop, None)
+                by_sym_cf.pop(s_drop, None)
+
+            if last_fin_eval_td is None:
+                dirty_fin_syms = day_syms
+                is_full_fin = True
+            else:
+                changed_syms: set[str] = set()
+                for ad, syms in fin_change_syms_by_date.items():
+                    if last_fin_eval_td < ad <= td:
+                        changed_syms.update(syms)
+                for sym_k, sw_v in sw_l1_map.items():
+                    if sym_k not in last_sw_l1_map or last_sw_l1_map[sym_k] != sw_v:
+                        changed_syms.add(sym_k)
+                dirty_fin_syms = changed_syms & day_syms
+                is_full_fin = False
+
+            if dirty_fin_syms:
+                if is_full_fin:
+                    _, new_details = build_fundamentals_pit_table(
+                        as_of_date=td,
+                        income_df=_slice_fin_df(inc_scoped, day_syms),
+                        balancesheet_df=_slice_fin_df(bs_scoped, day_syms),
+                        cashflow_df=_slice_fin_df(cf_scoped, day_syms),
+                        fina_indicator_df=_slice_fin_df(fi_scoped, day_syms),
+                        dividend_df=_slice_fin_df(div_scoped, day_syms),
+                        sw_l1_by_symbol=sw_l1_map,
+                        dividend_data_available=ready_map.get(
+                            "dividend", not dividend_df.is_empty()
+                        ),
+                    )
+                    fin_details = new_details
+                    by_sym_inc = {
+                        s: d.get("_inc_periods", {}) for s, d in new_details.items()
+                    }
+                    by_sym_bs = {
+                        s: d.get("_bs_periods", {}) for s, d in new_details.items()
+                    }
+                    by_sym_cf = {
+                        s: d.get("_cf_periods", {}) for s, d in new_details.items()
+                    }
+                else:
+                    _, partial_details = build_fundamentals_pit_table(
+                        as_of_date=td,
+                        income_df=_slice_fin_df(inc_scoped, dirty_fin_syms),
+                        balancesheet_df=_slice_fin_df(bs_scoped, dirty_fin_syms),
+                        cashflow_df=_slice_fin_df(cf_scoped, dirty_fin_syms),
+                        fina_indicator_df=_slice_fin_df(fi_scoped, dirty_fin_syms),
+                        dividend_df=_slice_fin_df(div_scoped, dirty_fin_syms),
+                        sw_l1_by_symbol={s: sw_l1_map.get(s) for s in dirty_fin_syms},
+                        dividend_data_available=ready_map.get(
+                            "dividend", not dividend_df.is_empty()
+                        ),
+                    )
+                    for s in dirty_fin_syms:
+                        if s in partial_details:
+                            det_s = partial_details[s]
+                            fin_details[s] = det_s
+                            by_sym_inc[s] = det_s.get("_inc_periods", {})
+                            by_sym_bs[s] = det_s.get("_bs_periods", {})
+                            by_sym_cf[s] = det_s.get("_cf_periods", {})
+                        else:
+                            fin_details.pop(s, None)
+                            by_sym_inc.pop(s, None)
+                            by_sym_bs.pop(s, None)
+                            by_sym_cf.pop(s, None)
+
+            if (dirty_fin_syms or dropped_syms) and not is_full_fin and fin_details:
+                from stock_a.pro_v2.compute.financial_pit_engine import (
+                    winsorize_sue_cross_section,
+                )
+
+                winsorize_sue_cross_section(
+                    [
+                        fin_details[s]["sue_detail"]
+                        for s in sw_l1_map
+                        if s in fin_details
+                    ]
+                )
             last_fin_eval_td = td
             last_sw_l1_map = sw_l1_map
 

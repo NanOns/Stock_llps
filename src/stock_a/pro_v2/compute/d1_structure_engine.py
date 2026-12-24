@@ -638,7 +638,9 @@ def anchors_to_polars_df(
                 "reason": obs.reason if obs is not None else None,
             }
         )
-    return sanitize_df(pl.DataFrame(rows), "d1_structure_anchors")
+    return sanitize_df(
+        pl.DataFrame(rows, infer_schema_length=None), "d1_structure_anchors"
+    )
 
 
 def restore_anchors_from_polars_df(

@@ -665,7 +665,7 @@ def compute_market_thermometer_series(
         out_rows.append(cur_row)
         prev_row = cur_row
 
-    return pl.DataFrame(out_rows)
+    return pl.DataFrame(out_rows, infer_schema_length=None)
 
 
 def _build_change_summary(

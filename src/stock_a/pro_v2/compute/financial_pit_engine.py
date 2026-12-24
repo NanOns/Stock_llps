@@ -1535,6 +1535,9 @@ def build_fundamentals_pit_table(
             "sue_detail": sue_res,
             "sloan_detail": sloan_res,
             "fund_change": chg_res,
+            "_inc_periods": inc_p,
+            "_bs_periods": bs_p,
+            "_cf_periods": cf_p,
         }
 
     winsorize_sue_cross_section(sue_list)
@@ -1657,7 +1660,7 @@ def build_fundamentals_pit_table(
 
         return create_empty_polars_df("symbol_details/fundamentals_pit"), details_by_sym
 
-    return pl.DataFrame(out_rows), details_by_sym
+    return pl.DataFrame(out_rows, infer_schema_length=None), details_by_sym
 
 
 def build_fundamentals_pit_history_table(
@@ -1850,4 +1853,7 @@ def build_fundamentals_pit_history_table(
                     "sloan_accrual": None,
                 }
             )
-    return sanitize_df(pl.DataFrame(out_rows), "symbol_details/fundamentals_pit")
+    return sanitize_df(
+        pl.DataFrame(out_rows, infer_schema_length=None),
+        "symbol_details/fundamentals_pit",
+    )

@@ -869,7 +869,7 @@ def build_limit_daily_observations(
                 "is_limit_up": pl.Boolean,
             }
         )
-    return pl.DataFrame(obs_rows)
+    return pl.DataFrame(obs_rows, infer_schema_length=None)
 
 
 def build_limit_events_and_coverage(
@@ -1221,7 +1221,7 @@ def build_limit_events_and_coverage(
                 cov_records.append({"trade_date": td, "board_group": b, **d})
 
     daily_states_df = (
-        pl.DataFrame(daily_state_records)
+        pl.DataFrame(daily_state_records, infer_schema_length=None)
         if daily_state_records
         else pl.DataFrame(
             schema={
@@ -1234,11 +1234,15 @@ def build_limit_events_and_coverage(
         )
     )
     events_df = sanitize_df(
-        pl.DataFrame(event_records) if event_records else pl.DataFrame(),
+        pl.DataFrame(event_records, infer_schema_length=None)
+        if event_records
+        else pl.DataFrame(),
         "limit_events",
     )
     coverage_df = sanitize_df(
-        pl.DataFrame(cov_records) if cov_records else pl.DataFrame(),
+        pl.DataFrame(cov_records, infer_schema_length=None)
+        if cov_records
+        else pl.DataFrame(),
         "limit_board_coverage_day",
     )
     return daily_states_df, events_df, coverage_df
@@ -1350,7 +1354,9 @@ def refresh_limit_events_maturity(
                     rec["fwd_last_matured_date"] = new_last
         updated_rows.append(rec)
 
-    return sanitize_df(pl.DataFrame(updated_rows), "limit_events")
+    return sanitize_df(
+        pl.DataFrame(updated_rows, infer_schema_length=None), "limit_events"
+    )
 
 
 # ============================================================================
