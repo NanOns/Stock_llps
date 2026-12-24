@@ -17,7 +17,6 @@ import {
 import { computed, h, onMounted } from "vue";
 import { RouterView, useRoute, useRouter } from "vue-router";
 import TopBar from "./components/TopBar.vue";
-import { resolveLegacyHashRoute } from "./router/index.js";
 import { useTerminalStore } from "./stores/terminal.js";
 
 const store = useTerminalStore();
@@ -147,10 +146,6 @@ function handleMenuSelect(key) {
 
 onMounted(async () => {
   store.applyTheme(store.theme);
-  const legacy = resolveLegacyHashRoute(window.location.hash);
-  if (legacy) {
-    await router.replace(legacy);
-  }
   try {
     await store.loadCatalog();
   } catch (err) {

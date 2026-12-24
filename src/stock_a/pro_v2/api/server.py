@@ -232,7 +232,7 @@ def create_pro_v2_app(
             404,
             {
                 "ok": False,
-                "code": "V2_ONLY_MODE_ROUTE_NOT_FOUND",
+                "code": "API_NOT_FOUND",
                 "message": f"未找到接口路由：/api/{rest}",
             },
         )
