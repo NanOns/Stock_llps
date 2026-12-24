@@ -7,8 +7,10 @@ import {
   syncRouteFromHash,
   terminalState,
 } from "./stores/terminal.js";
+import LimitUpBoard from "./views/LimitUpBoard.vue";
 import OperationsCenter from "./views/OperationsCenter.vue";
 import OverviewDashboard from "./views/OverviewDashboard.vue";
+import SectorsBoard from "./views/SectorsBoard.vue";
 import StocksWorkspace from "./views/StocksWorkspace.vue";
 
 function onHashChange() {
@@ -37,6 +39,8 @@ onBeforeUnmount(() => {
     <TopBar />
     <main class="aurora-main">
       <StocksWorkspace v-if="terminalState.route === 'stocks'" />
+      <SectorsBoard v-else-if="terminalState.route === 'sectors'" />
+      <LimitUpBoard v-else-if="terminalState.route === 'limit-up'" />
       <OverviewDashboard v-else-if="terminalState.route === 'overview'" />
       <OperationsCenter v-else />
     </main>

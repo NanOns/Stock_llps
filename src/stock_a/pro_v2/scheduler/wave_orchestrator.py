@@ -29,13 +29,20 @@ from stock_a.pro_v2.client.tushare_market_fetcher import (
     normalize_ts_code,
 )
 from stock_a.pro_v2.compute.core_profile import build_daily_cross_section
+from stock_a.pro_v2.compute.limit_commonality_engine import (
+    build_limit_events_and_coverage,
+    compute_sector_limit_commonality_and_evolution,
+    refresh_limit_events_maturity,
+)
 from stock_a.pro_v2.compute.price_features import (
     DEFAULT_INCREMENTAL_WARMUP_SESSIONS,
     build_price_panel,
     compute_price_features_incremental,
     compute_price_features_panel,
 )
+from stock_a.pro_v2.compute.sector_r03_engine import build_sector_r03_and_loo
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
+from stock_a.pro_v2.lake.schemas import sanitize_df
 from stock_a.pro_v2.lake.snapshot_manager import SnapshotManager
 from stock_a.pro_v2.scheduler.pg_state import (
     connect_v2,
@@ -327,13 +334,34 @@ class WaveOrchestrator:
                         ts_codes=norm_codes,
                     )
                     price_feats = compute_price_features_panel(base_panel)
-                    cross_section, _ = build_daily_cross_section(
+                    cross_section, extended_cs = build_daily_cross_section(
                         price_features_df=price_feats,
                         stock_basic_df=stock_basic_df,
                         daily_basic_df=basic_all,
                         namechange_df=namechange_df,
                         sw_members_df=sw_mem_df,
                         trade_cal_df=cal_df,
+                    )
+                    stk_limit_all = _read_raw_yearly(
+                        raw_root, "stk_limit", start_date=start_date, end_date=end_date
+                    )
+                    (
+                        cross_section,
+                        limit_events_df,
+                        limit_cov_df,
+                        sector_metrics_df,
+                        r03_baskets_df,
+                    ) = self._run_limit_and_sector_pipeline(
+                        price_features_df=price_feats,
+                        cross_section_df=cross_section,
+                        extended_cs_df=extended_cs,
+                        stock_basic_df=stock_basic_df,
+                        sw_members_df=sw_mem_df,
+                        stk_limit_df=stk_limit_all,
+                        trade_cal_df=cal_df,
+                        as_of_date=end_date,
+                        prior_baskets_df=None,
+                        target_dates=None,
                     )
 
                     latest_td = self._resolve_latest_ready_date(
@@ -344,6 +372,10 @@ class WaveOrchestrator:
                         "dims/stock_basic": stock_basic_df,
                         "price_features_by_sym": price_feats,
                         "daily_cross_section": cross_section,
+                        "limit_events": limit_events_df,
+                        "limit_board_coverage_day": limit_cov_df,
+                        "sector_daily_metrics": sector_metrics_df,
+                        "r03_frozen_baskets": r03_baskets_df,
                     }
                     if not namechange_df.is_empty():
                         payloads["dims/namechange"] = namechange_df
@@ -671,13 +703,72 @@ class WaveOrchestrator:
                     dirty_dates_list = sorted(
                         dirty_feats["trade_date"].unique().to_list()
                     )
-                    dirty_cs, _ = build_daily_cross_section(
+                    # 保留完整预热窗口的 extended_cs 供 10-14 历史 ST/Seed/LOO/演化基准使用，落盘时再按 dirty_dates_list 过滤
+                    full_cs_win, full_ext_cs_win = build_daily_cross_section(
                         price_features_df=all_feats,
                         stock_basic_df=stock_basic_df,
                         daily_basic_df=basic_win,
                         namechange_df=namechange_df,
                         sw_members_df=sw_mem_df,
                         trade_cal_df=cal_df,
+                        target_dates=None,
+                    )
+                    stk_limit_win = _read_raw_yearly(
+                        raw_root,
+                        "stk_limit",
+                        start_date=warmup_start,
+                        end_date=compute_end_date,
+                    )
+                    prior_baskets: pl.DataFrame | None = None
+                    prev_bk_root = (
+                        self.config.snapshots_root
+                        / active.active_snapshot_dir
+                        / "r03_frozen_baskets"
+                    )
+                    if prev_bk_root.is_dir():
+                        bk_files = sorted(prev_bk_root.glob("year=*/part.parquet"))
+                        if bk_files:
+                            prior_baskets = (
+                                pl.scan_parquet([str(p) for p in bk_files])
+                                .filter(pl.col("trade_date") < earliest_dirty)
+                                .collect()
+                            )
+                    # 读取上一快照中未全成熟的历史涨停事件（跨年支持），随本次补日自动刷新远期成熟收益
+                    prior_unmatured_events: pl.DataFrame | None = None
+                    prev_ev_root = (
+                        self.config.snapshots_root
+                        / active.active_snapshot_dir
+                        / "limit_events"
+                    )
+                    if prev_ev_root.is_dir():
+                        ev_files = sorted(prev_ev_root.glob("year=*/part.parquet"))
+                        if ev_files:
+                            prior_unmatured_events = (
+                                pl.scan_parquet([str(p) for p in ev_files])
+                                .filter(
+                                    (pl.col("trade_date") < earliest_dirty)
+                                    & (pl.col("is_limit_up") == True)  # noqa: E712
+                                    & (pl.col("fwd_maturity_mask") < 63)
+                                )
+                                .collect()
+                            )
+                    (
+                        dirty_cs,
+                        dirty_limit_events,
+                        dirty_limit_cov,
+                        dirty_sector_metrics,
+                        dirty_r03_baskets,
+                    ) = self._run_limit_and_sector_pipeline(
+                        price_features_df=all_feats,
+                        cross_section_df=full_cs_win,
+                        extended_cs_df=full_ext_cs_win,
+                        stock_basic_df=stock_basic_df,
+                        sw_members_df=sw_mem_df,
+                        stk_limit_df=stk_limit_win,
+                        trade_cal_df=cal_df,
+                        as_of_date=compute_end_date,
+                        prior_baskets_df=prior_baskets,
+                        prior_unmatured_events_df=prior_unmatured_events,
                         target_dates=dirty_dates_list,
                     )
 
@@ -687,6 +778,10 @@ class WaveOrchestrator:
                             "dims/trade_cal": cal_df,
                             "price_features_by_sym": dirty_feats,
                             "daily_cross_section": dirty_cs,
+                            "limit_events": dirty_limit_events,
+                            "limit_board_coverage_day": dirty_limit_cov,
+                            "sector_daily_metrics": dirty_sector_metrics,
+                            "r03_frozen_baskets": dirty_r03_baskets,
                         },
                         write_mode="UPSERT_DATES",
                         latest_trade_date=latest_td,
@@ -800,6 +895,151 @@ class WaveOrchestrator:
             .sort("trade_date")["trade_date"]
             .to_list()
         )
+
+    def _run_limit_and_sector_pipeline(
+        self,
+        *,
+        price_features_df: pl.DataFrame,
+        cross_section_df: pl.DataFrame,
+        extended_cs_df: pl.DataFrame,
+        stock_basic_df: pl.DataFrame,
+        sw_members_df: pl.DataFrame,
+        stk_limit_df: pl.DataFrame,
+        trade_cal_df: pl.DataFrame,
+        as_of_date: date,
+        prior_baskets_df: pl.DataFrame | None,
+        prior_unmatured_events_df: pl.DataFrame | None = None,
+        target_dates: list[date] | None,
+    ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+        """统一执行工作项 10-14：涨停四态/事件/覆盖 + 申万 PIT 共性演化 + R03 Native/LOO/Rotation，并回填日截面。"""
+        daily_states, limit_events, limit_cov = build_limit_events_and_coverage(
+            price_features_df=price_features_df,
+            stock_basic_df=stock_basic_df,
+            trade_cal_df=trade_cal_df,
+            cross_section_df=extended_cs_df,
+            stk_limit_df=stk_limit_df,
+            regime_calendar=self.config.regime_calendar,
+            as_of_date=as_of_date,
+        )
+        comm_df = compute_sector_limit_commonality_and_evolution(
+            daily_limit_states_df=daily_states,
+            limit_events_df=limit_events,
+            limit_board_coverage_df=limit_cov,
+            stock_basic_df=stock_basic_df,
+            cross_section_df=extended_cs_df,
+            sw_members_df=sw_members_df,
+            trade_cal_df=trade_cal_df,
+        )
+        sector_metrics, r03_baskets, stock_loo = build_sector_r03_and_loo(
+            price_features_df=price_features_df,
+            cross_section_df=extended_cs_df,
+            sw_members_df=sw_members_df,
+            trade_cal_df=trade_cal_df,
+            limit_commonality_df=comm_df,
+            prior_baskets_df=prior_baskets_df,
+            target_dates=target_dates,
+        )
+
+        # 回填 daily_cross_section 的涨跌停价与 LOO 字段
+        cs = cross_section_df
+        if not cs.is_empty():
+            if not daily_states.is_empty():
+                lim_cols = daily_states.select(
+                    [
+                        pl.col("trade_date"),
+                        pl.col("ts_code").cast(pl.String),
+                        pl.col("up_limit").alias("_up_limit"),
+                        pl.col("down_limit").alias("_down_limit"),
+                    ]
+                )
+                cs = (
+                    cs.with_columns(pl.col("ts_code").cast(pl.String))
+                    .join(lim_cols, on=["trade_date", "ts_code"], how="left")
+                    .with_columns(
+                        [
+                            pl.coalesce(["_up_limit", "up_limit"]).alias("up_limit"),
+                            pl.coalesce(["_down_limit", "down_limit"]).alias(
+                                "down_limit"
+                            ),
+                        ]
+                    )
+                    .drop(["_up_limit", "_down_limit"])
+                )
+            if not stock_loo.is_empty():
+                loo_cols = stock_loo.select(
+                    [
+                        pl.col("trade_date"),
+                        pl.col("ts_code").cast(pl.String),
+                        pl.col("sw_l2_loo_confirmed_raw").alias("_loo_conf"),
+                        pl.col("r03_support_sector_code").alias("_r03_sec"),
+                        pl.col("r03_support_level").alias("_r03_lvl"),
+                        pl.col("r03_loo_qual_tier").alias("_r03_tier"),
+                    ]
+                )
+                cs = (
+                    cs.with_columns(pl.col("ts_code").cast(pl.String))
+                    .join(loo_cols, on=["trade_date", "ts_code"], how="left")
+                    .with_columns(
+                        [
+                            pl.coalesce(["_loo_conf", "sw_l2_loo_confirmed_raw"]).alias(
+                                "sw_l2_loo_confirmed_raw"
+                            ),
+                            pl.coalesce(["_r03_sec", "r03_support_sector_code"]).alias(
+                                "r03_support_sector_code"
+                            ),
+                            pl.coalesce(["_r03_lvl", "r03_support_level"]).alias(
+                                "r03_support_level"
+                            ),
+                            pl.coalesce(["_r03_tier", "r03_loo_qual_tier"]).alias(
+                                "r03_loo_qual_tier"
+                            ),
+                        ]
+                    )
+                    .drop(["_loo_conf", "_r03_sec", "_r03_lvl", "_r03_tier"])
+                )
+            cs = sanitize_df(cs, "daily_cross_section")
+
+        if target_dates is not None:
+            t_list = list(target_dates)
+            if not cs.is_empty():
+                cs = sanitize_df(
+                    cs.filter(pl.col("trade_date").is_in(t_list)),
+                    "daily_cross_section",
+                )
+            if not limit_events.is_empty():
+                limit_events = sanitize_df(
+                    limit_events.filter(pl.col("trade_date").is_in(t_list)),
+                    "limit_events",
+                )
+            # 合并刷新后的历史未成熟涨停事件（仅补写新成熟期限，冻结出生事实）
+            if (
+                prior_unmatured_events_df is not None
+                and not prior_unmatured_events_df.is_empty()
+            ):
+                refreshed_hist = refresh_limit_events_maturity(
+                    existing_events_df=prior_unmatured_events_df,
+                    price_features_df=price_features_df,
+                    trade_cal_df=trade_cal_df,
+                    as_of_date=as_of_date,
+                )
+                if not refreshed_hist.is_empty():
+                    limit_events = sanitize_df(
+                        pl.concat(
+                            [refreshed_hist, limit_events], how="vertical_relaxed"
+                        ).unique(
+                            subset=["trade_date", "ts_code"],
+                            keep="last",
+                            maintain_order=True,
+                        ),
+                        "limit_events",
+                    )
+            if not limit_cov.is_empty():
+                limit_cov = sanitize_df(
+                    limit_cov.filter(pl.col("trade_date").is_in(t_list)),
+                    "limit_board_coverage_day",
+                )
+
+        return cs, limit_events, limit_cov, sector_metrics, r03_baskets
 
     def _fetch_and_record_w0_w1_for_date(
         self,

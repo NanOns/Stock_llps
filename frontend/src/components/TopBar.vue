@@ -22,6 +22,8 @@ let searchCtrl = null;
 
 const navTabs = [
   { key: "stocks", label: "行情与K线" },
+  { key: "sectors", label: "行业板块" },
+  { key: "limit-up", label: "涨停复盘" },
   { key: "overview", label: "驾驶舱" },
   { key: "daily", route: "operations", opsTab: "daily", label: "一键补日" },
   { key: "initialize", route: "operations", opsTab: "initialize", label: "初始化" },

@@ -523,13 +523,18 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
     "r03_frozen_baskets": _s(
         "trade_date:date event_id:str sector_level:cat sector_code:cat ts_code:cat "
         "birth_date:date birth_price_source:cat suspend_quote_age:i32 "
-        "seed_benchmark_ret:f64 basket_benchmark_ret:f64 is_event_active:bool"
+        "weight:f64 b_price:f64 p_price:f64 in_s0_seed:bool in_u0_up:bool in_h0_strong:bool "
+        "seed_benchmark_ret:f64 basket_benchmark_ret:f64 is_event_active:bool "
+        "rotation_state:cat eval_age:i32 market_age:i32 accepted_once:bool "
+        "out_neg_streak:i32 prev_mature_true:bool rearm_ready:bool last_dq5:f64"
     ),
     "limit_events": _s(
-        "trade_date:date ts_code:cat board_group:cat is_st:bool limit_regime_status:cat up_limit:f64 down_limit:f64 "
-        "raw_close:f64 is_limit_up:bool is_limit_down:bool is_broken_limit_up:bool is_one_word_up:bool streak_days:i32 "
-        "prior_pattern:cat fwd_ret_1d:f64 fwd_ret_3d:f64 fwd_ret_5d:f64 fwd_ret_10d:f64 fwd_ret_20d:f64 fwd_ret_30d:f64 "
-        "fwd_maturity_status:cat fwd_last_matured_date:date"
+        "trade_date:date ts_code:cat board_group:cat is_st:bool limit_regime_status:cat limit_reason:str "
+        "up_limit:f64 down_limit:f64 raw_close:f64 is_limit_up:bool is_limit_down:bool "
+        "is_broken_limit_up:bool is_one_word_up:bool streak_days:i32 streak_status:cat "
+        "sw_l2_code:cat prior_pattern:cat pre_ret5:f64 pre_pos20:f64 "
+        "fwd_ret_1d:f64 fwd_ret_3d:f64 fwd_ret_5d:f64 fwd_ret_10d:f64 fwd_ret_20d:f64 fwd_ret_30d:f64 "
+        "fwd_maturity_mask:u8 fwd_maturity_status:cat fwd_last_matured_date:date"
     ),
     "limit_board_coverage_day": _s(
         "trade_date:date board_group:cat n_total:i32 k_limit_up:i32 n_total_ex_st:i32 k_limit_up_ex_st:i32 "
@@ -537,9 +542,14 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
     ),
     "sector_daily_metrics": _s(
         "trade_date:date sector_level:cat sector_code:cat sector_name:str member_count:i32 active_count:i32 "
-        "wilson_lower:f64 qual_tier:cat rotation_state:cat has_suspended_birth_member:bool overlap_score:f64 "
+        "rs5_pct:f64 rs20_pct:f64 breadth:f64 ma20_width:f64 top1_concentration:f64 "
+        "wilson_lower:f64 qual_tier:cat rotation_state:cat has_suspended_birth_member:bool "
+        "overlap_score:f64 overlap_conflict_count:i32 "
         "limit_up_count:i32 limit_up_count_ex_st:i32 expected_limit_up:f64 excess_limit_up:f64 "
-        "commonality_lift:f64 commonality_lift_ex_st:f64 evolution_streak_days:i32 "
+        "expected_limit_up_ex_st:f64 excess_limit_up_ex_st:f64 "
+        "commonality_lift:f64 commonality_lift_ex_st:f64 "
+        "evolution_continued:i32 evolution_added:i32 evolution_left:i32 "
+        "evolution_migrated_in:i32 evolution_migrated_out:i32 evolution_streak_days:i32 "
         "moneyflow_net_yuan:f64 median_pe_ttm_pct5y:f64"
     ),
     "tdx_gn_today_only": _s("observed_date:date gn_code:cat gn_name:str ts_code:cat"),

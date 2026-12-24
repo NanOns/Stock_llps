@@ -82,6 +82,10 @@ export function syncRouteFromHash() {
   if (sym) terminalState.selectedSymbol = sym;
   if (path === "overview") {
     terminalState.route = "overview";
+  } else if (path === "sectors") {
+    terminalState.route = "sectors";
+  } else if (path === "limit-up") {
+    terminalState.route = "limit-up";
   } else if (path === "initialize" || path === "daily" || path === "diagnostics") {
     terminalState.route = "operations";
     terminalState.opsTab = path;

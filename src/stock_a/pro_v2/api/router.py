@@ -135,6 +135,10 @@ class ProV2ApiRouter:
                     return 200, self._get_stock_kline(query)
                 if path == "/api/v2/stock/profile":
                     return 200, self._get_stock_profile(query)
+                if path == "/api/v2/limit-up/board":
+                    return 200, self._get_limit_up_board(query)
+                if path == "/api/v2/sectors/board":
+                    return 200, self._get_sectors_board(query)
                 if path == "/api/v2/initialize/status":
                     return 200, self.orchestrator.get_initialize_status()
                 if path == "/api/v2/jobs/runs":
@@ -786,6 +790,421 @@ class ProV2ApiRouter:
                     "total": total,
                     "page": page,
                     "page_size": page_size,
+                },
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=eff_date,
+            )
+
+    # ---------- GET /api/v2/limit-up/board ----------
+    def _get_limit_up_board(self, query: dict[str, str]) -> dict[str, Any]:
+        """涨停板汇总、双 ST 覆盖、事件下钻（1..30 期限截断防穿越）与分制度行业共性。"""
+        td = _parse_date_param(query.get("trade_date"), "trade_date")
+        as_of_param = _parse_date_param(query.get("as_of_date"), "as_of_date")
+        horizon = _parse_int_param(query.get("horizon"), 5, min_value=1, max_value=30)
+        exclude_st = _parse_bool_param(query.get("exclude_st"), default=False)
+        board_group = (query.get("board_group") or "").strip().upper() or None
+        raw_sym = (query.get("ts_code") or "").strip()
+        ts_code = normalize_ts_code(raw_sym) if raw_sym else None
+
+        with self.reader.leased_cursor() as leased:
+            eff_date = td or leased.latest_trade_date
+            # 防穿越截断日：显式传 as_of_date 则按该观察日截断；未传则默认取 latest_trade_date（查历史出生日可见已成熟收益）
+            eff_as_of = as_of_param or leased.latest_trade_date or eff_date
+            if eff_date is None:
+                return build_v2_envelope(
+                    {
+                        "state": "LEGALLY_EMPTY",
+                        "coverage": [],
+                        "events": [],
+                        "commonality": [],
+                    },
+                    snapshot_seq=leased.snapshot_seq,
+                    trade_date=None,
+                )
+
+            cov_src = leased.read_parquet_sql("limit_board_coverage_day")
+            ev_src = leased.read_parquet_sql("limit_events")
+            sec_src = leased.read_parquet_sql("sector_daily_metrics")
+            sb_src = leased.read_parquet_sql("dims/stock_basic")
+            cal_src = leased.read_parquet_sql("dims/trade_cal")
+
+            cov_rows = leased.cursor.execute(
+                f"""
+                SELECT board_group, n_total, k_limit_up, n_total_ex_st, k_limit_up_ex_st,
+                       st_limit_up_count, excluded_st, touched_not_closed,
+                       limit_data_missing, unknown_outside_roster
+                FROM {cov_src}
+                WHERE trade_date = ?
+                ORDER BY board_group ASC
+                """,
+                [eff_date],
+            ).fetchall()
+            coverage = [
+                {
+                    "board_group": str(r[0]),
+                    "n_total": int(r[1] or 0),
+                    "k_limit_up": int(r[2] or 0),
+                    "n_total_ex_st": int(r[3] or 0),
+                    "k_limit_up_ex_st": int(r[4] or 0),
+                    "st_limit_up_count": int(r[5] or 0),
+                    "excluded_st": int(r[6] or 0),
+                    "touched_not_closed": int(r[7] or 0),
+                    "limit_data_missing": int(r[8] or 0),
+                    "unknown_outside_roster": int(r[9] or 0),
+                }
+                for r in cov_rows
+            ]
+
+            # 按 eff_as_of 截断计算有效已过交易日数，严格隐藏 > eff_as_of 才成熟的未来收益
+            cal_rows = leased.cursor.execute(
+                f"""
+                SELECT DISTINCT trade_date
+                FROM {cal_src}
+                WHERE is_open = 1 AND trade_date <= ?
+                ORDER BY trade_date ASC
+                """,
+                [eff_as_of],
+            ).fetchall()
+            open_dates = [r[0] for r in cal_rows]
+            sess_idx = {d: i for i, d in enumerate(open_dates)}
+            as_of_idx = sess_idx.get(eff_as_of)
+            if as_of_idx is None and open_dates:
+                as_of_idx = len(open_dates) - 1
+
+            where_parts = ["CAST(e.trade_date AS DATE) = ?"]
+            params: list[Any] = [eff_date]
+            if exclude_st:
+                where_parts.append("(e.is_st IS NULL OR e.is_st = FALSE)")
+            if board_group:
+                where_parts.append("CAST(e.board_group AS VARCHAR) = ?")
+                params.append(board_group)
+            if ts_code:
+                where_parts.append("CAST(e.ts_code AS VARCHAR) = ?")
+                params.append(ts_code)
+
+            ev_rows = leased.cursor.execute(
+                f"""
+                SELECT e.trade_date, e.ts_code, sb.name, e.board_group, e.is_st,
+                       e.limit_regime_status, e.limit_reason, e.up_limit, e.down_limit,
+                       e.raw_close, e.is_limit_up, e.is_limit_down,
+                       e.is_broken_limit_up, e.is_one_word_up,
+                       e.streak_days, e.streak_status, e.sw_l2_code,
+                       e.prior_pattern, e.pre_ret5, e.pre_pos20,
+                       e.fwd_ret_1d, e.fwd_ret_3d, e.fwd_ret_5d,
+                       e.fwd_ret_10d, e.fwd_ret_20d, e.fwd_ret_30d,
+                       e.fwd_maturity_mask, e.fwd_maturity_status, e.fwd_last_matured_date
+                FROM {ev_src} e
+                LEFT JOIN {sb_src} sb ON CAST(e.ts_code AS VARCHAR) = CAST(sb.ts_code AS VARCHAR)
+                WHERE {" AND ".join(where_parts)}
+                ORDER BY e.is_limit_up DESC NULLS LAST, e.streak_days DESC NULLS LAST, e.ts_code ASC
+                LIMIT 500
+                """,
+                params,
+            ).fetchall()
+
+            events = []
+            for r in ev_rows:
+                ev_dt = r[0]
+                ev_idx = sess_idx.get(ev_dt)
+                avail_sessions = (
+                    max(0, as_of_idx - ev_idx)
+                    if (as_of_idx is not None and ev_idx is not None)
+                    else 0
+                )
+                fwd_map = {
+                    1: _clean_num(r[20]) if avail_sessions >= 1 else None,
+                    3: _clean_num(r[21]) if avail_sessions >= 3 else None,
+                    5: _clean_num(r[22]) if avail_sessions >= 5 else None,
+                    10: _clean_num(r[23]) if avail_sessions >= 10 else None,
+                    20: _clean_num(r[24]) if avail_sessions >= 20 else None,
+                    30: _clean_num(r[25]) if avail_sessions >= 30 else None,
+                }
+                vis_mask = 0
+                for bit_i, h_val in enumerate((1, 3, 5, 10, 20, 30)):
+                    if avail_sessions >= h_val:
+                        vis_mask |= 1 << bit_i
+                vis_status = (
+                    "NOT_APPLICABLE"
+                    if r[10] is not True
+                    else "NOT_DUE"
+                    if vis_mask == 0
+                    else "ALL_MATURED"
+                    if vis_mask == 63
+                    else "PARTIAL_MATURED"
+                )
+                events.append(
+                    {
+                        "trade_date": ev_dt.isoformat() if ev_dt else None,
+                        "ts_code": str(r[1]),
+                        "code": _pure_code(str(r[1])),
+                        "name": str(r[2]) if r[2] else str(r[1]),
+                        "board_group": str(r[3]) if r[3] else None,
+                        "is_st": bool(r[4]) if r[4] is not None else None,
+                        "limit_regime_status": str(r[5]) if r[5] else None,
+                        "limit_reason": str(r[6]) if r[6] else None,
+                        "up_limit": _clean_num(r[7]),
+                        "down_limit": _clean_num(r[8]),
+                        "raw_close": _clean_num(r[9]),
+                        "is_limit_up": bool(r[10]) if r[10] is not None else None,
+                        "is_limit_down": bool(r[11]) if r[11] is not None else None,
+                        "is_broken_limit_up": bool(r[12])
+                        if r[12] is not None
+                        else None,
+                        "is_one_word_up": bool(r[13]) if r[13] is not None else None,
+                        "streak_days": int(r[14]) if r[14] is not None else None,
+                        "streak_status": str(r[15]) if r[15] else None,
+                        "sw_l2_code": str(r[16]) if r[16] else None,
+                        "prior_pattern": str(r[17]) if r[17] else None,
+                        "pre_ret5": _clean_num(r[18]),
+                        "pre_pos20": _clean_num(r[19]),
+                        "fwd_ret_1d": fwd_map[1],
+                        "fwd_ret_3d": fwd_map[3],
+                        "fwd_ret_5d": fwd_map[5],
+                        "fwd_ret_10d": fwd_map[10],
+                        "fwd_ret_20d": fwd_map[20],
+                        "fwd_ret_30d": fwd_map[30],
+                        "fwd_maturity_mask": vis_mask,
+                        "fwd_maturity_status": vis_status,
+                        "selected_horizon": horizon,
+                    }
+                )
+
+            lift_col = "commonality_lift_ex_st" if exclude_st else "commonality_lift"
+            comm_rows = leased.cursor.execute(
+                f"""
+                SELECT sector_code, sector_name, member_count,
+                       limit_up_count, limit_up_count_ex_st,
+                       expected_limit_up, excess_limit_up,
+                       expected_limit_up_ex_st, excess_limit_up_ex_st,
+                       commonality_lift, commonality_lift_ex_st,
+                       evolution_continued, evolution_added, evolution_left,
+                       evolution_migrated_in, evolution_migrated_out, evolution_streak_days
+                FROM {sec_src}
+                WHERE trade_date = ? AND CAST(sector_level AS VARCHAR) = 'L2'
+                  AND COALESCE(limit_up_count, 0) > 0
+                ORDER BY {lift_col} DESC NULLS LAST, limit_up_count DESC NULLS LAST, sector_code ASC
+                LIMIT 100
+                """,
+                [eff_date],
+            ).fetchall()
+            commonality = [
+                {
+                    "sector_code": str(r[0]),
+                    "sector_name": str(r[1]) if r[1] else str(r[0]),
+                    "member_count": int(r[2] or 0),
+                    "limit_up_count": int(r[3] or 0),
+                    "limit_up_count_ex_st": int(r[4] or 0),
+                    "expected_limit_up": _clean_num(r[5]),
+                    "excess_limit_up": _clean_num(r[6]),
+                    "expected_limit_up_ex_st": _clean_num(r[7]),
+                    "excess_limit_up_ex_st": _clean_num(r[8]),
+                    "commonality_lift": _clean_num(r[9]),
+                    "commonality_lift_ex_st": _clean_num(r[10]),
+                    "evolution_continued": int(r[11]) if r[11] is not None else None,
+                    "evolution_added": int(r[12]) if r[12] is not None else None,
+                    "evolution_left": int(r[13]) if r[13] is not None else None,
+                    "evolution_migrated_in": int(r[14]) if r[14] is not None else None,
+                    "evolution_migrated_out": int(r[15]) if r[15] is not None else None,
+                    "evolution_streak_days": int(r[16]) if r[16] is not None else None,
+                }
+                for r in comm_rows
+            ]
+
+            return build_v2_envelope(
+                {
+                    "state": "READY"
+                    if (coverage or events or commonality)
+                    else "LEGALLY_EMPTY",
+                    "as_of_date": eff_as_of.isoformat() if eff_as_of else None,
+                    "exclude_st": exclude_st,
+                    "horizon": horizon,
+                    "coverage": coverage,
+                    "events": events,
+                    "commonality": commonality,
+                },
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=eff_date,
+            )
+
+    # ---------- GET /api/v2/sectors/board ----------
+    def _get_sectors_board(self, query: dict[str, str]) -> dict[str, Any]:
+        """申万 L1/L2/L3 行业强度、Wilson/三档资格、轮动状态、冻结篮子下钻与指定股 LOO 下钻。"""
+        td = _parse_date_param(query.get("trade_date"), "trade_date")
+        level = (query.get("sector_level") or "L2").strip().upper()
+        if level not in {"L1", "L2", "L3"}:
+            raise ValueError("sector_level 必须为 L1 / L2 / L3")
+        sector_code = (query.get("sector_code") or "").strip() or None
+        raw_sym = (query.get("ts_code") or "").strip()
+        ts_code = normalize_ts_code(raw_sym) if raw_sym else None
+
+        with self.reader.leased_cursor() as leased:
+            eff_date = td or leased.latest_trade_date
+            if eff_date is None:
+                return build_v2_envelope(
+                    {
+                        "state": "LEGALLY_EMPTY",
+                        "sector_level": level,
+                        "sectors": [],
+                        "frozen_basket": [],
+                        "stock_loo": None,
+                    },
+                    snapshot_seq=leased.snapshot_seq,
+                    trade_date=None,
+                )
+
+            sec_src = leased.read_parquet_sql("sector_daily_metrics")
+            bk_src = leased.read_parquet_sql("r03_frozen_baskets")
+            cs_src = leased.read_parquet_sql("daily_cross_section")
+            sb_src = leased.read_parquet_sql("dims/stock_basic")
+
+            sec_where = ["trade_date = ?", "CAST(sector_level AS VARCHAR) = ?"]
+            sec_params: list[Any] = [eff_date, level]
+            if sector_code:
+                sec_where.append("CAST(sector_code AS VARCHAR) = ?")
+                sec_params.append(sector_code)
+
+            sec_rows = leased.cursor.execute(
+                f"""
+                SELECT sector_code, sector_name, member_count, active_count,
+                       rs5_pct, rs20_pct, breadth, ma20_width, top1_concentration,
+                       wilson_lower, qual_tier, rotation_state,
+                       has_suspended_birth_member, overlap_score, overlap_conflict_count,
+                       limit_up_count, limit_up_count_ex_st,
+                       expected_limit_up, excess_limit_up, commonality_lift, commonality_lift_ex_st,
+                       evolution_continued, evolution_added, evolution_left,
+                       evolution_migrated_in, evolution_migrated_out, evolution_streak_days,
+                       median_pe_ttm_pct5y
+                FROM {sec_src}
+                WHERE {" AND ".join(sec_where)}
+                ORDER BY
+                    CASE CAST(qual_tier AS VARCHAR)
+                        WHEN 'CONFIRMED' THEN 1
+                        WHEN 'WARM' THEN 2
+                        WHEN 'PREWATCH' THEN 3
+                        WHEN 'NONE' THEN 4
+                        ELSE 5
+                    END ASC,
+                    rs20_pct DESC NULLS LAST,
+                    wilson_lower DESC NULLS LAST,
+                    sector_code ASC
+                """,
+                sec_params,
+            ).fetchall()
+            sectors = [
+                {
+                    "sector_code": str(r[0]),
+                    "sector_name": str(r[1]) if r[1] else str(r[0]),
+                    "member_count": int(r[2] or 0),
+                    "active_count": int(r[3] or 0),
+                    "rs5_pct": _clean_num(r[4]),
+                    "rs20_pct": _clean_num(r[5]),
+                    "breadth": _clean_num(r[6]),
+                    "ma20_width": _clean_num(r[7]),
+                    "top1_concentration": _clean_num(r[8]),
+                    "wilson_lower": _clean_num(r[9]),
+                    "qual_tier": str(r[10]) if r[10] else "UNKNOWN",
+                    "rotation_state": str(r[11]) if r[11] else "NONE",
+                    "has_suspended_birth_member": bool(r[12])
+                    if r[12] is not None
+                    else False,
+                    "overlap_score": _clean_num(r[13]),
+                    "overlap_conflict_count": int(r[14] or 0),
+                    "limit_up_count": int(r[15]) if r[15] is not None else None,
+                    "limit_up_count_ex_st": int(r[16]) if r[16] is not None else None,
+                    "expected_limit_up": _clean_num(r[17]),
+                    "excess_limit_up": _clean_num(r[18]),
+                    "commonality_lift": _clean_num(r[19]),
+                    "commonality_lift_ex_st": _clean_num(r[20]),
+                    "evolution_continued": int(r[21]) if r[21] is not None else None,
+                    "evolution_added": int(r[22]) if r[22] is not None else None,
+                    "evolution_left": int(r[23]) if r[23] is not None else None,
+                    "evolution_migrated_in": int(r[24]) if r[24] is not None else None,
+                    "evolution_migrated_out": int(r[25]) if r[25] is not None else None,
+                    "evolution_streak_days": int(r[26]) if r[26] is not None else None,
+                    "median_pe_ttm_pct5y": _clean_num(r[27]),
+                }
+                for r in sec_rows
+            ]
+
+            frozen_basket = []
+            if sector_code:
+                bk_rows = leased.cursor.execute(
+                    f"""
+                    SELECT b.event_id, b.ts_code, sb.name, b.birth_date, b.birth_price_source,
+                           b.suspend_quote_age, b.weight, b.b_price, b.p_price,
+                           b.in_s0_seed, b.in_u0_up, b.in_h0_strong,
+                           b.seed_benchmark_ret, b.basket_benchmark_ret,
+                           b.is_event_active, b.rotation_state, b.eval_age, b.accepted_once
+                    FROM {bk_src} b
+                    LEFT JOIN {sb_src} sb ON CAST(b.ts_code AS VARCHAR) = CAST(sb.ts_code AS VARCHAR)
+                    WHERE b.trade_date = ? AND CAST(b.sector_level AS VARCHAR) = ?
+                      AND CAST(b.sector_code AS VARCHAR) = ?
+                    ORDER BY b.ts_code ASC
+                    """,
+                    [eff_date, level, sector_code],
+                ).fetchall()
+                frozen_basket = [
+                    {
+                        "event_id": str(r[0]),
+                        "ts_code": str(r[1]),
+                        "code": _pure_code(str(r[1])),
+                        "name": str(r[2]) if r[2] else str(r[1]),
+                        "birth_date": r[3].isoformat() if r[3] else None,
+                        "birth_price_source": str(r[4]) if r[4] else None,
+                        "suspend_quote_age": int(r[5] or 0),
+                        "weight": _clean_num(r[6]),
+                        "b_price": _clean_num(r[7]),
+                        "p_price": _clean_num(r[8]),
+                        "in_s0_seed": bool(r[9]) if r[9] is not None else None,
+                        "in_u0_up": bool(r[10]) if r[10] is not None else None,
+                        "in_h0_strong": bool(r[11]) if r[11] is not None else None,
+                        "formation_r": _clean_num(r[12]),
+                        "post_r": _clean_num(r[13]),
+                        "is_event_active": bool(r[14]) if r[14] is not None else False,
+                        "rotation_state": str(r[15]) if r[15] else None,
+                        "eval_age": int(r[16]) if r[16] is not None else None,
+                        "accepted_once": bool(r[17]) if r[17] is not None else False,
+                    }
+                    for r in bk_rows
+                ]
+
+            stock_loo = None
+            if ts_code:
+                loo_row = leased.cursor.execute(
+                    f"""
+                    SELECT cs.ts_code, sb.name, cs.sw_l1_code, cs.sw_l2_code, cs.sw_l3_code,
+                           cs.sw_l2_loo_confirmed_raw, cs.r03_support_sector_code,
+                           cs.r03_support_level, cs.r03_loo_qual_tier
+                    FROM {cs_src} cs
+                    LEFT JOIN {sb_src} sb ON CAST(cs.ts_code AS VARCHAR) = CAST(sb.ts_code AS VARCHAR)
+                    WHERE cs.trade_date = ? AND CAST(cs.ts_code AS VARCHAR) = ?
+                    LIMIT 1
+                    """,
+                    [eff_date, ts_code],
+                ).fetchone()
+                if loo_row is not None:
+                    stock_loo = {
+                        "ts_code": str(loo_row[0]),
+                        "code": _pure_code(str(loo_row[0])),
+                        "name": str(loo_row[1]) if loo_row[1] else str(loo_row[0]),
+                        "sw_l1_code": str(loo_row[2]) if loo_row[2] else None,
+                        "sw_l2_code": str(loo_row[3]) if loo_row[3] else None,
+                        "sw_l3_code": str(loo_row[4]) if loo_row[4] else None,
+                        "sw_l2_loo_confirmed_raw": _clean_num(loo_row[5]),
+                        "r03_support_sector_code": str(loo_row[6])
+                        if loo_row[6]
+                        else None,
+                        "r03_support_level": str(loo_row[7]) if loo_row[7] else None,
+                        "r03_loo_qual_tier": str(loo_row[8]) if loo_row[8] else None,
+                    }
+
+            return build_v2_envelope(
+                {
+                    "state": "READY" if sectors else "LEGALLY_EMPTY",
+                    "sector_level": level,
+                    "sectors": sectors,
+                    "frozen_basket": frozen_basket,
+                    "stock_loo": stock_loo,
                 },
                 snapshot_seq=leased.snapshot_seq,
                 trade_date=eff_date,
