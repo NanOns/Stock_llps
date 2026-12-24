@@ -5,8 +5,8 @@
   "init_start_dates": {
     "fundamentals_start": "2018-01-01",
     "dividend_start": "2020-01-01",
-    "market_daily_start": "2021-01-04",
-    "formal_research_start": "2022-01-04"
+    "market_daily_start": "2020-01-02",
+    "formal_research_start": "2020-01-02"
   },
   "regime_events": {
     "registration_main_board_effective": "2023-04-10",
