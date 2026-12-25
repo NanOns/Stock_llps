@@ -82,7 +82,7 @@
 - 可修代码/SQL/接口缺陷本轮直修；真实前置缺失仅局部阻断对应依赖（未来会话标 `NOT_DUE/WAIT_FUTURE`），其余独立目标继续；禁因猜测风险停工、新建门禁或重复索要已有权限。
 
 ## A22 Git 白名单、分支授权与禁止 LFS
-- 日常开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`。EXT01、EXT02 按用户授权仅在独立 `G:/codex work/Stock A_ext` 工作树施工并提交、推送 `dev-ext`，合并另行授权。禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
+- 日常开发分支 `dev`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`（Pro V2 独立分支按 A29 例外）。EXT01、EXT02 按用户授权仅在独立 `G:/codex work/Stock A_ext` 工作树施工并提交、推送 `dev-ext`，合并另行授权。禁操作/合并/推送 `main`、force push、改远端或建额外长期分支。推送不等于生产切换。
 - 白名单仅限：`src/`、`web/`、`frontend/`、`migrations/`、`migrations_v2/`、`resources/`、`config/` 无密生产内容，根 `AGENTS.md / GEMINI.md / PROJECT_SPEC.md / README.md`，`docs/requirements|design|changes/` 正式规范，`.agents/rules/*.md` 与 `.agents/skills/*/SKILL.md`，必要业务依赖/锁定/打包清单，最小 `.gitignore / .gitattributes` 及唯一守卫 `devtools/stock_a_git_guard.py`。测试、fixture、任务卡、`RESULT_*.md`、回执、日志、截图、缓存、快照、安装包、密钥及 IDE 状态严禁入 Git。
 - 保持本地 `pre-commit / pre-push` 守卫有效，守卫不入业务依赖；禁 `git add -f`、`--no-verify` 或关钩子。提交前逐文件查 `git diff --cached`，误暂存仅撤索引不删用户文件。全面禁 Git LFS（`.gitattributes` 禁 `lfs`），不恢复已删旧仓。
 
@@ -110,7 +110,7 @@
 - 真实初始化按显式截止与动态 N 个官方会话执行（区分预热输入与选定研究输出窗，不写死 60/200/250，不假定每股每日有 Bar）。真实清理重建须专门授权，先证实 BaoStock 双坐标、TDX 成员来源及可重建路径完好再按事务执行，禁来源不可用时盲清。普通修复按真实依赖有界重算，禁顺带清第一层来源或整库。
 
 ## A29 Tushare Pro V2 独立新库与数据湖分支授权（仅 `feat/tushare-pro-v2` 生效）
-- 本分支为 Pro V2 独立研发分支：严禁触碰 `dev`/`main`、老库 `stock_a` 与生产 `28765`；`src/stock_a/pro_v2/` 唯一连接 `127.0.0.1:5432/stock_a_v2`（`migrations_v2/`）与受控 Parquet 湖（`pro_v2.lake_root`），使用 Tushare 2000 档 31 接口与 `polars/numba/pyarrow/纯内存 duckdb`。完整隔离与 G1–G5 门禁细则见 [.agents/rules/pro-v2-isolation.md](.agents/rules/pro-v2-isolation.md)。
+- 本分支为 Pro V2 独立研发分支：严禁触碰 `dev`/`main`、老库 `stock_a` 与生产 `28765`；`src/stock_a/pro_v2/` 唯一连接 `127.0.0.1:5432/stock_a_v2`（`migrations_v2/`）与受控 Parquet 湖（`pro_v2.lake_root`），使用 Tushare 2000 档 31+1 接口（含 `hk_trade_cal`）与 `polars/numba/pyarrow/纯内存 duckdb`。完整隔离与 G1–G5 门禁细则见 [.agents/rules/pro-v2-isolation.md](.agents/rules/pro-v2-isolation.md)。
 
 ## A30 长期开发质量与独立验收规范（Pro V2 及后续全周期强制生效）
 - 全面执行 [Stock_A_开发与独立验收通用清单_含双端提示词.md](docs/design/Stock_A_开发与独立验收通用清单_含双端提示词.md)（Antigravity 执行细则已封装为原生技能 `.agents/skills/stock-a-quality-acceptance/SKILL.md`），按业务风险选用，不改变已定需求、金融算法与阶段划分。
