@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import inspect
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -33,7 +35,19 @@ from stock_a.pro_v2.scheduler.pg_state import connect_v2, publish_lock_guard
 _ES_CONTINUOUS = 0x80000000
 _ES_SYSTEM_REQUIRED = 0x00000001
 
-# 按股拉取且需跨接口交错调度的 7 个财报/筹码核心域
+# 编程/契约异常不作为网络瞬断吞没，必须直接上抛暴露缺陷
+_PROGRAMMING_ERRORS = (
+    KeyError,
+    TypeError,
+    AttributeError,
+    ZeroDivisionError,
+    NameError,
+    IndexError,
+    AssertionError,
+    SyntaxError,
+)
+
+# 按股拉取且需跨接口交错调度的 7 个财报/筹码核心域（top10_holders 已按合同定案裁撤）
 INTERLEAVED_STOCK_DOMAINS: tuple[str, ...] = (
     "income",
     "balancesheet",
@@ -240,8 +254,9 @@ class BackfillRunner:
         batch_window_id: str,
         pending_shards: list[tuple[str, Path, int]],
         replace_scope: str = "dedup_merge",
+        api_name: str | None = None,
     ) -> int:
-        """获取发布锁一次性归并 _inbox 分片进 raw/；任何分片缺失物理文件或行数失配一律硬报错，严禁标 MERGED。"""
+        """获取短时发布锁一次性归并 _inbox 分片进 raw/；任何分片缺失物理文件或行数失配一律硬报错，严禁标 MERGED。"""
         if not pending_shards:
             return 0
         files: list[Path] = []
@@ -262,7 +277,7 @@ class BackfillRunner:
                 conn,
                 domain,
                 files,
-                api_name=domain,
+                api_name=api_name or domain,
                 delete_inbox_after_merge=False,
                 replace_scope=replace_scope,
             )
@@ -284,6 +299,291 @@ class BackfillRunner:
                 pass
         return len(pending_shards)
 
+    def run_date_chunked_domain_backfill(
+        self,
+        *,
+        domain: str,
+        batch_window_id: str,
+        date_chunks: Sequence[tuple[date, date, Sequence[date]]],
+        fetch_chunk_fn: Callable[[date, date, Sequence[date]], pl.DataFrame],
+        replace_scope: str = "dedup_merge",
+        api_name: str | None = None,
+        conn: psycopg.Connection[Any] | None = None,
+        cancel_event: threading.Event | None = None,
+        merge_every_chunks: int = 6,
+    ) -> DomainRunStats:
+        """无长锁按日期分片拉取并经 _inbox 两级刷盘归并至 raw/（消除 18,656 次年分区写放大，P0-26/P1-38）。
+
+        全程不持有外层发布锁，且绝不提前提交 wave_source_status/wave_watermark 脏水印；
+        仅在每个合桶边界短时拿锁归并 raw/ 并写 backfill_checkpoint。
+        """
+        t0 = time.monotonic()
+        stats = DomainRunStats(domain=domain, status="RUNNING")
+        own_conn = conn is None
+        pg_conn = (
+            connect_v2(config=self.config, dsn=self.dsn, read_only=False)
+            if own_conn
+            else conn
+        )
+        assert pg_conn is not None
+        flush_every = max(1, int(merge_every_chunks))
+        try:
+            existing = load_backfill_checkpoints(
+                pg_conn, domain=domain, batch_window_id=batch_window_id
+            )
+            pending_inbox: list[tuple[str, Path, int]] = []
+            for idx, (c_start, c_end, c_dates) in enumerate(date_chunks):
+                if cancel_event is not None and cancel_event.is_set():
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=replace_scope,
+                            api_name=api_name,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                    stats.status = "CANCELLED"
+                    stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    return stats
+
+                canonical = (
+                    f"{domain}|{c_start.isoformat()}|{c_end.isoformat()}|{len(c_dates)}"
+                )
+                digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()[:12]
+                shard_key = f"d{idx:04d}_{digest}"
+                cp = existing.get(shard_key)
+                if cp is not None and cp.status == "MERGED":
+                    stats.batches_skipped_merged += 1
+                    stats.rows += cp.row_count
+                    continue
+                if (
+                    cp is not None
+                    and cp.status == "INBOX_WRITTEN"
+                    and cp.inbox_rel_path
+                ):
+                    inbox_abs = self.config.inbox_root / cp.inbox_rel_path
+                    if inbox_abs.is_file():
+                        stats.batches_resumed_from_inbox += 1
+                        stats.rows += cp.row_count
+                        pending_inbox.append((shard_key, inbox_abs, cp.row_count))
+                        if len(pending_inbox) >= flush_every:
+                            self._flush_pending_inbox(
+                                pg_conn,
+                                domain=domain,
+                                batch_window_id=batch_window_id,
+                                pending_shards=pending_inbox,
+                                replace_scope=replace_scope,
+                                api_name=api_name,
+                            )
+                            stats.merge_count += 1
+                            pending_inbox.clear()
+                        continue
+
+                try:
+                    chunk_df = fetch_chunk_fn(c_start, c_end, c_dates)
+                except TushareDailyQuotaError as err:
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=replace_scope,
+                            api_name=api_name,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                    upsert_backfill_checkpoint(
+                        pg_conn,
+                        domain=domain,
+                        batch_window_id=batch_window_id,
+                        shard_key=shard_key,
+                        status="SUSPENDED_QUOTA",
+                        error_message=str(err)[:400],
+                    )
+                    pg_conn.commit()
+                    stats.status = "SUSPENDED_QUOTA"
+                    stats.error = str(err)
+                    stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    return stats
+                except _PROGRAMMING_ERRORS:
+                    raise
+                except Exception as err:
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=replace_scope,
+                            api_name=api_name,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                    upsert_backfill_checkpoint(
+                        pg_conn,
+                        domain=domain,
+                        batch_window_id=batch_window_id,
+                        shard_key=shard_key,
+                        status="FAILED",
+                        error_message=f"{type(err).__name__}: {str(err)[:350]}",
+                    )
+                    pg_conn.commit()
+                    stats.status = "FAILED"
+                    stats.error = f"{type(err).__name__}: {err}"
+                    stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    return stats
+
+                # 二次取消检查：若 fetch_chunk_fn 内部响应 cancel_event 提前 break 返回了半截分片，
+                # 严禁将半截分片写入 _inbox 或标为 INBOX_WRITTEN/MERGED（防止续跑永久丢数据）！
+                if cancel_event is not None and cancel_event.is_set():
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=replace_scope,
+                            api_name=api_name,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                    stats.status = "CANCELLED"
+                    stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    return stats
+
+                if chunk_df is None:
+                    chunk_df = pl.DataFrame()
+                inbox_abs, inbox_rel = self._inbox_path(
+                    domain, batch_window_id, shard_key
+                )
+                row_cnt = chunk_df.height
+                if row_cnt > 0:
+                    atomic_write_parquet(chunk_df, inbox_abs)
+                else:
+                    atomic_write_parquet(
+                        pl.DataFrame({"_empty_marker": pl.Series([], dtype=pl.String)}),
+                        inbox_abs,
+                    )
+                upsert_backfill_checkpoint(
+                    pg_conn,
+                    domain=domain,
+                    batch_window_id=batch_window_id,
+                    shard_key=shard_key,
+                    status="INBOX_WRITTEN",
+                    inbox_rel_path=inbox_rel,
+                    row_count=row_cnt,
+                )
+                pg_conn.commit()
+                stats.batches_fetched += 1
+                stats.rows += row_cnt
+                pending_inbox.append((shard_key, inbox_abs, row_cnt))
+
+                if len(pending_inbox) >= flush_every:
+                    self._flush_pending_inbox(
+                        pg_conn,
+                        domain=domain,
+                        batch_window_id=batch_window_id,
+                        pending_shards=pending_inbox,
+                        replace_scope=replace_scope,
+                        api_name=api_name,
+                    )
+                    stats.merge_count += 1
+                    pending_inbox.clear()
+
+            if pending_inbox:
+                self._flush_pending_inbox(
+                    pg_conn,
+                    domain=domain,
+                    batch_window_id=batch_window_id,
+                    pending_shards=pending_inbox,
+                    replace_scope=replace_scope,
+                    api_name=api_name,
+                )
+                stats.merge_count += 1
+                pending_inbox.clear()
+
+            stats.status = "SUCCESS"
+        finally:
+            if own_conn:
+                pg_conn.close()
+        stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return stats
+
+    def run_disclosure_date_backfill(
+        self,
+        *,
+        batch_window_id: str,
+        start_date: date,
+        end_date: date,
+        ts_codes: Sequence[str] | None = None,
+        conn: psycopg.Connection[Any] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> DomainRunStats:
+        """按报告期分片断点续传拉取财报披露日历 disclosure_date 并合并至 raw/（闭合 P0-07b）。"""
+        if not hasattr(self.market_fetcher, "fetch_disclosure_date"):
+            return DomainRunStats(
+                domain="disclosure_date",
+                status="FAILED",
+                error="market_fetcher 缺少 fetch_disclosure_date 方法",
+            )
+        norm_filter = (
+            {normalize_ts_code(c) for c in ts_codes} if ts_codes is not None else None
+        )
+        sig = inspect.signature(self.market_fetcher.fetch_disclosure_date)
+        if "end_date" in sig.parameters:
+            quarters: list[date] = []
+            for y in range(start_date.year - 1, end_date.year + 1):
+                for m, d in ((3, 31), (6, 30), (9, 30), (12, 31)):
+                    qd = date(y, m, d)
+                    if qd <= end_date:
+                        quarters.append(qd)
+            chunks = [(q, q, (q,)) for q in quarters]
+
+            def _fetch_quarter(
+                q_s: date, _q_e: date, _ds: Sequence[date]
+            ) -> pl.DataFrame:
+                part = self.market_fetcher.fetch_disclosure_date(end_date=q_s)
+                if (
+                    norm_filter is not None
+                    and part is not None
+                    and not part.is_empty()
+                    and "ts_code" in part.columns
+                ):
+                    part = part.filter(
+                        pl.col("ts_code").cast(pl.String).is_in(sorted(norm_filter))
+                    )
+                return part if part is not None else pl.DataFrame()
+
+            return self.run_date_chunked_domain_backfill(
+                domain="disclosure_date",
+                batch_window_id=batch_window_id,
+                date_chunks=chunks,
+                fetch_chunk_fn=_fetch_quarter,
+                replace_scope="dedup_merge",
+                conn=conn,
+                cancel_event=cancel_event,
+                merge_every_chunks=8,
+            )
+
+        # 兼容仅支持 ts_code 参数的精简 fetcher
+        codes = sorted(norm_filter) if norm_filter is not None else []
+        if not codes:
+            return DomainRunStats(domain="disclosure_date", status="SUCCESS", rows=0)
+        return self.run_stock_batched_domain(
+            domain="disclosure_date",
+            batch_window_id=batch_window_id,
+            ts_codes=codes,
+            fetch_one_fn=lambda c: self.market_fetcher.fetch_disclosure_date(ts_code=c),
+            window_start=start_date,
+            window_end=end_date,
+            conn=conn,
+            cancel_event=cancel_event,
+        )
+
     def run_stock_batched_domain(
         self,
         *,
@@ -295,8 +595,9 @@ class BackfillRunner:
         window_end: date | None = None,
         replace_scope: str | None = None,
         conn: psycopg.Connection[Any] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> DomainRunStats:
-        """对单个按股采集域执行两级刷盘（每 inbox_batch_size 股写 _inbox，每 merge_every_stocks 股锁内合桶）。"""
+        """对单个按股采集域执行两级刷盘（每 inbox_batch_size 股写 _inbox，每 merge_every_stocks 股短锁合桶）。"""
         t0 = time.monotonic()
         eff_scope = replace_scope or (
             "symbol_day" if domain in {"top_inst", "block_trade"} else "dedup_merge"
@@ -320,6 +621,21 @@ class BackfillRunner:
             accumulated_stocks = 0
 
             for idx, batch_codes in enumerate(batches):
+                if cancel_event is not None and cancel_event.is_set():
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=eff_scope,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                    stats.status = "CANCELLED"
+                    stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    return stats
+
                 shard_key = _shard_key_for_batch(
                     idx,
                     batch_codes,
@@ -357,13 +673,16 @@ class BackfillRunner:
                         continue
 
                 frames: list[pl.DataFrame] = []
+                cancelled_mid_batch = False
                 try:
                     for code in batch_codes:
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled_mid_batch = True
+                            break
                         part = fetch_one_fn(code)
                         if not part.is_empty():
                             frames.append(part)
                 except TushareDailyQuotaError as err:
-                    # 触发配额挂起前先把前面已完成并写盘的分片合桶入 raw/，避免遗留滞留 _inbox
                     if pending_inbox:
                         self._flush_pending_inbox(
                             pg_conn,
@@ -381,11 +700,56 @@ class BackfillRunner:
                         batch_window_id=batch_window_id,
                         shard_key=shard_key,
                         status="SUSPENDED_QUOTA",
-                        error_message=str(err),
+                        error_message=str(err)[:400],
                     )
                     pg_conn.commit()
                     stats.status = "SUSPENDED_QUOTA"
                     stats.error = str(err)
+                    stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    return stats
+                except _PROGRAMMING_ERRORS:
+                    raise
+                except Exception as err:
+                    # P1-38：非配额瞬断同样先合桶已完成分片并登记 FAILED 断点，不再直接冒泡丢断点
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=eff_scope,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                        accumulated_stocks = 0
+                    upsert_backfill_checkpoint(
+                        pg_conn,
+                        domain=domain,
+                        batch_window_id=batch_window_id,
+                        shard_key=shard_key,
+                        status="FAILED",
+                        error_message=f"{type(err).__name__}: {str(err)[:350]}",
+                    )
+                    pg_conn.commit()
+                    stats.status = "FAILED"
+                    stats.error = f"{type(err).__name__}: {err}"
+                    stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    return stats
+
+                if cancelled_mid_batch or (
+                    cancel_event is not None and cancel_event.is_set()
+                ):
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=eff_scope,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                    stats.status = "CANCELLED"
                     stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
                     return stats
 
@@ -458,8 +822,9 @@ class BackfillRunner:
         end_date: date | None = None,
         domains: Sequence[str] = INTERLEAVED_STOCK_DOMAINS,
         conn: psycopg.Connection[Any] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, DomainRunStats]:
-        """跨接口交错调度按股域，防单一财务接口连续触发单接口限频；遵循两级刷盘协议。"""
+        """跨接口交错调度按股域，防单一财务接口连续触发单接口限频；支持单域配额满全局短路与非配额瞬断 FAILED 断点。"""
         f_start = start_date or self.config.regime_calendar.fundamentals_start
         m_start = chips_start_date or self.config.regime_calendar.market_daily_start
         e_dt = end_date or today_shanghai()
@@ -494,6 +859,8 @@ class BackfillRunner:
         assert pg_conn is not None
         results = {d: DomainRunStats(domain=d, status="RUNNING") for d in domains}
         t_start = time.monotonic()
+        global_quota_error: str | None = None
+        cancelled = False
         try:
             batches = _chunk_list(
                 [normalize_ts_code(c) for c in ts_codes], self.inbox_batch_size
@@ -510,7 +877,14 @@ class BackfillRunner:
             acc_stocks: dict[str, int] = {d: 0 for d in domains}
 
             for idx, batch_codes in enumerate(batches):
+                if global_quota_error is not None or cancelled:
+                    break
                 for domain in domains:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    if global_quota_error is not None:
+                        break
                     d_start = (
                         m_start
                         if domain == "top10_floatholders"
@@ -527,7 +901,7 @@ class BackfillRunner:
                         end_date=d_end,
                     )
                     st = results[domain]
-                    if st.status == "SUSPENDED_QUOTA":
+                    if st.status in {"SUSPENDED_QUOTA", "FAILED", "CANCELLED"}:
                         continue
                     cp = existing_map[domain].get(shard_key)
                     if cp is not None and cp.status == "MERGED":
@@ -562,24 +936,53 @@ class BackfillRunner:
 
                     fn = fetchers[domain]
                     frames: list[pl.DataFrame] = []
+                    cancelled_mid_batch = False
                     try:
                         for code in batch_codes:
+                            if cancel_event is not None and cancel_event.is_set():
+                                cancelled_mid_batch = True
+                                cancelled = True
+                                break
                             part = fn(code)
                             if not part.is_empty():
                                 frames.append(part)
                     except TushareDailyQuotaError as err:
+                        # P1-38：单域触发日配额耗尽时立即全局短路，严禁其余域继续盲撞每日配额！
                         upsert_backfill_checkpoint(
                             pg_conn,
                             domain=domain,
                             batch_window_id=batch_window_id,
                             shard_key=shard_key,
                             status="SUSPENDED_QUOTA",
-                            error_message=str(err),
+                            error_message=str(err)[:400],
                         )
                         pg_conn.commit()
                         st.status = "SUSPENDED_QUOTA"
                         st.error = str(err)
+                        global_quota_error = str(err)
+                        break
+                    except _PROGRAMMING_ERRORS:
+                        raise
+                    except Exception as err:
+                        # P1-38：非配额瞬断登记 FAILED 断点，不影响已成功其他域继续或断点续跑
+                        upsert_backfill_checkpoint(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            shard_key=shard_key,
+                            status="FAILED",
+                            error_message=f"{type(err).__name__}: {str(err)[:350]}",
+                        )
+                        pg_conn.commit()
+                        st.status = "FAILED"
+                        st.error = f"{type(err).__name__}: {err}"
                         continue
+
+                    if cancelled_mid_batch or (
+                        cancel_event is not None and cancel_event.is_set()
+                    ):
+                        cancelled = True
+                        break
 
                     batch_df = _concat_frames(frames)
                     inbox_abs, inbox_rel = self._inbox_path(
@@ -631,7 +1034,13 @@ class BackfillRunner:
                     st.merge_count += 1
                     pending_map[domain].clear()
                 if st.status == "RUNNING":
-                    st.status = "SUCCESS"
+                    if cancelled:
+                        st.status = "CANCELLED"
+                    elif global_quota_error is not None:
+                        st.status = "SUSPENDED_QUOTA"
+                        st.error = f"因同批触发全局日配额上限同步挂起：{global_quota_error[:200]}"
+                    else:
+                        st.status = "SUCCESS"
                 st.elapsed_ms = int((time.monotonic() - t_start) * 1000)
         finally:
             if own_conn:

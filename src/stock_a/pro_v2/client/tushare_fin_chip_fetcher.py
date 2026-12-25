@@ -502,9 +502,16 @@ class TushareFinChipFetcher:
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
                 row_limit=limit,
             )
+        elif start_date is not None and end_date is not None:
+            df = self.client.query_date_range_safe(
+                "block_trade",
+                start_date,
+                end_date,
+                row_limit=limit,
+            )
         else:
             raise ValueError(
-                "fetch_block_trade 须提供 trade_date 或 (ts_code, start_date, end_date)"
+                "fetch_block_trade 须提供 trade_date 或 (start_date, end_date)"
             )
         return self.clean_block_trade(df)
 

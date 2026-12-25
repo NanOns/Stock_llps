@@ -920,9 +920,16 @@ class TushareMarketFetcher:
                 fields=SUSPEND_FIELDS,
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
+        elif start_date is not None and end_date is not None:
+            df = self.client.query_date_range_safe(
+                "suspend_d",
+                start_date,
+                end_date,
+                fields=SUSPEND_FIELDS,
+            )
         else:
             raise ValueError(
-                "fetch_suspend_d 须提供 trade_date 或 (ts_code, start_date, end_date)"
+                "fetch_suspend_d 须提供 trade_date 或 (start_date, end_date)"
             )
         if df.is_empty():
             return df

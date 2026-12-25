@@ -34,9 +34,14 @@ else:
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 
+def now_shanghai() -> datetime:
+    """返回北京时间（UTC+8，无夏令时）当前带时区时间。"""
+    return datetime.now(_SHANGHAI_TZ)
+
+
 def today_shanghai() -> date:
     """返回北京时间（UTC+8，无夏令时）当前自然日，避免跨时区环境日期漂移。"""
-    return datetime.now(_SHANGHAI_TZ).date()
+    return now_shanghai().date()
 
 
 # 编程/契约异常集合：严禁被网络重试机制吞没或误判为 TRANSIENT_ERROR

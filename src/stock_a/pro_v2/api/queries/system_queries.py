@@ -248,6 +248,9 @@ def get_status(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
 
 def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
+    from stock_a.pro_v2.client.pilot_drill import has_verified_stage2_in_pg
+    from stock_a.pro_v2.scheduler.stage3_init_pipeline import PILOT_MAX_SYMBOLS
+
     today = today_shanghai()
     end_d = _parse_date_param(body.get("end_date"), "end_date") or today
     start_d = _parse_date_param(body.get("start_date"), "start_date") or (
@@ -262,22 +265,40 @@ def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
     sync = _parse_bool_param(body.get("sync"), False)
     user_confirmed_g3 = _parse_bool_param(body.get("user_confirmed_g3"), False)
     stage2_verified = False
-    if (end_d - start_d).days > 120 and ts_codes is None:
-        # P0-01/P1-6：服务端查库核实 Stage 2 成功记录，绝不轻信请求体自报 stage2_verified=True
+    # P2-05：防传入大列表 ts_codes（> PILOT_MAX_SYMBOLS）绕过 ts_codes is None 逃逸 G3 门禁！
+    is_large_pool = (ts_codes is None) or (len(ts_codes) > PILOT_MAX_SYMBOLS)
+    is_long_window = (end_d - start_d).days > 120
+    if is_long_window and is_large_pool:
         with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT 1 FROM stock.job_runs
-                    WHERE job_kind = 'STAGE2_SHORT_WINDOW' AND status = 'SUCCESS'
-                    LIMIT 1
-                    """
-                )
-                stage2_verified = cur.fetchone() is not None
+            stage2_verified = has_verified_stage2_in_pg(conn)
         if not (user_confirmed_g3 and stage2_verified):
             raise ValueError(
-                "G3_USER_CONFIRMATION_REQUIRED: 普通初始化入口禁止绕过 G3 门禁直接发起超过 120 自然日的全市场历史拉取（需先完成库内可查的 Stage 2 实测并经用户显式授权）"
+                "G3_USER_CONFIRMATION_REQUIRED: 普通初始化入口禁止绕过 G3 门禁直接发起超过 120 自然日的大池历史拉取"
+                "（需先通过落库 STAGE2_SHORT_WINDOW 的 Stage 2 实测并经用户显式授权 user_confirmed_g3=True）"
             )
+
+    raw_kind = str(body.get("job_kind_override") or "").strip().upper()
+    # 安全防线：严禁外部 HTTP 请求自报受保护阶段任务类型（防小列表伪造 STAGE2_SHORT_WINDOW 绕过 G3 质量门禁）
+    if raw_kind and raw_kind not in {"MINIMAL_INIT", "FULL_INIT"}:
+        raise ValueError(
+            f"PROTECTED_JOB_KIND_FORBIDDEN: HTTP 初始化入口禁止自报受保护的任务类型 '{raw_kind}'"
+            "（STAGE2_SHORT_WINDOW / PILOT_50_DRILL 须经官方质量门禁控制器执行，STAGE3_FULL_HISTORY 由 G3 双门禁自动升级）"
+        )
+    if is_long_window and is_large_pool and user_confirmed_g3 and stage2_verified:
+        job_kind_override: str | None = "STAGE3_FULL_HISTORY"
+    else:
+        job_kind_override = (
+            raw_kind if raw_kind in {"MINIMAL_INIT", "FULL_INIT"} else None
+        )
+
+    # 当 Stage 3 已合法通过双门禁授权时默认允许覆盖 Stage 2 活跃湖，避免 ACTIVE_LAKE_PROTECTED 死锁（P0-26）
+    default_overwrite = bool(
+        is_long_window and is_large_pool and user_confirmed_g3 and stage2_verified
+    )
+    allow_overwrite_active = _parse_bool_param(
+        body.get("allow_overwrite_active"), default_overwrite
+    )
+
     kwargs = {
         "start_date": start_d,
         "end_date": end_d,
@@ -289,14 +310,17 @@ def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         "include_stock_domains": _parse_bool_param(
             body.get("include_stock_domains"), False
         ),
+        "allow_overwrite_active": allow_overwrite_active,
         "user_confirmed_g3": user_confirmed_g3,
         "stage2_verified": stage2_verified,
+        "job_kind_override": job_kind_override,
     }
     if sync:
         res = ctx.orchestrator.run_minimal_init(**kwargs)
         return build_v2_envelope(
             {
                 "job_run_id": res.job_run_id,
+                "job_kind": res.job_kind,
                 "status": res.status,
                 "processed_dates": [d.isoformat() for d in res.processed_dates],
                 "snapshot_dir": res.snapshot_dir,
@@ -339,7 +363,16 @@ def post_jobs_trigger(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         else None
     )
     sync = _parse_bool_param(body.get("sync"), False)
-    kwargs = {"target_end_date": end_d, "ts_codes": ts_codes}
+    include_extended_waves = _parse_bool_param(body.get("include_extended_waves"), True)
+    kwargs: dict[str, Any] = {
+        "target_end_date": end_d,
+        "ts_codes": ts_codes,
+        "include_extended_waves": include_extended_waves,
+    }
+    if "include_stock_domains" in body:
+        kwargs["include_stock_domains"] = _parse_bool_param(
+            body.get("include_stock_domains"), include_extended_waves
+        )
     if sync:
         res = ctx.orchestrator.run_daily_catchup(**kwargs)
         return build_v2_envelope(

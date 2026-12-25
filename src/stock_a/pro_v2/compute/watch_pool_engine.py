@@ -142,7 +142,10 @@ def compute_watch_daily_track_series(
                 excess_hs300 = cum_ret - bench_ret
 
         if use_d2:
-            d2_st = str(c_row.get("d2_state") or "NOT_APPLICABLE")
+            raw_d2 = c_row.get("d2_state")
+            d2_st = (
+                str(raw_d2) if raw_d2 is not None and str(raw_d2).strip() else "UNKNOWN"
+            )
         else:
             d2_st = "NOT_APPLICABLE"
 
@@ -222,6 +225,66 @@ def project_watch_record_as_of(
     entry_raw = _valid_pos_price(record.get("entry_raw_close"))
     price_pending = entry_hfq is None
 
+    # P1-34a（合同定案口径）：
+    # 底层 watch_daily_track 停牌日仍如实记录 hfq_close=NULL，但观察池卡片视图在停牌日
+    # 沿用截至查看日最近一个 ACTUAL 交易日收盘价展示累计观察收益与超额收益，并显式标注「停牌沿用上日（YYYY-MM-DD）」。
+    display_hfq = latest_track["hfq_close"] if latest_track else None
+    display_cum_ret = (
+        latest_track["cum_return_hfq"] if (latest_track and not price_pending) else None
+    )
+    display_excess = (
+        latest_track["excess_return_hs300"]
+        if (latest_track and not price_pending)
+        else None
+    )
+    price_carry_forward = False
+    price_basis_date: str | None = (
+        latest_track["trade_date"].isoformat()
+        if (latest_track and latest_track["hfq_close"] is not None)
+        else None
+    )
+    price_status_note: str | None = (
+        "待定报价（停牌或缺失基准价）" if price_pending else None
+    )
+
+    display_max_gain = (
+        latest_track["max_gain_hfq"] if (latest_track and not price_pending) else None
+    )
+    display_max_dd = (
+        latest_track["max_drawdown_hfq"]
+        if (latest_track and not price_pending)
+        else None
+    )
+    if latest_track is not None and not price_pending and display_hfq is None:
+        last_actual = next(
+            (
+                t
+                for t in reversed(pit_tracks)
+                if _valid_pos_price(t.get("hfq_close")) is not None
+            ),
+            None,
+        )
+        if last_actual is not None:
+            display_hfq = last_actual["hfq_close"]
+            display_cum_ret = last_actual["cum_return_hfq"]
+            display_excess = last_actual["excess_return_hs300"]
+            if display_max_gain is None:
+                display_max_gain = last_actual.get("max_gain_hfq")
+            if display_max_dd is None:
+                display_max_dd = last_actual.get("max_drawdown_hfq")
+            price_carry_forward = True
+            price_basis_date = last_actual["trade_date"].isoformat()
+            price_status_note = f"停牌沿用上日（{price_basis_date}）"
+        else:
+            display_hfq = entry_hfq
+            display_cum_ret = 0.0
+            display_excess = 0.0
+            display_max_gain = 0.0
+            display_max_dd = 0.0
+            price_carry_forward = True
+            price_basis_date = entry_date.isoformat()
+            price_status_note = f"停牌沿用上日（{price_basis_date}）"
+
     obs_metrics = {
         "price_pending": price_pending,
         "anchor_basis": "T0_CLOSE_HFQ" if not price_pending else "PENDING_QUOTE",
@@ -229,27 +292,14 @@ def project_watch_record_as_of(
         "latest_track_date": (
             latest_track["trade_date"].isoformat() if latest_track else None
         ),
-        "latest_hfq_close": latest_track["hfq_close"] if latest_track else None,
-        "cum_return_hfq": (
-            latest_track["cum_return_hfq"]
-            if (latest_track and not price_pending)
-            else None
-        ),
-        "max_gain_hfq": (
-            latest_track["max_gain_hfq"]
-            if (latest_track and not price_pending)
-            else None
-        ),
-        "max_drawdown_hfq": (
-            latest_track["max_drawdown_hfq"]
-            if (latest_track and not price_pending)
-            else None
-        ),
-        "excess_return_hs300": (
-            latest_track["excess_return_hs300"]
-            if (latest_track and not price_pending)
-            else None
-        ),
+        "latest_hfq_close": display_hfq,
+        "cum_return_hfq": display_cum_ret,
+        "max_gain_hfq": display_max_gain,
+        "max_drawdown_hfq": display_max_dd,
+        "excess_return_hs300": display_excess,
+        "price_carry_forward": price_carry_forward,
+        "price_basis_date": price_basis_date,
+        "price_status_note": price_status_note,
     }
 
     # 严格与观察收益分列：交易仿真净收益不在此虚构
@@ -284,8 +334,16 @@ def project_watch_record_as_of(
                 else "NOT_COMPUTED"
             )
         ),
-        "alert_flags": latest_track["alert_flags"] if latest_track else 0,
-        "alert_valid_mask": latest_track["alert_valid_mask"] if latest_track else 0,
+        "alert_flags": (
+            latest_track["alert_flags"]
+            if latest_track
+            else int(record.get("alert_flags") or 0)
+        ),
+        "alert_valid_mask": (
+            latest_track["alert_valid_mask"]
+            if latest_track
+            else int(record.get("alert_valid_mask") or 0)
+        ),
         "moneyflow_net_yuan": (
             latest_track["moneyflow_net_yuan"] if latest_track else None
         ),

@@ -111,6 +111,18 @@ class InitializeRunRequest(BaseModel):
     fetch_sw_industry: bool | str | None = Field(
         default=False, description="是否同步拉取申万行业"
     )
+    include_extended_waves: bool | str | None = Field(
+        default=False, description="是否同步拉取 W1 指数与 W2/W3/W4 扩展波段"
+    )
+    include_stock_domains: bool | str | None = Field(
+        default=False, description="是否同步拉取按股财报/筹码/披露日历域"
+    )
+    user_confirmed_g3: bool | str | None = Field(
+        default=False, description="G3 Stage 3 全量历史初始化用户显式确认标记"
+    )
+    allow_overwrite_active: bool | str | None = Field(
+        default=None, description="是否允许覆盖已有活跃快照（仅授权场景）"
+    )
     sync: bool | str | None = Field(default=False, description="是否同步执行")
 
 
@@ -123,4 +135,10 @@ class JobsTriggerRequest(BaseModel):
     )
     end_date: str | None = Field(default=None, description="target_end_date 兼容别名")
     ts_codes: list[str] | None = Field(default=None, description="可选股票代码列表")
+    include_extended_waves: bool | str | None = Field(
+        default=True, description="是否同步补齐 W1 指数与 W2/W3/W4 扩展波段"
+    )
+    include_stock_domains: bool | str | None = Field(
+        default=None, description="是否同步推进按股财报/筹码/披露日历增量与周六游标"
+    )
     sync: bool | str | None = Field(default=False, description="是否同步执行")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -50,9 +51,16 @@ def _validate_optional_pos_price(raw: Any, field_name: str) -> float | None:
 
 
 def _lookup_symbol_price_on_date(
-    ctx: Any, ts_code: str, target_date: date
-) -> tuple[float | None, float | None, str | None]:
-    """从当前活跃快照查询指定股在 target_date 的 (raw_close, hfq_close, d2_state)。"""
+    ctx: Any,
+    ts_code: str,
+    target_date: date,
+    *,
+    episode_id: str | None = None,
+) -> tuple[float | None, float | None, str | None, str | None, bool]:
+    """从当前活跃快照查询指定股在 target_date 的 (raw_close, hfq_close, d2_state, bar_state, snapshot_ready)。
+
+    若传入 episode_id，仅查该绑定 episode_id 在 d2_episode_state 的精确状态，绝不回退读取同股主 Episode！
+    """
     try:
         with ctx.reader.leased_cursor() as leased:
             pf_src = leased.read_parquet_sql("price_features_by_sym")
@@ -67,7 +75,10 @@ def _lookup_symbol_price_on_date(
             ).fetchone()
             raw_c = None
             hfq_c = None
-            if row and str(row[0] or "").upper() == "ACTUAL":
+            bar_state = (
+                str(row[0] or "").upper() if row and row[0] is not None else None
+            )
+            if row and bar_state == "ACTUAL":
                 if row[1] is not None:
                     v_raw = float(row[1])
                     if math.isfinite(v_raw) and v_raw > 0:
@@ -78,7 +89,21 @@ def _lookup_symbol_price_on_date(
                         hfq_c = v_hfq
 
             d2_st = None
-            if leased.has_table("daily_cross_section"):
+            if episode_id:
+                if leased.has_table("d2_episode_state"):
+                    d2_src = leased.read_parquet_sql("d2_episode_state")
+                    ep_row = leased.cursor.execute(
+                        f"""
+                        SELECT state
+                        FROM {d2_src}
+                        WHERE ts_code = ? AND trade_date = ? AND episode_id = ?
+                        LIMIT 1
+                        """,
+                        [ts_code, target_date, episode_id],
+                    ).fetchone()
+                    if ep_row and ep_row[0]:
+                        d2_st = str(ep_row[0])
+            elif leased.has_table("daily_cross_section"):
                 cs_src = leased.read_parquet_sql("daily_cross_section")
                 cs_row = leased.cursor.execute(
                     f"""
@@ -91,9 +116,89 @@ def _lookup_symbol_price_on_date(
                 ).fetchone()
                 if cs_row and cs_row[0]:
                     d2_st = str(cs_row[0])
-            return raw_c, hfq_c, d2_st
+            return raw_c, hfq_c, d2_st, bar_state, True
     except LakeUninitializedError:
-        return None, None, None
+        return None, None, None, None, False
+
+
+def _lookup_latest_actual_hfq_close_on_or_before(
+    ctx: Any, ts_code: str, target_date: date
+) -> float | None:
+    """查询指定股截至 target_date 最近一个 ACTUAL 交易日的静态后复权收盘价（供停牌日退出兜底）。"""
+    try:
+        with ctx.reader.leased_cursor() as leased:
+            if not leased.has_table("price_features_by_sym"):
+                return None
+            pf_src = leased.read_parquet_sql("price_features_by_sym")
+            row = leased.cursor.execute(
+                f"""
+                SELECT hfq_close
+                FROM {pf_src}
+                WHERE ts_code = ?
+                  AND trade_date <= ?
+                  AND UPPER(COALESCE(CAST(bar_state AS VARCHAR), '')) = 'ACTUAL'
+                  AND hfq_close IS NOT NULL
+                  AND hfq_close > 0
+                ORDER BY trade_date DESC
+                LIMIT 1
+                """,
+                [ts_code, target_date],
+            ).fetchone()
+            if row and row[0] is not None:
+                fv = float(row[0])
+                if math.isfinite(fv) and fv > 0.0:
+                    return fv
+            return None
+    except LakeUninitializedError:
+        return None
+
+
+def _validate_official_trade_date(
+    ctx: Any,
+    active: Any,
+    target_date: date,
+    field_name: str,
+) -> None:
+    """严格校验 target_date 不得晚于当前快照最新交易日（或空湖时北京时间今日），且为官方开市日。"""
+    if active is not None and active.latest_trade_date is not None:
+        if target_date > active.latest_trade_date:
+            raise ValueError(
+                f"{field_name} ({target_date.isoformat()}) 超过当前快照最新交易日 "
+                f"({active.latest_trade_date.isoformat()})，禁止未来日操作"
+            )
+        try:
+            with ctx.reader.leased_cursor() as leased:
+                if leased.has_table("dims/trade_cal"):
+                    cal_src = leased.read_parquet_sql("dims/trade_cal")
+                    cal_cols = {
+                        str(r[0])
+                        for r in leased.cursor.execute(
+                            f"DESCRIBE SELECT * FROM {cal_src} LIMIT 0"
+                        ).fetchall()
+                    }
+                    ex_clause = (
+                        "AND (exchange IS NULL OR UPPER(CAST(exchange AS VARCHAR)) = 'SSE')"
+                        if "exchange" in cal_cols
+                        else ""
+                    )
+                    is_open_row = leased.cursor.execute(
+                        f"SELECT is_open FROM {cal_src} "
+                        f"WHERE CAST(trade_date AS DATE) = ? {ex_clause} LIMIT 1",
+                        [target_date],
+                    ).fetchone()
+                    if is_open_row is None or int(is_open_row[0] or 0) != 1:
+                        raise ValueError(
+                            f"{field_name} ({target_date.isoformat()}) 非官方交易日（休市/周末或超出交易日历范围），禁止写入"
+                        )
+        except LakeUninitializedError:
+            pass
+    else:
+        today = today_shanghai()
+        if target_date > today:
+            raise ValueError(
+                f"{field_name} ({target_date.isoformat()}) 超过当前北京时间日期 "
+                f"({today.isoformat()})，禁止未来日操作"
+            )
 
 
 def _lookup_symbol_names(ctx: Any, ts_codes: list[str]) -> dict[str, str]:
@@ -114,28 +219,62 @@ def _lookup_symbol_names(ctx: Any, ts_codes: list[str]) -> dict[str, str]:
         return {}
 
 
+def _build_effective_cs_map_for_watch(
+    sym: str,
+    bound_ep: Any,
+    sym_cs_map: dict[date, dict[str, Any]],
+    ep_state_by_key: dict[tuple[str, date, str], str],
+) -> dict[date, dict[str, Any]]:
+    """按绑定 episode_id 构造严格隔离的逐日截面状态映射（P0-28 / CE-11）。
+
+    若记录绑定了具体 episode_id，当日 d2_state 严格仅取该绑定 Episode 在 d2_episode_state 的精确状态；
+    缺行时一律置为 'UNKNOWN'，严禁回退读取 daily_cross_section.d2_state（同股另一主 Episode）致串扰误退。
+    """
+    if not bound_ep:
+        return sym_cs_map
+    ep_str = str(bound_ep)
+    ep_cs_map: dict[date, dict[str, Any]] = {}
+    ep_only_dates = {
+        td_k for (s_k, td_k, e_k) in ep_state_by_key if s_k == sym and e_k == ep_str
+    }
+    for td_k in set(sym_cs_map.keys()) | ep_only_dates:
+        row_v = sym_cs_map.get(td_k) or {}
+        ep_st = ep_state_by_key.get((sym, td_k, ep_str))
+        ep_cs_map[td_k] = {
+            **row_v,
+            "d2_state": ep_st if ep_st is not None else "UNKNOWN",
+        }
+    return ep_cs_map
+
+
 def sync_watch_pool_daily_tracks(
     conn: psycopg.Connection[Any],
     *,
     reader: Any,
     as_of_date: date,
     hs300_index_code: str | None = None,
+    watch_ids: Sequence[int] | None = None,
 ) -> int:
-    """盘后自动刷新所有 ACTIVE 观察记录的 watch_daily_track，绝不倒改入池价与入池理由。"""
+    """盘后或入池后自动刷新观察记录的 watch_daily_track，绝不倒改入池价与入池理由。"""
+    id_filter = [int(w) for w in watch_ids] if watch_ids is not None else None
+    if id_filter is not None and not id_filter:
+        return 0
     with conn.cursor() as cur:
-        cur.execute(
-            """
+        sql = """
             SELECT watch_id, ts_code, episode_id, strategy_track, entry_source,
                    strategy_id, entry_date, entry_raw_close, entry_hfq_close,
                    entry_reason, watch_status, d2_state, alert_flags,
-                   exit_date, exit_hfq_close, exit_reason, created_at
+                   alert_valid_mask, exit_date, exit_hfq_close, exit_reason, created_at
             FROM stock.watch_pool
             WHERE watch_status IN ('ACTIVE', 'EXITED')
               AND entry_date <= %s
-            ORDER BY watch_id ASC
-            """,
-            (as_of_date,),
-        )
+        """
+        params: list[Any] = [as_of_date]
+        if id_filter is not None:
+            sql += " AND watch_id = ANY(%s)"
+            params.append(id_filter)
+        sql += " ORDER BY watch_id ASC"
+        cur.execute(sql, tuple(params))
         cols = [d.name for d in cur.description]
         records = [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
 
@@ -149,11 +288,22 @@ def sync_watch_pool_daily_tracks(
     try:
         with reader.leased_cursor() as leased:
             cal_src = leased.read_parquet_sql("dims/trade_cal")
+            cal_cols = {
+                str(r[0])
+                for r in leased.cursor.execute(
+                    f"DESCRIBE SELECT * FROM {cal_src} LIMIT 0"
+                ).fetchall()
+            }
+            ex_clause = (
+                "AND (exchange IS NULL OR UPPER(CAST(exchange AS VARCHAR)) = 'SSE')"
+                if "exchange" in cal_cols
+                else ""
+            )
             cal_rows = leased.cursor.execute(
                 f"""
                 SELECT DISTINCT trade_date
                 FROM {cal_src}
-                WHERE is_open = 1 AND trade_date >= ? AND trade_date <= ?
+                WHERE is_open = 1 {ex_clause} AND trade_date >= ? AND trade_date <= ?
                 ORDER BY trade_date ASC
                 """,
                 [min_entry, as_of_date],
@@ -266,20 +416,9 @@ def sync_watch_pool_daily_tracks(
             sym = str(rec["ts_code"])
             bound_ep = rec.get("episode_id")
             sym_cs_map = cs_by_sym.get(sym, {})
-            if bound_ep:
-                # 若绑定了具体 episode_id，则当日 d2_state 严格取该绑定 Episode 的状态，绝不读股票主 Episode 串扰
-                ep_cs_map: dict[date, dict[str, Any]] = {}
-                for td_k, row_v in sym_cs_map.items():
-                    ep_st = ep_state_by_key.get((sym, td_k, str(bound_ep)))
-                    ep_cs_map[td_k] = {
-                        **row_v,
-                        "d2_state": ep_st
-                        if ep_st is not None
-                        else row_v.get("d2_state"),
-                    }
-                effective_cs_map = ep_cs_map
-            else:
-                effective_cs_map = sym_cs_map
+            effective_cs_map = _build_effective_cs_map_for_watch(
+                sym, bound_ep, sym_cs_map, ep_state_by_key
+            )
             tracks = compute_watch_daily_track_series(
                 watch_record=rec,
                 open_trade_dates=open_dates,
@@ -361,6 +500,17 @@ def sync_watch_pool_daily_tracks(
             elif rec["watch_status"] == "ACTIVE" and tracks:
                 latest_tr = tracks[-1]
                 if exit_tr is not None and auto_reason:
+                    # P1-34a：若系统自动退出恰好落在停牌日（exit_tr["hfq_close"] is None），
+                    # 沿用截至退出日最近一个 ACTUAL 交易日收盘价（无则沿用 entry_hfq_close），避免退出价写空；
+                    # 底层 watch_daily_track 当日明细行仍保持 hfq_close=NULL。
+                    eff_exit_hfq = exit_tr["hfq_close"]
+                    if eff_exit_hfq is None:
+                        for prev_t in reversed(tracks):
+                            if prev_t["hfq_close"] is not None:
+                                eff_exit_hfq = prev_t["hfq_close"]
+                                break
+                        if eff_exit_hfq is None:
+                            eff_exit_hfq = rec.get("entry_hfq_close")
                     cur.execute(
                         """
                         DELETE FROM stock.watch_daily_track
@@ -377,15 +527,17 @@ def sync_watch_pool_daily_tracks(
                             exit_reason = %s,
                             d2_state = %s,
                             alert_flags = %s,
+                            alert_valid_mask = %s,
                             updated_at = NOW()
                         WHERE watch_id = %s AND watch_status = 'ACTIVE'
                         """,
                         (
                             exit_tr["trade_date"],
-                            exit_tr["hfq_close"],
+                            eff_exit_hfq,
                             auto_reason,
                             exit_tr["d2_state"],
                             exit_tr["alert_flags"],
+                            exit_tr["alert_valid_mask"],
                             rec["watch_id"],
                         ),
                     )
@@ -395,12 +547,14 @@ def sync_watch_pool_daily_tracks(
                         UPDATE stock.watch_pool
                         SET d2_state = %s,
                             alert_flags = %s,
+                            alert_valid_mask = %s,
                             updated_at = NOW()
                         WHERE watch_id = %s AND watch_status = 'ACTIVE'
                         """,
                         (
                             latest_tr["d2_state"],
                             latest_tr["alert_flags"],
+                            latest_tr["alert_valid_mask"],
                             rec["watch_id"],
                         ),
                     )
@@ -428,7 +582,7 @@ def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 SELECT watch_id, ts_code, episode_id, strategy_track, entry_source,
                        strategy_id, entry_date, entry_raw_close, entry_hfq_close,
                        entry_reason, watch_status, d2_state, alert_flags,
-                       exit_date, exit_hfq_close, exit_reason, created_at
+                       alert_valid_mask, exit_date, exit_hfq_close, exit_reason, created_at
                 FROM stock.watch_pool
                 WHERE entry_date <= %s
             """
@@ -568,31 +722,14 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             if active and active.latest_trade_date
             else today_shanghai()
         )
-        # P1-06：若数据湖已初始化，严格校验 entry_date 为官方开市日且不超过当前快照最新日
-        if active is not None and active.latest_trade_date is not None:
-            if entry_date > active.latest_trade_date:
-                raise ValueError(
-                    f"entry_date ({entry_date.isoformat()}) 超过当前快照最新交易日 ({active.latest_trade_date.isoformat()})，禁止未来日入池"
-                )
-            try:
-                with ctx.reader.leased_cursor() as leased:
-                    if leased.has_table("dims/trade_cal"):
-                        cal_src = leased.read_parquet_sql("dims/trade_cal")
-                        is_open_row = leased.cursor.execute(
-                            f"SELECT is_open FROM {cal_src} WHERE CAST(trade_date AS DATE) = ? LIMIT 1",
-                            [entry_date],
-                        ).fetchone()
-                        if is_open_row is None or int(is_open_row[0] or 0) != 1:
-                            raise ValueError(
-                                f"entry_date ({entry_date.isoformat()}) 非官方交易日（休市/周末或超出交易日历范围），禁止正式观察记录入池"
-                            )
-            except LakeUninitializedError:
-                pass
-        snap_raw, snap_hfq, snap_d2 = _lookup_symbol_price_on_date(
-            ctx, ts_code, entry_date
+        _validate_official_trade_date(ctx, active, entry_date, "entry_date")
+
+        snap_raw, snap_hfq, snap_d2, _bar_st, snapshot_ready = (
+            _lookup_symbol_price_on_date(
+                ctx, ts_code, entry_date, episode_id=episode_id
+            )
         )
-        # 先校验用户显式传入的价格参数合法性（非正/NaN 一律 400 拒绝），
-        # 再以快照真实 ACTUAL 价优先冻结基准价，杜绝手工覆盖失真基准价（P1-06）
+        # 先校验用户显式传入的价格参数合法性（非正/NaN 一律 400 拒绝）
         req_raw = (
             _validate_optional_pos_price(body["entry_raw_close"], "entry_raw_close")
             if body.get("entry_raw_close") is not None
@@ -603,6 +740,16 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             if body.get("entry_hfq_close") is not None
             else None
         )
+        # P2-17：快照已初始化但当日停牌/无 ACTUAL 价时，严禁客户端传正数伪造入池锚价（必须留空建待定观察）
+        if (
+            snapshot_ready
+            and snap_hfq is None
+            and (req_raw is not None or req_hfq is not None)
+        ):
+            raise ValueError(
+                f"{ts_code} 在 {entry_date.isoformat()} 停牌或无有效 ACTUAL 收盘价，"
+                "禁止手工传入伪造入池基准价；请留空以待定观察入池"
+            )
         entry_raw_close = snap_raw if snap_raw is not None else req_raw
         entry_hfq_close = snap_hfq if snap_hfq is not None else req_hfq
 
@@ -613,9 +760,12 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 or strategy_track == "MANUAL_TRACK"
                 or not episode_id
             )
-            else (snap_d2 or "NOT_APPLICABLE")
+            else (snap_d2 or "UNKNOWN")
         )
 
+        final_watch_status = "ACTIVE"
+        final_d2_state = d2_state
+        synced_tracks = 0
         try:
             with conn.cursor() as cur:
                 cur.execute(
@@ -623,9 +773,9 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                     INSERT INTO stock.watch_pool (
                         ts_code, episode_id, strategy_track, entry_source,
                         strategy_id, entry_date, entry_raw_close, entry_hfq_close,
-                        entry_reason, watch_status, d2_state, alert_flags
+                        entry_reason, watch_status, d2_state, alert_flags, alert_valid_mask
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', %s, 0
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', %s, 0, 0
                     )
                     RETURNING watch_id, created_at
                     """,
@@ -654,6 +804,23 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                         """,
                         (wid, entry_date, initial_note),
                     )
+            # P0-28：入池后立即在同事务内同步计算该笔记录的 watch_daily_track，消除盘后/历史入池零日轨空态
+            if active is not None and active.latest_trade_date is not None:
+                synced_tracks = sync_watch_pool_daily_tracks(
+                    conn,
+                    reader=ctx.reader,
+                    as_of_date=active.latest_trade_date,
+                    watch_ids=[int(wid)],
+                )
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT watch_status, d2_state FROM stock.watch_pool WHERE watch_id = %s",
+                        (int(wid),),
+                    )
+                    st_row = cur.fetchone()
+                    if st_row is not None:
+                        final_watch_status = str(st_row[0])
+                        final_d2_state = str(st_row[1])
             conn.commit()
         except psycopg.errors.UniqueViolation as exc:
             conn.rollback()
@@ -671,7 +838,9 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             "entry_hfq_close": entry_hfq_close,
             "price_pending": entry_hfq_close is None,
             "entry_reason": entry_reason,
-            "watch_status": "ACTIVE",
+            "watch_status": final_watch_status,
+            "d2_state": final_d2_state,
+            "track_count": synced_tracks,
             "created_at": created_at.isoformat() if created_at else None,
         },
         snapshot_seq=active.snapshot_seq if active else 0,
@@ -712,17 +881,35 @@ def post_watch_pool_exit(
                 if active and active.latest_trade_date
                 else today_shanghai()
             )
+            # P0-28：退出日严禁超快照最新交易日、严禁非官方开市日（周末/休市）
+            _validate_official_trade_date(ctx, active, exit_date, "exit_date")
             if exit_date < entry_date:
                 raise ValueError(
                     f"exit_date ({exit_date.isoformat()}) 不能早于 entry_date ({entry_date.isoformat()})"
                 )
 
-            _, snap_hfq, _ = _lookup_symbol_price_on_date(ctx, str(ts_code), exit_date)
-            exit_hfq = (
+            req_exit_hfq = (
                 _validate_optional_pos_price(body["exit_hfq_close"], "exit_hfq_close")
                 if body.get("exit_hfq_close") is not None
-                else snap_hfq
+                else None
             )
+            _, snap_hfq, _, _, snapshot_ready = _lookup_symbol_price_on_date(
+                ctx, str(ts_code), exit_date
+            )
+            # P0-28：快照存在真价时权威快照价优先（禁客户端覆盖篡改）；停牌缺价日禁伪造价，沿用最近 ACTUAL 收盘价
+            if snap_hfq is not None:
+                exit_hfq = snap_hfq
+            elif snapshot_ready:
+                if req_exit_hfq is not None:
+                    raise ValueError(
+                        f"{ts_code} 在 {exit_date.isoformat()} 停牌或无有效 ACTUAL 收盘价，"
+                        "禁止手工传入伪造退出价；请留空由系统自动沿用最近有效交易日收盘价"
+                    )
+                exit_hfq = _lookup_latest_actual_hfq_close_on_or_before(
+                    ctx, str(ts_code), exit_date
+                )
+            else:
+                exit_hfq = req_exit_hfq
             # P1-07：原子 UPDATE ... RETURNING 核验并发状态冲突，0 行命中绝不删轨迹
             cur.execute(
                 """
@@ -887,17 +1074,30 @@ def post_watch_note(ctx: Any, watch_id: int, body: dict[str, Any]) -> dict[str, 
             if active and active.latest_trade_date
             else today_shanghai()
         )
+        max_note_date = (
+            active.latest_trade_date
+            if active is not None and active.latest_trade_date is not None
+            else today_shanghai()
+        )
+        if note_date > max_note_date:
+            raise ValueError(
+                f"笔记日期 ({note_date.isoformat()}) 超过当前最新可用日 "
+                f"({max_note_date.isoformat()})，禁止写入未来日期复盘笔记"
+            )
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT entry_date FROM stock.watch_pool WHERE watch_id = %s",
+                "SELECT entry_date, watch_status FROM stock.watch_pool WHERE watch_id = %s",
                 (watch_id,),
             )
             row = cur.fetchone()
             if row is None:
                 raise KeyError(f"观察记录 watch_id={watch_id} 不存在")
-            if note_date < row[0]:
+            entry_d, w_status = row
+            if str(w_status or "").upper() == "UNDONE":
+                raise ValueError("已撤销（UNDONE）的观察记录禁止写入复盘笔记")
+            if note_date < entry_d:
                 raise ValueError(
-                    f"笔记日期 {note_date.isoformat()} 不能早于入池日期 {row[0].isoformat()}"
+                    f"笔记日期 {note_date.isoformat()} 不能早于入池日期 {entry_d.isoformat()}"
                 )
             cur.execute(
                 """

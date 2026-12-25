@@ -1,27 +1,35 @@
-"""Pro V2 W1 指数复探与 W2 / W3 / W4 多波段逐源采集模块（工作项 27）。
+"""Pro V2 W1 指数复探与 W2 / W3 / W4 多波段逐源采集模块（工作项 27 + P0-25 截止窗门禁硬化）。
 
 设计纪律：
 - 每源独立记录 stock.wave_source_status，严格区分：
   READY / LEGALLY_EMPTY / UNSUPPORTED_TIER / WAIT_SOURCE_READY / FAILED / TRUNCATED；
+- 北京时间发布截止窗门禁（TDD §5 合同定案）：
+  * W1 指数（index_daily）：当日 18:00；
+  * W2 资金/北向/龙虎榜（moneyflow / moneyflow_hsgt / top_list / top_inst）：当日 20:30；
+  * W2 大宗交易（block_trade）：当日 21:05；
+  * W4 公告域（forecast / express / dividend / stk_holdernumber / stk_holdertrade / repurchase / disclosure_date）：当日 21:00；
+  * W3 两融（margin / margin_detail）：次交易日 09:05；
+  未过截止窗且返回空表时，一律记 WAIT_SOURCE_READY 并严禁清空同日已有数据或焊死 LEGALLY_EMPTY！
 - 历史单源补缺只补拉缺失源，绝不重复拉取已 READY / LEGALLY_EMPTY 的源；
-- W2 资金/榜单/大宗独立点亮，绝不阻塞 W4；
-- W4 公告域按自然日扫过周末与长假，且 W4 晚于 W3 时绝不阻塞温度计与 W3；
-- 若传入测试用精简 Mock fetcher（未实现某波段方法），优雅跳过以保护 Phase 1–2 既有回归测试。
+- W2 资金/榜单/大宗独立点亮，绝不阻塞 W4；W4 晚于 W3 时绝不阻塞温度计与 W3。
 """
 
 from __future__ import annotations
 
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from typing import Any
 
 import polars as pl
 import psycopg
 
+from stock_a.pro_v2.client.rate_limiter import now_shanghai
 from stock_a.pro_v2.scheduler.pg_state import (
     upsert_wave_source_status,
     upsert_wave_watermark,
 )
+
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 W1_INDEX_SOURCES: tuple[str, ...] = ("index_daily",)
 W2_SOURCES: tuple[str, ...] = (
@@ -50,6 +58,81 @@ ALL_TRACKED_WAVE_CODES: tuple[str, ...] = (
     "W4",
 )
 
+# 各数据源官方发布北京时间截止点（时, 分）
+SOURCE_RELEASE_CUTOFF_HHMM: dict[str, tuple[int, int]] = {
+    "index_daily": (18, 0),
+    "moneyflow": (20, 30),
+    "moneyflow_hsgt": (20, 30),
+    "top_list": (20, 30),
+    "top_inst": (20, 30),
+    "block_trade": (21, 5),
+    "forecast": (21, 0),
+    "express": (21, 0),
+    "dividend": (21, 0),
+    "stk_holdernumber": (21, 0),
+    "stk_holdertrade": (21, 0),
+    "repurchase": (21, 0),
+    "disclosure_date": (21, 0),
+    # W3 两融在次交易日 09:05 发布（单独处理日期偏移）
+    "margin": (9, 5),
+    "margin_detail": (9, 5),
+}
+
+
+def _next_weekday(d: date) -> date:
+    """跳过周六/周日返回下一自然工作日（仅在缺少官方交易日历下一开市日时作展示参考）。"""
+    nxt = d + timedelta(days=1)
+    while nxt.weekday() >= 5:
+        nxt += timedelta(days=1)
+    return nxt
+
+
+def get_source_release_cutoff_shanghai(
+    source_name: str,
+    trade_date: date,
+    *,
+    next_open_date: date | None = None,
+) -> datetime:
+    """计算指定来源在指定交易日的官方北京时间发布截止时刻（UTC+8）。"""
+    hh, mm = SOURCE_RELEASE_CUTOFF_HHMM.get(source_name, (21, 0))
+    if source_name in W3_SOURCES:
+        release_day = (
+            next_open_date if next_open_date is not None else _next_weekday(trade_date)
+        )
+    else:
+        release_day = trade_date
+    return datetime.combine(
+        release_day, dt_time(hour=hh, minute=mm), tzinfo=_SHANGHAI_TZ
+    )
+
+
+def is_past_release_cutoff(
+    source_name: str,
+    trade_date: date,
+    *,
+    now_dt: datetime | None = None,
+    next_open_date: date | None = None,
+) -> tuple[bool, datetime]:
+    """判定当前北京时间是否已超过指定来源的官方发布截止窗。
+
+    返回：(是否已过截止窗, 对应北京时间截止时刻)。
+    对 W3 两融而言，官方发布截止窗在“次交易日 09:05”；若调用方未提供官方交易日历
+    `next_open_date`（无法排除跨周末或法定长假），按 A09 诚实原则保守返回 `(False, cutoff)`，
+    严禁将周六/周日或未知假期误判为“已过发布截止窗”。
+    """
+    cutoff = get_source_release_cutoff_shanghai(
+        source_name, trade_date, next_open_date=next_open_date
+    )
+    if source_name in W3_SOURCES and next_open_date is None:
+        return False, cutoff
+    if now_dt is None:
+        cur_sh = now_shanghai()
+    elif now_dt.tzinfo is None:
+        cur_sh = now_dt.replace(tzinfo=_SHANGHAI_TZ)
+    else:
+        cur_sh = now_dt.astimezone(_SHANGHAI_TZ)
+    return cur_sh >= cutoff, cutoff
+
 
 def _classify_fetch_exception(exc: Exception) -> tuple[str, str]:
     """区分权限不足（UNSUPPORTED_TIER）、源未就绪（WAIT_SOURCE_READY）与真实失败（FAILED）。"""
@@ -68,8 +151,17 @@ def _classify_fetch_exception(exc: Exception) -> tuple[str, str]:
     return "FAILED", f"采集异常：{type(exc).__name__}: {msg[:180]}"
 
 
-def _next_probe_time(minutes: int = 30) -> datetime:
-    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
+def _next_probe_time(minutes: int = 30, *, now_dt: datetime | None = None) -> datetime:
+    base = (
+        datetime.now(timezone.utc)
+        if now_dt is None
+        else (
+            now_dt.replace(tzinfo=_SHANGHAI_TZ).astimezone(timezone.utc)
+            if now_dt.tzinfo is None
+            else now_dt.astimezone(timezone.utc)
+        )
+    )
+    return base + timedelta(minutes=minutes)
 
 
 def _should_fetch(source_name: str, only_sources: set[str] | None) -> bool:
@@ -86,7 +178,7 @@ def _sync_wave_watermark_from_sources(
     expected_sources: tuple[str, ...] | None = None,
     include_coverage_ratio: bool = False,
 ) -> None:
-    """回查 stock.wave_source_status 按应有源集合汇总同日同波段状态，杜绝未登记源被漏算（P0-02）。"""
+    """回查 stock.wave_source_status 按应有源集合汇总同日同波段状态，杜绝未登记源被漏算。"""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -123,7 +215,6 @@ def _sync_wave_watermark_from_sources(
     if done_count == total_sources:
         w_status = "READY"
     elif effective_done > 0:
-        # 若存在 UNSUPPORTED_TIER 降级源导致 done_count < total_sources，诚实标 PARTIAL 而非 READY
         w_status = "PARTIAL"
     elif has_failed:
         w_status = "FAILED"
@@ -156,8 +247,9 @@ def fetch_w1_index_for_date(
     fetcher: Any,
     trade_date: date,
     only_sources: set[str] | None = None,
+    now_dt: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """W1 18:00 基准指数独立补探（不阻断 W1 CORE_READY）。"""
+    """W1 18:00 基准指数单日独立补探（不阻断 W1 CORE_READY）。"""
     if not _should_fetch("index_daily", only_sources):
         return []
     if not hasattr(fetcher, "fetch_index_daily"):
@@ -191,7 +283,7 @@ def fetch_w1_index_for_date(
                     expected_count=len(expected_codes),
                     actual_count=matched,
                     missing_summary=f"基准指数缺 {len(missing_idx)}/{len(expected_codes)} 只：{', '.join(missing_idx[:4])}",
-                    next_probe_at=_next_probe_time(30),
+                    next_probe_at=_next_probe_time(30, now_dt=now_dt),
                 )
                 missing.append(
                     {
@@ -212,6 +304,14 @@ def fetch_w1_index_for_date(
                     actual_count=matched,
                 )
         else:
+            past_cutoff, cutoff_dt = is_past_release_cutoff(
+                "index_daily", trade_date, now_dt=now_dt
+            )
+            probe_at = (
+                _next_probe_time(30, now_dt=now_dt)
+                if past_cutoff
+                else cutoff_dt.astimezone(timezone.utc)
+            )
             upsert_wave_source_status(
                 conn,
                 trade_date=trade_date,
@@ -220,8 +320,12 @@ def fetch_w1_index_for_date(
                 status="WAIT_SOURCE_READY",
                 expected_count=len(expected_codes),
                 actual_count=0,
-                missing_summary="基准指数当日尚未发布（通常 18:00 后就绪）",
-                next_probe_at=_next_probe_time(30),
+                missing_summary=(
+                    "基准指数当日尚未发布（通常 18:00 后就绪）"
+                    if not past_cutoff
+                    else "基准指数当日接口返回空，待下轮补探"
+                ),
+                next_probe_at=probe_at,
             )
             missing.append(
                 {
@@ -242,7 +346,11 @@ def fetch_w1_index_for_date(
             expected_count=len(orch.config.core_index_codes or ()),
             actual_count=0,
             missing_summary=summary,
-            next_probe_at=_next_probe_time(30) if st != "UNSUPPORTED_TIER" else None,
+            next_probe_at=(
+                _next_probe_time(30, now_dt=now_dt)
+                if st != "UNSUPPORTED_TIER"
+                else None
+            ),
         )
         if st != "UNSUPPORTED_TIER":
             missing.append(
@@ -256,6 +364,149 @@ def fetch_w1_index_for_date(
     return missing
 
 
+def fetch_w1_index_for_date_range(
+    orch: Any,
+    conn: psycopg.Connection[Any] | None,
+    *,
+    fetcher: Any,
+    open_dates: list[date],
+    now_dt: datetime | None = None,
+    write_status_to_pg: bool = True,
+) -> tuple[pl.DataFrame, list[dict[str, Any]], list[dict[str, Any]]]:
+    """按日期区间一次性拉取 8 大基准指数（彻底消除逐日 8×T 次请求放大），并逐日核验覆盖。
+
+    返回：(合并后的 index_daily DataFrame, 逐日 status 记录列表, missing 列表)。
+    """
+    if not open_dates or not hasattr(fetcher, "fetch_index_daily"):
+        return pl.DataFrame(), [], []
+
+    ordered_dates = sorted(set(open_dates))
+    start_d, end_d = ordered_dates[0], ordered_dates[-1]
+    expected_codes = set(orch.config.core_index_codes or ())
+    status_rows: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+
+    try:
+        idx_df = fetcher.fetch_index_daily(start_d, end_d)
+    except Exception as exc:
+        st, summary = _classify_fetch_exception(exc)
+        probe_at = (
+            _next_probe_time(30, now_dt=now_dt) if st != "UNSUPPORTED_TIER" else None
+        )
+        for td in ordered_dates:
+            rec = {
+                "trade_date": td,
+                "wave_code": "W1",
+                "source_name": "index_daily",
+                "status": st,
+                "expected_count": len(expected_codes),
+                "actual_count": 0,
+                "missing_summary": summary,
+                "next_probe_at": probe_at,
+            }
+            status_rows.append(rec)
+            if write_status_to_pg and conn is not None:
+                upsert_wave_source_status(conn, **rec)
+            if st != "UNSUPPORTED_TIER":
+                missing.append(
+                    {
+                        "trade_date": td.isoformat(),
+                        "wave_code": "W1",
+                        "source_name": "index_daily",
+                        "status": st,
+                    }
+                )
+        return pl.DataFrame(), status_rows, missing
+
+    if idx_df is None:
+        idx_df = pl.DataFrame()
+    if not idx_df.is_empty() and write_status_to_pg and conn is not None:
+        orch.snapshot_manager.merge_df_into_raw(conn, "index_daily", idx_df)
+
+    codes_by_day: dict[date, set[str]] = {}
+    if not idx_df.is_empty() and {"trade_date", "ts_code"}.issubset(
+        set(idx_df.columns)
+    ):
+        for td_val, code_val in idx_df.select(["trade_date", "ts_code"]).iter_rows():
+            if isinstance(td_val, date) and code_val is not None:
+                codes_by_day.setdefault(td_val, set()).add(str(code_val))
+
+    for td in ordered_dates:
+        actual_codes = codes_by_day.get(td, set())
+        if actual_codes:
+            missing_idx = sorted(expected_codes - actual_codes)
+            matched = (
+                len(expected_codes & actual_codes)
+                if expected_codes
+                else len(actual_codes)
+            )
+            if missing_idx:
+                rec = {
+                    "trade_date": td,
+                    "wave_code": "W1",
+                    "source_name": "index_daily",
+                    "status": "TRUNCATED",
+                    "expected_count": len(expected_codes),
+                    "actual_count": matched,
+                    "missing_summary": f"基准指数缺 {len(missing_idx)}/{len(expected_codes)} 只：{', '.join(missing_idx[:4])}",
+                    "next_probe_at": _next_probe_time(30, now_dt=now_dt),
+                }
+                missing.append(
+                    {
+                        "trade_date": td.isoformat(),
+                        "wave_code": "W1",
+                        "source_name": "index_daily",
+                        "status": "TRUNCATED",
+                    }
+                )
+            else:
+                rec = {
+                    "trade_date": td,
+                    "wave_code": "W1",
+                    "source_name": "index_daily",
+                    "status": "READY",
+                    "expected_count": len(expected_codes) or len(actual_codes),
+                    "actual_count": matched,
+                    "missing_summary": None,
+                    "next_probe_at": None,
+                }
+        else:
+            past_cutoff, cutoff_dt = is_past_release_cutoff(
+                "index_daily", td, now_dt=now_dt
+            )
+            rec = {
+                "trade_date": td,
+                "wave_code": "W1",
+                "source_name": "index_daily",
+                "status": "WAIT_SOURCE_READY",
+                "expected_count": len(expected_codes),
+                "actual_count": 0,
+                "missing_summary": (
+                    "基准指数当日尚未发布（通常 18:00 后就绪）"
+                    if not past_cutoff
+                    else "基准指数当日接口返回空，待下轮补探"
+                ),
+                "next_probe_at": (
+                    _next_probe_time(30, now_dt=now_dt)
+                    if past_cutoff
+                    else cutoff_dt.astimezone(timezone.utc)
+                ),
+            }
+            missing.append(
+                {
+                    "trade_date": td.isoformat(),
+                    "wave_code": "W1",
+                    "source_name": "index_daily",
+                    "status": "WAIT_SOURCE_READY",
+                }
+            )
+        status_rows.append(rec)
+        if write_status_to_pg and conn is not None:
+            upsert_wave_source_status(conn, **rec)
+
+    return idx_df, status_rows, missing
+
+
 def fetch_w2_for_date(
     orch: Any,
     conn: psycopg.Connection[Any],
@@ -265,15 +516,48 @@ def fetch_w2_for_date(
     trade_date: date,
     only_sources: set[str] | None = None,
     expected_trading_codes: set[str] | None = None,
+    now_dt: datetime | None = None,
+    suspend_ready: bool = True,
+    listed_codes: set[str] | None = None,
+    effective_suspended_codes: set[str] | None = None,
+    daily_traded_codes: set[str] | None = None,
+    ts_codes: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Wave 2（20:30 资金/北向/龙虎榜 + 21:05 大宗）：逐源独立落盘与点亮，不阻塞 W4。"""
+    """Wave 2（20:30 资金/北向/龙虎榜 + 21:05 大宗）：带北京时间发布截止窗与 suspend_d 就绪守卫，逐源独立点亮，不阻塞 W4。"""
+    from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
+        evaluate_daily_coverage_with_suspend_guard,
+        load_domain_codes_for_date,
+    )
+
     t0 = time.perf_counter()
     missing: list[dict[str, Any]] = []
-    ready_count = 0
     attempted = 0
-    total_rows = 0
 
-    # (source_name, obj, method_name, call_kwargs, empty_is_legal)
+    eff_listed = (
+        set(listed_codes)
+        if listed_codes is not None
+        else (set(expected_trading_codes) if expected_trading_codes else set())
+    )
+    if effective_suspended_codes is not None:
+        eff_susp = set(effective_suspended_codes)
+    elif eff_listed and expected_trading_codes is not None:
+        eff_susp = eff_listed - set(expected_trading_codes)
+    else:
+        eff_susp = set()
+
+    prev_mf_status: str | None = None
+    if _should_fetch("moneyflow", only_sources):
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM stock.wave_source_status "
+                "WHERE trade_date = %s AND wave_code = 'W2' AND source_name = 'moneyflow'",
+                (trade_date,),
+            )
+            row = cur.fetchone()
+            if row:
+                prev_mf_status = str(row[0])
+
+    # (source_name, obj, method_name, call_kwargs, empty_is_legal_after_cutoff)
     specs: list[tuple[str, Any, str, dict[str, Any], bool]] = [
         (
             "moneyflow",
@@ -317,6 +601,41 @@ def fetch_w2_for_date(
             continue
         if target_obj is None or not hasattr(target_obj, method_name):
             continue
+        # 若 moneyflow 此前因 suspend_d 未就绪记 WAIT_SOURCE_READY，且当前 suspend_d 已补齐、raw 已有数据：
+        # 先本地原地复核，覆盖完整直接翻正为 READY（零浪费重拉 API）
+        if (
+            src_name == "moneyflow"
+            and prev_mf_status == "WAIT_SOURCE_READY"
+            and suspend_ready
+            and eff_listed
+        ):
+            cached_mf = load_domain_codes_for_date(
+                orch.config.raw_root, "moneyflow", trade_date, ts_codes=ts_codes
+            )
+            if cached_mf:
+                mf_st, mf_exp, mf_act, mf_msg = (
+                    evaluate_daily_coverage_with_suspend_guard(
+                        actual_codes=cached_mf,
+                        listed_codes=eff_listed,
+                        effective_suspended_codes=eff_susp,
+                        suspend_ready=True,
+                        source_name="moneyflow",
+                        known_traded_codes=daily_traded_codes,
+                    )
+                )
+                if mf_st == "READY":
+                    attempted += 1
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W2",
+                        source_name=src_name,
+                        status="READY",
+                        expected_count=mf_exp,
+                        actual_count=mf_act,
+                        missing_summary=mf_msg,
+                    )
+                    continue
         attempted += 1
         try:
             df: pl.DataFrame = getattr(target_obj, method_name)(**call_kwargs)
@@ -327,36 +646,39 @@ def fetch_w2_for_date(
                     )
                 else:
                     orch.snapshot_manager.merge_df_into_raw(conn, src_name, df)
-                # P0-02/P1-5：moneyflow 按当日应有交易集合核验，绝不非空即 READY
-                if (
-                    src_name == "moneyflow"
-                    and expected_trading_codes
-                    and "ts_code" in df.columns
-                ):
+                if src_name == "moneyflow" and eff_listed and "ts_code" in df.columns:
                     actual_mf = {
                         str(c)
                         for c in df["ts_code"].cast(pl.String).drop_nulls().to_list()
                     }
-                    missing_mf = sorted(expected_trading_codes - actual_mf)
-                    matched_mf = len(expected_trading_codes & actual_mf)
-                    if missing_mf:
+                    mf_st, mf_exp, mf_act, mf_msg = (
+                        evaluate_daily_coverage_with_suspend_guard(
+                            actual_codes=actual_mf,
+                            listed_codes=eff_listed,
+                            effective_suspended_codes=eff_susp,
+                            suspend_ready=suspend_ready,
+                            source_name="moneyflow",
+                            known_traded_codes=daily_traded_codes,
+                        )
+                    )
+                    if mf_st != "READY":
                         upsert_wave_source_status(
                             conn,
                             trade_date=trade_date,
                             wave_code="W2",
                             source_name=src_name,
-                            status="TRUNCATED",
-                            expected_count=len(expected_trading_codes),
-                            actual_count=matched_mf,
-                            missing_summary=f"当日 moneyflow 缺失 {len(missing_mf)}/{len(expected_trading_codes)} 只证券（示例：{', '.join(missing_mf[:4])}）",
-                            next_probe_at=_next_probe_time(30),
+                            status=mf_st,
+                            expected_count=mf_exp,
+                            actual_count=mf_act,
+                            missing_summary=mf_msg,
+                            next_probe_at=_next_probe_time(30, now_dt=now_dt),
                         )
                         missing.append(
                             {
                                 "trade_date": trade_date.isoformat(),
                                 "wave_code": "W2",
                                 "source_name": src_name,
-                                "status": "TRUNCATED",
+                                "status": mf_st,
                             }
                         )
                         continue
@@ -367,43 +689,71 @@ def fetch_w2_for_date(
                     source_name=src_name,
                     status="READY",
                     expected_count=(
-                        len(expected_trading_codes)
-                        if (src_name == "moneyflow" and expected_trading_codes)
+                        len(eff_listed - eff_susp)
+                        if (src_name == "moneyflow" and eff_listed)
                         else df.height
                     ),
                     actual_count=df.height,
                 )
-                ready_count += 1
-                total_rows += df.height
             elif empty_is_legal:
-                # 确认完整查询返回合法空日时，必须显式清除同日旧 raw 残留（P0-03）
-                if src_name in {"top_inst", "block_trade"}:
-                    orch.snapshot_manager.merge_df_into_raw(
+                past_cutoff, cutoff_dt = is_past_release_cutoff(
+                    src_name, trade_date, now_dt=now_dt
+                )
+                if not past_cutoff:
+                    # P0-25 门禁：未过官方北京时间发布截止窗，绝不清空同日旧数据、绝不提前焊死 LEGALLY_EMPTY！
+                    upsert_wave_source_status(
                         conn,
-                        src_name,
-                        pl.DataFrame(),
-                        replace_scope="full_day",
-                        clear_dates=[trade_date],
+                        trade_date=trade_date,
+                        wave_code="W2",
+                        source_name=src_name,
+                        status="WAIT_SOURCE_READY",
+                        expected_count=0,
+                        actual_count=0,
+                        missing_summary=(
+                            f"{src_name} 尚未到达北京时间发布截止窗"
+                            f"（{cutoff_dt.strftime('%Y-%m-%d %H:%M')}），暂不判合法空日"
+                        ),
+                        next_probe_at=cutoff_dt.astimezone(timezone.utc),
+                    )
+                    missing.append(
+                        {
+                            "trade_date": trade_date.isoformat(),
+                            "wave_code": "W2",
+                            "source_name": src_name,
+                            "status": "WAIT_SOURCE_READY",
+                        }
                     )
                 else:
-                    orch.snapshot_manager.merge_df_into_raw(
+                    # 确认已过发布截止窗且接口正常返回空，显式清除同日旧 raw 残留并标 LEGALLY_EMPTY
+                    if src_name in {"top_inst", "block_trade"}:
+                        orch.snapshot_manager.merge_df_into_raw(
+                            conn,
+                            src_name,
+                            pl.DataFrame(),
+                            replace_scope="full_day",
+                            clear_dates=[trade_date],
+                        )
+                    else:
+                        orch.snapshot_manager.merge_df_into_raw(
+                            conn,
+                            src_name,
+                            pl.DataFrame(),
+                            clear_dates=[trade_date],
+                        )
+                    upsert_wave_source_status(
                         conn,
-                        src_name,
-                        pl.DataFrame(),
-                        clear_dates=[trade_date],
+                        trade_date=trade_date,
+                        wave_code="W2",
+                        source_name=src_name,
+                        status="LEGALLY_EMPTY",
+                        expected_count=0,
+                        actual_count=0,
+                        missing_summary="已过官方发布截止窗且接口正常返回空记录（当日合法空日，已清理旧残留）",
                     )
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W2",
-                    source_name=src_name,
-                    status="LEGALLY_EMPTY",
-                    expected_count=0,
-                    actual_count=0,
-                    missing_summary="接口正常返回空记录（当日合法空日，已清理旧残留）",
-                )
-                ready_count += 1
             else:
+                past_cutoff, cutoff_dt = is_past_release_cutoff(
+                    src_name, trade_date, now_dt=now_dt
+                )
                 upsert_wave_source_status(
                     conn,
                     trade_date=trade_date,
@@ -413,7 +763,11 @@ def fetch_w2_for_date(
                     expected_count=1,
                     actual_count=0,
                     missing_summary=f"{src_name} 当日数据尚未发布，待后续补探",
-                    next_probe_at=_next_probe_time(30),
+                    next_probe_at=(
+                        _next_probe_time(30, now_dt=now_dt)
+                        if past_cutoff
+                        else cutoff_dt.astimezone(timezone.utc)
+                    ),
                 )
                 missing.append(
                     {
@@ -434,9 +788,11 @@ def fetch_w2_for_date(
                 expected_count=1,
                 actual_count=0,
                 missing_summary=summary,
-                next_probe_at=_next_probe_time(30)
-                if st != "UNSUPPORTED_TIER"
-                else None,
+                next_probe_at=(
+                    _next_probe_time(30, now_dt=now_dt)
+                    if st != "UNSUPPORTED_TIER"
+                    else None
+                ),
             )
             if st != "UNSUPPORTED_TIER":
                 missing.append(
@@ -467,13 +823,13 @@ def fetch_w3_for_date(
     market_fetcher: Any,
     trade_date: date,
     only_sources: set[str] | None = None,
+    now_dt: datetime | None = None,
+    next_open_date: date | None = None,
 ) -> list[dict[str, Any]]:
-    """Wave 3（次晨 09:05 两融）：拉取 T 日 margin / margin_detail，独立推进，不被 W4 阻塞。"""
+    """Wave 3（次交易日 09:05 两融）：拉取 T 日 margin / margin_detail，独立推进，不被 W4 阻塞。"""
     t0 = time.perf_counter()
     missing: list[dict[str, Any]] = []
-    ready_count = 0
     attempted = 0
-    total_rows = 0
 
     for src_name, method_name in (
         ("margin", "fetch_margin"),
@@ -507,7 +863,7 @@ def fetch_w3_for_date(
                             expected_count=2,
                             actual_count=len(expected_ex & actual_ex),
                             missing_summary=f"两融汇总缺交易所：{', '.join(missing_ex)}",
-                            next_probe_at=_next_probe_time(60),
+                            next_probe_at=_next_probe_time(60, now_dt=now_dt),
                         )
                         missing.append(
                             {
@@ -527,9 +883,13 @@ def fetch_w3_for_date(
                     expected_count=2 if src_name == "margin" else df.height,
                     actual_count=df.height,
                 )
-                ready_count += 1
-                total_rows += df.height
             else:
+                past_cutoff, cutoff_dt = is_past_release_cutoff(
+                    src_name,
+                    trade_date,
+                    now_dt=now_dt,
+                    next_open_date=next_open_date,
+                )
                 upsert_wave_source_status(
                     conn,
                     trade_date=trade_date,
@@ -538,8 +898,16 @@ def fetch_w3_for_date(
                     status="WAIT_SOURCE_READY",
                     expected_count=1,
                     actual_count=0,
-                    missing_summary=f"{src_name} 尚未发布（通常次交易日 09:05 后到达）",
-                    next_probe_at=_next_probe_time(60),
+                    missing_summary=(
+                        f"{src_name} 尚未到达次交易日发布截止窗（{cutoff_dt.strftime('%Y-%m-%d %H:%M')}）"
+                        if not past_cutoff
+                        else f"{src_name} 尚未发布（通常次交易日 09:05 后到达）"
+                    ),
+                    next_probe_at=(
+                        _next_probe_time(60, now_dt=now_dt)
+                        if past_cutoff
+                        else cutoff_dt.astimezone(timezone.utc)
+                    ),
                 )
                 missing.append(
                     {
@@ -560,9 +928,11 @@ def fetch_w3_for_date(
                 expected_count=1,
                 actual_count=0,
                 missing_summary=summary,
-                next_probe_at=_next_probe_time(60)
-                if st != "UNSUPPORTED_TIER"
-                else None,
+                next_probe_at=(
+                    _next_probe_time(60, now_dt=now_dt)
+                    if st != "UNSUPPORTED_TIER"
+                    else None
+                ),
             )
             if st != "UNSUPPORTED_TIER":
                 missing.append(
@@ -595,15 +965,16 @@ def fetch_w4_for_date_range(
     ann_start_date: date,
     ann_end_date: date,
     only_sources: set[str] | None = None,
+    skip_sources: set[str] | None = None,
+    now_dt: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Wave 4（21:00 公告域按自然日扫过周末与长假）：支持单源补缺，绝不阻塞温度计。"""
+    """Wave 4（21:00 公告域按自然日扫过周末与长假）：带北京时间 21:00 截止窗门禁，绝不提前焊死 LEGALLY_EMPTY。"""
     if fin_fetcher is None:
         return []
     t0 = time.perf_counter()
     missing: list[dict[str, Any]] = []
-    ready_count = 0
     attempted = 0
-    total_rows = 0
+    skip_set = set(skip_sources or ())
 
     ann_specs: list[tuple[str, str, dict[str, Any]]] = [
         (
@@ -619,7 +990,7 @@ def fetch_w4_for_date_range(
         (
             "dividend",
             "fetch_dividend",
-            {"ann_date": ann_end_date},
+            {},  # 逐自然日循环按 ann_date 拉取
         ),
         (
             "stk_holdernumber",
@@ -639,6 +1010,8 @@ def fetch_w4_for_date_range(
     ]
 
     for src_name, method_name, call_kwargs in ann_specs:
+        if src_name in skip_set:
+            continue
         if not _should_fetch(src_name, only_sources):
             continue
         if not hasattr(fin_fetcher, method_name):
@@ -646,7 +1019,6 @@ def fetch_w4_for_date_range(
         attempted += 1
         try:
             if src_name == "dividend":
-                # dividend 按自然日逐日扫描以完整覆盖周末与长假公告
                 div_frames: list[pl.DataFrame] = []
                 cur_d = ann_start_date
                 while cur_d <= ann_end_date:
@@ -672,20 +1044,47 @@ def fetch_w4_for_date_range(
                     expected_count=df.height,
                     actual_count=df.height,
                 )
-                ready_count += 1
-                total_rows += df.height
             else:
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W4",
-                    source_name=src_name,
-                    status="LEGALLY_EMPTY",
-                    expected_count=0,
-                    actual_count=0,
-                    missing_summary=f"自然日区间 {ann_start_date.isoformat()}..{ann_end_date.isoformat()} 无新增公告",
+                past_cutoff, cutoff_dt = is_past_release_cutoff(
+                    src_name, ann_end_date, now_dt=now_dt
                 )
-                ready_count += 1
+                if not past_cutoff:
+                    # P0-25 门禁：未过北京时间 21:00 公告截止窗，严禁提前焊死 LEGALLY_EMPTY！
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W4",
+                        source_name=src_name,
+                        status="WAIT_SOURCE_READY",
+                        expected_count=0,
+                        actual_count=0,
+                        missing_summary=(
+                            f"公告域 {src_name} 尚未到达北京时间发布截止窗"
+                            f"（{cutoff_dt.strftime('%Y-%m-%d %H:%M')}），暂不判合法空日"
+                        ),
+                        next_probe_at=cutoff_dt.astimezone(timezone.utc),
+                    )
+                    missing.append(
+                        {
+                            "trade_date": trade_date.isoformat(),
+                            "wave_code": "W4",
+                            "source_name": src_name,
+                            "status": "WAIT_SOURCE_READY",
+                        }
+                    )
+                else:
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W4",
+                        source_name=src_name,
+                        status="LEGALLY_EMPTY",
+                        expected_count=0,
+                        actual_count=0,
+                        missing_summary=(
+                            f"已过官方公告截止窗，自然日区间 {ann_start_date.isoformat()}..{ann_end_date.isoformat()} 无新增公告"
+                        ),
+                    )
         except Exception as exc:
             st, summary = _classify_fetch_exception(exc)
             upsert_wave_source_status(
@@ -697,9 +1096,11 @@ def fetch_w4_for_date_range(
                 expected_count=1,
                 actual_count=0,
                 missing_summary=summary,
-                next_probe_at=_next_probe_time(60)
-                if st != "UNSUPPORTED_TIER"
-                else None,
+                next_probe_at=(
+                    _next_probe_time(60, now_dt=now_dt)
+                    if st != "UNSUPPORTED_TIER"
+                    else None
+                ),
             )
             if st != "UNSUPPORTED_TIER":
                 missing.append(
@@ -712,13 +1113,14 @@ def fetch_w4_for_date_range(
                 )
 
     if attempted > 0:
+        expected_w4 = tuple(s for s in W4_ANN_SOURCES if s not in skip_set)
         _sync_wave_watermark_from_sources(
             conn,
             trade_date=trade_date,
             wave_code="W4",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             detail_prefix=f"W4 公告域({ann_start_date.isoformat()}..{ann_end_date.isoformat()})汇总",
-            expected_sources=W4_ANN_SOURCES,
+            expected_sources=expected_w4,
             include_coverage_ratio=True,
         )
     return missing
@@ -726,12 +1128,16 @@ def fetch_w4_for_date_range(
 
 __all__ = [
     "ALL_TRACKED_WAVE_CODES",
+    "SOURCE_RELEASE_CUTOFF_HHMM",
     "W1_INDEX_SOURCES",
     "W2_SOURCES",
     "W3_SOURCES",
     "W4_ANN_SOURCES",
     "fetch_w1_index_for_date",
+    "fetch_w1_index_for_date_range",
     "fetch_w2_for_date",
     "fetch_w3_for_date",
     "fetch_w4_for_date_range",
+    "get_source_release_cutoff_shanghai",
+    "is_past_release_cutoff",
 ]
