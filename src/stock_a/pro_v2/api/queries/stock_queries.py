@@ -81,6 +81,30 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         sb_src = leased.read_parquet_sql("dims/stock_basic")
         cs_src = leased.read_parquet_sql("daily_cross_section")
         nc_src = leased.read_parquet_sql("dims/namechange")
+        has_alias = leased.has_table("dims/security_alias_map")
+        alias_cte = ""
+        alias_join = ""
+        alias_match_cond = ""
+        alias_params: list[Any] = []
+        if has_alias:
+            alias_src = leased.read_parquet_sql("dims/security_alias_map")
+            alias_cte = f""",
+            al AS (
+                SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
+                FROM {alias_src}
+                WHERE (? IS NULL OR effective_start IS NULL OR effective_start <= ?)
+                  AND (
+                      UPPER(alias_code) LIKE ?
+                      OR (
+                          alias_name IS NOT NULL
+                          AND TRIM(alias_name) <> ''
+                          AND UPPER(alias_name) LIKE ?
+                      )
+                  )
+            )"""
+            alias_join = "LEFT JOIN al ON CAST(sb.ts_code AS VARCHAR) = al.ts_code"
+            alias_match_cond = "OR al.ts_code IS NOT NULL"
+            alias_params = [eff_date, eff_date, f"%{q.upper()}%", f"%{q.upper()}%"]
 
         q_upper = q.upper()
         like_pat = f"%{q_upper}%"
@@ -102,7 +126,7 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 SELECT ts_code, bar_state, is_research_universe, is_st, raw_close, pct_chg, exclusion_reason
                 FROM {cs_src}
                 WHERE trade_date = ?
-            )
+            ){alias_cte}
             SELECT
                 sb.ts_code,
                 sb.symbol,
@@ -122,16 +146,19 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     WHEN UPPER(sb.symbol) = ? THEN 1
                     WHEN UPPER(COALESCE(nc.eff_name, sb.name)) = ? THEN 2
                     WHEN UPPER(sb.symbol) LIKE ? THEN 3
-                    ELSE 4
+                    WHEN UPPER(COALESCE(nc.eff_name, sb.name)) LIKE ? THEN 4
+                    ELSE 5
                 END AS match_rank
             FROM sb
             LEFT JOIN nc ON sb.ts_code = nc.ts_code
             LEFT JOIN cs ON sb.ts_code = cs.ts_code
+            {alias_join}
             WHERE (? IS NULL OR sb.list_date IS NULL OR sb.list_date <= ?)
               AND (
                   UPPER(sb.ts_code) LIKE ?
                   OR UPPER(sb.symbol) LIKE ?
                   OR UPPER(COALESCE(nc.eff_name, sb.name)) LIKE ?
+                  {alias_match_cond}
               )
             ORDER BY match_rank ASC, sb.ts_code ASC
             LIMIT ?
@@ -145,10 +172,12 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 eff_date,
                 eff_date,
                 eff_date,
+                *alias_params,
                 q_upper,
                 q_upper,
                 q_upper,
                 prefix_pat,
+                like_pat,
                 eff_date,
                 eff_date,
                 like_pat,

@@ -31,7 +31,10 @@ from stock_a.pro_v2.client.backfill_runner import (
 from stock_a.pro_v2.client.rate_limiter import TushareDailyQuotaError
 from stock_a.pro_v2.client.tushare_market_fetcher import _concat_frames
 from stock_a.pro_v2.scheduler.pg_state import upsert_wave_source_status
-from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import is_past_release_cutoff
+from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import (
+    is_past_release_cutoff,
+    sync_w4_wave_watermark,
+)
 
 CURSOR_DOMAIN = "w4_stock_cursor"
 CURSOR_BATCH_WINDOW_ID = "ROTATION_V1"
@@ -451,10 +454,14 @@ def run_daily_stock_domains_incremental(
     4) 质押更新后按非北交口径登记实采周截止日 wave_source_status，打通 P0-21 覆盖率闭环。
     """
     missing: list[dict[str, Any]] = []
+    updated_symbols_set: set[str] = set()
+    updated_symbols_by_domain: dict[str, set[str]] = {}
     meta: dict[str, Any] = {
         "weekly_rotation_triggered": False,
         "priority_disclosed_count": 0,
         "updated_counts": {},
+        "updated_symbols": [],
+        "updated_symbols_by_domain": {},
         "cancelled": False,
     }
 
@@ -620,6 +627,7 @@ def run_daily_stock_domains_incremental(
         frames: list[pl.DataFrame] = []
         completed_rot = 0
         completed_priority: list[str] = []
+        pulled_codes: list[str] = []
         rot_set = set(rot_codes)
         dom_failed: Exception | None = None
         dom_cancelled = False
@@ -632,6 +640,7 @@ def run_daily_stock_domains_incremental(
                 part = call_fn(c)
                 if part is not None and not part.is_empty():
                     frames.append(part)
+                pulled_codes.append(c)
                 if c in rot_set:
                     completed_rot += 1
                 if c in fresh_priority_codes:
@@ -678,10 +687,26 @@ def run_daily_stock_domains_incremental(
                 }
             )
 
+        dom_updated_syms: set[str] = set()
         if frames:
             merged_df = _concat_frames(frames)
             if not merged_df.is_empty():
                 orch.snapshot_manager.merge_df_into_raw(conn, dom, merged_df)
+                if "ts_code" in merged_df.columns:
+                    dom_updated_syms.update(
+                        str(c)
+                        for c in merged_df["ts_code"]
+                        .cast(pl.String)
+                        .drop_nulls()
+                        .unique()
+                        .to_list()
+                        if str(c).strip()
+                    )
+        if pulled_codes:
+            dom_updated_syms.update(pulled_codes)
+        if dom_updated_syms:
+            updated_symbols_set.update(dom_updated_syms)
+            updated_symbols_by_domain.setdefault(dom, set()).update(dom_updated_syms)
 
         # 持久化本次已拉取的新披露优先股指纹，避免 7 天并集内重复拉取
         for fp_code in completed_priority:
@@ -748,6 +773,17 @@ def run_daily_stock_domains_incremental(
                     ),
                 )
 
+    meta["updated_symbols"] = sorted(updated_symbols_set)
+    meta["updated_symbols_by_domain"] = {
+        dom: sorted(syms) for dom, syms in updated_symbols_by_domain.items() if syms
+    }
+    # R2-P1-21：按股域增量更新完毕后同步按公告域+按股域统一口径刷新当日 W4 水印
+    sync_w4_wave_watermark(
+        conn,
+        trade_date=target_date,
+        elapsed_ms=0,
+        detail_prefix="W4 按股域增量后汇总",
+    )
     return missing, meta
 
 

@@ -58,15 +58,19 @@ def _read_snapshot_table_for_dates(
     start_date: date | None = None,
     end_date: date | None = None,
 ) -> pl.DataFrame:
-    """从父快照安全读取指定表（按年分区裁剪），供 W2/W4/W3 局部重算复用 Step 1–3 表。"""
+    """从父快照安全读取指定表（R2-P0-07 同步兼容单文件 <table>.parquet 与年分区目录），供 W2/W4/W3 局部重算复用 Step 1–3 表。"""
+    files: list[Path] = []
     tdir = snapshot_dir / table_name
-    if not tdir.is_dir():
-        return create_empty_polars_df(table_name)
-    files = sorted(tdir.glob("year=*/part.parquet"))
+    if tdir.is_dir():
+        files = sorted(tdir.glob("year=*/part.parquet"))
+        if not files:
+            single = tdir / "part.parquet"
+            if single.is_file():
+                files = [single]
     if not files:
-        single = tdir / "part.parquet"
-        if single.is_file():
-            files = [single]
+        single_pq = snapshot_dir / f"{table_name}.parquet"
+        if single_pq.is_file():
+            files = [single_pq]
     if not files:
         return create_empty_polars_df(table_name)
 
@@ -137,6 +141,7 @@ def run_v3_linear_dag_pipeline(
     failed_dates_by_source: dict[str, set[date]] | None = None,
     hk_closed_dates: set[date] | None = None,
     changed_w4_symbols: set[str] | None = None,
+    changed_w4_symbols_by_table: dict[str, set[str] | None] | None = None,
     parent_snapshot_dir: Path | None = None,
     thermometer_full_history: bool = True,
     thermometer_hist_cs_df: pl.DataFrame | None = None,
@@ -452,6 +457,7 @@ def run_v3_linear_dag_pipeline(
         failed_dates_by_source=failed_dates_by_source,
         hk_closed_dates=hk_closed_dates,
         changed_w4_symbols=changed_w4_symbols,
+        changed_w4_symbols_by_table=changed_w4_symbols_by_table,
         parent_snapshot_dir=parent_snapshot_dir,
         thermometer_full_history=thermometer_full_history,
     )
@@ -469,9 +475,7 @@ def run_v3_linear_dag_pipeline(
     # Step 5：五维量价风控灯 + 四维连续评分 + W1 固定基础榜 + W3 全维主榜
     # =========================================================================
     fe_for_scoring = m4_payloads.get("symbol_details/forecast_express")
-    if (
-        fe_for_scoring is None or fe_for_scoring.is_empty()
-    ) and parent_snapshot_dir is not None:
+    if fe_for_scoring is None and parent_snapshot_dir is not None:
         fe_for_scoring = _read_snapshot_table_for_dates(
             parent_snapshot_dir, "symbol_details/forecast_express"
         )
@@ -517,6 +521,7 @@ def run_step4_and_step5_from_parent(
     failed_dates_by_source: dict[str, set[date]] | None = None,
     hk_closed_dates: set[date] | None = None,
     changed_w4_symbols: set[str] | None = None,
+    changed_w4_symbols_by_table: dict[str, set[str] | None] | None = None,
     rebuild_thermometer_full: bool = False,
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, pl.DataFrame]]:
     """W2/W4/W3 局部重算入口（TDD §5.1 契约）：直接从父快照直读 Step 1–3 表并执行 Step 4–5。
@@ -606,8 +611,10 @@ def run_step4_and_step5_from_parent(
         failed_dates_by_source=failed_dates_by_source,
         hk_closed_dates=hk_closed_dates,
         changed_w4_symbols=changed_w4_symbols,
+        changed_w4_symbols_by_table=changed_w4_symbols_by_table,
         parent_snapshot_dir=parent_snapshot_dir,
         thermometer_full_history=rebuild_thermometer_full,
+        skip_thermometer=(not rebuild_thermometer_full),
     )
 
     mf_failed_dates = (
@@ -618,7 +625,7 @@ def run_step4_and_step5_from_parent(
     )
 
     fe_for_scoring = m4_payloads.get("symbol_details/forecast_express")
-    if fe_for_scoring is None or fe_for_scoring.is_empty():
+    if fe_for_scoring is None:
         fe_for_scoring = _read_snapshot_table_for_dates(
             parent_snapshot_dir, "symbol_details/forecast_express"
         )

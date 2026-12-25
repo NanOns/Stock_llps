@@ -48,6 +48,14 @@ TABLE_DATE_COL: dict[str, str] = {
 # UPSERT_SYMBOL_DAY 显式替换键（复合键表按真实业务键替换，避免误删同股同日他项）
 TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
     "dims/stock_basic": ("ts_code",),
+    "dims/security_alias_map": (
+        "canonical_security_id",
+        "ts_code",
+        "alias_code",
+        "alias_name",
+        "effective_start",
+        "relation_kind",
+    ),
     "dims/namechange": ("ts_code", "start_date", "ann_date"),
     "dims/sw_industry_classify": ("index_code",),
     "dims/sw_industry_members": ("ts_code", "in_date"),
@@ -58,8 +66,13 @@ TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
     "symbol_details/moneyflow_margin": ("ts_code", "trade_date"),
     "symbol_details/top_list_inst": ("ts_code", "trade_date"),
     "symbol_details/block_trade": ("ts_code", "trade_date"),
-    "symbol_details/top10": ("ts_code", "end_date"),
-    "symbol_details/fundamentals_pit": ("ts_code", "pit_ann_date", "end_date"),
+    "symbol_details/top10": ("ts_code", "end_date", "ann_date", "holder_name"),
+    "symbol_details/fundamentals_pit": (
+        "ts_code",
+        "end_date",
+        "pit_ann_date",
+        "update_flag",
+    ),
     "symbol_details/dividend": (
         "ts_code",
         "end_date",
@@ -85,19 +98,28 @@ TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
         "avg_price",
     ),
     "symbol_details/pledge": ("ts_code", "end_date"),
-    "symbol_details/repurchase": ("ts_code", "ann_date"),
+    "symbol_details/repurchase": ("ts_code", "ann_date", "proc", "end_date"),
 }
 
 # 不属于快照目录内的独立表集合
 EXTERNAL_SNAPSHOT_TABLES: frozenset[str] = frozenset()
 
-# 基础维表：在 UPSERT_DATES 模式下强制改用业务主键 anti-join，绝不按日期整日抹除他股历史名录
+# 基础维表与按股/低频明细表：在 UPSERT_DATES 模式下强制改用业务主键 anti-join，绝不按日期整日抹除他股历史记录
 ENTITY_KEY_UPSERT_TABLES: frozenset[str] = frozenset(
     {
         "dims/stock_basic",
+        "dims/security_alias_map",
         "dims/namechange",
         "dims/sw_industry_classify",
         "dims/sw_industry_members",
+        "symbol_details/top10",
+        "symbol_details/fundamentals_pit",
+        "symbol_details/dividend",
+        "symbol_details/forecast_express",
+        "symbol_details/holdernumber",
+        "symbol_details/holdertrade",
+        "symbol_details/pledge",
+        "symbol_details/repurchase",
     }
 )
 

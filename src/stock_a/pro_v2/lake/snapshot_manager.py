@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -90,6 +90,22 @@ class SnapshotPublishResult:
     written_files: int
     placeholder_files: int
     latest_views_sql: Path
+    schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION
+
+
+@dataclass(frozen=True)
+class StagedSnapshot:
+    """已落盘于 _staging 且写入 manifest.json、等待门禁校验与原子提交的候选快照句柄。"""
+
+    snapshot_name: str
+    next_seq: int
+    parent_snapshot_seq: int | None
+    effective_trade_date: date | None
+    staging_dir: Path
+    target_dir: Path
+    reused_files: int
+    written_files: int
+    placeholder_files: int
     schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION
 
 
@@ -407,6 +423,51 @@ class SnapshotManager:
 
         raise ValueError(f"未知 raw 数据域：{domain}")
 
+    def clear_raw_bucketed_ann_window(
+        self,
+        conn: psycopg.Connection[Any],
+        domain: str,
+        *,
+        start_date: date,
+        end_date: date,
+        date_col: str = "ann_date",
+    ) -> set[str]:
+        """在 PG 发布锁内清理分桶公告域在 [start_date, end_date] 内已被上游撤回的旧行，返回受影响 ts_code。"""
+        assert_lock_alive(conn)
+        if domain not in BUCKETED_RAW_DOMAINS:
+            return set()
+        subdir = self.config.raw_root / BUCKETED_RAW_DOMAINS[domain]
+        if not subdir.is_dir():
+            return set()
+        removed_syms: set[str] = set()
+        for pf in sorted(subdir.glob("bucket=*/part.parquet")):
+            try:
+                old_df = pl.read_parquet(pf)
+            except OSError:
+                continue
+            if old_df.is_empty() or date_col not in old_df.columns:
+                continue
+            d_expr = pl.col(date_col).cast(pl.Date, strict=False)
+            hit_mask = (
+                d_expr.is_not_null() & (d_expr >= start_date) & (d_expr <= end_date)
+            )
+            hits = old_df.filter(hit_mask)
+            if hits.is_empty():
+                continue
+            if "ts_code" in hits.columns:
+                removed_syms.update(
+                    str(c)
+                    for c in hits["ts_code"]
+                    .cast(pl.String)
+                    .drop_nulls()
+                    .unique()
+                    .to_list()
+                    if str(c).strip()
+                )
+            kept = old_df.filter(~hit_mask)
+            atomic_write_parquet(kept, pf)
+        return removed_syms
+
     def merge_inbox_files_into_raw(
         self,
         conn: psycopg.Connection[Any],
@@ -507,8 +568,8 @@ class SnapshotManager:
             return incoming
         return pl.concat([kept_old, incoming], how="diagonal_relaxed")
 
-    # ---------- 不可变快照发布 ----------
-    def publish_snapshot(
+    # ---------- 不可变快照两阶段暂存与原子发布（R2-P0-10 支持 _staging 门禁前置） ----------
+    def stage_snapshot(
         self,
         conn: psycopg.Connection[Any],
         *,
@@ -523,34 +584,13 @@ class SnapshotManager:
         | set[str]
         | None = None,
         latest_trade_date: date | None = None,
-        job_run_id: int | None = None,
         now: datetime | None = None,
-        probe_dsn: str | None = None,
         schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION,
-    ) -> SnapshotPublishResult:
-        """在 PG 发布锁内原子构建、硬链接复用、补 0 行占位并发布新不可变快照。
-
-        write_mode 显式写模式（默认安全模式 UPSERT_DATES，防漏传误覆写整年历史）：
-        - UPSERT_DATES：与父快照未触及日期合并后再写（断档日更/跨年更新/单源缺日补齐默认模式）；
-        - FULL_PARTITION：按整表或整年分区替换；
-        - UPSERT_SYMBOL_DAY：按显式业务键（ts_code+日期/复合键）精准合并父快照；
-        - CLEAR_RANGE：配合 clear_ranges 显式清除指定日期，空表不静默删旧日。
-        - entity_clear_scopes：实体演进表（如 d1_structure_anchors）在重算修订日时，显式声明
-          (clear_dates, clear_symbols_or_None) 以精准清除重算日幽灵实体而不伤早日演进实体。
-        - full_replace_tables：显式指定在 UPSERT_DATES 批次中执行整表替换的全量维表（防上游撤回残留旧行）。
-        """
-        assert_lock_alive(conn)
-        # 在连接尚存活时预缓存写连接目标库身份三元组（psycopg3 连接断连 closed=True 后访问 conn.info.host 会抛 OperationalError）
-        conn_identity: tuple[str, int, str] | None = None
-        try:
-            info = getattr(conn, "info", None)
-            c_host = getattr(info, "host", None) if info is not None else None
-            c_port = getattr(info, "port", None) if info is not None else None
-            c_db = getattr(info, "dbname", None) if info is not None else None
-            if c_host is not None and c_port is not None and c_db is not None:
-                conn_identity = (str(c_host), int(c_port), str(c_db))
-        except (psycopg.Error, ValueError, TypeError):
-            conn_identity = None
+        require_lock: bool = True,
+    ) -> StagedSnapshot:
+        """构建完整候选快照至 _staging（含 manifest.json），绝不修改 snapshots/ 或 PG active_snapshot。"""
+        if require_lock:
+            assert_lock_alive(conn)
         validate_same_volume(self.config.staging_root, self.config.snapshots_root)
         validate_same_volume(self.config.trash_root, self.config.snapshots_root)
         valid_modes = {
@@ -623,6 +663,7 @@ class SnapshotManager:
             )
 
         parent = get_active_snapshot(conn)
+        parent_seq = parent.snapshot_seq if parent is not None else None
         next_seq = (parent.snapshot_seq + 1) if parent is not None else 1
         effective_trade_date = (
             latest_trade_date
@@ -847,7 +888,7 @@ class SnapshotManager:
                         if yv != 0:
                             has_real_partition = True
 
-                # 2) 写出本轮脏年份（UPSERT_DATES / UPSERT_SYMBOL_DAY / CLEAR_RANGE / FULL_PARTITION）
+                # 2) 写出本轮脏年份（R2-P2-02：dirty_years 已清洗，传 incoming_already_sanitized=True 消除双次 sanitize_df）
                 for yv in sorted(all_dirty_years):
                     parent_file = (
                         parent_root / _snapshot_table_rel_path(table_name, year=yv)
@@ -860,15 +901,17 @@ class SnapshotManager:
                     )
                     if parent_file is not None and not parent_file.is_file():
                         parent_file = None
+                    inc_y = dirty_years.get(yv)
                     df = self._apply_snapshot_write_mode(
                         table_name=table_name,
                         parent_file=parent_file,
-                        incoming_df=dirty_years.get(yv),
+                        incoming_df=inc_y,
                         write_mode=eff_mode,
                         clear_dates=clear_by_year.get(yv, ()),
                         entity_clear_dates=ec_by_year.get(yv, ()),
                         entity_clear_symbols=ec_symbols,
                         skip_parent_sanitize=skip_parent_sanitize,
+                        incoming_already_sanitized=(inc_y is not None),
                     )
                     if sort_cols and not df.is_empty():
                         df = df.sort(list(sort_cols))
@@ -901,10 +944,68 @@ class SnapshotManager:
                 json.dumps(manifest_payload, ensure_ascii=False, indent=2),
                 staging_dir / MANIFEST_FILENAME,
             )
+            return StagedSnapshot(
+                snapshot_name=snapshot_name,
+                next_seq=next_seq,
+                parent_snapshot_seq=parent_seq,
+                effective_trade_date=effective_trade_date,
+                staging_dir=staging_dir,
+                target_dir=target_dir,
+                reused_files=reused_files,
+                written_files=written_files,
+                placeholder_files=placeholder_files,
+                schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+            )
+        except Exception:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
 
-            # 原子切换前再次确认 PG 发布锁活性
+    @staticmethod
+    def abort_staged_snapshot(staged: StagedSnapshot | None) -> None:
+        """门禁未通过或中止时立即清理 _staging 候选快照目录（零残留、不触碰 snapshots/）。"""
+        if staged is not None and staged.staging_dir.exists():
+            shutil.rmtree(staged.staging_dir, ignore_errors=True)
+
+    def commit_staged_snapshot(
+        self,
+        conn: psycopg.Connection[Any],
+        staged: StagedSnapshot,
+        *,
+        job_run_id: int | None = None,
+        probe_dsn: str | None = None,
+        before_commit_cb: Callable[[psycopg.Connection[Any], int, str], None]
+        | None = None,
+    ) -> SnapshotPublishResult:
+        """在 PG 发布锁内原子切入 _staging 快照、执行可选同事务回调并提交 active_snapshot。"""
+        assert_lock_alive(conn)
+        cur_parent = get_active_snapshot(conn)
+        cur_parent_seq = cur_parent.snapshot_seq if cur_parent is not None else None
+        if cur_parent_seq != staged.parent_snapshot_seq:
+            self.abort_staged_snapshot(staged)
+            raise RuntimeError(
+                f"CONCURRENT_SNAPSHOT_MODIFIED: 暂存基线父快照 seq={staged.parent_snapshot_seq}，"
+                f"提交前已被并发推进至 seq={cur_parent_seq}，已中止本次提交"
+            )
+        conn_identity: tuple[str, int, str] | None = None
+        try:
+            info = getattr(conn, "info", None)
+            c_host = getattr(info, "host", None) if info is not None else None
+            c_port = getattr(info, "port", None) if info is not None else None
+            c_db = getattr(info, "dbname", None) if info is not None else None
+            if c_host is not None and c_port is not None and c_db is not None:
+                conn_identity = (str(c_host), int(c_port), str(c_db))
+        except (psycopg.Error, ValueError, TypeError):
+            conn_identity = None
+
+        snapshot_name = staged.snapshot_name
+        next_seq = staged.next_seq
+        effective_trade_date = staged.effective_trade_date
+        staging_dir = staged.staging_dir
+        target_dir = staged.target_dir
+        renamed = False
+        try:
             assert_lock_alive(conn)
-            renamed = False
             os.rename(staging_dir, target_dir)
             renamed = True
 
@@ -916,6 +1017,8 @@ class SnapshotManager:
                 updated_by_job_id=job_run_id,
                 schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
             )
+            if before_commit_cb is not None:
+                before_commit_cb(conn, next_seq, snapshot_name)
             conn.commit()
         except Exception:
             if not conn.closed:
@@ -925,7 +1028,7 @@ class SnapshotManager:
                     pass
             if staging_dir.exists():
                 shutil.rmtree(staging_dir, ignore_errors=True)
-            if locals().get("renamed") and target_dir.exists():
+            if renamed and target_dir.exists():
                 # 严禁在 commit 结果未知（如服务端已提交但客户端断连）时盲删 target_dir 毁湖！
                 # P1-09：优先绑定显式 probe_dsn；若未传 probe_dsn，仅当写连接 host/port/dbname 与默认配置一致时
                 # 复用默认凭据文件认证（dsn=None），否则恒定 UNKNOWN 绝不跨库误删
@@ -976,9 +1079,9 @@ class SnapshotManager:
                         snapshot_dir=snapshot_name,
                         snapshot_seq=next_seq,
                         latest_trade_date=effective_trade_date,
-                        reused_files=reused_files,
-                        written_files=written_files,
-                        placeholder_files=placeholder_files,
+                        reused_files=staged.reused_files,
+                        written_files=staged.written_files,
+                        placeholder_files=staged.placeholder_files,
                         latest_views_sql=latest_views_path,
                     )
                 if commit_state == "NOT_COMMITTED":
@@ -1008,10 +1111,61 @@ class SnapshotManager:
             snapshot_dir=snapshot_name,
             snapshot_seq=next_seq,
             latest_trade_date=effective_trade_date,
-            reused_files=reused_files,
-            written_files=written_files,
-            placeholder_files=placeholder_files,
+            reused_files=staged.reused_files,
+            written_files=staged.written_files,
+            placeholder_files=staged.placeholder_files,
             latest_views_sql=latest_views_path,
+        )
+
+    def publish_snapshot(
+        self,
+        conn: psycopg.Connection[Any],
+        *,
+        table_payloads: dict[str, pl.DataFrame | dict[int, pl.DataFrame]] | None = None,
+        write_mode: str = "UPSERT_DATES",
+        clear_ranges: dict[str, Sequence[date]] | None = None,
+        entity_clear_scopes: dict[str, tuple[Sequence[date], Sequence[str] | None]]
+        | None = None,
+        full_replace_tables: Sequence[str] | frozenset[str] | set[str] | None = None,
+        full_replace_allow_empty_tables: Sequence[str]
+        | frozenset[str]
+        | set[str]
+        | None = None,
+        latest_trade_date: date | None = None,
+        job_run_id: int | None = None,
+        now: datetime | None = None,
+        probe_dsn: str | None = None,
+        schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION,
+    ) -> SnapshotPublishResult:
+        """在 PG 发布锁内原子构建、硬链接复用、补 0 行占位并发布新不可变快照。
+
+        write_mode 显式写模式（默认安全模式 UPSERT_DATES，防漏传误覆写整年历史）：
+        - UPSERT_DATES：与父快照未触及日期合并后再写（断档日更/跨年更新/单源缺日补齐默认模式）；
+        - FULL_PARTITION：按整表或整年分区替换；
+        - UPSERT_SYMBOL_DAY：按显式业务键（ts_code+日期/复合键）精准合并父快照；
+        - CLEAR_RANGE：配合 clear_ranges 显式清除指定日期，空表不静默删旧日。
+        - entity_clear_scopes：实体/按股演进表在重算修订日时，显式声明
+          (clear_dates, clear_symbols_or_None) 以精准清除重算日幽灵实体而不伤早日/他股记录。
+        - full_replace_tables：显式指定在 UPSERT_DATES 批次中执行整表替换的全量维表（防上游撤回残留旧行）。
+        """
+        staged = self.stage_snapshot(
+            conn,
+            table_payloads=table_payloads,
+            write_mode=write_mode,
+            clear_ranges=clear_ranges,
+            entity_clear_scopes=entity_clear_scopes,
+            full_replace_tables=full_replace_tables,
+            full_replace_allow_empty_tables=full_replace_allow_empty_tables,
+            latest_trade_date=latest_trade_date,
+            now=now,
+            schema_contract_version=schema_contract_version,
+            require_lock=True,
+        )
+        return self.commit_staged_snapshot(
+            conn,
+            staged,
+            job_run_id=job_run_id,
+            probe_dsn=probe_dsn,
         )
 
     @staticmethod
@@ -1025,13 +1179,17 @@ class SnapshotManager:
         entity_clear_dates: Sequence[date] = (),
         entity_clear_symbols: Sequence[str] | None = None,
         skip_parent_sanitize: bool = False,
+        incoming_already_sanitized: bool = False,
     ) -> pl.DataFrame:
         """按显式写模式合并父快照与新数据，严禁无键/无日期列时静默退化为全表/整分区覆写。"""
-        sanitized_new = (
-            sanitize_df(incoming_df, table_name, strict_columns=True)
-            if incoming_df is not None
-            else sanitize_df(pl.DataFrame(), table_name)
-        )
+        if incoming_df is not None:
+            sanitized_new = (
+                incoming_df
+                if incoming_already_sanitized
+                else sanitize_df(incoming_df, table_name, strict_columns=True)
+            )
+        else:
+            sanitized_new = sanitize_df(pl.DataFrame(), table_name)
         date_col = TABLE_DATE_COL.get(table_name)
         if write_mode == "FULL_PARTITION":
             if clear_dates:
@@ -1268,14 +1426,28 @@ class SnapshotManager:
         )
 
     def cleanup_orphan_dirs(self, conn: psycopg.Connection[Any]) -> dict[str, int]:
-        """启动/发布后在发布锁内安全清理遗留的 _staging/ 与 _trash/ 孤儿目录。"""
+        """启动/发布后在发布锁内安全清理遗留的 _staging/ 与 _trash/ 孤儿目录（域 2 P2-02：保护 VERIFYING_GATE 候选目录）。"""
         assert_lock_alive(conn)
+        has_verifying_gate = False
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT EXISTS (SELECT 1 FROM stock.job_runs WHERE status = 'VERIFYING_GATE')"
+                )
+                row = cur.fetchone()
+                has_verifying_gate = bool(row and row[0])
+        except psycopg.Error:
+            # 无法确认是否正有门禁校验任务时，保守跳过 _staging 清理防误删
+            has_verifying_gate = True
+
         removed_staging = 0
         removed_trash = 0
         for root_dir, counter_name in (
             (self.config.staging_root, "staging"),
             (self.config.trash_root, "trash"),
         ):
+            if counter_name == "staging" and has_verifying_gate:
+                continue
             if not root_dir.is_dir():
                 continue
             for entry in list(root_dir.iterdir()):
@@ -1290,7 +1462,11 @@ class SnapshotManager:
                         removed_trash += 1
                 except OSError:
                     pass
-        return {"staging_removed": removed_staging, "trash_removed": removed_trash}
+        return {
+            "staging_removed": removed_staging,
+            "trash_removed": removed_trash,
+            "staging_skipped_verifying_gate": int(has_verifying_gate),
+        }
 
 
 __all__ = [
@@ -1302,6 +1478,7 @@ __all__ = [
     "SnapshotGCReport",
     "SnapshotManager",
     "SnapshotPublishResult",
+    "StagedSnapshot",
     "generate_snapshot_name",
     "parse_snapshot_name",
     "render_latest_views_sql",

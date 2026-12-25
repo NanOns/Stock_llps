@@ -20,6 +20,7 @@ from stock_a.pro_v2.lake.table_registry import (
     YEAR_PARTITIONED_SNAPSHOT_TABLES,
 )
 from stock_a.pro_v2.lake.view_comments import (
+    CATALOG_VIEW_COLUMN_COMMENTS_CN,
     VIEW_COMMENTS_CN,
     build_column_comment_map,
 )
@@ -179,7 +180,7 @@ def render_latest_views_sql(snapshots_root: Path, snapshot_dir: str) -> str:
             col_comments,
         )
 
-    # 数据字典视图：方便在 DataGrip 直接双击查看全库视图说明与字段说明
+    # 数据字典视图：方便在 DataGrip 直接双击查看全库视图说明与字段说明（R2-P2-03：7 列全附中文注释）
     lines.extend(
         [
             "",
@@ -190,6 +191,16 @@ def render_latest_views_sql(snapshots_root: Path, snapshot_dir: str) -> str:
             "WHERE NOT internal AND schema_name = current_schema()",
             "ORDER BY view_name;",
             f"COMMENT ON VIEW v_catalog_views IS {_sql_quote(VIEW_COMMENTS_CN['v_catalog_views'])};",
+        ]
+    )
+    for col_name, col_desc in CATALOG_VIEW_COLUMN_COMMENTS_CN[
+        "v_catalog_views"
+    ].items():
+        lines.append(
+            f'COMMENT ON COLUMN v_catalog_views."{col_name}" IS {_sql_quote(col_desc)};'
+        )
+    lines.extend(
+        [
             "",
             "-- 数据字典视图：全部视图字段清单、类型与中文注释",
             "CREATE OR REPLACE VIEW v_catalog_columns AS",
@@ -198,7 +209,13 @@ def render_latest_views_sql(snapshots_root: Path, snapshot_dir: str) -> str:
             "WHERE NOT internal AND schema_name = current_schema() AND table_name LIKE 'v_%'",
             "ORDER BY table_name, column_index;",
             f"COMMENT ON VIEW v_catalog_columns IS {_sql_quote(VIEW_COMMENTS_CN['v_catalog_columns'])};",
-            "",
         ]
     )
+    for col_name, col_desc in CATALOG_VIEW_COLUMN_COMMENTS_CN[
+        "v_catalog_columns"
+    ].items():
+        lines.append(
+            f'COMMENT ON COLUMN v_catalog_columns."{col_name}" IS {_sql_quote(col_desc)};'
+        )
+    lines.append("")
     return "\n".join(lines)

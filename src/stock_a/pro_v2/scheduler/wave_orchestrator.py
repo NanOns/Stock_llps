@@ -26,6 +26,7 @@ import psycopg
 from stock_a.pro_v2.client.tushare_market_fetcher import (
     TushareMarketFetcher,
     TushareProClient,
+    build_security_alias_map_df,
     normalize_ts_code,
 )
 from stock_a.pro_v2.compute.core_profile import build_daily_cross_section
@@ -52,6 +53,7 @@ from stock_a.pro_v2.scheduler.pg_state import (
     list_job_runs,
     list_missing_wave_sources,
     publish_lock_guard,
+    record_watch_pool_pending_repair,
     upsert_wave_source_status,
 )
 from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
@@ -184,6 +186,8 @@ def expand_backfill_propagation_dates(
 
         if "moneyflow_hsgt" in srcs:
             rebuild_thermo = True
+            if d_miss in pos_map or d_miss <= as_of_date:
+                m4_dates.add(d_miss)
 
     repair_range: tuple[date, date] | None = None
     if hist_touched:
@@ -409,6 +413,8 @@ class OrchestratorRunResult:
     missing_sources: tuple[dict[str, Any], ...]
     elapsed_ms: int
     summary: str
+    quality_gate: dict[str, Any] | None = None
+    pending_watch_pool_repair_range: tuple[date, date] | None = None
 
 
 def _read_raw_single(raw_root: Path, filename: str) -> pl.DataFrame:
@@ -1475,6 +1481,9 @@ class WaveOrchestrator:
                         cancelled = False
                         prev_cal_anchor = active.latest_trade_date
                         index_dates_to_fetch: list[date] = []
+                        w4_ann_changed_syms: set[str] = set()
+                        w4_ann_changed_by_src: dict[str, set[str]] = {}
+                        w4_ann_empty_windows: list[tuple[str, date, date]] = []
 
                         for td in all_target_dates:
                             if self._cancel_event.is_set():
@@ -1626,6 +1635,9 @@ class WaveOrchestrator:
                                             ann_end_date=td,
                                             only_sources=only_w4,
                                             now_dt=now_dt,
+                                            changed_symbols_out=w4_ann_changed_syms,
+                                            changed_symbols_by_source_out=w4_ann_changed_by_src,
+                                            empty_source_windows_out=w4_ann_empty_windows,
                                         )
                                     )
                             if is_new_day:
@@ -1645,6 +1657,8 @@ class WaveOrchestrator:
 
                         # 3.5) P0-25：8 大按股/周频/披露日历/TDX GN 增量更新 + 周六 20% 游标轮询
                         stock_inc_updated_any = False
+                        stock_inc_changed_syms: set[str] = set()
+                        stock_inc_changed_by_dom: dict[str, set[str]] = {}
                         tdx_gn_df = pl.DataFrame()
                         if not cancelled and run_stock_inc:
                             stock_inc_miss, stock_inc_meta = (
@@ -1663,12 +1677,27 @@ class WaveOrchestrator:
                                 )
                             )
                             still_missing.extend(stock_inc_miss)
+                            stock_inc_changed_syms.update(
+                                str(c)
+                                for c in (stock_inc_meta.get("updated_symbols") or ())
+                                if str(c).strip()
+                            )
+                            for dom_k, dom_codes in (
+                                stock_inc_meta.get("updated_symbols_by_domain") or {}
+                            ).items():
+                                clean_dom_codes = {
+                                    str(c) for c in (dom_codes or ()) if str(c).strip()
+                                }
+                                if clean_dom_codes:
+                                    stock_inc_changed_by_dom.setdefault(
+                                        str(dom_k), set()
+                                    ).update(clean_dom_codes)
                             stock_inc_updated_any = any(
                                 int(v) > 0
                                 for v in (
                                     stock_inc_meta.get("updated_counts") or {}
                                 ).values()
-                            )
+                            ) or bool(stock_inc_changed_syms)
                             if self._cancel_event.is_set():
                                 cancelled = True
 
@@ -1783,14 +1812,126 @@ class WaveOrchestrator:
                             raw_root, "sw_industry_classify.parquet"
                         )
 
-                        # 确定变更的 W4 标的集合（无变更时局部增量零重写 8 张全历史明细表）
-                        changed_w4_syms: set[str] | None = None
-                        if run_stock_inc and not stock_inc_updated_any:
-                            changed_w4_syms = set()
-
                         from stock_a.pro_v2.scheduler.m4_materializer import (
                             M4_FULL_HISTORY_DETAIL_TABLES,
+                            W4_DETAIL_TABLE_DATE_COL,
+                            W4_SOURCE_TO_DETAIL_TABLE,
                         )
+
+                        # R2-P0-06 + 域2 P1-02/P2-01：按 8 张详情表精准隔离变更股，单源更新绝不误清他表父快照，且撤回为空必清旧公告
+                        has_w4_backfill_miss = any(
+                            bool(srcs & _W4_PROPAGATE_SOURCES)
+                            for srcs in missing_by_date.values()
+                        )
+                        still_missing_w4_sources = {
+                            str(item.get("source_name"))
+                            for item in still_missing
+                            if str(item.get("wave_code")) == "W4"
+                            and item.get("source_name")
+                        }
+                        changed_w4_by_table: dict[str, set[str] | None] | None = None
+                        if (
+                            run_stock_inc
+                            or include_extended_waves
+                            or has_w4_backfill_miss
+                        ):
+                            changed_w4_by_table = {}
+
+                            def _add_table_syms(tbl_name: str, syms: set[str]) -> None:
+                                if not syms or changed_w4_by_table is None:
+                                    return
+                                cur_v = changed_w4_by_table.get(tbl_name)
+                                if cur_v is None and tbl_name in changed_w4_by_table:
+                                    return
+                                if cur_v is None:
+                                    changed_w4_by_table[tbl_name] = set(syms)
+                                else:
+                                    cur_v.update(syms)
+
+                            for src_k, syms_v in w4_ann_changed_by_src.items():
+                                tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(src_k)
+                                if tbl_k and syms_v:
+                                    _add_table_syms(tbl_k, syms_v)
+                            for dom_k, syms_v in stock_inc_changed_by_dom.items():
+                                tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(dom_k)
+                                if tbl_k and syms_v:
+                                    _add_table_syms(tbl_k, syms_v)
+
+                            # 公告域合法空（含上游撤回）：回查父快照在该自然日窗口是否存在残留旧公告，精准纳入重算清除
+                            if w4_ann_empty_windows and parent_snap_dir.is_dir():
+                                for src_k, w_start, w_end in w4_ann_empty_windows:
+                                    tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(src_k)
+                                    if not tbl_k:
+                                        continue
+                                    dcol_k = W4_DETAIL_TABLE_DATE_COL.get(
+                                        tbl_k, "ann_date"
+                                    )
+                                    p_files: list[Path] = []
+                                    p_dir = parent_snap_dir / tbl_k
+                                    p_single = parent_snap_dir / f"{tbl_k}.parquet"
+                                    if p_dir.is_dir():
+                                        p_files = sorted(
+                                            p_dir.glob("year=*/part.parquet")
+                                        )
+                                        if (
+                                            not p_files
+                                            and (p_dir / "part.parquet").is_file()
+                                        ):
+                                            p_files = [p_dir / "part.parquet"]
+                                    elif p_single.is_file():
+                                        p_files = [p_single]
+                                    if not p_files:
+                                        continue
+                                    try:
+                                        p_lf = _scan_parquet_relaxed(
+                                            p_files, columns=["ts_code", dcol_k]
+                                        )
+                                        if p_lf is not None:
+                                            d_expr = pl.col(dcol_k).cast(
+                                                pl.Date, strict=False
+                                            )
+                                            stale_syms = {
+                                                str(c)
+                                                for c in p_lf.filter(
+                                                    d_expr.is_not_null()
+                                                    & (d_expr >= w_start)
+                                                    & (d_expr <= w_end)
+                                                )
+                                                .select(
+                                                    pl.col("ts_code").cast(pl.String)
+                                                )
+                                                .unique()
+                                                .collect()["ts_code"]
+                                                .drop_nulls()
+                                                .to_list()
+                                                if str(c).strip()
+                                            }
+                                            if stale_syms:
+                                                _add_table_syms(tbl_k, stale_syms)
+                                    except Exception:
+                                        changed_w4_by_table[tbl_k] = None
+
+                            # 历史单源 W4 补缺：仅把确实补缺成功（未在 still_missing 失败）且未走具体股局部合并的目标表置为 None（单表全量重投影）
+                            for srcs in missing_by_date.values():
+                                for src_k in srcs & _W4_PROPAGATE_SOURCES:
+                                    if src_k in still_missing_w4_sources:
+                                        continue
+                                    tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(src_k)
+                                    if tbl_k and tbl_k not in changed_w4_by_table:
+                                        changed_w4_by_table[tbl_k] = None
+
+                            # 兼容外部自定义测试直接往 stock_inc_meta["updated_symbols"] 注入无分域信息的情况
+                            if (
+                                not stock_inc_changed_by_dom
+                                and stock_inc_changed_syms
+                                and not w4_ann_changed_by_src
+                            ):
+                                for tbl_k in (
+                                    "symbol_details/fundamentals_pit",
+                                    "symbol_details/pledge",
+                                    "symbol_details/top10",
+                                ):
+                                    _add_table_syms(tbl_k, stock_inc_changed_syms)
 
                         # 若仅触发 W2/W4/W3 单源补缺（无新日且未补 W1 核心源）：直读父快照 Step 1–3，仅跑 Step 4–5！
                         if not recompute_w1_dates and parent_snap_dir.is_dir():
@@ -1837,7 +1978,7 @@ class WaveOrchestrator:
                                     top_inst_missing_dates=m4_top_inst_missing or None,
                                     ready_dates_by_source=m4_ready_dates_by_src,
                                     failed_dates_by_source=m4_failed_dates_by_src,
-                                    changed_w4_symbols=changed_w4_syms,
+                                    changed_w4_symbols_by_table=changed_w4_by_table,
                                     rebuild_thermometer_full=prop_plan.rebuild_thermometer_full,
                                 )
                             )
@@ -1848,8 +1989,11 @@ class WaveOrchestrator:
                                     if k not in M4_FULL_HISTORY_DETAIL_TABLES
                                 }
                                 if norm_codes is not None
-                                else dirty_m4_payloads
+                                else dict(dirty_m4_payloads)
                             )
+                            # R2-P0-05 双保险：未触发全历史重算温度计时，严禁以任何残窗温度计覆写父快照健康历史
+                            if not prop_plan.rebuild_thermometer_full:
+                                effective_m4_payloads.pop("market_thermometer", None)
                             catchup_payloads: dict[str, pl.DataFrame] = {
                                 "dims/trade_cal": cal_df,
                                 "daily_cross_section": dirty_cs,
@@ -2008,6 +2152,7 @@ class WaveOrchestrator:
                                 sw_members_df=sw_mem_df,
                                 trade_cal_df=cal_df,
                                 target_dates=dirty_dates_list,
+                                skip_valuation_pct5y=True,
                             )
 
                             # 5 年估值分位真增量轻读（无旁路文件，仅对 dirty_dates_list 走 BIT 稀疏快路径）
@@ -2099,45 +2244,55 @@ class WaveOrchestrator:
                                             ]
                                         )
                                     )
-                                    full_cs_win = (
-                                        full_cs_win.with_columns(
-                                            pl.col("ts_code").cast(pl.String)
-                                        )
-                                        .join(
-                                            val_out,
-                                            on=["ts_code", "trade_date"],
-                                            how="left",
-                                        )
-                                        .with_columns(
-                                            [
-                                                pl.when(
-                                                    pl.col("trade_date").is_in(
-                                                        dirty_dates_list
+
+                                    def _patch_val5y(
+                                        target_df: pl.DataFrame,
+                                    ) -> pl.DataFrame:
+                                        if target_df.is_empty():
+                                            return target_df
+                                        return (
+                                            target_df.with_columns(
+                                                pl.col("ts_code").cast(pl.String)
+                                            )
+                                            .join(
+                                                val_out,
+                                                on=["ts_code", "trade_date"],
+                                                how="left",
+                                            )
+                                            .with_columns(
+                                                [
+                                                    pl.when(
+                                                        pl.col("trade_date").is_in(
+                                                            dirty_dates_list
+                                                        )
                                                     )
-                                                )
-                                                .then(pl.col("_v_pe"))
-                                                .otherwise(pl.col("pe_ttm_pct5y"))
-                                                .alias("pe_ttm_pct5y"),
-                                                pl.when(
-                                                    pl.col("trade_date").is_in(
-                                                        dirty_dates_list
+                                                    .then(pl.col("_v_pe"))
+                                                    .otherwise(pl.col("pe_ttm_pct5y"))
+                                                    .alias("pe_ttm_pct5y"),
+                                                    pl.when(
+                                                        pl.col("trade_date").is_in(
+                                                            dirty_dates_list
+                                                        )
                                                     )
-                                                )
-                                                .then(pl.col("_v_pb"))
-                                                .otherwise(pl.col("pb_pct5y"))
-                                                .alias("pb_pct5y"),
-                                                pl.when(
-                                                    pl.col("trade_date").is_in(
-                                                        dirty_dates_list
+                                                    .then(pl.col("_v_pb"))
+                                                    .otherwise(pl.col("pb_pct5y"))
+                                                    .alias("pb_pct5y"),
+                                                    pl.when(
+                                                        pl.col("trade_date").is_in(
+                                                            dirty_dates_list
+                                                        )
                                                     )
-                                                )
-                                                .then(pl.col("_v_dv"))
-                                                .otherwise(pl.col("dv_ttm_pct5y"))
-                                                .alias("dv_ttm_pct5y"),
-                                            ]
+                                                    .then(pl.col("_v_dv"))
+                                                    .otherwise(pl.col("dv_ttm_pct5y"))
+                                                    .alias("dv_ttm_pct5y"),
+                                                ]
+                                            )
+                                            .drop(["_v_pe", "_v_pb", "_v_dv"])
                                         )
-                                        .drop(["_v_pe", "_v_pb", "_v_dv"])
-                                    )
+
+                                    # R2-P1-07：同步回填 full_cs_win 与 full_ext_cs_win，杜绝双截面 5 年估值分裂
+                                    full_cs_win = _patch_val5y(full_cs_win)
+                                    full_ext_cs_win = _patch_val5y(full_ext_cs_win)
 
                             stk_limit_win = _read_raw_yearly(
                                 raw_root,
@@ -2253,7 +2408,7 @@ class WaveOrchestrator:
                                 top_inst_missing_dates=m4_top_inst_missing or None,
                                 ready_dates_by_source=m4_ready_dates_by_src,
                                 failed_dates_by_source=m4_failed_dates_by_src,
-                                changed_w4_symbols=changed_w4_syms,
+                                changed_w4_symbols_by_table=changed_w4_by_table,
                                 parent_snapshot_dir=parent_snap_dir,
                                 thermometer_full_history=True,
                                 thermometer_hist_cs_df=hist_cs_light,
@@ -2300,6 +2455,12 @@ class WaveOrchestrator:
                         if norm_codes is None and not stock_basic_df.is_empty():
                             catchup_payloads["dims/stock_basic"] = stock_basic_df
                             full_replace_dims.append("dims/stock_basic")
+                            alias_df = build_security_alias_map_df(
+                                stock_basic_df, namechange_df=namechange_df
+                            )
+                            if not alias_df.is_empty():
+                                catchup_payloads["dims/security_alias_map"] = alias_df
+                                full_replace_dims.append("dims/security_alias_map")
                         if norm_codes is None and not namechange_df.is_empty():
                             catchup_payloads["dims/namechange"] = namechange_df
                             full_replace_dims.append("dims/namechange")
@@ -2360,6 +2521,27 @@ class WaveOrchestrator:
                             )
                             + repair_note
                         )
+                        if prop_plan.pending_watch_pool_repair_range is not None:
+                            r_start, r_end = prop_plan.pending_watch_pool_repair_range
+                            touched_srcs = sorted(
+                                {
+                                    s
+                                    for d_m, s_set in missing_by_date.items()
+                                    if d_m < compute_end_date
+                                    for s in s_set
+                                }
+                            )
+                            record_watch_pool_pending_repair(
+                                conn,
+                                start_date=r_start,
+                                end_date=r_end,
+                                source_job_run_id=job_id,
+                                snapshot_seq=pub.snapshot_seq,
+                                reason=(
+                                    f"历史单源补缺({', '.join(touched_srcs) or 'BACKFILL'}) "
+                                    f"涉及 {r_start.isoformat()}..{r_end.isoformat()}"
+                                ),
+                            )
                         finish_job_run(
                             conn,
                             job_run_id=job_id,
@@ -2384,6 +2566,7 @@ class WaveOrchestrator:
                             missing_sources=tuple(still_missing),
                             elapsed_ms=elapsed_ms,
                             summary=summary,
+                            pending_watch_pool_repair_range=prop_plan.pending_watch_pool_repair_range,
                         )
                         sync_as_of = latest_td
                     else:

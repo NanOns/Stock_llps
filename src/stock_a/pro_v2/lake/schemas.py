@@ -33,7 +33,7 @@ def __getattr__(name: str) -> object:
 
 
 _TYPE_MAP: dict[str, pa.DataType] = {
-    "cat": pa.dictionary(pa.int32(), pa.string()),
+    "cat": pa.dictionary(pa.uint32(), pa.string()),
     "f64": pa.float64(),
     "date": pa.date32(),
     "str": pa.string(),

@@ -48,6 +48,17 @@ W4_ANN_SOURCES: tuple[str, ...] = (
     "stk_holdertrade",
     "repurchase",
 )
+# R2-P1-21：W4 按股/披露日历域（缺按股域时绝不标 W4=READY 或 ALL_READY）
+W4_STOCK_SOURCES: tuple[str, ...] = (
+    "income",
+    "balancesheet",
+    "cashflow",
+    "fina_indicator",
+    "top10_floatholders",
+    "pledge_stat",
+    "disclosure_date",
+)
+W4_ALL_SOURCES: tuple[str, ...] = (*W4_ANN_SOURCES, *W4_STOCK_SOURCES)
 
 ALL_TRACKED_WAVE_CODES: tuple[str, ...] = (
     "W0_PREOPEN",
@@ -237,6 +248,102 @@ def _sync_wave_watermark_from_sources(
         ),
         elapsed_ms=elapsed_ms,
         detail_note=f"{detail_prefix} {done_count}/{total_sources} 项就绪{tier_note}",
+    )
+
+
+def sync_w4_wave_watermark(
+    conn: psycopg.Connection[Any],
+    *,
+    trade_date: date,
+    elapsed_ms: int,
+    detail_prefix: str = "W4 全域汇总",
+    skip_ann_sources: set[str] | frozenset[str] | tuple[str, ...] = (),
+) -> None:
+    """R2-P1-21：统一按公告域（6 源）+ 按股域（7 源）汇总 W4 水印，缺按股域时严禁标 READY。
+
+    口径说明：
+    - 公告域（W4_ANN_SOURCES）查当日 wave_source_status；
+    - 按股域（W4_STOCK_SOURCES）：财报四表、top10_floatholders 与 disclosure_date 查当日记录；
+      周频 pledge_stat 若当日无直接记录，按 TDD §4.4 10 自然日有效期回查 [trade_date - 10d, trade_date]
+      内最新状态（须确为 READY/LEGALLY_EMPTY 才计入就绪，缺采或 WAIT_SOURCE_READY 一律记未就绪）；
+    - 仅当公告域与按股域全部就绪时 W4=READY（coverage=1.0），否则诚实落 PARTIAL / WAIT_SOURCE_READY / FAILED。
+    """
+    skip_ann = set(skip_ann_sources)
+    ann_expected = tuple(s for s in W4_ANN_SOURCES if s not in skip_ann)
+    stock_expected = W4_STOCK_SOURCES
+    source_universe = (*ann_expected, *stock_expected)
+    if not source_universe:
+        return
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT source_name, status, actual_count
+            FROM stock.wave_source_status
+            WHERE trade_date = %s AND wave_code = 'W4'
+            """,
+            (trade_date,),
+        )
+        rows = cur.fetchall()
+        status_by_src = {str(src): str(st) for src, st, _ in rows}
+        total_rows = sum(max(0, int(cnt or 0)) for _, _, cnt in rows)
+
+        if "pledge_stat" not in status_by_src:
+            cur.execute(
+                """
+                SELECT status
+                FROM stock.wave_source_status
+                WHERE wave_code = 'W4'
+                  AND source_name = 'pledge_stat'
+                  AND trade_date BETWEEN %s AND %s
+                ORDER BY trade_date DESC
+                LIMIT 1
+                """,
+                (trade_date - timedelta(days=10), trade_date),
+            )
+            plg_row = cur.fetchone()
+            if plg_row is not None:
+                status_by_src["pledge_stat"] = str(plg_row[0])
+
+    done_statuses = {"READY", "LEGALLY_EMPTY"}
+    ann_done = sum(1 for s in ann_expected if status_by_src.get(s) in done_statuses)
+    stock_done = sum(1 for s in stock_expected if status_by_src.get(s) in done_statuses)
+    tier_excluded = {
+        s for s in source_universe if status_by_src.get(s) == "UNSUPPORTED_TIER"
+    }
+    done_count = ann_done + stock_done
+    total_sources = len(source_universe)
+    effective_done = done_count + len(tier_excluded)
+    has_failed = any(
+        status_by_src.get(s) in {"FAILED", "TRUNCATED"} for s in source_universe
+    )
+
+    if done_count == total_sources:
+        w_status = "READY"
+    elif effective_done > 0:
+        w_status = "PARTIAL"
+    elif has_failed:
+        w_status = "FAILED"
+    else:
+        w_status = "WAIT_SOURCE_READY"
+
+    tier_note = (
+        f"（含 {len(tier_excluded)} 项无权限降级：{', '.join(sorted(tier_excluded))}）"
+        if tier_excluded
+        else ""
+    )
+    upsert_wave_watermark(
+        conn,
+        trade_date=trade_date,
+        wave_code="W4",
+        status=w_status,
+        row_count=total_rows,
+        w4_coverage_ratio=done_count / total_sources,
+        elapsed_ms=elapsed_ms,
+        detail_note=(
+            f"{detail_prefix}：公告域 {ann_done}/{len(ann_expected)}、"
+            f"按股域 {stock_done}/{len(stock_expected)} 就绪{tier_note}"
+        ),
     )
 
 
@@ -967,6 +1074,9 @@ def fetch_w4_for_date_range(
     only_sources: set[str] | None = None,
     skip_sources: set[str] | None = None,
     now_dt: datetime | None = None,
+    changed_symbols_out: set[str] | None = None,
+    changed_symbols_by_source_out: dict[str, set[str]] | None = None,
+    empty_source_windows_out: list[tuple[str, date, date]] | None = None,
 ) -> list[dict[str, Any]]:
     """Wave 4（21:00 公告域按自然日扫过周末与长假）：带北京时间 21:00 截止窗门禁，绝不提前焊死 LEGALLY_EMPTY。"""
     if fin_fetcher is None:
@@ -1035,6 +1145,22 @@ def fetch_w4_for_date_range(
                 df = getattr(fin_fetcher, method_name)(**call_kwargs)
             if df is not None and not df.is_empty():
                 orch.snapshot_manager.merge_df_into_raw(conn, src_name, df)
+                if "ts_code" in df.columns:
+                    syms = {
+                        str(c)
+                        for c in df["ts_code"]
+                        .cast(pl.String)
+                        .drop_nulls()
+                        .unique()
+                        .to_list()
+                        if str(c).strip()
+                    }
+                    if changed_symbols_out is not None:
+                        changed_symbols_out.update(syms)
+                    if changed_symbols_by_source_out is not None and syms:
+                        changed_symbols_by_source_out.setdefault(
+                            src_name, set()
+                        ).update(syms)
                 upsert_wave_source_status(
                     conn,
                     trade_date=trade_date,
@@ -1073,6 +1199,29 @@ def fetch_w4_for_date_range(
                         }
                     )
                 else:
+                    # 域2 P2-01：上游确认该自然日区间合法无公告（含撤回）时，清理 raw/ 中该窗口旧行并通知下游精准刷新
+                    removed_syms: set[str] = set()
+                    if hasattr(orch.snapshot_manager, "clear_raw_bucketed_ann_window"):
+                        removed_syms = (
+                            orch.snapshot_manager.clear_raw_bucketed_ann_window(
+                                conn,
+                                src_name,
+                                start_date=ann_start_date,
+                                end_date=ann_end_date,
+                                date_col="ann_date",
+                            )
+                        )
+                    if removed_syms:
+                        if changed_symbols_out is not None:
+                            changed_symbols_out.update(removed_syms)
+                        if changed_symbols_by_source_out is not None:
+                            changed_symbols_by_source_out.setdefault(
+                                src_name, set()
+                            ).update(removed_syms)
+                    if empty_source_windows_out is not None:
+                        empty_source_windows_out.append(
+                            (src_name, ann_start_date, ann_end_date)
+                        )
                     upsert_wave_source_status(
                         conn,
                         trade_date=trade_date,
@@ -1113,15 +1262,12 @@ def fetch_w4_for_date_range(
                 )
 
     if attempted > 0:
-        expected_w4 = tuple(s for s in W4_ANN_SOURCES if s not in skip_set)
-        _sync_wave_watermark_from_sources(
+        sync_w4_wave_watermark(
             conn,
             trade_date=trade_date,
-            wave_code="W4",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
-            detail_prefix=f"W4 公告域({ann_start_date.isoformat()}..{ann_end_date.isoformat()})汇总",
-            expected_sources=expected_w4,
-            include_coverage_ratio=True,
+            detail_prefix=f"W4({ann_start_date.isoformat()}..{ann_end_date.isoformat()})",
+            skip_ann_sources=skip_set,
         )
     return missing
 
@@ -1132,7 +1278,9 @@ __all__ = [
     "W1_INDEX_SOURCES",
     "W2_SOURCES",
     "W3_SOURCES",
+    "W4_ALL_SOURCES",
     "W4_ANN_SOURCES",
+    "W4_STOCK_SOURCES",
     "fetch_w1_index_for_date",
     "fetch_w1_index_for_date_range",
     "fetch_w2_for_date",
@@ -1140,4 +1288,5 @@ __all__ = [
     "fetch_w4_for_date_range",
     "get_source_release_cutoff_shanghai",
     "is_past_release_cutoff",
+    "sync_w4_wave_watermark",
 ]

@@ -43,6 +43,7 @@ EXPECTED_V2_TABLES: tuple[str, ...] = (
     "wave_source_status",
     "watch_notes",
     "factor_experiments",
+    "watch_pool_repair_queue",
 )
 
 
@@ -876,9 +877,154 @@ def list_wave_source_statuses_for_date(
         ]
 
 
+def record_watch_pool_pending_repair(
+    conn: psycopg.Connection[Any],
+    *,
+    start_date: date,
+    end_date: date,
+    reason: str,
+    source_job_run_id: int | None = None,
+    snapshot_seq: int | None = None,
+) -> int:
+    """持久化历史补缺触发的观察池待纠错区间（仅当存在落入区间或受影响的观察池记录时记数并入队）。"""
+    if end_date < start_date:
+        raise ValueError("待纠错区间 end_date 不能早于 start_date")
+    reason_clean = str(reason or "").strip() or "历史单源补缺波及观察池历史日轨"
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT COUNT(DISTINCT wp.watch_id)
+            FROM stock.watch_pool wp
+            WHERE wp.watch_status IN ('ACTIVE', 'EXITED')
+              AND wp.entry_date <= %s
+              AND (wp.exit_date IS NULL OR wp.exit_date >= %s)
+              AND EXISTS (
+                  SELECT 1 FROM stock.watch_daily_track t
+                  WHERE t.watch_id = wp.watch_id
+                    AND t.trade_date BETWEEN %s AND %s
+              )
+            """,
+            (end_date, start_date, start_date, end_date),
+        )
+        affected_cnt = int(cur.fetchone()[0] or 0)
+        cur.execute(
+            """
+            INSERT INTO stock.watch_pool_repair_queue (
+                start_date, end_date, source_job_run_id, snapshot_seq,
+                affected_watch_count, reason, status
+            ) VALUES (%s, %s, %s, %s, %s, %s, 'PENDING')
+            RETURNING repair_id
+            """,
+            (
+                start_date,
+                end_date,
+                source_job_run_id,
+                snapshot_seq,
+                affected_cnt,
+                reason_clean,
+            ),
+        )
+        return int(cur.fetchone()[0])
+
+
+def list_pending_watch_pool_repairs(
+    conn: psycopg.Connection[Any], *, limit: int = 50
+) -> list[dict[str, Any]]:
+    """查询尚未处理的观察池历史待纠错区间队列。"""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT repair_id, start_date, end_date, source_job_run_id, snapshot_seq,
+                   affected_watch_count, reason, status, created_at
+            FROM stock.watch_pool_repair_queue
+            WHERE status = 'PENDING'
+            ORDER BY start_date ASC, repair_id ASC
+            LIMIT %s
+            """,
+            (max(1, min(200, int(limit))),),
+        )
+        return [
+            {
+                "repair_id": int(r[0]),
+                "start_date": r[1].isoformat() if isinstance(r[1], date) else str(r[1]),
+                "end_date": r[2].isoformat() if isinstance(r[2], date) else str(r[2]),
+                "source_job_run_id": int(r[3]) if r[3] is not None else None,
+                "snapshot_seq": int(r[4]) if r[4] is not None else None,
+                "affected_watch_count": int(r[5]),
+                "reason": str(r[6]),
+                "status": str(r[7]),
+                "created_at": r[8].isoformat() if r[8] is not None else None,
+            }
+            for r in cur.fetchall()
+        ]
+
+
+def resolve_watch_pool_pending_repairs(
+    conn: psycopg.Connection[Any],
+    *,
+    resolved_reason: str,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> int:
+    """将覆盖范围内的 PENDING 历史观察池待纠错队列记录标记为 RESOLVED。"""
+    reason_clean = str(resolved_reason or "").strip()
+    if not reason_clean:
+        raise ValueError("标记待纠错队列完成必须提供非空 resolved_reason")
+    with conn.cursor() as cur:
+        if start_date is not None and end_date is not None:
+            cur.execute(
+                """
+                UPDATE stock.watch_pool_repair_queue
+                SET status = 'RESOLVED',
+                    resolved_at = NOW(),
+                    resolved_reason = %s
+                WHERE status = 'PENDING'
+                  AND start_date >= %s
+                  AND end_date <= %s
+                """,
+                (reason_clean, start_date, end_date),
+            )
+        elif start_date is not None:
+            cur.execute(
+                """
+                UPDATE stock.watch_pool_repair_queue
+                SET status = 'RESOLVED',
+                    resolved_at = NOW(),
+                    resolved_reason = %s
+                WHERE status = 'PENDING'
+                  AND start_date >= %s
+                """,
+                (reason_clean, start_date),
+            )
+        elif end_date is not None:
+            cur.execute(
+                """
+                UPDATE stock.watch_pool_repair_queue
+                SET status = 'RESOLVED',
+                    resolved_at = NOW(),
+                    resolved_reason = %s
+                WHERE status = 'PENDING'
+                  AND end_date <= %s
+                """,
+                (reason_clean, end_date),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE stock.watch_pool_repair_queue
+                SET status = 'RESOLVED',
+                    resolved_at = NOW(),
+                    resolved_reason = %s
+                WHERE status = 'PENDING'
+                """,
+                (reason_clean,),
+            )
+        return int(cur.rowcount or 0)
+
+
 def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Stock A Tushare Pro V2 独立新库迁移与校验工具"
+        description="Stock A Tushare Pro V2 独立新库迁移、校验与受控维护 CLI"
     )
     parser.add_argument(
         "--apply-migration",
@@ -886,7 +1032,43 @@ def _main(argv: list[str] | None = None) -> int:
         help="应用 migrations_v2/*.sql 并独立读回校验",
     )
     parser.add_argument(
-        "--verify-only", action="store_true", help="仅只读核验 8 表结构与 100% 中文注释"
+        "--verify-only",
+        action="store_true",
+        help="仅只读核验全部表结构与 100%% 中文注释",
+    )
+    parser.add_argument(
+        "--repair-watch-pool",
+        action="store_true",
+        help="执行受控历史观察池日轨纠错（必须配合 --reason，可选 --start-date/--end-date/--as-of-date/--watch-ids）",
+    )
+    parser.add_argument(
+        "--reason", type=str, default="", help="受控纠错审计原因（非空）"
+    )
+    parser.add_argument(
+        "--as-of-date",
+        type=str,
+        default=None,
+        help="纠错截止交易日 YYYY-MM-DD（默认活跃快照最新交易日）",
+    )
+    parser.add_argument(
+        "--start-date",
+        type=str,
+        default=None,
+        help="历史纠错起始日期 YYYY-MM-DD（可选）",
+    )
+    parser.add_argument(
+        "--end-date", type=str, default=None, help="历史纠错结束日期 YYYY-MM-DD（可选）"
+    )
+    parser.add_argument(
+        "--watch-ids",
+        type=str,
+        default=None,
+        help="指定纠错的观察记录 ID 逗号分隔列表（可选，如 1,2,3）",
+    )
+    parser.add_argument(
+        "--exclude-exited",
+        action="store_true",
+        help="仅纠错 ACTIVE 观察记录，跳过 EXITED 记录",
     )
     args = parser.parse_args(argv)
     if args.apply_migration:
@@ -904,6 +1086,50 @@ def _main(argv: list[str] | None = None) -> int:
         report = verify_schema_and_comments()
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["ok"] else 1
+    if args.repair_watch_pool:
+        if not str(args.reason or "").strip():
+            parser.error("--repair-watch-pool 必须提供非空 --reason 审计原因")
+        from stock_a.pro_v2.api.queries.watch_pool_queries import (
+            repair_watch_pool_history_tracks,
+        )
+        from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader
+
+        cfg = load_pro_v2_config(ensure_lake_dirs=False, validate_volume=False)
+        parsed_start = date.fromisoformat(args.start_date) if args.start_date else None
+        parsed_end = date.fromisoformat(args.end_date) if args.end_date else None
+        parsed_as_of = date.fromisoformat(args.as_of_date) if args.as_of_date else None
+        parsed_ids = (
+            [int(x.strip()) for x in args.watch_ids.split(",") if x.strip()]
+            if args.watch_ids
+            else None
+        )
+        reader = DuckDBReader(config=cfg)
+        try:
+            with connect_v2(config=cfg, read_only=False) as conn:
+                active = get_active_snapshot(conn)
+                eff_as_of = parsed_as_of or (
+                    active.latest_trade_date if active is not None else None
+                )
+                if eff_as_of is None:
+                    raise ProV2DatabaseError(
+                        "LAKE_UNINITIALIZED",
+                        "未指定 --as-of-date 且当前活跃快照无最新交易日，无法执行观察池纠错",
+                    )
+                res = repair_watch_pool_history_tracks(
+                    conn,
+                    reader=reader,
+                    as_of_date=eff_as_of,
+                    authorized_reason=str(args.reason).strip(),
+                    watch_ids=parsed_ids,
+                    start_date=parsed_start,
+                    end_date=parsed_end,
+                    include_exited=not bool(args.exclude_exited),
+                )
+                conn.commit()
+        finally:
+            reader.close_all()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
     parser.print_help()
     return 2
 

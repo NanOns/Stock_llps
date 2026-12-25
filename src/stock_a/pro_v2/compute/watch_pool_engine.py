@@ -224,8 +224,19 @@ def compute_watch_daily_track_series(
     hs300_close_by_date: dict[date, float],
     as_of_date: date,
     snapshot_seq: int | None = None,
+    start_after_date: date | None = None,
+    initial_running_peak_hfq: float | None = None,
+    initial_max_gain_hfq: float | None = None,
+    initial_max_drawdown_hfq: float | None = None,
+    initial_last_actual_trade_date: date | None = None,
 ) -> list[dict[str, Any]]:
-    """计算单笔观察记录在 [entry_date, effective_end] 间的逐日观察跟踪明细（含双回撤列与双层 10 灯）。"""
+    """计算单笔观察记录在 [entry_date, effective_end] 间的逐日观察跟踪明细（含双回撤列与双层 10 灯）。
+
+    R2-P0-09 历史隔离续算支持：
+    - 当传入 `start_after_date` 时，仅计算并输出严格晚于 `start_after_date` 的新交易日日轨，
+      沿用调用方从已落盘历史日轨冻结恢复的 `initial_running_peak_hfq / initial_max_gain_hfq /
+      initial_max_drawdown_hfq / initial_last_actual_trade_date`，绝不受历史补缺覆写过去价格污染。
+    """
     status = str(watch_record.get("watch_status") or "ACTIVE").upper()
     if status == "UNDONE":
         return []
@@ -239,6 +250,8 @@ def compute_watch_daily_track_series(
     effective_end = as_of_date
     if status == "EXITED" and exit_date is not None and exit_date < effective_end:
         effective_end = exit_date
+    if start_after_date is not None and start_after_date >= effective_end:
+        return []
 
     entry_hfq = _valid_pos_price(watch_record.get("entry_hfq_close"))
     hs300_entry = _valid_pos_price(hs300_close_by_date.get(entry_date))
@@ -250,12 +263,20 @@ def compute_watch_daily_track_series(
         return []
 
     out: list[dict[str, Any]] = []
-    running_peak_hfq: float | None = entry_hfq
-    max_gain: float | None = None
-    max_dd: float | None = None
-    last_actual_td: date | None = None
+    running_peak_hfq: float | None = (
+        _valid_pos_price(initial_running_peak_hfq)
+        if initial_running_peak_hfq is not None
+        else entry_hfq
+    )
+    if running_peak_hfq is None:
+        running_peak_hfq = entry_hfq
+    max_gain: float | None = _safe_finite(initial_max_gain_hfq)
+    max_dd: float | None = _safe_finite(initial_max_drawdown_hfq)
+    last_actual_td: date | None = initial_last_actual_trade_date
 
     for sess_idx, td in enumerate(track_dates):
+        if start_after_date is not None and td <= start_after_date:
+            continue
         p_row = price_rows_by_date.get(td) or {}
         c_row = cs_rows_by_date.get(td) or {}
         bar_state = str(p_row.get("bar_state") or c_row.get("bar_state") or "").upper()

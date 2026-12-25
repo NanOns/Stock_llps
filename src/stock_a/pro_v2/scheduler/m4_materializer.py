@@ -75,6 +75,49 @@ M4_FULL_HISTORY_DETAIL_TABLES: tuple[str, ...] = (
     "symbol_details/top10",
 )
 
+# W4 原始来源到 8 张全历史详情表的单一真相映射（用于逐表隔离增量重算，防单源更新误清他表父快照）
+W4_SOURCE_TO_DETAIL_TABLE: dict[str, str] = {
+    "income": "symbol_details/fundamentals_pit",
+    "balancesheet": "symbol_details/fundamentals_pit",
+    "cashflow": "symbol_details/fundamentals_pit",
+    "fina_indicator": "symbol_details/fundamentals_pit",
+    "dividend": "symbol_details/dividend",
+    "forecast": "symbol_details/forecast_express",
+    "express": "symbol_details/forecast_express",
+    "stk_holdernumber": "symbol_details/holdernumber",
+    "stk_holdertrade": "symbol_details/holdertrade",
+    "pledge_stat": "symbol_details/pledge",
+    "repurchase": "symbol_details/repurchase",
+    "top10_floatholders": "symbol_details/top10",
+}
+
+W4_DETAIL_TABLE_SOURCES: dict[str, tuple[str, ...]] = {
+    "symbol_details/fundamentals_pit": (
+        "income",
+        "balancesheet",
+        "cashflow",
+        "fina_indicator",
+    ),
+    "symbol_details/dividend": ("dividend",),
+    "symbol_details/forecast_express": ("forecast", "express"),
+    "symbol_details/holdernumber": ("stk_holdernumber",),
+    "symbol_details/holdertrade": ("stk_holdertrade",),
+    "symbol_details/pledge": ("pledge_stat",),
+    "symbol_details/repurchase": ("repurchase",),
+    "symbol_details/top10": ("top10_floatholders",),
+}
+
+W4_DETAIL_TABLE_DATE_COL: dict[str, str] = {
+    "symbol_details/fundamentals_pit": "pit_ann_date",
+    "symbol_details/dividend": "ann_date",
+    "symbol_details/forecast_express": "pit_ann_date",
+    "symbol_details/holdernumber": "ann_date",
+    "symbol_details/holdertrade": "ann_date",
+    "symbol_details/pledge": "end_date",
+    "symbol_details/repurchase": "ann_date",
+    "symbol_details/top10": "ann_date",
+}
+
 _HK_EXCHANGE_CODES: frozenset[str] = frozenset({"HKEX", "XHKG", "HK"})
 
 
@@ -482,17 +525,21 @@ def _compute_rolling_flow_df(
 def _read_parent_detail_table(
     parent_snapshot_dir: Path | None, table_name: str
 ) -> pl.DataFrame | None:
-    """从父快照读取既有 M4 明细表（供按变更股向量化局部增量合并）。"""
+    """从父快照读取既有 M4 明细表（R2-P0-07：同时兼容单文件 <table>.parquet 与年分区目录 <table>/year=*/part.parquet）。"""
     if parent_snapshot_dir is None:
         return None
+    files: list[Path] = []
     tdir = parent_snapshot_dir / table_name
-    if not tdir.is_dir():
-        return None
-    files = sorted(tdir.glob("year=*/part.parquet"))
+    if tdir.is_dir():
+        files = sorted(tdir.glob("year=*/part.parquet"))
+        if not files:
+            single_in_dir = tdir / "part.parquet"
+            if single_in_dir.is_file():
+                files = [single_in_dir]
     if not files:
-        single = tdir / "part.parquet"
-        if single.is_file():
-            files = [single]
+        single_pq = parent_snapshot_dir / f"{table_name}.parquet"
+        if single_pq.is_file():
+            files = [single_pq]
     if not files:
         return None
     frames = [pl.read_parquet(f) for f in files]
@@ -838,8 +885,10 @@ def materialize_m4_domain(
     failed_dates_by_source: dict[str, set[date]] | None = None,
     hk_closed_dates: set[date] | None = None,
     changed_w4_symbols: set[str] | None = None,
+    changed_w4_symbols_by_table: dict[str, set[str] | None] | None = None,
     parent_snapshot_dir: Path | None = None,
     thermometer_full_history: bool = True,
+    skip_thermometer: bool = False,
 ) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
     """统一物化工作项 20–24 全域表，并逐日严格 PIT 回填 target_cross_section_df。
 
@@ -972,7 +1021,7 @@ def materialize_m4_domain(
             block_out, "symbol_details/block_trade"
         )
 
-    # 5. 双轨市场温度计（V3.2 废除 310 会话截窗：默认从权威起点全历史直接重算，天然零截窗尾差）
+    # 5. 双轨市场温度计（V3.2 废除 310 会话截窗：全历史直推；R2-P0-05：W2/W4 单源补缺 skip_thermometer=True 时绝不用残窗覆写父快照温度计）
     full_sse_open_dates, sse_cal_min_date = _extract_sse_calendar(
         trade_cal_df, as_of_date=as_of_date
     )
@@ -982,70 +1031,76 @@ def materialize_m4_domain(
     if not open_dates and not full_cross_section_df.is_empty():
         open_dates = sorted(full_cross_section_df["trade_date"].unique().to_list())
 
-    if thermometer_full_history and not full_cross_section_df.is_empty():
-        cs_min_d = full_cross_section_df["trade_date"].min()
-        eff_thermo_start = cs_min_d if isinstance(cs_min_d, date) else warmup_start
-        thermo_open_dates = [
-            d for d in full_sse_open_dates if eff_thermo_start <= d <= as_of_date
-        ] or open_dates
-    else:
-        thermo_open_dates = open_dates
+    if not skip_thermometer:
+        if thermometer_full_history and not full_cross_section_df.is_empty():
+            cs_min_d = full_cross_section_df["trade_date"].min()
+            eff_thermo_start = cs_min_d if isinstance(cs_min_d, date) else warmup_start
+            thermo_open_dates = [
+                d for d in full_sse_open_dates if eff_thermo_start <= d <= as_of_date
+            ] or open_dates
+        else:
+            thermo_open_dates = open_dates
 
-    eff_hk_closed = _resolve_hk_closed_dates(raw_root, trade_cal_df, hk_closed_dates)
-
-    thermo_full = compute_market_thermometer_series(
-        open_trade_dates=thermo_open_dates,
-        index_daily_df=index_daily_df if not index_daily_df.is_empty() else None,
-        daily_cross_section_df=full_cross_section_df
-        if not full_cross_section_df.is_empty()
-        else None,
-        limit_events_df=full_limit_events_df
-        if not full_limit_events_df.is_empty()
-        else None,
-        daily_limit_states_df=full_limit_states_df
-        if (full_limit_states_df is not None and not full_limit_states_df.is_empty())
-        else None,
-        limit_board_coverage_df=full_limit_coverage_df
-        if (
-            full_limit_coverage_df is not None and not full_limit_coverage_df.is_empty()
-        )
-        else None,
-        price_features_df=price_features_df
-        if not price_features_df.is_empty()
-        else None,
-        hsgt_df=hsgt_df if not hsgt_df.is_empty() else None,
-        margin_df=margin_df if not margin_df.is_empty() else None,
-        hk_closed_dates=eff_hk_closed if eff_hk_closed else None,
-    )
-    thermo_out = (
-        thermo_full
-        if thermometer_full_history
-        else (
-            thermo_full.filter(pl.col("trade_date").is_in(target_dates))
-            if (target_dates is not None and not thermo_full.is_empty())
-            else thermo_full
-        )
-    )
-    if not thermo_out.is_empty() or include_empty_tables:
-        payloads["market_thermometer"] = sanitize_df(thermo_out, "market_thermometer")
-
-    # 同步将指数收盘价投影至不可变快照 dims/index_daily，供观察池等只读消费端在统一快照租约内读取
-    if not index_daily_df.is_empty() and {"ts_code", "trade_date", "close"}.issubset(
-        set(index_daily_df.columns)
-    ):
-        payloads["dims/index_daily"] = (
-            index_daily_df.select(["ts_code", "trade_date", "close"])
-            .unique(subset=["ts_code", "trade_date"], keep="last")
-            .sort(["ts_code", "trade_date"])
+        eff_hk_closed = _resolve_hk_closed_dates(
+            raw_root, trade_cal_df, hk_closed_dates
         )
 
-    # 6. 财报与筹码 8 张明细表（V3.2 支持按 changed_w4_symbols 向量化局部增量更新，避免日更重写 5,500 股全历史）
+        thermo_full = compute_market_thermometer_series(
+            open_trade_dates=thermo_open_dates,
+            index_daily_df=index_daily_df if not index_daily_df.is_empty() else None,
+            daily_cross_section_df=full_cross_section_df
+            if not full_cross_section_df.is_empty()
+            else None,
+            limit_events_df=full_limit_events_df
+            if not full_limit_events_df.is_empty()
+            else None,
+            daily_limit_states_df=full_limit_states_df
+            if (
+                full_limit_states_df is not None and not full_limit_states_df.is_empty()
+            )
+            else None,
+            limit_board_coverage_df=full_limit_coverage_df
+            if (
+                full_limit_coverage_df is not None
+                and not full_limit_coverage_df.is_empty()
+            )
+            else None,
+            price_features_df=price_features_df
+            if not price_features_df.is_empty()
+            else None,
+            hsgt_df=hsgt_df if not hsgt_df.is_empty() else None,
+            margin_df=margin_df if not margin_df.is_empty() else None,
+            hk_closed_dates=eff_hk_closed if eff_hk_closed else None,
+        )
+        thermo_out = (
+            thermo_full
+            if thermometer_full_history
+            else (
+                thermo_full.filter(pl.col("trade_date").is_in(target_dates))
+                if (target_dates is not None and not thermo_full.is_empty())
+                else thermo_full
+            )
+        )
+        if not thermo_out.is_empty() or include_empty_tables:
+            payloads["market_thermometer"] = sanitize_df(
+                thermo_out, "market_thermometer"
+            )
+
+        # 同步将指数收盘价投影至不可变快照 dims/index_daily，供观察池等只读消费端在统一快照租约内读取
+        if not index_daily_df.is_empty() and {
+            "ts_code",
+            "trade_date",
+            "close",
+        }.issubset(set(index_daily_df.columns)):
+            payloads["dims/index_daily"] = (
+                index_daily_df.select(["ts_code", "trade_date", "close"])
+                .unique(subset=["ts_code", "trade_date"], keep="last")
+                .sort(["ts_code", "trade_date"])
+            )
+
+    # 6. 财报与筹码 8 张明细表（域2 P1-02/P2-01：严格逐表隔离，按表决定 skip / partial / full，并保护失败域父快照）
     emit_empty_hist = include_empty_tables or include_empty_full_history_details
-    use_w4_partial = (
-        changed_w4_symbols is not None
-        and parent_snapshot_dir is not None
-        and target_dates is not None
-    )
+    is_incremental_snap = parent_snapshot_dir is not None and target_dates is not None
 
     def _merge_w4_detail_incremental(
         table_name: str, new_partial_df: pl.DataFrame, syms_set: set[str]
@@ -1064,36 +1119,71 @@ def materialize_m4_domain(
             pl.concat([kept, new_partial_df], how="vertical_relaxed"), table_name
         )
 
-    if use_w4_partial and len(changed_w4_symbols or set()) == 0:
-        # 本轮无任何 W4 变更股：8 张全历史明细表由父快照硬链复用，零重写！
-        pass
-    else:
-        w4_scope = (
-            sorted(changed_w4_symbols)
-            if (use_w4_partial and changed_w4_symbols)
-            else None
-        )
+    def _table_all_sources_failed(table_name: str) -> bool:
+        srcs = W4_DETAIL_TABLE_SOURCES.get(table_name, ())
+        return bool(srcs) and all(bool(failed_by_src.get(s)) for s in srcs)
 
-        def _scope_raw(df_in: pl.DataFrame) -> pl.DataFrame:
-            if w4_scope is None or df_in.is_empty() or "ts_code" not in df_in.columns:
-                return df_in
-            return df_in.filter(pl.col("ts_code").cast(pl.String).is_in(w4_scope))
+    def _table_all_sources_explicitly_unready(
+        table_name: str, raw_frames: tuple[pl.DataFrame, ...]
+    ) -> bool:
+        if any(not df_r.is_empty() for df_r in raw_frames):
+            return False
+        srcs = W4_DETAIL_TABLE_SOURCES.get(table_name, ())
+        tracked = [s for s in srcs if s in ready_map]
+        return bool(tracked) and all(not bool(ready_map[s]) for s in tracked)
 
-        inc_for_det = _scope_raw(income_df)
-        bs_for_det = _scope_raw(balancesheet_df)
-        cf_for_det = _scope_raw(cashflow_df)
-        fi_for_det = _scope_raw(fina_indicator_df)
-        div_for_det = _scope_raw(dividend_df)
-        fc_for_det = _scope_raw(forecast_df)
-        ex_for_det = _scope_raw(express_df)
+    def _resolve_w4_table_plan(
+        table_name: str, raw_frames: tuple[pl.DataFrame, ...]
+    ) -> tuple[str, set[str] | None]:
+        if not is_incremental_snap:
+            return "full", None
+        # 失败域保护：若该表所有上游源均在本轮失败，严禁重写/清空父快照历史行
+        if _table_all_sources_failed(table_name):
+            return "skip", None
+        if changed_w4_symbols_by_table is not None:
+            if table_name not in changed_w4_symbols_by_table:
+                return "skip", None
+            tbl_syms = changed_w4_symbols_by_table[table_name]
+            if tbl_syms is None:
+                if _table_all_sources_explicitly_unready(table_name, raw_frames):
+                    return "skip", None
+                return "full", None
+            if len(tbl_syms) == 0:
+                return "skip", None
+            return "partial", set(tbl_syms)
+        if changed_w4_symbols is not None:
+            if len(changed_w4_symbols) == 0:
+                return "skip", None
+            if _table_all_sources_explicitly_unready(table_name, raw_frames):
+                return "skip", None
+            return "partial", set(changed_w4_symbols)
+        if _table_all_sources_explicitly_unready(table_name, raw_frames):
+            return "skip", None
+        return "full", None
 
-        # P1-04：局部增量模式下即便变更股全部被撤回为空，也必须执行剔除合并并写入空表 payload（防硬链复活父快照旧行！）
-        emit_partial_w4 = bool(use_w4_partial and changed_w4_symbols)
+    def _scope_raw_for(
+        df_in: pl.DataFrame, scope_syms: set[str] | None
+    ) -> pl.DataFrame:
+        if scope_syms is None or df_in.is_empty() or "ts_code" not in df_in.columns:
+            return df_in
+        return df_in.filter(pl.col("ts_code").cast(pl.String).is_in(sorted(scope_syms)))
+
+    # 6.1 symbol_details/fundamentals_pit
+    fin_mode, fin_syms = _resolve_w4_table_plan(
+        "symbol_details/fundamentals_pit",
+        (income_df, balancesheet_df, cashflow_df, fina_indicator_df),
+    )
+    if fin_mode != "skip":
+        inc_for_det = _scope_raw_for(income_df, fin_syms)
+        bs_for_det = _scope_raw_for(balancesheet_df, fin_syms)
+        cf_for_det = _scope_raw_for(cashflow_df, fin_syms)
+        fi_for_det = _scope_raw_for(fina_indicator_df, fin_syms)
+        emit_partial_fin = fin_mode == "partial" and bool(fin_syms)
         has_fin_raw = any(
             not df.is_empty()
             for df in (inc_for_det, bs_for_det, cf_for_det, fi_for_det)
         )
-        if has_fin_raw or emit_partial_w4:
+        if has_fin_raw or emit_partial_fin:
             if has_fin_raw:
                 from stock_a.pro_v2.compute.financial_pit_engine import (
                     build_fundamentals_pit_history_table,
@@ -1108,11 +1198,11 @@ def materialize_m4_domain(
                 )
             else:
                 fund_pit_df = create_empty_polars_df("symbol_details/fundamentals_pit")
-            if emit_partial_w4 and changed_w4_symbols:
+            if emit_partial_fin and fin_syms:
                 fund_pit_df = _merge_w4_detail_incremental(
-                    "symbol_details/fundamentals_pit", fund_pit_df, changed_w4_symbols
+                    "symbol_details/fundamentals_pit", fund_pit_df, fin_syms
                 )
-            if not fund_pit_df.is_empty() or emit_empty_hist or emit_partial_w4:
+            if not fund_pit_df.is_empty() or emit_empty_hist or emit_partial_fin:
                 payloads["symbol_details/fundamentals_pit"] = sanitize_df(
                     fund_pit_df, "symbol_details/fundamentals_pit"
                 )
@@ -1121,16 +1211,32 @@ def materialize_m4_domain(
                 "symbol_details/fundamentals_pit"
             )
 
-        div_proj = _build_dividend_projection(div_for_det, as_of_date=as_of_date)
-        if emit_partial_w4 and changed_w4_symbols:
+    # 6.2 symbol_details/dividend
+    div_mode, div_syms = _resolve_w4_table_plan(
+        "symbol_details/dividend", (dividend_df,)
+    )
+    if div_mode != "skip":
+        emit_partial_div = div_mode == "partial" and bool(div_syms)
+        div_proj = _build_dividend_projection(
+            _scope_raw_for(dividend_df, div_syms), as_of_date=as_of_date
+        )
+        if emit_partial_div and div_syms:
             div_proj = _merge_w4_detail_incremental(
-                "symbol_details/dividend", div_proj, changed_w4_symbols
+                "symbol_details/dividend", div_proj, div_syms
             )
-        if not div_proj.is_empty() or emit_empty_hist or emit_partial_w4:
+        if not div_proj.is_empty() or emit_empty_hist or emit_partial_div:
             payloads["symbol_details/dividend"] = div_proj
 
+    # 6.3 symbol_details/forecast_express
+    fe_mode, fe_syms = _resolve_w4_table_plan(
+        "symbol_details/forecast_express", (forecast_df, express_df)
+    )
+    if fe_mode != "skip":
+        emit_partial_fe = fe_mode == "partial" and bool(fe_syms)
         fe_rows = build_forecast_express_history_panel(
-            fc_for_det, ex_for_det, as_of_date=as_of_date
+            _scope_raw_for(forecast_df, fe_syms),
+            _scope_raw_for(express_df, fe_syms),
+            as_of_date=as_of_date,
         )
         fe_proj = (
             sanitize_df(
@@ -1140,27 +1246,35 @@ def materialize_m4_domain(
             if fe_rows
             else create_empty_polars_df("symbol_details/forecast_express")
         )
-        if emit_partial_w4 and changed_w4_symbols:
+        if emit_partial_fe and fe_syms:
             fe_proj = _merge_w4_detail_incremental(
-                "symbol_details/forecast_express", fe_proj, changed_w4_symbols
+                "symbol_details/forecast_express", fe_proj, fe_syms
             )
-        if not fe_proj.is_empty() or emit_empty_hist or emit_partial_w4:
+        if not fe_proj.is_empty() or emit_empty_hist or emit_partial_fe:
             payloads["symbol_details/forecast_express"] = fe_proj
 
-        for tbl, raw_df_i, dcol in (
-            ("symbol_details/holdernumber", _scope_raw(holdernumber_df), "ann_date"),
-            ("symbol_details/holdertrade", _scope_raw(holdertrade_df), "ann_date"),
-            ("symbol_details/pledge", _scope_raw(pledge_df), "end_date"),
-            ("symbol_details/repurchase", _scope_raw(repurchase_df), "ann_date"),
-            ("symbol_details/top10", _scope_raw(top10_df), "ann_date"),
-        ):
-            proj = _build_simple_detail_projection(
-                raw_df_i, table_name=tbl, date_col=dcol, as_of_date=as_of_date
-            )
-            if emit_partial_w4 and changed_w4_symbols:
-                proj = _merge_w4_detail_incremental(tbl, proj, changed_w4_symbols)
-            if not proj.is_empty() or emit_empty_hist or emit_partial_w4:
-                payloads[tbl] = proj
+    # 6.4–6.8 holdernumber / holdertrade / pledge / repurchase / top10
+    for tbl, raw_df_i, dcol in (
+        ("symbol_details/holdernumber", holdernumber_df, "ann_date"),
+        ("symbol_details/holdertrade", holdertrade_df, "ann_date"),
+        ("symbol_details/pledge", pledge_df, "end_date"),
+        ("symbol_details/repurchase", repurchase_df, "ann_date"),
+        ("symbol_details/top10", top10_df, "ann_date"),
+    ):
+        tbl_mode, tbl_syms = _resolve_w4_table_plan(tbl, (raw_df_i,))
+        if tbl_mode == "skip":
+            continue
+        emit_partial_tbl = tbl_mode == "partial" and bool(tbl_syms)
+        proj = _build_simple_detail_projection(
+            _scope_raw_for(raw_df_i, tbl_syms),
+            table_name=tbl,
+            date_col=dcol,
+            as_of_date=as_of_date,
+        )
+        if emit_partial_tbl and tbl_syms:
+            proj = _merge_w4_detail_incremental(tbl, proj, tbl_syms)
+        if not proj.is_empty() or emit_empty_hist or emit_partial_tbl:
+            payloads[tbl] = proj
 
     # 7. 回填 target_cross_section_df（严格按每个 trade_date 当日 PIT 评估 + 废 coalesce）
     cs_out = _backfill_cross_section_m4_columns(
@@ -1914,6 +2028,9 @@ def _backfill_cross_section_m4_columns(
 
 __all__ = [
     "M4_FULL_HISTORY_DETAIL_TABLES",
+    "W4_DETAIL_TABLE_DATE_COL",
+    "W4_DETAIL_TABLE_SOURCES",
+    "W4_SOURCE_TO_DETAIL_TABLE",
     "backfill_sector_daily_metrics_m4",
     "materialize_m4_domain",
     "read_raw_domain",

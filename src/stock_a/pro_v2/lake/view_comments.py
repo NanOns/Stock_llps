@@ -514,6 +514,20 @@ COLUMN_COMMENTS_CN: dict[str, str] = {
     "last_dq5": "上一会话dq5变化值（供再加速判定）",
 }
 
+CATALOG_VIEW_COLUMN_COMMENTS_CN: dict[str, dict[str, str]] = {
+    "v_catalog_views": {
+        "视图名": "当前活跃快照中的只读 DuckDB 视图名称",
+        "中文说明": "该视图的业务用途与数据范围中文说明",
+    },
+    "v_catalog_columns": {
+        "视图名": "字段所属的只读 DuckDB 视图名称",
+        "列序号": "字段在所属视图中的 0 起始物理列顺序号",
+        "字段名": "字段英文/中文列名标识",
+        "数据类型": "字段在 DuckDB 中的物理数据类型（如 DATE/DOUBLE/VARCHAR）",
+        "中文说明": "字段业务含义、单位与取值枚举中文注释",
+    },
+}
+
 
 def build_column_comment_map() -> dict[str, str]:
     """合并基础列注释与位掩码展开列注释。"""
@@ -533,4 +547,9 @@ def build_column_comment_map() -> dict[str, str]:
     return merged
 
 
-__all__ = ["COLUMN_COMMENTS_CN", "VIEW_COMMENTS_CN", "build_column_comment_map"]
+__all__ = [
+    "CATALOG_VIEW_COLUMN_COMMENTS_CN",
+    "COLUMN_COMMENTS_CN",
+    "VIEW_COMMENTS_CN",
+    "build_column_comment_map",
+]

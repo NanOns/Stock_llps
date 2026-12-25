@@ -425,6 +425,98 @@ class TushareProClient:
         return _concat_frames(frames)
 
 
+def build_security_alias_map_df(
+    stock_basic_df: pl.DataFrame,
+    namechange_df: pl.DataFrame | None = None,
+    static_aliases: Sequence[dict[str, Any]] = (),
+) -> pl.DataFrame:
+    """基于 stock_basic、namechange 与可选静态映射诚实构建 dims/security_alias_map（独立纯函数）。
+
+    防前视红线（域 1 P1-01）：对已在 namechange 中具真实历史更名记录的标的，
+    PRIMARY_IDENTITY 主标识行不携带 stock_basic 终态 name（alias_name 置空），
+    避免将未来更名/ST 名称倒签为 effective_start=list_date 造成历史查看日前视泄漏。
+    """
+    rows: list[dict[str, Any]] = []
+    open_end_sentinel = get_open_end_date_sentinel()
+    nc_codes: set[str] = set()
+    if (
+        namechange_df is not None
+        and not namechange_df.is_empty()
+        and "ts_code" in namechange_df.columns
+    ):
+        nc_codes = {
+            str(c)
+            for c in namechange_df["ts_code"]
+            .cast(pl.String)
+            .drop_nulls()
+            .unique()
+            .to_list()
+            if str(c).strip()
+        }
+    if not stock_basic_df.is_empty():
+        for rec in stock_basic_df.select(
+            ["ts_code", "symbol", "name", "list_status", "list_date", "delist_date"]
+        ).iter_rows(named=True):
+            ts_code = str(rec["ts_code"])
+            kind = (
+                "DELISTED_LEGACY_CODE"
+                if ts_code.startswith("T")
+                else (
+                    "BSE_920_CODE"
+                    if ts_code.endswith(".BJ") and ts_code.startswith("920")
+                    else "PRIMARY_IDENTITY"
+                )
+            )
+            # 已有 namechange 历史区间记录时，主标识行仅保留代码标识，绝不倒签终态 name
+            primary_alias_name = "" if ts_code in nc_codes else str(rec["name"] or "")
+            rows.append(
+                {
+                    "canonical_security_id": f"CN:{ts_code}",
+                    "ts_code": ts_code,
+                    "alias_code": str(rec["symbol"] or ts_code.split(".")[0]),
+                    "alias_name": primary_alias_name,
+                    "effective_start": rec["list_date"],
+                    "effective_end": rec["delist_date"] or open_end_sentinel,
+                    "relation_kind": kind,
+                }
+            )
+    if namechange_df is not None and not namechange_df.is_empty():
+        for rec in namechange_df.select(
+            ["ts_code", "name", "start_date", "end_date"]
+        ).iter_rows(named=True):
+            ts_code = str(rec["ts_code"])
+            rows.append(
+                {
+                    "canonical_security_id": f"CN:{ts_code}",
+                    "ts_code": ts_code,
+                    "alias_code": ts_code.split(".")[0],
+                    "alias_name": str(rec["name"] or ""),
+                    "effective_start": rec["start_date"],
+                    "effective_end": rec["end_date"] or open_end_sentinel,
+                    "relation_kind": "HISTORICAL_NAME",
+                }
+            )
+    for item in static_aliases:
+        rows.append(dict(item))
+    if not rows:
+        return create_empty_polars_df("dims/security_alias_map")
+    df = pl.DataFrame(rows)
+    df = df.unique(
+        subset=[
+            "ts_code",
+            "alias_code",
+            "alias_name",
+            "effective_start",
+            "relation_kind",
+        ],
+        keep="last",
+        maintain_order=True,
+    )
+    return sanitize_df(df, "dims/security_alias_map").sort(
+        ["ts_code", "effective_start"]
+    )
+
+
 class TushareMarketFetcher:
     """Tushare Pro 2000 积分行情/指数/制度/名录/TDX 采集清洗器（覆盖接口 #1-#18）。"""
 
@@ -519,68 +611,10 @@ class TushareMarketFetcher:
         static_aliases: Sequence[dict[str, Any]] = (),
     ) -> pl.DataFrame:
         """基于 stock_basic、namechange 与可选静态映射诚实构建 dims/security_alias_map。"""
-        rows: list[dict[str, Any]] = []
-        if not stock_basic_df.is_empty():
-            for rec in stock_basic_df.select(
-                ["ts_code", "symbol", "name", "list_status", "list_date", "delist_date"]
-            ).iter_rows(named=True):
-                ts_code = str(rec["ts_code"])
-                kind = (
-                    "DELISTED_LEGACY_CODE"
-                    if ts_code.startswith("T")
-                    else (
-                        "BSE_920_CODE"
-                        if ts_code.endswith(".BJ") and ts_code.startswith("920")
-                        else "PRIMARY_IDENTITY"
-                    )
-                )
-                open_end_sentinel = get_open_end_date_sentinel()
-                rows.append(
-                    {
-                        "canonical_security_id": f"CN:{ts_code}",
-                        "ts_code": ts_code,
-                        "alias_code": str(rec["symbol"] or ts_code.split(".")[0]),
-                        "alias_name": str(rec["name"] or ""),
-                        "effective_start": rec["list_date"],
-                        "effective_end": rec["delist_date"] or open_end_sentinel,
-                        "relation_kind": kind,
-                    }
-                )
-        if namechange_df is not None and not namechange_df.is_empty():
-            open_end_sentinel = get_open_end_date_sentinel()
-            for rec in namechange_df.select(
-                ["ts_code", "name", "start_date", "end_date"]
-            ).iter_rows(named=True):
-                ts_code = str(rec["ts_code"])
-                rows.append(
-                    {
-                        "canonical_security_id": f"CN:{ts_code}",
-                        "ts_code": ts_code,
-                        "alias_code": ts_code.split(".")[0],
-                        "alias_name": str(rec["name"] or ""),
-                        "effective_start": rec["start_date"],
-                        "effective_end": rec["end_date"] or open_end_sentinel,
-                        "relation_kind": "HISTORICAL_NAME",
-                    }
-                )
-        for item in static_aliases:
-            rows.append(dict(item))
-        if not rows:
-            return create_empty_polars_df("dims/security_alias_map")
-        df = pl.DataFrame(rows)
-        df = df.unique(
-            subset=[
-                "ts_code",
-                "alias_code",
-                "alias_name",
-                "effective_start",
-                "relation_kind",
-            ],
-            keep="last",
-            maintain_order=True,
-        )
-        return sanitize_df(df, "dims/security_alias_map").sort(
-            ["ts_code", "effective_start"]
+        return build_security_alias_map_df(
+            stock_basic_df,
+            namechange_df=namechange_df,
+            static_aliases=static_aliases,
         )
 
     # ---------- #3 namechange ----------

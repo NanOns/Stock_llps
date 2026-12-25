@@ -26,9 +26,11 @@ from stock_a.pro_v2.scheduler.pg_state import (
     get_active_snapshot,
     list_job_runs,
     list_missing_wave_sources,
+    list_pending_watch_pool_repairs,
     list_wave_source_statuses_for_date,
     list_wave_watermarks_for_date,
 )
+from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import W4_STOCK_SOURCES
 
 
 def _dir_disk_stats(root: Path) -> tuple[int, int]:
@@ -235,9 +237,12 @@ def get_catalog(ctx: Any) -> dict[str, Any]:
 def _resolve_day_status(
     waves: list[dict[str, Any]],
     sources: list[dict[str, Any]],
+    *,
+    pledge_recent_ready: bool = False,
 ) -> tuple[str, list[str]]:
-    """闭合 P1-11：综合 W0_PREOPEN / W0_EOD_VERIFY / W1 / W2 / W3 / W4 与源错误状态判定日级总态。"""
+    """闭合 P1-11 / R2-P1-21：综合 W0–W4 波段水印与逐源状态（含 W4 按股域完整性）判定日级总态。"""
     wave_map = {str(w["wave_code"]): str(w["status"]) for w in waves}
+    wave_obj_map = {str(w["wave_code"]): w for w in waves}
     w0_pre = wave_map.get("W0_PREOPEN")
     w0_eod = wave_map.get("W0_EOD_VERIFY")
     w1_st = wave_map.get("W1")
@@ -245,9 +250,37 @@ def _resolve_day_status(
     w3_st = wave_map.get("W3")
     w4_st = wave_map.get("W4")
 
+    done_statuses = {"READY", "LEGALLY_EMPTY"}
+    w4_cov_val = (wave_obj_map.get("W4") or {}).get("w4_coverage_ratio")
+    w4_sources_map = {
+        str(s.get("source_name") or ""): str(s.get("status") or "")
+        for s in sources
+        if str(s.get("wave_code") or "") == "W4"
+    }
+
+    # R2-P1-21：双重防线——即便历史旧水印误将 W4 标 READY，只要存在 W4 源记录且缺失任意按股域
+    # （三大财报 / fina_indicator / top10_floatholders / pledge_stat / disclosure_date）或覆盖率 < 1，绝不标 ALL_READY
+    w4_stock_complete = True
+    if w4_cov_val is not None and float(w4_cov_val) < 1.0 - 1e-9:
+        w4_stock_complete = False
+    elif w4_sources_map:
+        for req_stock in W4_STOCK_SOURCES:
+            st_s = w4_sources_map.get(req_stock)
+            if st_s in done_statuses:
+                continue
+            if req_stock == "pledge_stat" and pledge_recent_ready:
+                continue
+            w4_stock_complete = False
+            break
+
+    w4_effective_ready = (w4_st == "READY") and w4_stock_complete
+
     missing_waves: list[str] = []
     for req_w in ("W0_EOD_VERIFY", "W1", "W2", "W3", "W4"):
-        if wave_map.get(req_w) != "READY":
+        if req_w == "W4":
+            if not w4_effective_ready:
+                missing_waves.append("W4")
+        elif wave_map.get(req_w) != "READY":
             missing_waves.append(req_w)
     if w0_pre is not None and w0_pre != "READY":
         missing_waves.insert(0, "W0_PREOPEN")
@@ -268,12 +301,11 @@ def _resolve_day_status(
         return w1_st, missing_waves
 
     w0_ok = (w0_eod == "READY") and (w0_pre is None or w0_pre == "READY")
-    w4_ok = w4_st == "READY"
     if (
         w1_st == "READY"
         and w2_st == "READY"
         and w3_st == "READY"
-        and w4_ok
+        and w4_effective_ready
         and w0_ok
         and not hard_failed_waves
         and not failed_sources
@@ -333,7 +365,27 @@ def get_status(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         # 严格按所请求的历史日/目标日查询，绝不拿今日状态冒充历史日
         waves = list_wave_watermarks_for_date(conn, trade_date=eff_date)
         sources = list_wave_source_statuses_for_date(conn, trade_date=eff_date)
-        day_status, missing_waves = _resolve_day_status(waves, sources)
+        pledge_recent_ready = False
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT status
+                FROM stock.wave_source_status
+                WHERE wave_code = 'W4'
+                  AND source_name = 'pledge_stat'
+                  AND trade_date BETWEEN %s AND %s
+                ORDER BY trade_date DESC
+                LIMIT 1
+                """,
+                (eff_date - timedelta(days=10), eff_date),
+            )
+            plg_r = cur.fetchone()
+            pledge_recent_ready = bool(
+                plg_r is not None and str(plg_r[0]) in {"READY", "LEGALLY_EMPTY"}
+            )
+        day_status, missing_waves = _resolve_day_status(
+            waves, sources, pledge_recent_ready=pledge_recent_ready
+        )
         return build_v2_envelope(
             {
                 "initialized": True,
@@ -772,6 +824,7 @@ def get_diagnostics_lineage(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         reasons.append("SNAPSHOT_SYNC_BEHIND")
                     watch_repair_pending_ranges.append(
                         {
+                            "kind": "WATCH_SYNC_BEHIND",
                             "watch_id": int(wid),
                             "ts_code": str(sym),
                             "start_date": ed.isoformat()
@@ -785,6 +838,21 @@ def get_diagnostics_lineage(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                             "reasons": reasons,
                         }
                     )
+            # R2-P0-09：合并输出历史补缺真实持久化的观察池待纠错区间队列
+            for q_item in list_pending_watch_pool_repairs(conn, limit=50):
+                watch_repair_pending_ranges.append(
+                    {
+                        "kind": "BACKFILL_HISTORY_REPAIR",
+                        "repair_id": q_item["repair_id"],
+                        "start_date": q_item["start_date"],
+                        "end_date": q_item["end_date"],
+                        "source_job_run_id": q_item["source_job_run_id"],
+                        "snapshot_seq": q_item["snapshot_seq"],
+                        "affected_watch_count": q_item["affected_watch_count"],
+                        "reasons": ["HISTORICAL_BACKFILL_ISOLATED"],
+                        "reason_detail": q_item["reason"],
+                    }
+                )
 
         # 检查核心派生表当日覆盖行数
         for tbl, date_col in (

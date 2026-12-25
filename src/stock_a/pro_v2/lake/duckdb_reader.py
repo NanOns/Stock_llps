@@ -286,7 +286,15 @@ class DuckDBReader:
                     pg_conn.commit()
                 finally:
                     with suppress(psycopg.Error):
+                        if pg_conn.info.transaction_status == TransactionStatus.INERROR:
+                            pg_conn.rollback()
                         release_publish_lock_shared(pg_conn)
+                        if (
+                            not pg_conn.autocommit
+                            and pg_conn.info.transaction_status
+                            == TransactionStatus.INTRANS
+                        ):
+                            pg_conn.rollback()
             raise LakeUninitializedError(
                 f"当前活跃快照目录不可读或已被回收：{act.active_snapshot_dir}"
             )
@@ -310,12 +318,13 @@ class DuckDBReader:
 
             return bool(self._run_pg_op(_do_renew))
 
-        cur = main_con.cursor()
-        snapshot_root = self.config.snapshots_root / active.active_snapshot_dir
-        contract_ver = resolve_snapshot_contract_version(
-            snapshot_root, pg_version=active.schema_contract_version
-        )
+        cur: duckdb.DuckDBPyConnection | None = None
         try:
+            cur = main_con.cursor()
+            snapshot_root = self.config.snapshots_root / active.active_snapshot_dir
+            contract_ver = resolve_snapshot_contract_version(
+                snapshot_root, pg_version=active.schema_contract_version
+            )
             yield LeasedSnapshotCursor(
                 cursor=cur,
                 snapshot_dir=active.active_snapshot_dir,
@@ -327,8 +336,9 @@ class DuckDBReader:
                 schema_contract_version=contract_ver,
             )
         finally:
-            with suppress(duckdb.Error):
-                cur.close()
+            if cur is not None:
+                with suppress(duckdb.Error):
+                    cur.close()
             with self._lock:
                 self._active_leases.pop(lease_key, None)
             if not self._closed:
