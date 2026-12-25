@@ -499,6 +499,24 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             where_parts.append("CAST(e.ts_code AS VARCHAR) = ?")
             params.append(ts_code)
 
+        # P1-C：动态探测 limit_events 与 sector_daily_metrics 实际列头，兼容旧快照并消费 Batch 2 新增列
+        ev_actual_cols = {
+            str(c[0])
+            for c in leased.cursor.execute(
+                f"SELECT column_name FROM (DESCRIBE SELECT * FROM {ev_src})"
+            ).fetchall()
+        }
+        ev_extra_exprs = [
+            f"e.{col}" if col in ev_actual_cols else f"NULL AS {col}"
+            for col in (
+                "fwd_estimated_mask",
+                "fwd_mfe_30d",
+                "fwd_mae_30d",
+                "fwd_mdd_30d",
+                "fwd_ever_relimit",
+            )
+        ]
+
         ev_rows = leased.cursor.execute(
             f"""
             SELECT e.trade_date, e.ts_code, sb.name, e.board_group, e.is_st,
@@ -509,7 +527,8 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                    e.prior_pattern, e.pre_ret5, e.pre_pos20,
                    e.fwd_ret_1d, e.fwd_ret_3d, e.fwd_ret_5d,
                    e.fwd_ret_10d, e.fwd_ret_20d, e.fwd_ret_30d,
-                   e.fwd_maturity_mask, e.fwd_maturity_status, e.fwd_last_matured_date
+                   e.fwd_maturity_mask, e.fwd_maturity_status, e.fwd_last_matured_date,
+                   {", ".join(ev_extra_exprs)}
             FROM {ev_src} e
             LEFT JOIN {sb_src} sb ON CAST(e.ts_code AS VARCHAR) = CAST(sb.ts_code AS VARCHAR)
             WHERE {" AND ".join(where_parts)}
@@ -631,6 +650,10 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                             break
                     else:
                         sel_state = due_info[0]
+            # 严守 eff_as_of 零前视：仅透出已到期期限的估价掩码；30 日完整路径摘要仅在 avail_sessions >= 30 时可见
+            persisted_est_mask = int(r[29]) if r[29] is not None else 0
+            vis_est_mask = (persisted_est_mask & vis_mask) if is_lu else 0
+            path30_visible = is_lu and avail_sessions >= 30
             events.append(
                 {
                     "trade_date": ev_dt.isoformat() if ev_dt else None,
@@ -662,6 +685,13 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     "fwd_ret_30d": fwd_map[30],
                     "fwd_maturity_mask": vis_mask,
                     "fwd_maturity_status": vis_status,
+                    "fwd_estimated_mask": vis_est_mask,
+                    "fwd_mfe_30d": _clean_num(r[30]) if path30_visible else None,
+                    "fwd_mae_30d": _clean_num(r[31]) if path30_visible else None,
+                    "fwd_mdd_30d": _clean_num(r[32]) if path30_visible else None,
+                    "fwd_ever_relimit": (
+                        bool(r[33]) if (path30_visible and r[33] is not None) else None
+                    ),
                     "selected_horizon": horizon,
                     "selected_horizon_ret": sel_ret,
                     "selected_horizon_state": sel_state,
@@ -670,6 +700,37 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
         lift_col = "commonality_lift_ex_st" if exclude_st else "commonality_lift"
         count_col = "limit_up_count_ex_st" if exclude_st else "limit_up_count"
+        sec_actual_cols: set[str] = set()
+        if sec_src is not None:
+            sec_actual_cols = {
+                str(c[0])
+                for c in leased.cursor.execute(
+                    f"SELECT column_name FROM (DESCRIBE SELECT * FROM {sec_src})"
+                ).fetchall()
+            }
+        evo_suffix = "_ex_st" if exclude_st else ""
+        evo_select_exprs = [
+            f"{base}{evo_suffix}"
+            if f"{base}{evo_suffix}" in sec_actual_cols
+            else (
+                base
+                if (not exclude_st and base in sec_actual_cols)
+                else f"NULL AS {base}{evo_suffix}"
+            )
+            for base in (
+                "evolution_continued",
+                "evolution_added",
+                "evolution_left",
+                "evolution_migrated_in",
+                "evolution_migrated_out",
+                "evolution_streak_days",
+            )
+        ]
+        evo_status_expr = (
+            "evolution_status"
+            if "evolution_status" in sec_actual_cols
+            else "NULL AS evolution_status"
+        )
         comm_rows = (
             leased.cursor.execute(
                 f"""
@@ -678,8 +739,8 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                        expected_limit_up, excess_limit_up,
                        expected_limit_up_ex_st, excess_limit_up_ex_st,
                        commonality_lift, commonality_lift_ex_st,
-                       evolution_continued, evolution_added, evolution_left,
-                       evolution_migrated_in, evolution_migrated_out, evolution_streak_days
+                       {", ".join(evo_select_exprs)},
+                       {evo_status_expr}
                 FROM {sec_src}
                 WHERE trade_date = ? AND CAST(sector_level AS VARCHAR) = 'L2'
                   AND COALESCE({count_col}, 0) > 0
@@ -710,6 +771,7 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 "evolution_migrated_in": int(r[14]) if r[14] is not None else None,
                 "evolution_migrated_out": int(r[15]) if r[15] is not None else None,
                 "evolution_streak_days": int(r[16]) if r[16] is not None else None,
+                "evolution_status": str(r[17]) if r[17] is not None else None,
             }
             for r in comm_rows
         ]

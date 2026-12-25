@@ -83,8 +83,15 @@ def build_price_panel(
     if trade_cal_df.is_empty() or stock_basic_df.is_empty():
         return sanitize_df(pl.DataFrame(), "price_features_by_sym")
 
+    cal_src = trade_cal_df
+    if "exchange" in cal_src.columns:
+        sse_cal = cal_src.filter(
+            pl.col("exchange").cast(pl.String).str.to_uppercase() == "SSE"
+        )
+        if not sse_cal.is_empty():
+            cal_src = sse_cal
     cal = (
-        trade_cal_df.filter(pl.col("is_open") == 1)
+        cal_src.filter(pl.col("is_open") == 1)
         .select("trade_date")
         .unique()
         .sort("trade_date")
@@ -95,6 +102,7 @@ def build_price_panel(
         cal = cal.filter(pl.col("trade_date") <= end_date)
     if cal.is_empty():
         return sanitize_df(pl.DataFrame(), "price_features_by_sym")
+    first_open_date: date = cal["trade_date"][0]
 
     stocks = stock_basic_df.select(
         [
@@ -160,7 +168,8 @@ def build_price_panel(
     else:
         grid = grid.with_columns(pl.lit(None).cast(pl.Float64).alias("adj_factor"))
 
-    # 合并 suspend_d（存在当日停牌记录标记）
+    # 合并 suspend_d（保留 S/R 区分，并提取窗口前最新停复牌态支持跨日续停继承）
+    prior_susp_df: pl.DataFrame | None = None
     if suspend_d_df is not None and not suspend_d_df.is_empty():
         has_type = "suspend_type" in suspend_d_df.columns
         s_base = suspend_d_df.select(
@@ -177,22 +186,83 @@ def build_price_panel(
         s_agg = s_base.group_by(["ts_code", "trade_date"]).agg(
             [
                 (pl.col("_s_type") == "S").any().alias("_has_suspend_s"),
+                (pl.col("_s_type") == "R").any().alias("_has_suspend_r"),
                 pl.len().gt(0).alias("_has_suspend_any"),
             ]
         )
         grid = grid.join(s_agg, on=["ts_code", "trade_date"], how="left")
+
+        # 窗口前（< first_open_date）若最新 S 晚于最新 R 与最新正成交日，则继承初始在停态
+        s_before = s_agg.filter(pl.col("trade_date") < first_open_date)
+        if not s_before.is_empty():
+            last_s = (
+                s_before.filter(pl.col("_has_suspend_s") & ~pl.col("_has_suspend_r"))
+                .group_by("ts_code")
+                .agg(pl.col("trade_date").max().alias("_last_s_date"))
+            )
+            last_r = (
+                s_before.filter(pl.col("_has_suspend_r"))
+                .group_by("ts_code")
+                .agg(pl.col("trade_date").max().alias("_last_r_date"))
+            )
+            prior_susp = last_s.join(last_r, on="ts_code", how="left")
+            if not daily_df.is_empty():
+                last_trade = (
+                    daily_df.select(
+                        [
+                            pl.col("ts_code").cast(pl.String),
+                            pl.col("trade_date").cast(pl.Date),
+                            pl.col("vol").cast(pl.Float64).alias("_vol"),
+                        ]
+                    )
+                    .filter(
+                        (pl.col("trade_date") < first_open_date)
+                        & pl.col("_vol").is_finite()
+                        & (pl.col("_vol") > 0.0)
+                    )
+                    .group_by("ts_code")
+                    .agg(pl.col("trade_date").max().alias("_last_trade_date"))
+                )
+                prior_susp = prior_susp.join(last_trade, on="ts_code", how="left")
+            else:
+                prior_susp = prior_susp.with_columns(
+                    pl.lit(None).cast(pl.Date).alias("_last_trade_date")
+                )
+            prior_susp_df = prior_susp.select(
+                [
+                    pl.col("ts_code"),
+                    (
+                        (
+                            pl.col("_last_r_date").is_null()
+                            | (pl.col("_last_s_date") > pl.col("_last_r_date"))
+                        )
+                        & (
+                            pl.col("_last_trade_date").is_null()
+                            | (pl.col("_last_s_date") > pl.col("_last_trade_date"))
+                        )
+                    ).alias("_prior_suspended"),
+                ]
+            )
     else:
         grid = grid.with_columns(
             [
                 pl.lit(False).alias("_has_suspend_s"),
+                pl.lit(False).alias("_has_suspend_r"),
                 pl.lit(False).alias("_has_suspend_any"),
             ]
         )
 
+    if prior_susp_df is not None and not prior_susp_df.is_empty():
+        grid = grid.join(prior_susp_df, on="ts_code", how="left")
+    else:
+        grid = grid.with_columns(pl.lit(False).alias("_prior_suspended"))
+
     grid = grid.with_columns(
         [
             pl.col("_has_suspend_s").fill_null(False),
+            pl.col("_has_suspend_r").fill_null(False),
             pl.col("_has_suspend_any").fill_null(False),
+            pl.col("_prior_suspended").fill_null(False),
         ]
     )
 
@@ -221,13 +291,13 @@ def build_price_panel(
         & (pl.col("raw_low") * pl.col("adj_factor")).is_finite()
         & (pl.col("raw_close") * pl.col("adj_factor")).is_finite()
     )
-    has_dirty_daily = (
-        pl.col("raw_open").is_not_null()
-        | pl.col("raw_high").is_not_null()
-        | pl.col("raw_low").is_not_null()
-        | pl.col("raw_close").is_not_null()
-        | (pl.col("raw_vol").is_finite() & (pl.col("raw_vol") > 0.0))
-    ) & ~valid_ohlc
+    # 区分真正脏成交（vol > 0 但 OHLC 非法，或 vol 负/NaN/Inf）与停牌零成交占位行（vol == 0 或 NULL）
+    has_invalid_vol = pl.col("raw_vol").is_not_null() & (
+        ~pl.col("raw_vol").is_finite() | (pl.col("raw_vol") < 0.0)
+    )
+    has_dirty_traded_daily = (
+        pl.col("raw_vol").is_finite() & (pl.col("raw_vol") > 0.0) & ~valid_ohlc
+    ) | has_invalid_vol
     is_pre = pl.col("list_date").is_not_null() & (
         pl.col("trade_date") < pl.col("list_date")
     )
@@ -235,7 +305,28 @@ def build_price_panel(
         pl.col("trade_date") > pl.col("delist_date")
     )
 
-    # daily(vol > 0) 优先裁决盘中停复牌；脏/倒挂 OHLC 或溢出 inf 一律判 DATA_MISSING，严禁被 suspend_d 吞成 SUSPENDED
+    # 向量化跨日续停态：仅在市期内全天停牌（无成交/无脏成交且有 S 无 R）开启续停；
+    # 一旦出现有效成交、脏成交、R 复牌或离市，立即终止续停态。
+    susp_evt_expr = (
+        pl.when(is_pre | is_post | valid_ohlc | has_dirty_traded_daily)
+        .then(pl.lit(False))
+        .when(pl.col("_has_suspend_r"))
+        .then(pl.lit(False))
+        .when(pl.col("_has_suspend_s"))
+        .then(pl.lit(True))
+        .otherwise(pl.lit(None, dtype=pl.Boolean))
+        .alias("_susp_evt")
+    )
+    grid = grid.with_columns(susp_evt_expr).with_columns(
+        pl.col("_susp_evt")
+        .forward_fill()
+        .over("ts_code")
+        .fill_null(pl.col("_prior_suspended"))
+        .alias("_is_effective_suspended")
+    )
+
+    # daily(vol > 0) 优先裁决盘中停复牌；真脏成交/缺复权因子一律判 DATA_MISSING；
+    # vol == 0 或缺行时，有 suspend_d(S) 或跨日续停证据优先判 SUSPENDED，无证据则判 DATA_MISSING
     bar_state_expr = (
         pl.when(is_pre)
         .then(pl.lit("PRE_LISTING"))
@@ -243,9 +334,9 @@ def build_price_panel(
         .then(pl.lit("POST_DELISTING"))
         .when(valid_ohlc & has_valid_adj & hfq_finite)
         .then(pl.lit("ACTUAL"))
-        .when((valid_ohlc & (~has_valid_adj | ~hfq_finite)) | has_dirty_daily)
+        .when((valid_ohlc & (~has_valid_adj | ~hfq_finite)) | has_dirty_traded_daily)
         .then(pl.lit("DATA_MISSING"))
-        .when(pl.col("_has_suspend_s"))
+        .when(pl.col("_is_effective_suspended"))
         .then(pl.lit("SUSPENDED"))
         .otherwise(pl.lit("DATA_MISSING"))
         .alias("bar_state")
@@ -284,7 +375,18 @@ def build_price_panel(
             .otherwise(None)
             .alias("hfq_close"),
         ]
-    ).drop(["list_date", "delist_date", "_has_suspend_s", "_has_suspend_any"])
+    ).drop(
+        [
+            "list_date",
+            "delist_date",
+            "_has_suspend_s",
+            "_has_suspend_r",
+            "_has_suspend_any",
+            "_prior_suspended",
+            "_susp_evt",
+            "_is_effective_suspended",
+        ]
+    )
 
     return grid
 
@@ -695,8 +797,15 @@ def compute_price_features_incremental(
         ["ts_code", "trade_date"]
     )
     if trade_cal_df is not None and not trade_cal_df.is_empty():
+        cal_src = trade_cal_df
+        if "exchange" in cal_src.columns:
+            sse_cal = cal_src.filter(
+                pl.col("exchange").cast(pl.String).str.to_uppercase() == "SSE"
+            )
+            if not sse_cal.is_empty():
+                cal_src = sse_cal
         cal_open = (
-            trade_cal_df.filter(pl.col("is_open") == 1)
+            cal_src.filter(pl.col("is_open") == 1)
             .select("trade_date")
             .unique()
             .sort("trade_date")["trade_date"]

@@ -115,6 +115,29 @@ def _read_raw_yearly(
     return combined
 
 
+def _scan_parquet_relaxed(
+    files: list[Path],
+    *,
+    columns: tuple[str, ...] | list[str] | None = None,
+) -> pl.LazyFrame | None:
+    """跨年异构分区安全懒加载：逐文件投影并用 diagonal_relaxed 合并，杜绝旧年份缺新列触发 SchemaError。"""
+    lfs: list[pl.LazyFrame] = []
+    for p in files:
+        lf = pl.scan_parquet(str(p))
+        if columns is not None:
+            present = set(lf.collect_schema().names())
+            keep = [c for c in columns if c in present]
+            if not keep:
+                continue
+            lf = lf.select(keep)
+        lfs.append(lf)
+    if not lfs:
+        return None
+    if len(lfs) == 1:
+        return lfs[0]
+    return pl.concat(lfs, how="diagonal_relaxed")
+
+
 class WaveOrchestrator:
     """V2 初始化、W0/W1 采集与一键断档/单源补齐调度器。"""
 
@@ -1528,12 +1551,11 @@ class WaveOrchestrator:
                     )
                     if prev_bk_root.is_dir():
                         bk_files = sorted(prev_bk_root.glob("year=*/part.parquet"))
-                        if bk_files:
-                            prior_baskets = (
-                                pl.scan_parquet([str(p) for p in bk_files])
-                                .filter(pl.col("trade_date") < earliest_dirty)
-                                .collect()
-                            )
+                        bk_lf = _scan_parquet_relaxed(bk_files)
+                        if bk_lf is not None:
+                            prior_baskets = bk_lf.filter(
+                                pl.col("trade_date") < earliest_dirty
+                            ).collect()
                     # P0-10：读取上一快照中未全成熟、或处于 dirty-60自然日 窗口内可能受补价/纠错影响的历史涨停事件
                     prior_unmatured_events: pl.DataFrame | None = None
                     prior_touched_full_events: pl.DataFrame | None = None
@@ -1544,7 +1566,8 @@ class WaveOrchestrator:
                     )
                     if prev_ev_root.is_dir():
                         ev_files = sorted(prev_ev_root.glob("year=*/part.parquet"))
-                        if ev_files:
+                        ev_lf = _scan_parquet_relaxed(ev_files)
+                        if ev_lf is not None:
                             # P0-10：按官方交易日历回溯 50 个交易日（覆盖 30 成熟期 + 20 停牌估价窗），杜绝跨双长假漏读
                             cal_before_dirty = self._extract_open_dates(
                                 cal_df,
@@ -1560,21 +1583,14 @@ class WaveOrchestrator:
                                     else earliest_dirty - timedelta(days=90)
                                 )
                             )
-                            prior_unmatured_events = (
-                                pl.scan_parquet([str(p) for p in ev_files])
-                                .filter(
-                                    (pl.col("trade_date") < earliest_dirty)
-                                    & (pl.col("is_limit_up") == True)  # noqa: E712
-                                    & (
-                                        (
-                                            pl.col("fwd_maturity_mask")
-                                            < _ALL_MATURED_MASK
-                                        )
-                                        | (pl.col("trade_date") >= recheck_start)
-                                    )
+                            prior_unmatured_events = ev_lf.filter(
+                                (pl.col("trade_date") < earliest_dirty)
+                                & (pl.col("is_limit_up") == True)  # noqa: E712
+                                & (
+                                    (pl.col("fwd_maturity_mask") < _ALL_MATURED_MASK)
+                                    | (pl.col("trade_date") >= recheck_start)
                                 )
-                                .collect()
-                            )
+                            ).collect()
                             if (
                                 prior_unmatured_events is not None
                                 and not prior_unmatured_events.is_empty()
@@ -1584,14 +1600,12 @@ class WaveOrchestrator:
                                     .unique()
                                     .to_list()
                                 )
-                                prior_touched_full_events = (
-                                    pl.scan_parquet([str(p) for p in ev_files])
-                                    .filter(
+                                ev_lf2 = _scan_parquet_relaxed(ev_files)
+                                if ev_lf2 is not None:
+                                    prior_touched_full_events = ev_lf2.filter(
                                         pl.col("trade_date").is_in(touched_hist_dates)
-                                    )
-                                    .collect()
-                                )
-                    # 读取上一快照的 D1 锚点与 D2 完整前态，保证跨年/断档续算无损
+                                    ).collect()
+                    # 读取上一快照的 D1 锚点与 D2 完整前态，保证跨年/断档续算无损（支持跨年异构分区列升级）
                     prior_d1_anchors: pl.DataFrame | None = None
                     prev_d1_root = (
                         self.config.snapshots_root
@@ -1600,12 +1614,11 @@ class WaveOrchestrator:
                     )
                     if prev_d1_root.is_dir():
                         d1_files = sorted(prev_d1_root.glob("year=*/part.parquet"))
-                        if d1_files:
-                            prior_d1_anchors = (
-                                pl.scan_parquet([str(p) for p in d1_files])
-                                .filter(pl.col("created_date") < earliest_dirty)
-                                .collect()
-                            )
+                        d1_lf = _scan_parquet_relaxed(d1_files)
+                        if d1_lf is not None:
+                            prior_d1_anchors = d1_lf.filter(
+                                pl.col("created_date") < earliest_dirty
+                            ).collect()
                     prior_d2_states: pl.DataFrame | None = None
                     prev_d2_root = (
                         self.config.snapshots_root
@@ -1614,12 +1627,45 @@ class WaveOrchestrator:
                     )
                     if prev_d2_root.is_dir():
                         d2_files = sorted(prev_d2_root.glob("year=*/part.parquet"))
-                        if d2_files:
-                            prior_d2_states = (
-                                pl.scan_parquet([str(p) for p in d2_files])
-                                .filter(pl.col("trade_date") < earliest_dirty)
-                                .collect()
-                            )
+                        d2_lf = _scan_parquet_relaxed(d2_files)
+                        if d2_lf is not None:
+                            prior_d2_states = d2_lf.filter(
+                                pl.col("trade_date") < earliest_dirty
+                            ).collect()
+                    # P1-A / Domain 2 R2 P1-1：按跨年异构分区安全懒加载读取上一快照 < earliest_dirty 最近 1 个交易日的日截面风险前态
+                    prior_cross_section: pl.DataFrame | None = None
+                    prev_cs_root = (
+                        self.config.snapshots_root
+                        / active.active_snapshot_dir
+                        / "daily_cross_section"
+                    )
+                    if prev_cs_root.is_dir():
+                        cs_files = sorted(prev_cs_root.glob("year=*/part.parquet"))
+                        cs_target_cols = (
+                            "trade_date",
+                            "ts_code",
+                            "bar_state",
+                            "risk_level",
+                            "risk_lower_bound",
+                            "risk_upper_bound",
+                            "risk_primary_reason",
+                            "risk_contract",
+                        )
+                        cs_lf = _scan_parquet_relaxed(cs_files, columns=cs_target_cols)
+                        if cs_lf is not None:
+                            cs_schema_names = set(cs_lf.collect_schema().names())
+                            if (
+                                "trade_date" in cs_schema_names
+                                and "ts_code" in cs_schema_names
+                            ):
+                                prior_cross_section = (
+                                    cs_lf.filter(pl.col("trade_date") < earliest_dirty)
+                                    .filter(
+                                        pl.col("trade_date")
+                                        == pl.col("trade_date").max().over("ts_code")
+                                    )
+                                    .collect()
+                                )
                     cal_open_for_m4 = self._extract_open_dates(
                         cal_df, warmup_start, compute_end_date
                     )
@@ -1658,6 +1704,7 @@ class WaveOrchestrator:
                         prior_touched_full_events_df=prior_touched_full_events,
                         prior_d1_anchors_df=prior_d1_anchors,
                         prior_d2_states_df=prior_d2_states,
+                        prior_cross_section_df=prior_cross_section,
                         target_dates=dirty_dates_list,
                         daily_df=daily_win,
                         daily_basic_df=basic_win,

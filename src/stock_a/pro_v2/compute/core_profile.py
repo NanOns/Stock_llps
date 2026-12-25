@@ -32,7 +32,19 @@ from stock_a.pro_v2.compute.rolling_percentiles import (
     compute_rps_cross_section,
     compute_valuation_pct5y_df,
 )
+from stock_a.pro_v2.compute.thresholds import (
+    CORE_PRICE_DAMAGE_ATR_MULT,
+    CORE_REL_MARKET_MAX_MISSING_RATIO,
+    CORE_SEED_MAX_BIAS20_ATR,
+    CORE_SEED_MIN_LIQUIDITY_MEAN20_YUAN,
+    CORE_SEED_MIN_RPS20,
+)
 from stock_a.pro_v2.lake.schemas import sanitize_df
+
+# 正式研究 A 股代码正则（沪深主板/创业板/科创板 + 5/6 位退市整理码 T\d{5,6}，按后缀隔离防指数混入）
+A_SHARE_CODE_REGEX: str = (
+    r"^(?:(?:00|30)[0-9]{4}\.SZ|(?:60|68)[0-9]{4}\.SH|T[0-9]{5,6}\.(?:SH|SZ))$"
+)
 
 
 def _clean_float(val: Any) -> float | None:
@@ -323,7 +335,9 @@ def compute_symbol_core_metrics(
         r1 = out["ret1"][i]
         if math.isfinite(pl20) and math.isfinite(atr20_i) and math.isfinite(r1):
             out["price_damage"][i] = (
-                1 if (c_i < pl20 - 0.5 * atr20_i and r1 < 0.0) else 0
+                1
+                if (c_i < pl20 - CORE_PRICE_DAMAGE_ATR_MULT * atr20_i and r1 < 0.0)
+                else 0
             )
 
         # ma_bull（多头排列：close > ma20 且 ma5 > ma10 > ma20）
@@ -344,26 +358,37 @@ def build_exclusion_reason(
     atr20: float | None,
     rps20: float | None,
     seed_passed: bool,
-    is_st: bool = False,
-    is_delisting_period: bool = False,
+    is_st: bool | None = None,
+    is_delisting_period: bool | None = None,
     liquidity_mean20: float | None = None,
     bias20_atr: float | None = None,
+    min_rps20: float = CORE_SEED_MIN_RPS20,
+    min_liquidity_mean20: float = CORE_SEED_MIN_LIQUIDITY_MEAN20_YUAN,
+    max_bias20_atr: float = CORE_SEED_MAX_BIAS20_ATR,
 ) -> str:
     """为全池任意个股（含落选股与范围外股）生成可读、可溯源的中文落选/入围解释。"""
     prefix_notes: list[str] = []
-    if is_st:
+    if is_st is True:
         prefix_notes.append("ST警示股（仍在研究总体内）")
+    elif is_st is None:
+        prefix_notes.append("ST状态未知（namechange缺失）")
+    if is_delisting_period is None:
+        prefix_notes.append("退市整理期状态未知（namechange缺失）")
     if bar_state == "PRE_LISTING":
         return "目标日尚未上市" + ("（北交所）" if is_bj else "")
     if bar_state == "POST_DELISTING":
         return "目标日已退市" + ("（北交所）" if is_bj else "")
-    if is_delisting_period:
+    if is_delisting_period is True:
         return "退市整理期证券（不入正式选股池）"
     if is_bj:
         return (
             "北交所证券（非沪深正式研究范围，保留基础画像、K线与搜索，不入正式选股池）"
         )
     if not is_research_universe:
+        if is_delisting_period is None:
+            return "；".join(
+                prefix_notes + ["暂不纳入正式研究总体（退市整理期状态未知或非沪深A股）"]
+            )
         return "非沪深正式研究范围证券（如B股/基金/非A股，不入正式选股池）"
     if bar_state == "SUSPENDED":
         return "；".join(prefix_notes + ["目标日停牌无成交，不参与当日信号筛选"])
@@ -382,14 +407,14 @@ def build_exclusion_reason(
         reasons.append("均线窗口未满（MA20未就绪）")
     if rps20 is None:
         reasons.append("RPS20横截面排名未就绪（20日固定会话端点不足或被缺口阻断）")
-    elif rps20 < 70.0:
-        reasons.append(f"RPS20={rps20:.1f} 未达强势门槛（<70.0）")
-    if liquidity_mean20 is not None and liquidity_mean20 < 20_000_000.0:
+    elif rps20 < min_rps20:
+        reasons.append(f"RPS20={rps20:.1f} 未达强势门槛（<{min_rps20:.1f}）")
+    if liquidity_mean20 is not None and liquidity_mean20 < min_liquidity_mean20:
         reasons.append(
-            f"近20日成交额均值={liquidity_mean20 / 1e4:.0f}万 未达流动性门槛（<2000万）"
+            f"近20日成交额均值={liquidity_mean20 / 1e4:.0f}万 未达流动性门槛（<{min_liquidity_mean20 / 1e4:.0f}万）"
         )
-    if bias20_atr is not None and bias20_atr >= 3.0:
-        reasons.append(f"20日ATR乖离={bias20_atr:.2f} 偏高（>=3.0）")
+    if bias20_atr is not None and bias20_atr >= max_bias20_atr:
+        reasons.append(f"20日ATR乖离={bias20_atr:.2f} 偏高（>={max_bias20_atr:.1f}）")
     if seed_passed:
         note = "通过基础多头与强势初筛（待工作项15叠加完整D0压缩与动量Seed门控）"
         return "；".join(prefix_notes + [note])
@@ -399,6 +424,8 @@ def build_exclusion_reason(
 def compute_relative_market_returns(
     ret_series: np.ndarray,
     eligible_mask: np.ndarray,
+    *,
+    max_missing_ratio: float = CORE_REL_MARKET_MAX_MISSING_RATIO,
 ) -> np.ndarray:
     """计算单日横截面相对市场收益（缺失成员比例 > 20% 时全员置 NaN）。"""
     n = ret_series.shape[0]
@@ -411,7 +438,7 @@ def compute_relative_market_returns(
     known_mask = np.isfinite(elig_vals)
     known_vals = elig_vals[known_mask]
     missing = denom - known_vals.shape[0]
-    if known_vals.shape[0] == 0 or (missing * 5 > denom):
+    if known_vals.shape[0] == 0 or (missing > denom * max_missing_ratio + 1e-12):
         # 严格遵循 research/cross_section.py：missing / denominator > 1/5 时置 UNKNOWN
         return out
     mean_ret = float(np.mean(known_vals))
@@ -514,7 +541,7 @@ def build_daily_cross_section(
                 (
                     pl.col("is_delisting_period").cast(pl.Boolean)
                     if has_delist
-                    else pl.lit(False)
+                    else pl.lit(None, dtype=pl.Boolean)
                 ).alias("is_delisting_period"),
             ]
         )
@@ -539,34 +566,53 @@ def build_daily_cross_section(
             )
             .unique(subset=["ts_code", "trade_date"], keep="first", maintain_order=True)
             .select(["ts_code", "trade_date", "is_st", "is_delisting_period"])
+            .with_columns(pl.lit(True).alias("_nc_matched"))
         )
-        df = df.join(nc_matched, on=["ts_code", "trade_date"], how="left").with_columns(
-            [
-                pl.col("is_st").fill_null(False),
-                pl.col("is_delisting_period").fill_null(False),
-            ]
+        # 仅对从未命中更名记录的正常股填 False；若命中更名记录但其自身 is_st/is_delisting_period 为 NULL 则诚实保留 None
+        df = (
+            df.join(nc_matched, on=["ts_code", "trade_date"], how="left")
+            .with_columns(
+                [
+                    pl.when(pl.col("_nc_matched").is_null())
+                    .then(pl.lit(False))
+                    .otherwise(pl.col("is_st"))
+                    .alias("is_st"),
+                    (
+                        pl.when(pl.col("_nc_matched").is_null())
+                        .then(pl.lit(False))
+                        .otherwise(pl.col("is_delisting_period"))
+                        if has_delist
+                        else pl.lit(None, dtype=pl.Boolean)
+                    ).alias("is_delisting_period"),
+                ]
+            )
+            .drop("_nc_matched")
         )
     else:
-        # namechange_df 缺失或为空时，严禁静默把 is_st 填成 False（否则击穿下游涨停引擎 IS_ST_UNKNOWN 防护）
+        # namechange_df 缺失或为空时，严禁静默把 is_st 或 is_delisting_period 填成 False
         df = df.with_columns(
             [
                 pl.lit(None, dtype=pl.Boolean).alias("is_st"),
-                pl.lit(False).alias("is_delisting_period"),
+                pl.lit(None, dtype=pl.Boolean).alias("is_delisting_period"),
             ]
         )
 
-    # 精确收紧正式研究总体：排除北交所、B股/ETF非A股代码、退市整理期以及 PRE_LISTING/POST_DELISTING；保留 ST
-    is_a_share_code = pl.col("ts_code").str.contains(
-        r"^(?:T)?(?:00|30|60|68)[0-9]{4}\.(?:SH|SZ)$"
-    )
+    # 精确收紧正式研究总体：排除北交所、B股/ETF/指数非A股代码、退市整理期（含未知退市整理期状态 fail-closed）
+    # 以及 PRE_LISTING/POST_DELISTING；兼容 5 位与 6 位退市码 T\d{5,6}，并保留 ST 股
+    is_a_share_code = pl.col("ts_code").str.contains(A_SHARE_CODE_REGEX)
     is_listed_now = ~pl.col("bar_state").cast(pl.String).is_in(
         ["PRE_LISTING", "POST_DELISTING"]
+    )
+    # 金融域 P1（A09）：is_delisting_period=None（如 namechange 缺失）严禁 .fill_null(False) 静默放行，
+    # 仅已证实非退市整理期（== False）方可纳入正式研究总体
+    is_confirmed_not_delisting = (
+        pl.col("is_delisting_period").eq(False).fill_null(False)
     )
     df = df.with_columns(
         (
             ~pl.col("is_bj")
             & is_a_share_code
-            & ~pl.col("is_delisting_period")
+            & is_confirmed_not_delisting
             & is_listed_now
         ).alias("is_research_universe")
     )
@@ -658,13 +704,20 @@ def build_daily_cross_section(
         "pos60",
         "clv",
         "atr5",
+        "ma_slope20_atr",
+        "ma_slope60_atr",
+        "prior_low20",
         "bias20_atr",
         "dist_high20_atr",
         "range_ratio",
         "atr_ratio",
+        "vol5",
+        "vol20",
         "vol_ratio",
         "amount_ratio5",
         "amount_ratio20",
+        "volume_ratio5",
+        "volume_ratio20",
         "liquidity_mean20",
         "prior60_percentile",
     )
@@ -699,6 +752,27 @@ def build_daily_cross_section(
             dtype=pl.Boolean,
         )
 
+    # pct_chg 保留交易所当日真实涨跌幅：优先使用管道 B ret1，在窗口首日/停牌复牌首日/上市首日
+    # 回退至 raw_close / raw_pre_close - 1.0（严格限 ACTUAL 且正有限），不污染管道 B 的 ret1 本身
+    raw_pct_fallback = (
+        pl.when(
+            (pl.col("bar_state") == "ACTUAL")
+            & pl.col("raw_close").is_finite()
+            & pl.col("raw_pre_close").is_finite()
+            & (pl.col("raw_close") > 0.0)
+            & (pl.col("raw_pre_close") > 0.0)
+            & ((pl.col("raw_close") / pl.col("raw_pre_close") - 1.0).is_finite())
+        )
+        .then(pl.col("raw_close") / pl.col("raw_pre_close") - 1.0)
+        .otherwise(None)
+    )
+    pct_chg_expr = (
+        pl.when(pl.col("bar_state") == "ACTUAL")
+        .then(pl.coalesce([pl.col("ret1"), raw_pct_fallback]))
+        .otherwise(None)
+        .alias("pct_chg")
+    )
+
     df = df.with_columns(
         [
             *[
@@ -709,7 +783,7 @@ def build_daily_cross_section(
             _tri_to_bool_series("price_damage", damage_buf),
             _tri_to_bool_series("hh_progress", hh_prog_buf),
             _tri_to_bool_series("ll_progress", ll_prog_buf),
-            pl.col("ret1").alias("pct_chg"),
+            pct_chg_expr,
         ]
     )
 
@@ -923,9 +997,9 @@ def build_daily_cross_section(
             and dmg is False
             and atr_c is not None
             and rps_c is not None
-            and rps_c >= 70.0
-            and (liq_c is not None and liq_c >= 20_000_000.0)
-            and (bias_c is not None and bias_c < 3.0)
+            and rps_c >= CORE_SEED_MIN_RPS20
+            and (liq_c is not None and liq_c >= CORE_SEED_MIN_LIQUIDITY_MEAN20_YUAN)
+            and (bias_c is not None and bias_c < CORE_SEED_MAX_BIAS20_ATR)
         )
         seed_flags.append(seed_ok)
         reasons.append(
@@ -938,8 +1012,8 @@ def build_daily_cross_section(
                 atr20=atr_c,
                 rps20=rps_c,
                 seed_passed=seed_ok,
-                is_st=bool(is_st_v),
-                is_delisting_period=bool(is_del_v),
+                is_st=None if is_st_v is None else bool(is_st_v),
+                is_delisting_period=None if is_del_v is None else bool(is_del_v),
                 liquidity_mean20=liq_c,
                 bias20_atr=bias_c,
             )

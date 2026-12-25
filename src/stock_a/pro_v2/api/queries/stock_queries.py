@@ -210,6 +210,24 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             [ts_code, eff_date, eff_date, eff_date],
         ).fetchone()
 
+        # P1-C：动态探测 daily_cross_section 实际列头，兼容旧快照并透出 Batch 2 新增量价风险与暴露标签
+        cs_actual_cols = {
+            str(c[0])
+            for c in leased.cursor.execute(
+                f"SELECT column_name FROM (DESCRIBE SELECT * FROM {cs_src})"
+            ).fetchall()
+        }
+        cs_extra_exprs = [
+            col if col in cs_actual_cols else f"NULL AS {col}"
+            for col in (
+                "risk_level",
+                "risk_primary_reason",
+                "risk_contract",
+                "exposure_flags",
+                "exposure_quality",
+            )
+        ]
+
         cs_row = leased.cursor.execute(
             f"""
             SELECT
@@ -225,7 +243,8 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 risk_lower_bound, risk_upper_bound,
                 improvement_age_status, improvement_age_sessions, priority_v1_rank,
                 risk_flags, risk_valid_mask, positive_flags, positive_valid_mask,
-                f_score, sue, sloan_accrual, moneyflow_net_yuan, moneyflow_net_ratio
+                f_score, sue, sloan_accrual, moneyflow_net_yuan, moneyflow_net_ratio,
+                {", ".join(cs_extra_exprs)}
             FROM {cs_src}
             WHERE ts_code = ? AND trade_date = ?
             LIMIT 1
@@ -333,6 +352,19 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 "sloan_accrual": _clean_num(cs_row[47]),
                 "moneyflow_net_yuan": _clean_num(cs_row[48]),
                 "moneyflow_net_ratio": _clean_num(cs_row[49]),
+                "risk_level": str(cs_row[50]) if cs_row[50] is not None else None,
+                "risk_primary_reason": (
+                    str(cs_row[51]) if cs_row[51] is not None else None
+                ),
+                "risk_contract": str(cs_row[52]) if cs_row[52] is not None else None,
+                "exposure_flags": (
+                    [x for x in str(cs_row[53]).split(",") if x]
+                    if cs_row[53] is not None and str(cs_row[53]).strip()
+                    else ([] if cs_row[53] is not None else None)
+                ),
+                "exposure_quality": (
+                    str(cs_row[54]) if cs_row[54] is not None else None
+                ),
                 "five_lights": decode_bitmask_summary(
                     risk_flags=cs_row[41],
                     risk_valid_mask=cs_row[42],

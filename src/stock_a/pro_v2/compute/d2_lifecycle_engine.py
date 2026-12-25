@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import date
 from fractions import Fraction
 from itertools import product
+import json
 from typing import Any, Mapping, Sequence
 
 import polars as pl
@@ -365,6 +366,7 @@ def reduce_d2_episode(
                 exit_date=day.trade_date,
                 exit_ordinal=day.ordinal,
                 termination_reason="INVALIDATED",
+                track_until_date=day.track_until_date or state.track_until_date,
                 reentry_armed=False,
                 transitions=tuple(events + ["INVALIDATED"]),
             )
@@ -700,6 +702,21 @@ def reduce_d2_episode(
             or new_rank > old_rank
         )
         if day.metric is None:
+            # P1-26：未破线且行情有效的 FORMAL episode 仅缺改善指标 metric 时，严禁摧毁其 validity
+            # 或标记 UNKNOWN_GAP 造成次日永久死锁；仅暂停 expiry 与清空降级计数
+            if state.episode_class == "FORMAL":
+                return replace(
+                    state,
+                    effective_eligibility="UNKNOWN",
+                    effective_bucket=None,
+                    validity="VALID",
+                    freshness="STALE",
+                    tracking="PAUSED",
+                    downgrade_streak=0,
+                    downgrade_target=None,
+                    interrupted_kind="NONE",
+                    transitions=tuple(events + ["EXPIRY_PAUSED_UNKNOWN"]),
+                )
             return replace(
                 state,
                 effective_eligibility="UNKNOWN",
@@ -742,6 +759,7 @@ def reduce_d2_episode(
                 exit_date=day.trade_date,
                 exit_ordinal=day.ordinal,
                 termination_reason="EXPIRED",
+                track_until_date=day.track_until_date or state.track_until_date,
                 reentry_armed=False,
                 tracking="CLOSED"
                 if day.followup_complete_state == "TRUE"
@@ -760,6 +778,7 @@ def reduce_d2_episode(
             exit_date=day.trade_date,
             exit_ordinal=day.ordinal,
             termination_reason="EXITED",
+            track_until_date=day.track_until_date or state.track_until_date,
             reentry_armed=False,
             tracking="CLOSED" if day.followup_complete_state == "TRUE" else "FOLLOWUP",
             transitions=tuple(events + ["EXITED"]),
@@ -787,31 +806,32 @@ def advance_stock_d2_two_pass(
     line_breached_by_ep: Mapping[str, str],
     anchor_broken_by_ep: Mapping[str, str],
     followup_complete_by_ep: Mapping[str, str] = (),
+    track_until_by_ep: Mapping[str, date | None] = (),
     rules: D2Rules = DEFAULT_D2_RULES,
 ) -> tuple[list[D2EpisodeState], bool]:
-    """P16 按股两遍归约：Pass 1 先推进全部旧 episode；Pass 2 再应用新准入事件与父峰更新。"""
+    """P16 按股两遍归约：Pass 1a 先推进全部未退出旧 episode 确定今日是否退出；Pass 1b 再推进已终态/空壳防止退出日重入；Pass 2 应用新准入事件。"""
     pass1_states: list[D2EpisodeState] = []
     exit_in_lineage_today = False
+    fu_map = (
+        followup_complete_by_ep if isinstance(followup_complete_by_ep, Mapping) else {}
+    )
+    tu_map = track_until_by_ep if isinstance(track_until_by_ep, Mapping) else {}
 
-    # Pass 1：推进全部既有 episode（不带 new_event）
-    for prior in prior_states:
+    def _run_pass1_item(prior: D2EpisodeState, lineage_exited: bool) -> D2EpisodeState:
         ep_id = prior.episode_id or ""
         ep_day = replace(
             base_day,
             prior_mode="PREVIOUS_ACCEPTED",
             new_event=None,
-            exit_in_lineage_today=False,
+            exit_in_lineage_today=lineage_exited,
             frozen_failure_state=line_breached_by_ep.get(
                 ep_id, "NOT_APPLICABLE" if prior.episode_class == "CORE" else "UNKNOWN"
             ),
             linked_hard_breach_state=anchor_broken_by_ep.get(
                 ep_id, "NOT_APPLICABLE" if prior.linked_anchor_id is None else "UNKNOWN"
             ),
-            followup_complete_state=followup_complete_by_ep.get(
-                ep_id, base_day.followup_complete_state
-            )
-            if isinstance(followup_complete_by_ep, Mapping)
-            else base_day.followup_complete_state,
+            followup_complete_state=fu_map.get(ep_id, base_day.followup_complete_state),
+            track_until_date=tu_map.get(ep_id, base_day.track_until_date),
         )
         # Pass 1 仅推进既有 episode 且不带 new_event；若 prior 为 CORE、已退出（可能到期重入）或空壳（episode_id is None），
         # 均不得在 Pass 1 无事件升/入 CONFIRMED（新正式 CONFIRMED 统一由 Pass 2 绑定 admitted_events 创建）
@@ -825,8 +845,6 @@ def advance_stock_d2_two_pass(
             ep_day = replace(ep_day, qualifications=q_copy)
 
         st = reduce_d2_episode(prior, ep_day, rules=rules)
-        if st.exit_ordinal == base_day.ordinal:
-            exit_in_lineage_today = True
         # 为仍存活的 FORMAL episode 推进冻结峰（今日新峰仅 t+1 起供 STRONG_PULLBACK 使用）
         if (
             st.episode_id is not None
@@ -844,11 +862,30 @@ def advance_stock_d2_two_pass(
                 )
                 if new_pk is not None:
                     st = replace(st, peak=new_pk)
+        return st
+
+    # P0-17b：Pass 1a 先推进全部活跃未退出旧 episode，确定 exit_in_lineage_today
+    active_priors = [
+        p for p in prior_states if p.episode_id is not None and p.exit_ordinal is None
+    ]
+    terminal_or_shell_priors = [
+        p for p in prior_states if p.episode_id is None or p.exit_ordinal is not None
+    ]
+    for prior in active_priors:
+        st = _run_pass1_item(prior, False)
+        if st.exit_ordinal == base_day.ordinal:
+            exit_in_lineage_today = True
+        pass1_states.append(st)
+
+    # P0-17b：Pass 1b 将确定后的 exit_in_lineage_today 传入已终态/空壳前态，杜绝同日退出后非法重入
+    for prior in terminal_or_shell_priors:
+        st = _run_pass1_item(prior, exit_in_lineage_today)
         pass1_states.append(st)
 
     # Pass 2：应用当日新准入的 FORMAL 事件（若今日谱系已有退出则全部阻止）
     result_states = list(pass1_states)
     existing_event_ids = {s.event_id for s in result_states if s.event_id}
+    has_prior_history = bool(prior_states)
 
     if admitted_events:
         if exit_in_lineage_today:
@@ -883,8 +920,23 @@ def advance_stock_d2_two_pass(
                     linked_hard_breach_state="NOT_APPLICABLE",
                 )
                 child = reduce_d2_episode(None, ev_day, rules=rules)
-                # 当日新准入的 FORMAL 事件为完整观测到的真实出生，绝非左截尾历史
-                child = replace(child, is_left_censored=False)
+                # P0-17b：当日新准入的 FORMAL 事件非左截尾；且已有前态历史或父周期时严禁伪标 FIRST_OBSERVED
+                child_transitions = child.transitions
+                if has_prior_history or parent_ep_id:
+                    filtered_tr = [
+                        t for t in child_transitions if t != "FIRST_OBSERVED"
+                    ]
+                    if parent_ep_id and "FORMAL_EVENT_FORKED" not in filtered_tr:
+                        filtered_tr.insert(0, "FORMAL_EVENT_FORKED")
+                    child_transitions = tuple(filtered_tr or ["FIRST_ENROLLED"])
+                child = replace(
+                    child,
+                    is_left_censored=False,
+                    transitions=child_transitions,
+                    track_until_date=tu_map.get(
+                        child.episode_id or "", base_day.track_until_date
+                    ),
+                )
                 if parent_ep_id:
                     child = replace(child, parent_episode_id=parent_ep_id)
                 if (
@@ -923,12 +975,18 @@ def advance_stock_d2_two_pass(
         result_states.append(st0)
 
     # 去重保护：同一 (trade_date, ts_code) 下每个非空 episode_id 唯一，避免多个空壳前态同日重复产出相同 CORE_ENTRY；
-    # 对 episode_id is None 的空壳最多保留 1 条，且优先保留 effective_eligibility == "UNKNOWN" 以防丢失三态语义。
+    # 若当日已有任意真实 episode（episode_id is not None），则历史遗留的“从未入组”纯占位空壳
+    # （episode_id is None 且 exit_ordinal is None）已被真实周期取代，不得残留污染 select_primary_episode
+    # 且必须与 d2_states_to_polars_df 持久化集合严格一致以保证全量与增量续算等价；
+    # 仅在全股无任何真实 episode 时保留至多 1 条空壳（优先保留 UNKNOWN 以防丢失三态语义）。
+    has_real_episode = any(s.episode_id is not None for s in result_states)
     deduped_states: list[D2EpisodeState] = []
     seen_ep_ids: set[str] = set()
     none_shell_idx: int | None = None
     for s in result_states:
         if s.episode_id is None:
+            if has_real_episode and s.exit_ordinal is None:
+                continue
             if none_shell_idx is None:
                 none_shell_idx = len(deduped_states)
                 deduped_states.append(s)
@@ -988,6 +1046,24 @@ def select_primary_episode(
     return eligible[0][1].episode_id, "OBSERVED", "PRIMARY_SELECTED"
 
 
+def _d2_frac_to_str(val: Fraction | None) -> str | None:
+    if val is None:
+        return None
+    return f"{val.numerator}/{val.denominator}"
+
+
+def _d2_str_to_frac(raw: Any, *, positive: bool = False) -> Fraction | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        out = Fraction(raw.strip())
+    except (ValueError, ZeroDivisionError):
+        return None
+    if positive and out <= 0:
+        return None
+    return out
+
+
 def d2_states_to_polars_df(
     states: Sequence[D2EpisodeState],
     primary_ids_by_day_sym: Mapping[tuple[date, str], str | None] = (),
@@ -1005,6 +1081,20 @@ def d2_states_to_polars_df(
         )
         is_active = s.exit_ordinal is None and s.tracking in {"ACTIVE", "PAUSED"}
         is_primary = p_map.get((s.trade_date, s.ts_code)) == s.episode_id
+        exact_prices = json.dumps(
+            {
+                "anc": _d2_frac_to_str(s.anchor_price),
+                "inv": _d2_frac_to_str(s.invalidation_line),
+                "base": _d2_frac_to_str(s.frozen_improve_baseline),
+                "pkh": _d2_frac_to_str(s.peak.peak_high)
+                if s.peak is not None
+                else None,
+                "pkc": _d2_frac_to_str(s.peak.peak_close)
+                if s.peak is not None
+                else None,
+            },
+            separators=(",", ":"),
+        )
         rows.append(
             {
                 "trade_date": s.trade_date,
@@ -1024,6 +1114,7 @@ def d2_states_to_polars_df(
                 "invalidation_line": float(s.invalidation_line)
                 if s.invalidation_line is not None
                 else None,
+                "exact_prices_json": exact_prices,
                 "age_sessions": age_sess,
                 "last_valid_state": s.last_valid_state,
                 "health_bucket": s.health_bucket,
@@ -1051,7 +1142,10 @@ def d2_states_to_polars_df(
                 "is_active": bool(is_active),
                 "is_primary": bool(is_primary),
                 "effective_eligibility": s.effective_eligibility,
-                "preserved_episode_ids": ",".join(s.preserved_episode_ids),
+                # P0-17b：episode_id 本身为含逗号的 repr 元组，必须用 JSON 数组无损编解码
+                "preserved_episode_ids": json.dumps(
+                    list(s.preserved_episode_ids), ensure_ascii=False
+                ),
                 "transitions": ",".join(s.transitions),
                 "peak_date": s.peak.peak_date if s.peak is not None else None,
                 "peak_high": float(s.peak.peak_high) if s.peak is not None else None,
@@ -1087,10 +1181,25 @@ def restore_d2_states_from_polars_df(
         b_ord = date_to_ordinal.get(b_dt) if b_dt is not None else None
         e_dt = row.get("exit_date")
         e_ord = date_to_ordinal.get(e_dt) if e_dt is not None else None
+
+        ep_raw = row.get("exact_prices_json")
+        ep_map: dict[str, Any] = {}
+        if isinstance(ep_raw, str) and ep_raw.strip():
+            try:
+                parsed_ep = json.loads(ep_raw)
+                if isinstance(parsed_ep, dict):
+                    ep_map = parsed_ep
+            except json.JSONDecodeError:
+                ep_map = {}
+
         pk: PeakEvent | None = None
         pk_dt = row.get("peak_date")
-        pk_h = to_fraction(row.get("peak_high"), positive=True)
-        pk_c = to_fraction(row.get("peak_close"), positive=True)
+        pk_h = _d2_str_to_frac(ep_map.get("pkh"), positive=True) or to_fraction(
+            row.get("peak_high"), positive=True
+        )
+        pk_c = _d2_str_to_frac(ep_map.get("pkc"), positive=True) or to_fraction(
+            row.get("peak_close"), positive=True
+        )
         if (
             pk_dt is not None
             and pk_dt in date_to_ordinal
@@ -1119,9 +1228,23 @@ def restore_d2_states_from_polars_df(
             )
         tr_raw = str(row.get("transitions") or "")
         transitions = tuple(x for x in tr_raw.split(",") if x)
-        pres_raw = str(row.get("preserved_episode_ids") or "")
-        preserved_ids = tuple(x for x in pres_raw.split(",") if x)
+
+        # P0-17b：优先 JSON 数组解码 preserved_episode_ids，杜绝逗号切碎 repr 元组
+        pres_raw = str(row.get("preserved_episode_ids") or "").strip()
+        preserved_ids: tuple[str, ...] = ()
+        if pres_raw:
+            try:
+                parsed_pres = json.loads(pres_raw)
+                if isinstance(parsed_pres, list):
+                    preserved_ids = tuple(str(x) for x in parsed_pres if x)
+                else:
+                    preserved_ids = (pres_raw,)
+            except json.JSONDecodeError:
+                preserved_ids = tuple(x for x in pres_raw.split(",") if x)
+
         disp = str(row.get("state") or "NONE")
+        exact_mat = row.get("exact_maturity")
+        exact_mat_str = str(exact_mat) if exact_mat is not None else None
         persisted_elig = row.get("effective_eligibility")
         if persisted_elig is not None and str(persisted_elig) in {
             "TRUE",
@@ -1141,6 +1264,12 @@ def restore_d2_states_from_polars_df(
                 if (e_ord is not None or disp == "NONE")
                 else "UNKNOWN"
             )
+        # P1-24a：effective_bucket 恢复严格优先使用 exact_maturity 而非滞回展示档 display_maturity
+        bucket_source = (
+            exact_mat_str
+            if (exact_mat_str is not None and exact_mat_str in BUCKET_MAP)
+            else disp
+        )
         st = D2EpisodeState(
             ts_code=ts_code,
             entity_type="STOCK",
@@ -1154,16 +1283,18 @@ def restore_d2_states_from_polars_df(
             birth_date=b_dt,
             birth_ordinal=b_ord,
             parent_episode_id=row.get("parent_episode_id"),
-            anchor_price=to_fraction(row.get("anchor_price"), positive=True),
-            invalidation_line=to_fraction(row.get("invalidation_line"), positive=True),
+            anchor_price=_d2_str_to_frac(ep_map.get("anc"), positive=True)
+            or to_fraction(row.get("anchor_price"), positive=True),
+            invalidation_line=_d2_str_to_frac(ep_map.get("inv"), positive=True)
+            or to_fraction(row.get("invalidation_line"), positive=True),
             linked_anchor_id=row.get("linked_anchor_id"),
-            exact_maturity=row.get("exact_maturity"),
+            exact_maturity=exact_mat_str,
             lower_bound_maturity=str(row.get("lower_bound_maturity") or "NONE"),
             upper_bound_maturity=str(row.get("qual_upper_bound") or "NONE"),
             display_maturity=disp,
             last_valid_state=str(row.get("last_valid_state") or disp),
             effective_eligibility=elig,
-            effective_bucket=BUCKET_MAP.get(disp) if elig == "TRUE" else None,
+            effective_bucket=BUCKET_MAP.get(bucket_source) if elig == "TRUE" else None,
             validity=str(row.get("validity") or "UNKNOWN"),
             freshness=str(row.get("freshness") or "STALE"),
             health_bucket=str(row.get("health_bucket") or "UNKNOWN"),
@@ -1171,7 +1302,8 @@ def restore_d2_states_from_polars_df(
             downgrade_target=row.get("downgrade_target"),
             downgrade_streak=int(row.get("downgrade_streak") or 0),
             no_improve_streak=int(row.get("no_improve_streak") or 0),
-            frozen_improve_baseline=to_fraction(row.get("frozen_improve_baseline")),
+            frozen_improve_baseline=_d2_str_to_frac(ep_map.get("base"))
+            or to_fraction(row.get("frozen_improve_baseline")),
             last_improve_date=row.get("last_improve_date"),
             last_valid_session=row.get("last_valid_session"),
             interrupted_kind=str(row.get("interrupted_kind") or "NONE"),

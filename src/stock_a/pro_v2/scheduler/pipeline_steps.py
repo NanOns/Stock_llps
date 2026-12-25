@@ -36,6 +36,7 @@ def run_limit_and_sector_pipeline(
     prior_touched_full_events_df: pl.DataFrame | None = None,
     prior_d1_anchors_df: pl.DataFrame | None = None,
     prior_d2_states_df: pl.DataFrame | None = None,
+    prior_cross_section_df: pl.DataFrame | None = None,
     target_dates: list[date] | None,
     daily_df: pl.DataFrame | None = None,
     daily_basic_df: pl.DataFrame | None = None,
@@ -143,7 +144,7 @@ def run_limit_and_sector_pipeline(
             )
         cs = sanitize_df(cs, "daily_cross_section")
 
-    # 串接工作项 15-18：D0 -> D1 -> D2 -> 五维风险/Priority/Radar/Near-Miss，并回填日截面
+    # 串接工作项 15-18：D0 -> D1 -> D2 -> 五维风险/Priority/Radar(含板块)/Near-Miss，并回填日截面
     (
         cs,
         d1_anchors_df,
@@ -157,8 +158,10 @@ def run_limit_and_sector_pipeline(
         daily_limit_states_df=daily_states,
         stock_loo_df=stock_loo,
         trade_cal_df=trade_cal_df,
+        sector_metrics_df=sector_metrics,
         prior_d1_anchors_df=prior_d1_anchors_df,
         prior_d2_states_df=prior_d2_states_df,
+        prior_cross_section_df=prior_cross_section_df,
         target_dates=target_dates,
     )
 
@@ -204,6 +207,7 @@ def run_limit_and_sector_pipeline(
                 trade_cal_df=trade_cal_df,
                 as_of_date=as_of_date,
                 dirty_dates=t_list,
+                daily_limit_states_df=daily_states,
             )
             hist_parts: list[pl.DataFrame] = []
             if (

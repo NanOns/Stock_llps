@@ -15,11 +15,19 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import date
 from fractions import Fraction
+import json
 from typing import Any, Mapping, Sequence
 
 import polars as pl
 
 from stock_a.pro_v2.compute.d0_engine import D0AdmittedEvent, D0BarRow, to_fraction
+from stock_a.pro_v2.compute.thresholds import (
+    D1_BREAKOUT_CLV_MIN,
+    D1_IMPULSE_AMR_MIN,
+    D1_IMPULSE_CLV_MIN,
+    D1_RANGE_SLOPE_MAX,
+    D1_RECLAIM_CLV_MIN,
+)
 from stock_a.pro_v2.lake.schemas import create_empty_polars_df, sanitize_df
 
 D1_STRUCTURE_CONTRACT = "PRO_V2_D1_STRUCTURE_R1"
@@ -37,11 +45,29 @@ D1_ANCHOR_RELATIONS: dict[str, str] = {
     "DYNAMIC_MA20": "SUPPORT",
 }
 
-_BREAKOUT_CLV_MIN = Fraction(7, 10)
-_IMPULSE_CLV_MIN = Fraction(7, 10)
-_IMPULSE_AMR_MIN = Fraction(6, 5)
-_RANGE_SLOPE_MAX = Fraction(1, 10)
-_RECLAIM_CLV_MIN = Fraction(1, 2)
+_BREAKOUT_CLV_MIN = D1_BREAKOUT_CLV_MIN
+_IMPULSE_CLV_MIN = D1_IMPULSE_CLV_MIN
+_IMPULSE_AMR_MIN = D1_IMPULSE_AMR_MIN
+_RANGE_SLOPE_MAX = D1_RANGE_SLOPE_MAX
+_RECLAIM_CLV_MIN = D1_RECLAIM_CLV_MIN
+
+
+def _frac_to_str(val: Fraction | None) -> str | None:
+    if val is None:
+        return None
+    return f"{val.numerator}/{val.denominator}"
+
+
+def _str_to_frac(raw: Any, *, positive: bool = False) -> Fraction | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        out = Fraction(raw.strip())
+    except (ValueError, ZeroDivisionError):
+        return None
+    if positive and out <= 0:
+        return None
+    return out
 
 
 def breakout_price_passes(
@@ -77,7 +103,7 @@ class D1Anchor:
 
 @dataclass(frozen=True)
 class D1SupportObservation:
-    """单个 SUPPORT 锚截至某交易日的完整可恢复观察前态。"""
+    """单个 SUPPORT 锚截至某交易日的完整可恢复观察前态（含过程态轨迹与中阳留存）。"""
 
     anchor_id: str
     ordinal: int
@@ -95,6 +121,10 @@ class D1SupportObservation:
     confirmed_date: date | None = None
     invalidated_date: date | None = None
     reason: str | None = None
+    impulse_ret_1d: Fraction | None = None
+    impulse_ret_3d: Fraction | None = None
+    ever_accepted: bool = False
+    state_history: tuple[tuple[str, str, str], ...] = ()
 
 
 def _validate_actual_window(
@@ -357,6 +387,19 @@ def evaluate_gap_fill(
     return "UNTOUCHED"
 
 
+def _append_state_history(
+    prior_hist: tuple[tuple[str, str, str], ...],
+    *,
+    obs_date: date,
+    state: str,
+    acceptance: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """仅在首次记录或 (state, acceptance) 跃迁时追加过程态轨迹点，兼顾过程回看与紧凑存储。"""
+    if prior_hist and prior_hist[-1][1] == state and prior_hist[-1][2] == acceptance:
+        return prior_hist
+    return (*prior_hist, (obs_date.isoformat(), state, acceptance))
+
+
 def observe_support_anchor(
     anchor: D1Anchor,
     *,
@@ -366,8 +409,9 @@ def observe_support_anchor(
     clv: Fraction | None,
     dynamic_lower: Fraction | None = None,
     dynamic_upper: Fraction | None = None,
+    impulse_close_t0: Fraction | None = None,
 ) -> D1SupportObservation:
-    """逐日推进 SUPPORT 锚点观察状态（阻力锚禁入；动态线观察不改变原锚失效线）。"""
+    """逐日推进 SUPPORT 锚点观察状态（阻力锚禁入；动态线观察不改变原锚失效线；自动接通中阳留存）。"""
     if anchor.relation != "SUPPORT":
         raise ValueError("阻力锚不能冒充支撑或股票结构风险")
     t = today.ordinal
@@ -377,6 +421,35 @@ def observe_support_anchor(
         raise ValueError("锚观察必须从同锚上一会话重评")
     if prior is None and t > anchor.test_from_ordinal:
         raise ValueError("较旧锚缺少观察前态，不能重置历史计数")
+
+    prior_hist = prior.state_history if prior is not None else ()
+    prior_ever_acc = bool(
+        (
+            prior.ever_accepted
+            or prior.acceptance == "ACCEPTED"
+            or prior.accepted_date is not None
+        )
+        if prior is not None
+        else False
+    )
+    imp_r1 = prior.impulse_ret_1d if prior is not None else None
+    imp_r3 = prior.impulse_ret_3d if prior is not None else None
+    if (
+        anchor.anchor_type in {"IMPULSE_BODY", "IMPULSE_LOW"}
+        and impulse_close_t0 is not None
+        and today.is_valid_actual_close
+    ):
+        k_off = t - anchor.created_ordinal
+        if k_off == 1 and imp_r1 is None:
+            r_val, _ = impulse_retention(
+                impulse_close_t0, anchor.lower_bound, today.hfq_close
+            )
+            imp_r1 = r_val
+        elif k_off == 3 and imp_r3 is None:
+            r_val, _ = impulse_retention(
+                impulse_close_t0, anchor.lower_bound, today.hfq_close
+            )
+            imp_r3 = r_val
 
     gap_state = (
         prior.gap_fill_state
@@ -407,6 +480,15 @@ def observe_support_anchor(
             separated_sessions=0,
             retest_qualified=False,
             gap_fill_state=gap_state,
+            impulse_ret_1d=imp_r1,
+            impulse_ret_3d=imp_r3,
+            ever_accepted=prior_ever_acc,
+            state_history=_append_state_history(
+                prior_hist,
+                obs_date=today.trade_date,
+                state="BROKEN",
+                acceptance="BROKEN",
+            ),
         )
 
     tests = prior.test_count if prior is not None else 0
@@ -431,6 +513,15 @@ def observe_support_anchor(
             accepted_date=acc_date,
             confirmed_date=conf_date,
             invalidated_date=inv_date,
+            impulse_ret_1d=imp_r1,
+            impulse_ret_3d=imp_r3,
+            ever_accepted=prior_ever_acc,
+            state_history=_append_state_history(
+                prior_hist,
+                obs_date=today.trade_date,
+                state="IDLE",
+                acceptance="PENDING",
+            ),
         )
 
     if atr_previous is not None and atr_previous < 0:
@@ -468,6 +559,15 @@ def observe_support_anchor(
             confirmed_date=conf_date,
             invalidated_date=inv_date,
             reason="ZERO_ATR" if zero_atr else "SUPPORT_INPUT_UNKNOWN",
+            impulse_ret_1d=imp_r1,
+            impulse_ret_3d=imp_r3,
+            ever_accepted=prior_ever_acc,
+            state_history=_append_state_history(
+                prior_hist,
+                obs_date=today.trade_date,
+                state="UNKNOWN",
+                acceptance="UNKNOWN",
+            ),
         )
 
     if not (0 <= clv <= 1):
@@ -558,6 +658,9 @@ def observe_support_anchor(
     if state == "BROKEN" and inv_date is None:
         inv_date = today.trade_date
 
+    next_ever_acc = (
+        prior_ever_acc or (acceptance == "ACCEPTED") or (acc_date is not None)
+    )
     return D1SupportObservation(
         anchor_id=anchor.anchor_id,
         ordinal=t,
@@ -575,6 +678,15 @@ def observe_support_anchor(
         confirmed_date=conf_date,
         invalidated_date=inv_date,
         reason=None,
+        impulse_ret_1d=imp_r1,
+        impulse_ret_3d=imp_r3,
+        ever_accepted=next_ever_acc,
+        state_history=_append_state_history(
+            prior_hist,
+            obs_date=today.trade_date,
+            state=state,
+            acceptance=acceptance,
+        ),
     )
 
 
@@ -596,12 +708,31 @@ def anchors_to_polars_df(
     anchors: Sequence[D1Anchor],
     observations: Mapping[str, D1SupportObservation],
 ) -> pl.DataFrame:
-    """将 D1 锚点与最新观察态序列化为 d1_structure_anchors 窄事件表。"""
+    """将 D1 锚点与最新观察态序列化为 d1_structure_anchors 窄事件表（含精确有理数边界与过程轨迹）。"""
     if not anchors:
         return create_empty_polars_df("d1_structure_anchors")
     rows: list[dict[str, Any]] = []
     for a in anchors:
         obs = observations.get(a.anchor_id)
+        exact_bounds = json.dumps(
+            {
+                "lo": _frac_to_str(a.lower_bound),
+                "hi": _frac_to_str(a.upper_bound),
+                "inv": _frac_to_str(a.invalidation_line),
+            },
+            separators=(",", ":"),
+        )
+        hist_json = (
+            json.dumps(
+                [
+                    {"d": d_s, "s": st_s, "a": acc_s}
+                    for d_s, st_s, acc_s in obs.state_history
+                ],
+                separators=(",", ":"),
+            )
+            if (obs is not None and obs.state_history)
+            else None
+        )
         rows.append(
             {
                 "anchor_id": a.anchor_id,
@@ -616,6 +747,7 @@ def anchors_to_polars_df(
                 "invalidation_line": float(a.invalidation_line)
                 if a.invalidation_line is not None
                 else None,
+                "exact_bounds_json": exact_bounds,
                 "obs_state": obs.state
                 if obs is not None
                 else ("RESISTANCE_ONLY" if a.relation == "RESISTANCE" else "IDLE"),
@@ -631,6 +763,14 @@ def anchors_to_polars_df(
                 if obs is not None
                 else False,
                 "gap_fill_state": obs.gap_fill_state if obs is not None else None,
+                "impulse_ret_1d": float(obs.impulse_ret_1d)
+                if (obs is not None and obs.impulse_ret_1d is not None)
+                else None,
+                "impulse_ret_3d": float(obs.impulse_ret_3d)
+                if (obs is not None and obs.impulse_ret_3d is not None)
+                else None,
+                "ever_accepted": bool(obs.ever_accepted) if obs is not None else False,
+                "state_history_json": hist_json,
                 "last_obs_date": obs.obs_date if obs is not None else a.created_date,
                 "accepted_date": obs.accepted_date if obs is not None else None,
                 "confirmed_date": obs.confirmed_date if obs is not None else None,
@@ -649,7 +789,7 @@ def restore_anchors_from_polars_df(
     *,
     as_of_before: date | None = None,
 ) -> tuple[dict[str, list[D1Anchor]], dict[str, D1SupportObservation]]:
-    """从 d1_structure_anchors 窄事件表无损恢复各股锚点与观察前态。
+    """从 d1_structure_anchors 窄事件表无损恢复各股锚点与观察前态（优先从 exact_bounds_json 还原精确 Fraction）。
 
     P0-09 防未来态泄漏：若提供 as_of_before（即 earliest_dirty），
     仅当 last_obs_date < as_of_before 时才恢复观察前态；
@@ -667,11 +807,26 @@ def restore_anchors_from_polars_df(
         if as_of_before is not None and c_date >= as_of_before:
             continue
         c_ord = date_to_ordinal[c_date]
-        lo = to_fraction(row.get("lower_bound"), positive=True)
-        hi = to_fraction(row.get("upper_bound"), positive=True)
+        eb_raw = row.get("exact_bounds_json")
+        eb_map: dict[str, Any] = {}
+        if isinstance(eb_raw, str) and eb_raw.strip():
+            try:
+                parsed_eb = json.loads(eb_raw)
+                if isinstance(parsed_eb, dict):
+                    eb_map = parsed_eb
+            except json.JSONDecodeError:
+                eb_map = {}
+        lo = _str_to_frac(eb_map.get("lo"), positive=True) or to_fraction(
+            row.get("lower_bound"), positive=True
+        )
+        hi = _str_to_frac(eb_map.get("hi"), positive=True) or to_fraction(
+            row.get("upper_bound"), positive=True
+        )
         if lo is None or hi is None:
             continue
-        inv = to_fraction(row.get("invalidation_line"), positive=True)
+        inv = _str_to_frac(eb_map.get("inv"), positive=True) or to_fraction(
+            row.get("invalidation_line"), positive=True
+        )
         ts_code = str(row["ts_code"])
         anchor = D1Anchor(
             anchor_id=str(row["anchor_id"]),
@@ -698,12 +853,27 @@ def restore_anchors_from_polars_df(
             and l_date in date_to_ordinal
             and (as_of_before is None or l_date < as_of_before)
         ):
+            hist_raw = row.get("state_history_json")
+            hist_items: list[tuple[str, str, str]] = []
+            if isinstance(hist_raw, str) and hist_raw.strip():
+                try:
+                    parsed_h = json.loads(hist_raw)
+                    if isinstance(parsed_h, list):
+                        for h_it in parsed_h:
+                            if isinstance(h_it, dict) and {"d", "s", "a"} <= set(h_it):
+                                hist_items.append(
+                                    (str(h_it["d"]), str(h_it["s"]), str(h_it["a"]))
+                                )
+                except json.JSONDecodeError:
+                    hist_items = []
+            obs_acc = str(row.get("obs_acceptance") or "PENDING")
+            acc_dt = row.get("accepted_date")
             obs_by_id[anchor.anchor_id] = D1SupportObservation(
                 anchor_id=anchor.anchor_id,
                 ordinal=date_to_ordinal[l_date],
                 obs_date=l_date,
                 state=str(row.get("obs_state") or "IDLE"),
-                acceptance=str(row.get("obs_acceptance") or "PENDING"),
+                acceptance=obs_acc,
                 freshness=str(row.get("obs_freshness") or "FRESH"),
                 breach_streak=int(row.get("breach_streak") or 0),
                 acceptance_streak=int(row.get("acceptance_streak") or 0),
@@ -711,10 +881,18 @@ def restore_anchors_from_polars_df(
                 separated_sessions=int(row.get("separated_sessions") or 0),
                 retest_qualified=bool(row.get("retest_qualified") or False),
                 gap_fill_state=row.get("gap_fill_state"),
-                accepted_date=row.get("accepted_date"),
+                accepted_date=acc_dt,
                 confirmed_date=row.get("confirmed_date"),
                 invalidated_date=row.get("invalidated_date"),
                 reason=row.get("reason"),
+                impulse_ret_1d=to_fraction(row.get("impulse_ret_1d")),
+                impulse_ret_3d=to_fraction(row.get("impulse_ret_3d")),
+                ever_accepted=bool(
+                    row.get("ever_accepted")
+                    or obs_acc == "ACCEPTED"
+                    or acc_dt is not None
+                ),
+                state_history=tuple(hist_items),
             )
     return anchors_by_sym, obs_by_id
 

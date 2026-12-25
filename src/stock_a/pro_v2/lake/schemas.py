@@ -525,7 +525,8 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "pe_ttm:f64 pb:f64 ps_ttm:f64 dv_ttm:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 dv_ttm_pct5y:f64 "
         "rps5:f64 rps5_chg1:f64 rps5_chg3:f64 rps20:f64 rps20_chg1:f64 rps20_chg3:f64 rps60:f64 rps120:f64 "
         "ma_bull:bool d0_signal:cat d1_structure:cat d2_state:cat active_d2_episode_count:i32 "
-        "risk_lower_bound:f64 risk_upper_bound:f64 "
+        "risk_level:cat risk_lower_bound:f64 risk_upper_bound:f64 risk_primary_reason:cat "
+        "risk_contract:cat exposure_flags:str exposure_quality:cat "
         "improvement_age_status:cat improvement_age_sessions:i32 priority_v1_rank:i32 enhanced_v2_score:f64 "
         "sw_l2_loo_confirmed_raw:f64 r03_support_sector_code:cat r03_support_level:cat r03_loo_qual_tier:cat "
         "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 f_score:u8 sue:f64 sloan_accrual:f64 "
@@ -534,14 +535,15 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
     "d1_structure_anchors": _s(
         "anchor_id:str ts_code:cat anchor_type:cat relation:cat source_event_id:str "
         "created_date:date testable_date:date upper_bound:f64 lower_bound:f64 invalidation_line:f64 "
-        "obs_state:cat obs_acceptance:cat obs_freshness:cat test_segment_count:i32 "
+        "exact_bounds_json:str obs_state:cat obs_acceptance:cat obs_freshness:cat test_segment_count:i32 "
         "breach_streak:i32 acceptance_streak:i32 separated_sessions:i32 retest_qualified:bool "
-        "gap_fill_state:cat last_obs_date:date accepted_date:date confirmed_date:date invalidated_date:date reason:str"
+        "gap_fill_state:cat impulse_ret_1d:f64 impulse_ret_3d:f64 ever_accepted:bool state_history_json:str "
+        "last_obs_date:date accepted_date:date confirmed_date:date invalidated_date:date reason:str"
     ),
     "d2_episode_state": _s(
         "trade_date:date ts_code:cat episode_id:str parent_episode_id:str event_id:str "
         "episode_class:cat scenario:cat state:cat exact_maturity:cat lower_bound_maturity:cat "
-        "birth_date:date anchor_price:f64 invalidation_line:f64 age_sessions:i32 "
+        "birth_date:date anchor_price:f64 invalidation_line:f64 exact_prices_json:str age_sessions:i32 "
         "last_valid_state:cat health_bucket:cat qual_lower_bound:cat qual_upper_bound:cat "
         "linked_anchor_id:str validity:cat freshness:cat tracking:cat "
         "downgrade_target:cat downgrade_streak:i32 no_improve_streak:i32 "
@@ -578,7 +580,8 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "is_broken_limit_up:bool is_one_word_up:bool streak_days:i32 streak_status:cat "
         "sw_l2_code:cat prior_pattern:cat pre_ret5:f64 pre_pos20:f64 "
         "fwd_ret_1d:f64 fwd_ret_3d:f64 fwd_ret_5d:f64 fwd_ret_10d:f64 fwd_ret_20d:f64 fwd_ret_30d:f64 "
-        "fwd_maturity_mask:u8 fwd_maturity_status:cat fwd_last_matured_date:date"
+        "fwd_maturity_mask:u8 fwd_estimated_mask:u8 fwd_maturity_status:cat fwd_last_matured_date:date "
+        "fwd_mfe_30d:f64 fwd_mae_30d:f64 fwd_mdd_30d:f64 fwd_ever_relimit:bool"
     ),
     "limit_board_coverage_day": _s(
         "trade_date:date board_group:cat n_total:i32 k_limit_up:i32 n_total_ex_st:i32 k_limit_up_ex_st:i32 "
@@ -592,8 +595,10 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "limit_up_count:i32 limit_up_count_ex_st:i32 expected_limit_up:f64 excess_limit_up:f64 "
         "expected_limit_up_ex_st:f64 excess_limit_up_ex_st:f64 "
         "commonality_lift:f64 commonality_lift_ex_st:f64 "
-        "evolution_continued:i32 evolution_added:i32 evolution_left:i32 "
+        "evolution_status:cat evolution_continued:i32 evolution_added:i32 evolution_left:i32 "
         "evolution_migrated_in:i32 evolution_migrated_out:i32 evolution_streak_days:i32 "
+        "evolution_continued_ex_st:i32 evolution_added_ex_st:i32 evolution_left_ex_st:i32 "
+        "evolution_migrated_in_ex_st:i32 evolution_migrated_out_ex_st:i32 evolution_streak_days_ex_st:i32 "
         "moneyflow_net_yuan:f64 median_pe_ttm_pct5y:f64"
     ),
     "tdx_gn_today_only": _s("observed_date:date gn_code:cat gn_name:str ts_code:cat"),

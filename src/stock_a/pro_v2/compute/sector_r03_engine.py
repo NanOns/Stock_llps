@@ -25,11 +25,37 @@ from typing import Any
 
 import polars as pl
 
+from stock_a.pro_v2.compute.thresholds import (
+    SECTOR_ACCEPTED_MIN_BD1,
+    SECTOR_CONFIRMED_MAX_TOP1,
+    SECTOR_CONFIRMED_MIN_BREADTH,
+    SECTOR_CONFIRMED_MIN_MA20_WIDTH,
+    SECTOR_CONFIRMED_MIN_RS20_PCT,
+    SECTOR_CONFIRMED_MIN_RS5_PCT,
+    SECTOR_DIFFUSION_MAX_TOP1,
+    SECTOR_DQ5_LOOKBACK_SESSIONS,
+    SECTOR_EARLY_FAIL_MAX_BD1,
+    SECTOR_EARLY_MAX_TOP1,
+    SECTOR_MIN_COVERAGE_DEN,
+    SECTOR_MIN_COVERAGE_NUM,
+    SECTOR_MIN_MEMBER_COUNT,
+    SECTOR_PREWATCH_MIN_DQ5,
+    SECTOR_PULSE_MIN_BD1,
+    SECTOR_PULSE_MIN_DQ5,
+    SECTOR_R03_MAX_SUSPENSION_QUOTE_AGE,
+    SECTOR_STRONG_RPS20_THRESHOLD,
+    SECTOR_WARM_MIN_BREADTH,
+    SECTOR_WARM_MIN_MA20_WIDTH,
+    SECTOR_WARM_MIN_RS20_PCT,
+    SECTOR_WARM_MIN_RS5_PCT,
+    SECTOR_WILSON_THRESHOLD_STR,
+    SECTOR_WILSON_Z_STR,
+)
 from stock_a.pro_v2.lake.schemas import get_open_end_date_sentinel, sanitize_df
 
-MAX_SUSPENSION_QUOTE_AGE = 20
-_WILSON_Z = "1.96"
-_WILSON_THRESH = Decimal("0.05")
+MAX_SUSPENSION_QUOTE_AGE = SECTOR_R03_MAX_SUSPENSION_QUOTE_AGE
+_WILSON_Z = SECTOR_WILSON_Z_STR
+_WILSON_THRESH = Decimal(SECTOR_WILSON_THRESHOLD_STR)
 _QUAL_ORDER = {"NONE": 0, "PREWATCH": 1, "WARM": 2, "CONFIRMED": 3}
 
 
@@ -131,7 +157,200 @@ def _midrank_percentile(values: Sequence[float], own: float) -> float | None:
 
 
 def _primitive_gate(known_count: int, n: int) -> bool:
-    return n >= 5 and known_count >= 5 and (5 * known_count >= 4 * n)
+    return (
+        n >= SECTOR_MIN_MEMBER_COUNT
+        and known_count >= SECTOR_MIN_MEMBER_COUNT
+        and (SECTOR_MIN_COVERAGE_DEN * known_count >= SECTOR_MIN_COVERAGE_NUM * n)
+    )
+
+
+def _common_member_delta(
+    *,
+    members_t: Sequence[str],
+    obs_t: Mapping[str, Mapping[str, Any]],
+    members_u: Sequence[str],
+    obs_u: Mapping[str, Mapping[str, Any]],
+    field: str,
+    conflict_count_t: int = 0,
+    conflict_count_u: int = 0,
+    exclude_symbol: str | None = None,
+) -> float | None:
+    """严格对齐 research/sector_native.py::_common_member_delta：在 M_t ∩ M_u 共同成员交集上重算宽度/MA变化。
+
+    若两端任一端存在同级双行业归属冲突（conflict_count > 0，等价于未映射成员不完整），
+    或共同已知样本不满足 >=5 且 >=80% * max(N_t, N_u)，一律返回 None。
+    """
+    if conflict_count_t > 0 or conflict_count_u > 0:
+        return None
+    set_t = {m for m in members_t if m != exclude_symbol}
+    set_u = {m for m in members_u if m != exclude_symbol}
+    n_t = len(set_t)
+    n_u = len(set_u)
+    if n_t < SECTOR_MIN_MEMBER_COUNT or n_u < SECTOR_MIN_MEMBER_COUNT:
+        return None
+    common = set_t & set_u
+    vals_t: list[Any] = []
+    vals_u: list[Any] = []
+    for sym in common:
+        vt = obs_t.get(sym, {}).get(field)
+        vu = obs_u.get(sym, {}).get(field)
+        if field == "ret1":
+            if vt is not None and vu is not None:
+                vals_t.append(float(vt))
+                vals_u.append(float(vu))
+        elif field == "above_ma20":
+            if isinstance(vt, bool) and isinstance(vu, bool):
+                vals_t.append(vt)
+                vals_u.append(vu)
+    common_known = len(vals_t)
+    max_n = max(n_t, n_u)
+    if (
+        common_known < SECTOR_MIN_MEMBER_COUNT
+        or SECTOR_MIN_COVERAGE_DEN * common_known < SECTOR_MIN_COVERAGE_NUM * max_n
+    ):
+        return None
+    if field == "ret1":
+        rate_t = Fraction(sum(1 for v in vals_t if v > 0.0), common_known)
+        rate_u = Fraction(sum(1 for v in vals_u if v > 0.0), common_known)
+    else:
+        rate_t = Fraction(sum(1 for v in vals_t if v), common_known)
+        rate_u = Fraction(sum(1 for v in vals_u if v), common_known)
+    return float(rate_t - rate_u)
+
+
+@dataclass(frozen=True)
+class _SectorDisplayState:
+    """板块 D2 两日滞后展示成熟度状态（对齐 research/sector_native.py §10.2，供 OUT 与板块 Radar 绑定）。"""
+
+    display_maturity: str  # NONE / PREWATCH / WARM / CONFIRMED / UNKNOWN
+    last_known_display: str | None
+    downgrade_streak: int
+    downgrade_target: str | None
+    prewatch_no_improve: int
+    prewatch_dq5_base: float | None
+    prewatch_exited: bool
+
+
+def _advance_sector_display_maturity(
+    *,
+    qual: Mapping[str, Any],
+    dq5: float | None,
+    prev: _SectorDisplayState | None,
+    session_gap: int = 1,
+) -> _SectorDisplayState:
+    """按 §10.2 推进板块 2 日滞后展示成熟度（升级即时、降级连 2 日、PREWATCH 10 日无改善退出）。"""
+    c_st = qual["confirmed_raw"]["state"]
+    w_st = qual["warm_raw"]["state"]
+    p_st = qual["prewatch_raw"]["state"]
+    lower = (
+        "CONFIRMED"
+        if c_st == "TRUE"
+        else "WARM"
+        if w_st == "TRUE"
+        else "PREWATCH"
+        if p_st == "TRUE"
+        else "NONE"
+    )
+    upper = (
+        "CONFIRMED"
+        if c_st != "FALSE"
+        else "WARM"
+        if w_st != "FALSE"
+        else "PREWATCH"
+        if p_st != "FALSE"
+        else "NONE"
+    )
+    eff = lower if lower == upper else "UNKNOWN"
+
+    prev_disp = prev.display_maturity if prev else None
+    prev_lks = (
+        prev.last_known_display
+        if prev and prev.last_known_display in _QUAL_ORDER
+        else (prev_disp if prev_disp in _QUAL_ORDER else None)
+    )
+    prev_dg_streak = prev.downgrade_streak if prev else 0
+    prev_dg_target = prev.downgrade_target if prev else None
+    prev_pw_age = prev.prewatch_no_improve if prev else 0
+    prev_pw_base = prev.prewatch_dq5_base if prev else None
+    prev_pw_exited = prev.prewatch_exited if prev else False
+
+    if eff == "UNKNOWN":
+        held = prev_disp if prev_disp in _QUAL_ORDER else prev_lks
+        return _SectorDisplayState(
+            display_maturity=held or "UNKNOWN",
+            last_known_display=prev_lks,
+            downgrade_streak=0,
+            downgrade_target=None,
+            prewatch_no_improve=prev_pw_age,
+            prewatch_dq5_base=prev_pw_base,
+            prewatch_exited=prev_pw_exited,
+        )
+
+    pw_exited = False
+    if prev_pw_exited and eff == "PREWATCH":
+        eff = "NONE"
+        pw_exited = True
+
+    gap_after_prev = prev is not None and session_gap > 1
+    anchor = prev_disp if prev_disp in _QUAL_ORDER else prev_lks
+    if anchor is None or _QUAL_ORDER[eff] >= _QUAL_ORDER[anchor]:
+        disp = eff
+        dg_streak = 0
+        dg_target = None
+    else:
+        if gap_after_prev or prev_disp == "UNKNOWN":
+            disp = anchor
+            dg_streak = 0 if gap_after_prev else 1
+            dg_target = None if gap_after_prev else eff
+        else:
+            next_streak = prev_dg_streak + 1
+            if next_streak >= 2:
+                disp = eff
+                dg_streak = 0
+                dg_target = None
+            else:
+                disp = anchor
+                dg_streak = next_streak
+                dg_target = (
+                    eff
+                    if prev_dg_target is None
+                    else (
+                        eff
+                        if _QUAL_ORDER[eff] <= _QUAL_ORDER[prev_dg_target]
+                        else prev_dg_target
+                    )
+                )
+
+    pw_age = 0
+    pw_base: float | None = None
+    if disp == "PREWATCH":
+        if prev_disp != "PREWATCH" or prev_pw_base is None:
+            pw_base = dq5
+            pw_age = 0
+        elif dq5 is None or gap_after_prev:
+            pw_base = prev_pw_base
+            pw_age = prev_pw_age
+        elif (dq5 - prev_pw_base) >= 3.0 - 1e-12:
+            pw_base = dq5
+            pw_age = 0
+        else:
+            pw_base = prev_pw_base
+            pw_age = prev_pw_age + 1
+            if pw_age >= 10:
+                disp = "NONE"
+                pw_age = 0
+                pw_base = None
+                pw_exited = True
+
+    return _SectorDisplayState(
+        display_maturity=disp,
+        last_known_display=disp if disp in _QUAL_ORDER else prev_lks,
+        downgrade_streak=dg_streak,
+        downgrade_target=dg_target,
+        prewatch_no_improve=pw_age,
+        prewatch_dq5_base=pw_base,
+        prewatch_exited=pw_exited,
+    )
 
 
 def _extract_open_sessions(trade_cal_df: pl.DataFrame) -> list[date]:
@@ -307,32 +526,35 @@ def _compute_sector_primitives(
         if pe_p is not None:
             pe_pcts.append(float(pe_p))
 
-    safety = _tri(_primitive_gate(actual_cnt, n), "QUOTE_COVERAGE_OR_SIZE_UNMET")
-    rs5 = float(median(ret5_vals)) if _primitive_gate(len(ret5_vals), n) else None
-    rs20 = float(median(ret20_vals)) if _primitive_gate(len(ret20_vals), n) else None
+    # P1-14：双行业冲突未决成员严禁从分母静默剥离以虚抬覆盖率与 Wilson 下界
+    total_n = n + conflict_count
+    safety = _tri(_primitive_gate(actual_cnt, total_n), "QUOTE_COVERAGE_OR_SIZE_UNMET")
+    rs5 = float(median(ret5_vals)) if _primitive_gate(len(ret5_vals), total_n) else None
+    rs20 = (
+        float(median(ret20_vals)) if _primitive_gate(len(ret20_vals), total_n) else None
+    )
     breadth = (
         float(sum(1 for v in ret1_vals if v > 0) / len(ret1_vals))
-        if _primitive_gate(len(ret1_vals), n)
+        if _primitive_gate(len(ret1_vals), total_n)
         else None
     )
     ma20_w = (
         float(sum(1 for f in above_ma20_flags if f) / len(above_ma20_flags))
-        if _primitive_gate(len(above_ma20_flags), n)
+        if _primitive_gate(len(above_ma20_flags), total_n)
         else None
     )
-    wilson_lower, wilson_meets = compute_wilson_gate(seed_k, seed_f, seed_u)
+    wilson_lower, wilson_meets = compute_wilson_gate(
+        seed_k, seed_f, seed_u + conflict_count
+    )
 
     top1: float | None = None
-    if n > 0 and not amount_unknown and len(amounts) == n:
+    if total_n > 0 and conflict_count == 0 and not amount_unknown and len(amounts) == n:
         tot_amt = sum(amounts)
         if tot_amt > 0:
             top1 = float(max(amounts) / tot_amt)
 
-    total_with_conflicts = n + conflict_count
     overlap_score = (
-        float(conflict_count / total_with_conflicts)
-        if total_with_conflicts > 0 and conflict_count > 0
-        else 0.0
+        float(conflict_count / total_n) if total_n > 0 and conflict_count > 0 else 0.0
     )
     med_pe = float(median(pe_pcts)) if pe_pcts else None
 
@@ -342,7 +564,7 @@ def _compute_sector_primitives(
         sector_code=sector_code,
         sector_name=sector_name,
         members=eff_members,
-        member_count=n,
+        member_count=total_n,
         active_count=actual_cnt,
         safety=safety,
         rs5=rs5,
@@ -386,7 +608,7 @@ def evaluate_three_tier_qualification(
 
     prewatch = _tri_and(
         prim.safety,
-        ge(dq5, 3.0, "DQ5_BELOW_3"),
+        ge(dq5, SECTOR_PREWATCH_MIN_DQ5, "DQ5_BELOW_3"),
         _tri_or(
             gt(breadth_delta3, 0.0, "BREADTH_DELTA3_NOT_POSITIVE"),
             gt(ma20_delta3, 0.0, "MA20_DELTA3_NOT_POSITIVE"),
@@ -395,21 +617,21 @@ def evaluate_three_tier_qualification(
     )
     warm = _tri_and(
         prim.safety,
-        ge(rs5_pct, 60.0, "RS5_PCT_BELOW_60"),
-        ge(rs20_pct, 50.0, "RS20_PCT_BELOW_50"),
-        ge(prim.breadth, 0.50, "BREADTH_BELOW_0_50"),
-        ge(prim.ma20_width, 0.50, "MA20_BELOW_0_50"),
+        ge(rs5_pct, SECTOR_WARM_MIN_RS5_PCT, "RS5_PCT_BELOW_60"),
+        ge(rs20_pct, SECTOR_WARM_MIN_RS20_PCT, "RS20_PCT_BELOW_50"),
+        ge(prim.breadth, SECTOR_WARM_MIN_BREADTH, "BREADTH_BELOW_0_50"),
+        ge(prim.ma20_width, SECTOR_WARM_MIN_MA20_WIDTH, "MA20_BELOW_0_50"),
         prim.wilson_meets,
     )
     confirmed = _tri_and(
         warm,
-        ge(rs5_pct, 70.0, "RS5_PCT_BELOW_70"),
-        ge(rs20_pct, 60.0, "RS20_PCT_BELOW_60"),
-        ge(prim.breadth, 0.55, "BREADTH_BELOW_0_55"),
-        ge(prim.ma20_width, 0.55, "MA20_BELOW_0_55"),
+        ge(rs5_pct, SECTOR_CONFIRMED_MIN_RS5_PCT, "RS5_PCT_BELOW_70"),
+        ge(rs20_pct, SECTOR_CONFIRMED_MIN_RS20_PCT, "RS20_PCT_BELOW_60"),
+        ge(prim.breadth, SECTOR_CONFIRMED_MIN_BREADTH, "BREADTH_BELOW_0_55"),
+        ge(prim.ma20_width, SECTOR_CONFIRMED_MIN_MA20_WIDTH, "MA20_BELOW_0_55"),
         ge(breadth_delta3, 0.0, "BREADTH_DELTA3_NEGATIVE"),
         ge(ma20_delta3, 0.0, "MA20_DELTA3_NEGATIVE"),
-        le(prim.top1_concentration, 0.50, "TOP1_ABOVE_0_50"),
+        le(prim.top1_concentration, SECTOR_CONFIRMED_MAX_TOP1, "TOP1_ABOVE_0_50"),
     )
 
     if confirmed["state"] == "TRUE":
@@ -583,23 +805,42 @@ def create_r03_frozen_basket(
     obs_t0 = obs_by_day_sym.get(t0_date, {})
     obs_prev = obs_by_day_sym.get(t0_minus_1_date, {})
 
-    s0_known = all(obs_t0.get(sym, {}).get("is_seed") in {True, False} for sym in uniq)
-    s0 = frozenset(sym for sym in uniq if obs_t0.get(sym, {}).get("is_seed") is True)
+    # P0-12（用户已拍板 B 类口径）：停牌 <= 20 日估价出生篮子时，S0/U0/H0 动量集合按有效交易成员
+    # （剔除已确认 SUSPENDED 停牌成员）计算并保留 has_suspended_birth_member=True，
+    # 不因停牌成员缺当日涨跌/RPS 而把整个篮子生来锁死在 UNKNOWN；非停牌成员缺失仍严守 UNKNOWN。
+    def _is_confirmed_suspended(
+        obs_map: Mapping[str, Mapping[str, Any]], sym_k: str
+    ) -> bool:
+        return obs_map.get(sym_k, {}).get("bar_state") == "SUSPENDED"
 
-    u0_known = all(obs_t0.get(sym, {}).get("ret1") is not None for sym in uniq)
+    s0_non_susp = [s for s in uniq if not _is_confirmed_suspended(obs_t0, s)]
+    s0_known = bool(s0_non_susp) and all(
+        obs_t0.get(sym, {}).get("is_seed") in {True, False} for sym in s0_non_susp
+    )
+    s0 = frozenset(
+        sym for sym in s0_non_susp if obs_t0.get(sym, {}).get("is_seed") is True
+    )
+
+    u0_non_susp = [s for s in uniq if not _is_confirmed_suspended(obs_t0, s)]
+    u0_known = bool(u0_non_susp) and all(
+        obs_t0.get(sym, {}).get("ret1") is not None for sym in u0_non_susp
+    )
     u0 = frozenset(
         sym
-        for sym in uniq
+        for sym in u0_non_susp
         if obs_t0.get(sym, {}).get("ret1") is not None
         and float(obs_t0[sym]["ret1"]) > 0.0
     )
 
-    h0_known = all(obs_prev.get(sym, {}).get("rps20") is not None for sym in uniq)
+    h0_non_susp = [s for s in uniq if not _is_confirmed_suspended(obs_prev, s)]
+    h0_known = bool(h0_non_susp) and all(
+        obs_prev.get(sym, {}).get("rps20") is not None for sym in h0_non_susp
+    )
     h0 = frozenset(
         sym
-        for sym in uniq
+        for sym in h0_non_susp
         if obs_prev.get(sym, {}).get("rps20") is not None
-        and float(obs_prev[sym]["rps20"]) >= 80.0 - 1e-12
+        and float(obs_prev[sym]["rps20"]) >= SECTOR_STRONG_RPS20_THRESHOLD - 1e-12
     )
 
     return (
@@ -712,7 +953,7 @@ def evaluate_r03_basket_followup(
         _tri(breadth_delta1 >= -1e-12, "BD1_NEG")
         if breadth_delta1 is not None
         else _tri(None, "BD1_UNKNOWN"),
-        _tri(top1_concentration <= 1.0 / 3.0 + 1e-12, "TOP1_GT_1_3")
+        _tri(top1_concentration <= SECTOR_EARLY_MAX_TOP1 + 1e-12, "TOP1_GT_1_3")
         if top1_concentration is not None
         else _tri(None, "TOP1_UNKNOWN"),
     )
@@ -727,7 +968,9 @@ def evaluate_r03_basket_followup(
         if any(v is None for v in r_vals):
             mature = _tri_and(early, _tri(None, "RPS20_U_UNKNOWN"))
         else:
-            kept_h = sum(1 for v in r_vals if float(v) >= 80.0 - 1e-12)
+            kept_h = sum(
+                1 for v in r_vals if float(v) >= SECTOR_STRONG_RPS20_THRESHOLD - 1e-12
+            )
             strong_val = Fraction(kept_h, len(basket.h0_strong))
             mature = _tri_and(
                 early,
@@ -755,7 +998,7 @@ def evaluate_r03_basket_followup(
         diffusion = _tri(
             entered > exited
             and breadth_delta1 > 0.0
-            and top1_concentration <= 0.50 + 1e-12,
+            and top1_concentration <= SECTOR_DIFFUSION_MAX_TOP1 + 1e-12,
             "DIFFUSION_UNMET",
         )
 
@@ -780,10 +1023,10 @@ def step_r03_rotation_10step(
 ) -> RotationStepState:
     """严格 10 步 R03 Rotation 状态机（对齐 research/sector_rotation.py §11.3）。"""
     pulse_raw = _tri_and(
-        _tri(dq5 >= 10.0 - 1e-12, "DQ5_LT_10")
+        _tri(dq5 >= SECTOR_PULSE_MIN_DQ5 - 1e-12, "DQ5_LT_10")
         if dq5 is not None
         else _tri(None, "DQ5_UNKNOWN"),
-        _tri(breadth_delta1 >= 0.05 - 1e-12, "BD1_LT_0_05")
+        _tri(breadth_delta1 >= SECTOR_PULSE_MIN_BD1 - 1e-12, "BD1_LT_0_05")
         if breadth_delta1 is not None
         else _tri(None, "BD1_UNKNOWN"),
     )
@@ -950,7 +1193,7 @@ def step_r03_rotation_10step(
             _tri(form_r <= 1e-12, "FORM_R_POS")
             if form_r is not None
             else _tri(None, "FORM_R_UNKNOWN"),
-            _tri(breadth_delta1 <= -0.05 + 1e-12, "BD1_GT_NEG0_05")
+            _tri(breadth_delta1 <= SECTOR_EARLY_FAIL_MAX_BD1 + 1e-12, "BD1_GT_NEG0_05")
             if breadth_delta1 is not None
             else _tri(None, "BD1_UNKNOWN"),
         )
@@ -1106,7 +1349,7 @@ def step_r03_rotation_10step(
     if next_age >= 2:
         acc = _tri_and(
             early,
-            _tri(breadth_delta1 >= -0.05 - 1e-12, "BD1_LT_NEG0_05")
+            _tri(breadth_delta1 >= SECTOR_ACCEPTED_MIN_BD1 - 1e-12, "BD1_LT_NEG0_05")
             if breadth_delta1 is not None
             else _tri(None, "BD1_UNKNOWN"),
         )
@@ -1505,10 +1748,22 @@ def build_sector_r03_and_loo(
                 )
             prims_by_day_lvl[(td, lvl)] = day_prims
 
-            rs5_pool = [p.rs5 for p in day_prims.values() if p.rs5 is not None]
-            rs20_pool = [p.rs20 for p in day_prims.values() if p.rs20 is not None]
+            # P1-14：严格对齐 research/sector_native.py：仅 safety=="TRUE" 的板块纳入排名池并获排位
+            rs5_pool = [
+                p.rs5
+                for p in day_prims.values()
+                if p.safety["state"] == "TRUE" and p.rs5 is not None
+            ]
+            rs20_pool = [
+                p.rs20
+                for p in day_prims.values()
+                if p.safety["state"] == "TRUE" and p.rs20 is not None
+            ]
             day_ranks: dict[str, tuple[float | None, float | None]] = {}
             for sc, p in day_prims.items():
+                if p.safety["state"] != "TRUE":
+                    day_ranks[sc] = (None, None)
+                    continue
                 r5p = (
                     _midrank_percentile(rs5_pool, p.rs5) if p.rs5 is not None else None
                 )
@@ -1520,14 +1775,16 @@ def build_sector_r03_and_loo(
                 day_ranks[sc] = (r5p, r20p)
             ranks_by_day_lvl[(td, lvl)] = day_ranks
 
-    # 阶段 2：三档资格 + R03 10 步 Rotation + 逐股全相关日期真 LOO
+    # 阶段 2：三档资格 + 2 日滞后板块展示成熟度 + R03 10 步 Rotation + 逐股全相关日期真 LOO
     active_baskets, rot_steps, prior_max_dt, last_td_by_key = _restore_prior_baskets(
         prior_baskets_df
     )
     last_idx_by_key: dict[tuple[str, str], int] = {
         k: sess_idx[d] for k, d in last_td_by_key.items() if d in sess_idx
     }
-    qual_tier_history: dict[tuple[date, str, str], str] = {}
+    sector_disp_states: dict[tuple[str, str], _SectorDisplayState] = {}
+    sector_disp_last_idx: dict[tuple[str, str], int] = {}
+    disp_maturity_history: dict[tuple[date, str, str], str] = {}
 
     sector_records: list[dict[str, Any]] = []
     basket_records: list[dict[str, Any]] = []
@@ -1536,38 +1793,72 @@ def build_sector_r03_and_loo(
     for td in all_dates:
         td_idx = sess_idx.get(td)
         prev1_td = sessions[td_idx - 1] if td_idx is not None and td_idx >= 1 else None
-        prev3_td = sessions[td_idx - 3] if td_idx is not None and td_idx >= 3 else None
+        prev3_td = (
+            sessions[td_idx - SECTOR_DQ5_LOOKBACK_SESSIONS]
+            if td_idx is not None and td_idx >= SECTOR_DQ5_LOOKBACK_SESSIONS
+            else None
+        )
 
         for lvl in sector_levels:
             day_prims = prims_by_day_lvl[(td, lvl)]
             day_ranks = ranks_by_day_lvl[(td, lvl)]
+            day_conf = conflict_counts_by_day_lvl[(td, lvl)]
             prev1_prims = prims_by_day_lvl.get((prev1_td, lvl), {}) if prev1_td else {}
-            prev1_ranks = ranks_by_day_lvl.get((prev1_td, lvl), {}) if prev1_td else {}
+            prev1_conf = (
+                conflict_counts_by_day_lvl.get((prev1_td, lvl), {}) if prev1_td else {}
+            )
             prev3_prims = prims_by_day_lvl.get((prev3_td, lvl), {}) if prev3_td else {}
+            prev3_ranks = ranks_by_day_lvl.get((prev3_td, lvl), {}) if prev3_td else {}
+            prev3_conf = (
+                conflict_counts_by_day_lvl.get((prev3_td, lvl), {}) if prev3_td else {}
+            )
 
             for sc, prim in sorted(day_prims.items()):
                 r5p, r20p = day_ranks[sc]
-                p1_r5p = prev1_ranks.get(sc, (None, None))[0]
+                # P0-09：dq5 严格按 3 官方会话差（rs5_pct(t) - rs5_pct(t-3)）计算，对齐 research/sector_native.py
+                p3_r5p = prev3_ranks.get(sc, (None, None))[0]
                 dq5 = (
-                    (r5p - p1_r5p) if (r5p is not None and p1_r5p is not None) else None
+                    (r5p - p3_r5p) if (r5p is not None and p3_r5p is not None) else None
                 )
 
-                p1_b = prev1_prims[sc].breadth if sc in prev1_prims else None
+                # P0-09：bd1 / bd3 / md3 严格按 M_t ∩ M_u 共同成员交集重算
                 bd1 = (
-                    (prim.breadth - p1_b)
-                    if (prim.breadth is not None and p1_b is not None)
+                    _common_member_delta(
+                        members_t=prim.members,
+                        obs_t=obs_by_day_sym[td],
+                        members_u=prev1_prims[sc].members,
+                        obs_u=obs_by_day_sym[prev1_td],
+                        field="ret1",
+                        conflict_count_t=day_conf.get(sc, 0),
+                        conflict_count_u=prev1_conf.get(sc, 0),
+                    )
+                    if (prev1_td is not None and sc in prev1_prims)
                     else None
                 )
-                p3_b = prev3_prims[sc].breadth if sc in prev3_prims else None
                 bd3 = (
-                    (prim.breadth - p3_b)
-                    if (prim.breadth is not None and p3_b is not None)
+                    _common_member_delta(
+                        members_t=prim.members,
+                        obs_t=obs_by_day_sym[td],
+                        members_u=prev3_prims[sc].members,
+                        obs_u=obs_by_day_sym[prev3_td],
+                        field="ret1",
+                        conflict_count_t=day_conf.get(sc, 0),
+                        conflict_count_u=prev3_conf.get(sc, 0),
+                    )
+                    if (prev3_td is not None and sc in prev3_prims)
                     else None
                 )
-                p3_m = prev3_prims[sc].ma20_width if sc in prev3_prims else None
                 md3 = (
-                    (prim.ma20_width - p3_m)
-                    if (prim.ma20_width is not None and p3_m is not None)
+                    _common_member_delta(
+                        members_t=prim.members,
+                        obs_t=obs_by_day_sym[td],
+                        members_u=prev3_prims[sc].members,
+                        obs_u=obs_by_day_sym[prev3_td],
+                        field="above_ma20",
+                        conflict_count_t=day_conf.get(sc, 0),
+                        conflict_count_u=prev3_conf.get(sc, 0),
+                    )
+                    if (prev3_td is not None and sc in prev3_prims)
                     else None
                 )
 
@@ -1580,34 +1871,71 @@ def build_sector_r03_and_loo(
                     ma20_delta3=md3,
                 )
                 qual_tier = qual["qual_tier"]
-                qual_tier_history[(td, lvl, sc)] = qual_tier
 
-                # 断点续算保护：<= prior_max_dt 的预热日仅回填 qual_tier_history，严禁重复推进已恢复的活跃篮子状态机；
-                # 例外：对于在 sec_max_dt < td <= prior_max_dt 已终态非活跃（FAILED/OUT 且 rearm_ready=False）的板块，
-                # 精确回放 pulse_raw==FALSE 导致的 rearm_ready 翻转，保证断点续算与全量连续跑 100% 等价。
+                # P2-08：按 §10.2 维护板块 2 日滞后展示成熟度，供 Rotation OUT 绑定 t-1 已接受态
+                key = (lvl, sc)
+                prev_disp_idx = sector_disp_last_idx.get(key)
+                disp_gap = (
+                    max(1, td_idx - prev_disp_idx)
+                    if (td_idx is not None and prev_disp_idx is not None)
+                    else 1
+                )
+                cur_disp = _advance_sector_display_maturity(
+                    qual=qual,
+                    dq5=dq5,
+                    prev=sector_disp_states.get(key),
+                    session_gap=disp_gap,
+                )
+                sector_disp_states[key] = cur_disp
+                if td_idx is not None:
+                    sector_disp_last_idx[key] = td_idx
+                disp_maturity_history[(td, lvl, sc)] = cur_disp.display_maturity
+
+                # P0-12 断点续算保护：
+                # - 已在 prior_baskets_df 覆盖至 last_td_pre 的板块：td <= last_td_pre 仅回填展示态历史；
+                # - 若某板块在 prior_max_dt 之前已终态或停止落盘（last_td_pre < td <= prior_max_dt），
+                #   无论 rearm_ready 为 False 还是 True，均须逐日精确回放至 prior_max_dt（含可能的重燃建篮与 market_age 推进），
+                #   确保与全量连续运行 100% 逐字段等价；从未入过 prior_baskets_df 的板块在 td <= prior_max_dt 跳过。
                 if prior_max_dt is not None and td <= prior_max_dt:
-                    key_pre = (lvl, sc)
-                    prev_st_pre = rot_steps.get(key_pre)
-                    last_td_pre = last_td_by_key.get(key_pre)
-                    if (
-                        key_pre not in active_baskets
-                        and prev_st_pre is not None
-                        and prev_st_pre.state in {"FAILED", "OUT"}
-                        and not prev_st_pre.rearm_ready
-                        and last_td_pre is not None
-                        and td > last_td_pre
-                    ):
-                        prev_idx_pre = last_idx_by_key.get(key_pre)
-                        gap_pre = (
-                            max(1, td_idx - prev_idx_pre)
-                            if (td_idx is not None and prev_idx_pre is not None)
-                            else 1
+                    last_td_pre = last_td_by_key.get(key)
+                    if last_td_pre is None or td <= last_td_pre:
+                        continue
+                    prev_st_pre = rot_steps.get(key)
+                    prev_idx_pre = last_idx_by_key.get(key)
+                    gap_pre = (
+                        max(1, td_idx - prev_idx_pre)
+                        if (td_idx is not None and prev_idx_pre is not None)
+                        else 1
+                    )
+                    t_m1_pre = (
+                        disp_maturity_history.get((prev1_td, lvl, sc))
+                        if prev1_td is not None
+                        else None
+                    )
+                    cur_bk_pre = active_baskets.get(key)
+                    if cur_bk_pre is not None:
+                        bm_pre = evaluate_r03_basket_followup(
+                            basket=cur_bk_pre,
+                            u_date=td,
+                            prev_date=prev1_td,
+                            sessions=sessions,
+                            sess_idx=sess_idx,
+                            obs_by_day_sym=obs_by_day_sym,
+                            breadth_delta1=bd1,
+                            top1_concentration=prim.top1_concentration,
                         )
-                        t_m1_pre = (
-                            qual_tier_history.get((prev1_td, lvl, sc))
-                            if prev1_td is not None
-                            else None
+                        replayed = step_r03_rotation_10step(
+                            prev_step=prev_st_pre,
+                            has_active_basket=True,
+                            t_minus_1_qual_tier=t_m1_pre,
+                            dq5=dq5,
+                            breadth_delta1=bd1,
+                            basket_metrics=bm_pre,
+                            session_gap=gap_pre,
                         )
+                        if replayed.state in {"FAILED", "OUT"}:
+                            active_baskets.pop(key, None)
+                    else:
                         replayed = step_r03_rotation_10step(
                             prev_step=prev_st_pre,
                             has_active_basket=False,
@@ -1617,14 +1945,56 @@ def build_sector_r03_and_loo(
                             basket_metrics=None,
                             session_gap=gap_pre,
                         )
-                        rot_steps[key_pre] = replayed
-                        last_td_by_key[key_pre] = td
-                        if td_idx is not None:
-                            last_idx_by_key[key_pre] = td_idx
+                        if replayed.state == "PULSE" and prev1_td is not None:
+                            prev_mems_p = sector_members_by_day_lvl.get(
+                                (prev1_td, lvl), {}
+                            ).get(sc, (sc, []))[1]
+                            eid_p = f"R03_{lvl}_{sc}_{td.strftime('%Y%m%d')}"
+                            nb_p, _ = create_r03_frozen_basket(
+                                event_id=eid_p,
+                                sector_level=lvl,
+                                sector_code=sc,
+                                t0_date=td,
+                                t0_minus_1_date=prev1_td,
+                                members_t0_minus_1=prev_mems_p,
+                                sessions=sessions,
+                                sess_idx=sess_idx,
+                                obs_by_day_sym=obs_by_day_sym,
+                            )
+                            if nb_p is not None:
+                                active_baskets[key] = nb_p
+                            else:
+                                replayed = RotationStepState(
+                                    state="UNKNOWN",
+                                    last_known_state=prev_st_pre.last_known_state
+                                    if prev_st_pre
+                                    else None,
+                                    eval_age=prev_st_pre.eval_age if prev_st_pre else 0,
+                                    market_age=(prev_st_pre.market_age + gap_pre)
+                                    if prev_st_pre
+                                    else 0,
+                                    accepted_once=bool(
+                                        prev_st_pre.accepted_once
+                                        if prev_st_pre
+                                        else False
+                                    ),
+                                    out_neg_streak=0,
+                                    prev_mature_true=False,
+                                    rearm_ready=bool(
+                                        prev_st_pre.rearm_ready if prev_st_pre else True
+                                    ),
+                                    last_dq5=None,
+                                    formation_r=None,
+                                    post_r=None,
+                                    reason="BIRTH_BASKET_CREATION_FAILED",
+                                )
+                    rot_steps[key] = replayed
+                    last_td_by_key[key] = td
+                    if td_idx is not None:
+                        last_idx_by_key[key] = td_idx
                     continue
 
                 # R03 10 步 Rotation（精确计算真实 session_gap，防止跨缺口误判 OUT / REACCELERATING）
-                key = (lvl, sc)
                 cur_basket = active_baskets.get(key)
                 prev_step = rot_steps.get(key)
                 prev_pushed_idx = last_idx_by_key.get(key)
@@ -1634,7 +2004,7 @@ def build_sector_r03_and_loo(
                     else 1
                 )
                 t_m1_tier = (
-                    qual_tier_history.get((prev1_td, lvl, sc))
+                    disp_maturity_history.get((prev1_td, lvl, sc))
                     if prev1_td is not None
                     else None
                 )
@@ -1699,17 +2069,24 @@ def build_sector_r03_and_loo(
                             emit_basket = new_basket
                             emit_active = True
                         else:
+                            # P2-08：建篮失败不抹零前态历史计数，亦不强行改写 rearm_ready
                             next_step = RotationStepState(
                                 state="UNKNOWN",
                                 last_known_state=prev_step.last_known_state
                                 if prev_step
                                 else None,
-                                eval_age=0,
-                                market_age=0,
-                                accepted_once=False,
+                                eval_age=prev_step.eval_age if prev_step else 0,
+                                market_age=(prev_step.market_age + sess_gap)
+                                if prev_step
+                                else 0,
+                                accepted_once=bool(
+                                    prev_step.accepted_once if prev_step else False
+                                ),
                                 out_neg_streak=0,
                                 prev_mature_true=False,
-                                rearm_ready=True,
+                                rearm_ready=bool(
+                                    prev_step.rearm_ready if prev_step else True
+                                ),
                                 last_dq5=None,
                                 formation_r=None,
                                 post_r=None,
@@ -1798,37 +2175,59 @@ def build_sector_r03_and_loo(
                             "excess_limit_up_ex_st": cm.get("excess_limit_up_ex_st"),
                             "commonality_lift": cm.get("commonality_lift"),
                             "commonality_lift_ex_st": cm.get("commonality_lift_ex_st"),
+                            "evolution_status": cm.get("evolution_status"),
                             "evolution_continued": cm.get("evolution_continued"),
                             "evolution_added": cm.get("evolution_added"),
                             "evolution_left": cm.get("evolution_left"),
                             "evolution_migrated_in": cm.get("evolution_migrated_in"),
                             "evolution_migrated_out": cm.get("evolution_migrated_out"),
                             "evolution_streak_days": cm.get("evolution_streak_days"),
+                            "evolution_continued_ex_st": cm.get(
+                                "evolution_continued_ex_st"
+                            ),
+                            "evolution_added_ex_st": cm.get("evolution_added_ex_st"),
+                            "evolution_left_ex_st": cm.get("evolution_left_ex_st"),
+                            "evolution_migrated_in_ex_st": cm.get(
+                                "evolution_migrated_in_ex_st"
+                            ),
+                            "evolution_migrated_out_ex_st": cm.get(
+                                "evolution_migrated_out_ex_st"
+                            ),
+                            "evolution_streak_days_ex_st": cm.get(
+                                "evolution_streak_days_ex_st"
+                            ),
                             "moneyflow_net_yuan": None,
                             "median_pe_ttm_pct5y": prim.median_pe_ttm_pct5y,
                         }
                     )
 
-        # 阶段 3：针对 L2 主战层计算逐股全相关日期（T / T-1 / T-3）真 LOO
+        # 阶段 3：针对 L2 主战层计算逐股全相关日期（T / T-3）真 LOO（含跨行业调仓剔竞争行业与 safety 过滤）
         if "L2" in sector_levels and (target_set is None or td in target_set):
             l2_prims = prims_by_day_lvl[(td, "L2")]
             l2_mems = sector_members_by_day_lvl[(td, "L2")]
             l2_conf = conflict_counts_by_day_lvl[(td, "L2")]
 
-            p1_l2_prims = prims_by_day_lvl.get((prev1_td, "L2"), {}) if prev1_td else {}
-            p1_l2_mems = (
-                sector_members_by_day_lvl.get((prev1_td, "L2"), {}) if prev1_td else {}
-            )
+            p3_l2_prims = prims_by_day_lvl.get((prev3_td, "L2"), {}) if prev3_td else {}
             p3_l2_mems = (
                 sector_members_by_day_lvl.get((prev3_td, "L2"), {}) if prev3_td else {}
             )
+            p3_l2_conf = (
+                conflict_counts_by_day_lvl.get((prev3_td, "L2"), {}) if prev3_td else {}
+            )
+            # 建立 T-3 反向归属映射，处理跨行业调仓时竞争行业同步剔除 sym
+            p3_sym_to_sec: dict[str, str] = {}
+            for p3_sc, (_, p3_ms) in p3_l2_mems.items():
+                for m_s in p3_ms:
+                    p3_sym_to_sec[m_s] = p3_sc
 
-            # 预先准备其余行业在 T 与 T-1 的 rs5 / rs20 列表（加速精确中秩重算）
+            # 排名池严格仅收录 safety=="TRUE" 的合格竞争行业
             other_rs5_t = {
                 sc_i: [
                     p.rs5
                     for sc_j, p in l2_prims.items()
-                    if sc_j != sc_i and p.rs5 is not None
+                    if sc_j != sc_i
+                    and p.safety["state"] == "TRUE"
+                    and p.rs5 is not None
                 ]
                 for sc_i in l2_prims
             }
@@ -1836,17 +2235,16 @@ def build_sector_r03_and_loo(
                 sc_i: [
                     p.rs20
                     for sc_j, p in l2_prims.items()
-                    if sc_j != sc_i and p.rs20 is not None
+                    if sc_j != sc_i
+                    and p.safety["state"] == "TRUE"
+                    and p.rs20 is not None
                 ]
                 for sc_i in l2_prims
             }
-            other_rs5_p1 = {
-                sc_i: [
-                    p.rs5
-                    for sc_j, p in p1_l2_prims.items()
-                    if sc_j != sc_i and p.rs5 is not None
-                ]
-                for sc_i in l2_prims
+            p3_safe_rs5_by_sc = {
+                sc_j: p.rs5
+                for sc_j, p in p3_l2_prims.items()
+                if p.safety["state"] == "TRUE" and p.rs5 is not None
             }
 
             for sc, (sn, mems) in sorted(l2_mems.items()):
@@ -1862,62 +2260,110 @@ def build_sector_r03_and_loo(
                         conflict_count=l2_conf.get(sc, 0),
                         exclude_symbol=sym,
                     )
-                    loo_r5p = (
-                        _midrank_percentile(other_rs5_t[sc] + [loo_t.rs5], loo_t.rs5)
-                        if loo_t.rs5 is not None
-                        else None
-                    )
-                    loo_r20p = (
-                        _midrank_percentile(other_rs20_t[sc] + [loo_t.rs20], loo_t.rs20)
-                        if loo_t.rs20 is not None
-                        else None
-                    )
+                    if loo_t.safety["state"] == "TRUE":
+                        loo_r5p = (
+                            _midrank_percentile(
+                                other_rs5_t[sc] + [loo_t.rs5], loo_t.rs5
+                            )
+                            if loo_t.rs5 is not None
+                            else None
+                        )
+                        loo_r20p = (
+                            _midrank_percentile(
+                                other_rs20_t[sc] + [loo_t.rs20], loo_t.rs20
+                            )
+                            if loo_t.rs20 is not None
+                            else None
+                        )
+                    else:
+                        loo_r5p = None
+                        loo_r20p = None
 
-                    # T-1 日同时剔除 sym 重算 rs5_pct
+                    # P0-09 & P1-14：T-3 日全相关行业同步剔除 sym 重算 rs5_pct -> dq5（3 会话差）
                     loo_dq5: float | None = None
                     if (
-                        prev1_td is not None
-                        and sc in p1_l2_mems
+                        prev3_td is not None
+                        and sc in p3_l2_mems
                         and loo_r5p is not None
                     ):
-                        p1_sn, p1_m = p1_l2_mems[sc]
-                        loo_p1 = _compute_sector_primitives(
-                            trade_date=prev1_td,
-                            sector_level="L2",
-                            sector_code=sc,
-                            sector_name=p1_sn,
-                            members=p1_m,
-                            obs_by_sym=obs_by_day_sym[prev1_td],
-                            exclude_symbol=sym,
-                        )
-                        if loo_p1.rs5 is not None:
-                            loo_p1_r5p = _midrank_percentile(
-                                other_rs5_p1[sc] + [loo_p1.rs5], loo_p1.rs5
+                        p3_sn, p3_m = p3_l2_mems[sc]
+                        p3_owner = p3_sym_to_sec.get(sym)
+                        if p3_owner == sc:
+                            loo_p3 = _compute_sector_primitives(
+                                trade_date=prev3_td,
+                                sector_level="L2",
+                                sector_code=sc,
+                                sector_name=p3_sn,
+                                members=p3_m,
+                                obs_by_sym=obs_by_day_sym[prev3_td],
+                                conflict_count=p3_l2_conf.get(sc, 0),
+                                exclude_symbol=sym,
                             )
-                            if loo_p1_r5p is not None:
-                                loo_dq5 = loo_r5p - loo_p1_r5p
+                            peer_p3_rs5 = [
+                                v for k_j, v in p3_safe_rs5_by_sc.items() if k_j != sc
+                            ]
+                        elif p3_owner is not None and p3_owner in p3_l2_mems:
+                            # 跨行业调仓：T-3 日 sym 属于竞争行业 p3_owner，必须从竞争行业剔除 sym 重算竞争池
+                            loo_p3 = p3_l2_prims[sc]
+                            comp_sn, comp_m = p3_l2_mems[p3_owner]
+                            comp_loo = _compute_sector_primitives(
+                                trade_date=prev3_td,
+                                sector_level="L2",
+                                sector_code=p3_owner,
+                                sector_name=comp_sn,
+                                members=comp_m,
+                                obs_by_sym=obs_by_day_sym[prev3_td],
+                                conflict_count=p3_l2_conf.get(p3_owner, 0),
+                                exclude_symbol=sym,
+                            )
+                            peer_p3_rs5 = [
+                                v
+                                for k_j, v in p3_safe_rs5_by_sc.items()
+                                if k_j != sc and k_j != p3_owner
+                            ]
+                            if (
+                                comp_loo.safety["state"] == "TRUE"
+                                and comp_loo.rs5 is not None
+                            ):
+                                peer_p3_rs5.append(comp_loo.rs5)
+                        else:
+                            loo_p3 = p3_l2_prims[sc]
+                            peer_p3_rs5 = [
+                                v for k_j, v in p3_safe_rs5_by_sc.items() if k_j != sc
+                            ]
 
-                    # T-3 日同时剔除 sym 重算 breadth_delta3 与 ma20_delta3
+                        if loo_p3.safety["state"] == "TRUE" and loo_p3.rs5 is not None:
+                            loo_p3_r5p = _midrank_percentile(
+                                peer_p3_rs5 + [loo_p3.rs5], loo_p3.rs5
+                            )
+                            if loo_p3_r5p is not None:
+                                loo_dq5 = loo_r5p - loo_p3_r5p
+
+                    # T-3 日在 (M_t \ {sym}) ∩ (M_{t-3} \ {sym}) 共同成员交集上重算 bd3 / md3
                     loo_bd3: float | None = None
                     loo_md3: float | None = None
                     if prev3_td is not None and sc in p3_l2_mems:
-                        p3_sn, p3_m = p3_l2_mems[sc]
-                        loo_p3 = _compute_sector_primitives(
-                            trade_date=prev3_td,
-                            sector_level="L2",
-                            sector_code=sc,
-                            sector_name=p3_sn,
-                            members=p3_m,
-                            obs_by_sym=obs_by_day_sym[prev3_td],
+                        _, p3_m = p3_l2_mems[sc]
+                        loo_bd3 = _common_member_delta(
+                            members_t=mems,
+                            obs_t=obs_by_day_sym[td],
+                            members_u=p3_m,
+                            obs_u=obs_by_day_sym[prev3_td],
+                            field="ret1",
+                            conflict_count_t=l2_conf.get(sc, 0),
+                            conflict_count_u=p3_l2_conf.get(sc, 0),
                             exclude_symbol=sym,
                         )
-                        if loo_t.breadth is not None and loo_p3.breadth is not None:
-                            loo_bd3 = loo_t.breadth - loo_p3.breadth
-                        if (
-                            loo_t.ma20_width is not None
-                            and loo_p3.ma20_width is not None
-                        ):
-                            loo_md3 = loo_t.ma20_width - loo_p3.ma20_width
+                        loo_md3 = _common_member_delta(
+                            members_t=mems,
+                            obs_t=obs_by_day_sym[td],
+                            members_u=p3_m,
+                            obs_u=obs_by_day_sym[prev3_td],
+                            field="above_ma20",
+                            conflict_count_t=l2_conf.get(sc, 0),
+                            conflict_count_u=p3_l2_conf.get(sc, 0),
+                            exclude_symbol=sym,
+                        )
 
                     loo_qual = evaluate_three_tier_qualification(
                         prim=loo_t,

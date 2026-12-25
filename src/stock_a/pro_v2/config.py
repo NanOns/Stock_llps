@@ -51,6 +51,8 @@ class RegimeCalendarContract:
     dividend_start: date
     market_daily_start: date
     formal_research_start: date
+    star_board_effective: date
+    gem_registration_effective: date
     registration_main_board_effective: date
     stamp_duty_halved_effective: date
     hsgt_net_buy_discontinued_effective: date
@@ -197,6 +199,12 @@ def load_regime_calendar_contract(config_root: Path) -> RegimeCalendarContract:
         ),
         formal_research_start=_parse_iso_date(
             ini.get("formal_research_start"), "formal_research_start"
+        ),
+        star_board_effective=_parse_iso_date(
+            ev.get("star_board_effective"), "star_board_effective"
+        ),
+        gem_registration_effective=_parse_iso_date(
+            ev.get("gem_registration_effective"), "gem_registration_effective"
         ),
         registration_main_board_effective=_parse_iso_date(
             ev.get("registration_main_board_effective"),

@@ -56,15 +56,34 @@ from stock_a.pro_v2.compute.d2_lifecycle_engine import (
     restore_d2_states_from_polars_df,
     select_primary_episode,
 )
+from stock_a.pro_v2.compute.profile_gates import (
+    classify_profile_extension,
+    evaluate_stock_d2_qualifications,
+    generate_sector_radar_rows_for_day,
+)
+from stock_a.pro_v2.compute.radar_near_miss import (
+    BREAKOUT_ATR_TOLERANCE_FACTOR,
+    NEAR_MISS_CONTRACT,
+    NEAR_MISS_TOLERANCES,
+    RADAR_CONTRACT,
+    RADAR_PRIMARY_PRIORITY,
+    RISK_LEVELS,
+    RISK_RANKS,
+    NearMissPathInput,
+    NearMissRecord,
+    RadarEventRecord,
+    SoftPredicateCheck,
+    cap_radar_board_events,
+    evaluate_near_miss_paths,
+    generate_stock_radar_events_for_day,
+)
+from stock_a.pro_v2.compute.thresholds import (
+    LIMIT_ACTIVE_OBSERVATION_SESSIONS,
+)
 from stock_a.pro_v2.lake.schemas import create_empty_polars_df, sanitize_df
 
 RISK_CONTRACT = "PRO_V2_STOCK_RISK_R2"
 PRIORITY_CONTRACT = "PRO_V2_PRIORITY_V1_R1"
-RADAR_CONTRACT = "PRO_V2_RADAR_EVENTS_R1"
-NEAR_MISS_CONTRACT = "PRO_V2_NEAR_MISS_R1"
-
-RISK_LEVELS: tuple[str, ...] = ("LOW", "MEDIUM", "HIGH", "EXTREME")
-RISK_RANKS: dict[str, int] = {lvl: idx for idx, lvl in enumerate(RISK_LEVELS)}
 ACUTE_LEVELS: tuple[str, ...] = ("NONE", "MODERATE", "SEVERE")
 ACUTE_REASON_ENUM: tuple[str, ...] = (
     "CLOSE_LIMIT_DOWN",
@@ -91,27 +110,6 @@ STRUCTURE_RANK_NAMES: dict[int, str] = {
     3: "HELD_CONFIRMED",
     4: "ACCEPTED",
 }
-RADAR_PRIMARY_PRIORITY: tuple[str, ...] = (
-    "INVALIDATED",
-    "EXPIRED",
-    "EXITED",
-    "WEAKENED",
-    "UPGRADED",
-    "REENTERED",
-    "FIRST_ENROLLED",
-    "RISK_WORSENED",
-    "RISK_IMPROVED",
-)
-NEAR_MISS_TOLERANCES: dict[str, Fraction] = {
-    "clv": Fraction(5, 100),
-    "amr_lower": Fraction(1, 10),
-    "amr_upper": Fraction(1, 10),
-    "rps_pp": Fraction(1, 1),
-    "pb_drawdown_lower": Fraction(1, 100),
-    "pb_drawdown_upper": Fraction(1, 100),
-    "pb_contraction": Fraction(5, 100),
-}
-BREAKOUT_ATR_TOLERANCE_FACTOR = Fraction(1, 10)
 
 # 急性冲击精确分数阈值
 _MAIN_DROP_THR = Fraction(-7, 100)
@@ -147,6 +145,18 @@ def _tri_bool_or(*vals: bool | None) -> bool | None:
     if all(v is False for v in vals):
         return False
     return None
+
+
+def _normalize_limit_status(status: str | None) -> str | None:
+    """统一限价枚举：兼容 limit_commonality_engine（NO_LIMIT_REGIME/SUSPENDED）与旧核（NA_NO_PRICE_LIMIT/NA_SUSPENDED）。"""
+    if status is None:
+        return None
+    s = str(status).strip().upper()
+    if s == "NO_LIMIT_REGIME":
+        return "NA_NO_PRICE_LIMIT"
+    if s == "SUSPENDED":
+        return "NA_SUSPENDED"
+    return s
 
 
 # ---------- 五维量价风险 R2 ----------
@@ -221,8 +231,9 @@ def evaluate_acute_shock(
     raw_amount: Fraction | None = None,
 ) -> AcuteShockResult:
     """按 R2 合同计算 3 重度 + 4 中度当日急性量价冲击（纯函数、三态外包络）。"""
-    if bar_state == "SUSPENDED" or limit_status == "NA_SUSPENDED":
-        if bar_state == "ACTUAL" and limit_status == "NA_SUSPENDED":
+    norm_limit_status = _normalize_limit_status(limit_status)
+    if bar_state == "SUSPENDED" or norm_limit_status == "NA_SUSPENDED":
+        if bar_state == "ACTUAL" and norm_limit_status == "NA_SUSPENDED":
             raise ValueError("当日交易状态正常却标 NA_SUSPENDED，来源事实矛盾")
         return AcuteShockResult(
             quality="NOT_APPLICABLE",
@@ -269,8 +280,8 @@ def evaluate_acute_shock(
     clv_le_30 = (clv <= _OW_CLV_THR) if clv is not None else None
     pb_ge_7 = (pb_high >= _LIMIT_FAIL_PB_THR) if pb_high is not None else None
 
-    no_limit = limit_status == "NA_NO_PRICE_LIMIT"
-    limit_ok = limit_status == "ASSESSABLE" and limit_quality in {
+    no_limit = norm_limit_status == "NA_NO_PRICE_LIMIT"
+    limit_ok = norm_limit_status == "ASSESSABLE" and limit_quality in {
         "VERIFIED_RAW_NON_PIT",
         "OBSERVED",
     }
@@ -481,14 +492,15 @@ def evaluate_exposure_flags(
     else:
         checks["RESUMED_FROM_SUSPENSION"] = None
 
-    if limit_status == "NA_NO_PRICE_LIMIT":
+    norm_limit_status = _normalize_limit_status(limit_status)
+    if norm_limit_status == "NA_NO_PRICE_LIMIT":
         checks["IPO_NO_PRICE_LIMIT"] = True
-    elif limit_status in {"ASSESSABLE", "NA_SUSPENDED"}:
+    elif norm_limit_status in {"ASSESSABLE", "NA_SUSPENDED"}:
         checks["IPO_NO_PRICE_LIMIT"] = False
     else:
         checks["IPO_NO_PRICE_LIMIT"] = None
 
-    if bar_state == "SUSPENDED" or limit_status == "NA_SUSPENDED":
+    if bar_state == "SUSPENDED" or norm_limit_status == "NA_SUSPENDED":
         checks["UNFILLED_GAP_DOWN"] = False
     else:
         gap_le = (
@@ -886,462 +898,45 @@ def evaluate_stock_priority(
     )
 
 
-# ---------- Radar 与 Near-Miss ----------
+# Radar 与 Near-Miss 纯计算已拆分至 radar_near_miss.py 并由本模块完整重导出
 
 
-@dataclass(frozen=True)
-class RadarEventRecord:
-    trade_date: date
-    entity_type: str  # STOCK / SECTOR
-    entity_id: str
-    event_type: str
-    episode_id: str | None
-    event_id: str | None
-    scenario: str
-    is_primary_event: bool
-    priority_group: int  # 0=RANKABLE, 1=EXCLUDED, 2=UNKNOWN
-    priority_rank: int | None
-    why_now: str
-    waiting_for: str
-    invalid_if: str
-    annotations: tuple[str, ...]
-    risk_level: str | None
-    risk_lower_bound: str | None
-    risk_upper_bound: str | None
-    risk_primary_reason: str | None
-    exposure_flags: tuple[str, ...]
-    exposure_quality: str
-    priority_sort_key: tuple[Any, ...] | None = None
-
-
-@dataclass(frozen=True)
-class SoftPredicateCheck:
-    predicate_id: str
-    soft_kind: str
-    actual: Fraction | None
-    threshold: Fraction | None
-    operator: str  # ">=", ">", "<=", "<"
-    atr_today: Fraction | None = None
-
-
-@dataclass(frozen=True)
-class NearMissPathInput:
-    trade_date: date
-    ts_code: str
-    scenario: str
-    path_id: str
-    parent_episode_id: str | None
-    peak_id: str | None
-    common_safety_gates: tuple[str, ...]
-    hard_gates: tuple[str, ...]
-    raw_matched: str  # TRUE / FALSE / UNKNOWN
-    soft_predicates: tuple[SoftPredicateCheck, ...]
-    emergence_rank: int | None
-    rps5_delta3_pp: Fraction | None
-
-
-@dataclass(frozen=True)
-class NearMissRecord:
-    trade_date: date
-    ts_code: str
-    scenario: str
-    path_id: str
-    parent_episode_id: str | None
-    peak_id: str | None
-    failed_predicate_id: str
-    soft_kind: str
-    actual_value: Fraction
-    threshold_value: Fraction
-    operator: str
-    distance: Fraction
-    tolerance: Fraction
-    normalized_distance: Fraction
-    emergence_rank: int
-    rps5_delta3_pp: Fraction | None
-    sort_key: tuple[Any, ...]
-
-
-def evaluate_near_miss_paths(
-    paths: Sequence[NearMissPathInput],
-) -> list[NearMissRecord]:
-    """按 §11.7 评估具名场景路径 Near-Miss：硬门全通、恰 1 个软谓词失败且 distance <= tolerance。"""
-    records: list[NearMissRecord] = []
-    scen_order = {name: idx for idx, name in enumerate(D0_SCENARIOS)}
-    for p in paths:
-        if p.scenario not in scen_order or p.raw_matched != "FALSE":
-            continue
-        if any(g != "TRUE" for g in p.common_safety_gates) or any(
-            g != "TRUE" for g in p.hard_gates
-        ):
-            continue
-        deduped: list[SoftPredicateCheck] = []
-        seen: set[str] = set()
-        for sp in p.soft_predicates:
-            if sp.predicate_id not in seen:
-                seen.add(sp.predicate_id)
-                deduped.append(sp)
-        if not deduped:
-            continue
-        incomplete = False
-        failed: list[
-            tuple[SoftPredicateCheck, Fraction, Fraction, Fraction, Fraction]
-        ] = []
-        for sp in deduped:
-            if sp.soft_kind in NEAR_MISS_TOLERANCES:
-                tol: Fraction | None = NEAR_MISS_TOLERANCES[sp.soft_kind]
-            elif sp.soft_kind == "breakout_price":
-                tol = (
-                    BREAKOUT_ATR_TOLERANCE_FACTOR * sp.atr_today
-                    if (sp.atr_today is not None and sp.atr_today > 0)
-                    else None
-                )
-            else:
-                raise ValueError(f"未注册软谓词类型: {sp.soft_kind!r}")
-            if tol is None or sp.actual is None or sp.threshold is None:
-                incomplete = True
-                break
-            if sp.operator == ">=":
-                ok = sp.actual >= sp.threshold
-                dist = Fraction(0) if ok else sp.threshold - sp.actual
-            elif sp.operator == ">":
-                ok = sp.actual > sp.threshold
-                dist = Fraction(0) if ok else sp.threshold - sp.actual
-            elif sp.operator == "<=":
-                ok = sp.actual <= sp.threshold
-                dist = Fraction(0) if ok else sp.actual - sp.threshold
-            elif sp.operator == "<":
-                ok = sp.actual < sp.threshold
-                dist = Fraction(0) if ok else sp.actual - sp.threshold
-            else:
-                raise ValueError(f"不支持比较运算符: {sp.operator!r}")
-            if not ok:
-                failed.append((sp, sp.actual, sp.threshold, dist, tol))
-        if incomplete or len(failed) != 1:
-            continue
-        sp, act, thr, dist, tol = failed[0]
-        if dist > tol:
-            continue
-        norm_dist = dist / tol
-        e_rk = p.emergence_rank if p.emergence_rank is not None else -1
-        d3 = p.rps5_delta3_pp if p.rps5_delta3_pp is not None else Fraction(-1000)
-        s_key = (
-            norm_dist,
-            scen_order[p.scenario],
-            -e_rk,
-            -d3,
-            p.ts_code,
-            p.parent_episode_id or "",
-            p.peak_id or "",
-            p.path_id,
-        )
-        records.append(
-            NearMissRecord(
-                trade_date=p.trade_date,
-                ts_code=p.ts_code,
-                scenario=p.scenario,
-                path_id=p.path_id,
-                parent_episode_id=p.parent_episode_id,
-                peak_id=p.peak_id,
-                failed_predicate_id=sp.predicate_id,
-                soft_kind=sp.soft_kind,
-                actual_value=act,
-                threshold_value=thr,
-                operator=sp.operator,
-                distance=dist,
-                tolerance=tol,
-                normalized_distance=norm_dist,
-                emergence_rank=e_rk,
-                rps5_delta3_pp=p.rps5_delta3_pp,
-                sort_key=s_key,
-            )
-        )
-    records.sort(key=lambda r: r.sort_key)
-    return records
-
-
-def _radar_texts(
-    event_type: str,
-    scenario: str,
-    display_maturity: str,
-    curr_risk: StockRiskResult | None,
-    prior_risk: StockRiskResult | None,
-) -> tuple[str, str, str]:
-    if event_type == "INVALIDATED":
-        return (
-            f"当前episode({scenario})触发冻结失效线或关联支撑硬破坏。",
-            "终态已失效，等待后续合法新事件重新入组。",
-            "已触发硬失效终态。",
-        )
-    if event_type == "EXPIRED":
-        return (
-            f"当前episode({scenario})连续无已证改善达到到期上限。",
-            "已到期退出，等待新上升沿或新正式事件重入。",
-            "已触发到期退出终态。",
-        )
-    if event_type == "EXITED":
-        return (
-            f"当前episode({scenario})连续降级达到退出条件。",
-            "已正常退出，等待后续新匹配重新入组。",
-            "已触发正常退出终态。",
-        )
-    if event_type == "WEAKENED":
-        return (
-            f"当前episode({scenario})成熟度确认下调至{display_maturity}。",
-            "等待价格重回均线/支撑或指标恢复改善。",
-            "若跌破冻结失效线或继续降级至NONE则退出。",
-        )
-    if event_type == "UPGRADED":
-        return (
-            f"当前episode({scenario})成熟度升级至{display_maturity}。",
-            "观察量价延续及关联支撑确认/接受。",
-            "若跌破冻结失效线或关联支撑硬破坏则失效。",
-        )
-    if event_type == "REENTERED":
-        return (
-            f"已证退出后出现新合格信号({scenario})，建立带父谱系的新episode。",
-            "等待后续会话量价与结构进一步确认。",
-            "若跌破新冻结失效线或关联支撑硬破坏则失效。",
-        )
-    if event_type == "FIRST_ENROLLED":
-        return (
-            f"首次由无匹配转为合格({scenario})并建立episode。",
-            "等待后续会话推进结构确认与改善验证。",
-            "若跌破冻结失效线或持续无改善到期则退出。",
-        )
-    if event_type == "RISK_WORSENED":
-        p_lvl = prior_risk.level if prior_risk else "UNKNOWN"
-        c_lvl = curr_risk.level if curr_risk else "UNKNOWN"
-        return (
-            f"同规则可比条件下风险由{p_lvl}升至{c_lvl}。",
-            "等待价格损伤修复或extension回落。",
-            "若触发当前episode失效或关联支撑硬破坏则风险升至EXTREME。",
-        )
-    if event_type == "RISK_IMPROVED":
-        p_lvl = prior_risk.level if prior_risk else "UNKNOWN"
-        c_lvl = curr_risk.level if curr_risk else "UNKNOWN"
-        return (
-            f"同规则可比条件下风险由{p_lvl}降至{c_lvl}。",
-            "维持当前结构与风险控制。",
-            "若再出现价格损伤、高extension或支撑轻破则风险回升。",
-        )
-    return ("研究状态发生变化。", "继续按日历会话观察。", "若触发失效条件则终止。")
-
-
-def generate_stock_radar_events_for_day(
+def _classify_extension_from_bias(
+    bias20_atr: float | None,
     *,
-    trade_date: date,
-    ts_code: str,
-    all_current_states: Sequence[D2EpisodeState],
-    primary_state: D2EpisodeState | None,
-    prior_primary_id: str | None,
-    current_primary_id: str | None,
-    current_risk: StockRiskResult,
-    prior_risk: StockRiskResult | None,
-    exposure: ExposureResult,
-    priority_result: PriorityResult,
-    priority_rank: int | None,
-    is_first_observation: bool,
-) -> list[RadarEventRecord]:
-    annotations: list[str] = []
-    if is_first_observation:
-        annotations.append("FIRST_OBSERVED")
+    ret5: Any = None,
+    atr20: Any = None,
+    hfq_close: Any = None,
+    amount_ratio20: Any = None,
+    ret1: Any = None,
+) -> str:
+    """按 PROFILE_EXTENSION_R1 冻结四档与放量滞涨判定计算 extension（兼容单参调用）。"""
     if (
-        not is_first_observation
-        and prior_primary_id is not None
-        and current_primary_id is not None
-        and prior_primary_id != current_primary_id
+        ret5 is None
+        and atr20 is None
+        and hfq_close is None
+        and amount_ratio20 is None
+        and ret1 is None
     ):
-        annotations.append("SELECTION_CHANGED")
-    if (
-        not is_first_observation
-        and "SELECTION_CHANGED" not in annotations
-        and prior_risk is not None
-        and prior_risk.quality == "UNKNOWN_DATA"
-        and current_risk.quality == "OBSERVED"
-    ):
-        annotations.append("BECAME_KNOWN")
-    ann_tuple = tuple(dict.fromkeys(annotations))
-
-    p_group = (
-        0
-        if priority_result.status == "RANKABLE"
-        else 1
-        if priority_result.status == "EXCLUDED"
-        else 2
+        # 仅给 bias20_atr 时仍严守 >=4 EXTREME / >=3 HIGH / >=2 MEDIUM / LOW 四档
+        bias = to_fraction(bias20_atr)
+        if bias is None:
+            return "UNKNOWN"
+        if bias >= Fraction(4, 1):
+            return "EXTREME"
+        if bias >= Fraction(3, 1):
+            return "HIGH"
+        if bias >= Fraction(2, 1):
+            return "MEDIUM"
+        return "LOW"
+    return classify_profile_extension(
+        bias20_atr=bias20_atr,
+        ret5=ret5,
+        atr20=atr20,
+        hfq_close=hfq_close,
+        amount_ratio20=amount_ratio20,
+        ret1=ret1,
     )
-    order_map = {name: idx for idx, name in enumerate(RADAR_PRIMARY_PRIORITY)}
-    raw_events: list[RadarEventRecord] = []
-    seen: set[tuple[str | None, str]] = set()
-
-    for st in all_current_states:
-        trs = list(st.transitions)
-        if st.exit_date == trade_date and st.termination_reason in {
-            "INVALIDATED",
-            "EXPIRED",
-            "EXITED",
-        }:
-            if st.termination_reason not in trs:
-                trs.append(st.termination_reason)
-        for tr in trs:
-            if tr not in order_map:
-                continue
-            if (
-                tr == "FIRST_ENROLLED"
-                and is_first_observation
-                and st.episode_class != "FORMAL"
-            ):
-                continue
-            key = (st.episode_id, tr)
-            if key in seen:
-                continue
-            seen.add(key)
-            why, wait, inv = _radar_texts(
-                tr, st.scenario, st.display_maturity, current_risk, prior_risk
-            )
-            raw_events.append(
-                RadarEventRecord(
-                    trade_date=trade_date,
-                    entity_type="STOCK",
-                    entity_id=ts_code,
-                    event_type=tr,
-                    episode_id=st.episode_id,
-                    event_id=st.event_id,
-                    scenario=st.scenario,
-                    is_primary_event=False,
-                    priority_group=p_group,
-                    priority_rank=priority_rank,
-                    why_now=why,
-                    waiting_for=wait,
-                    invalid_if=inv,
-                    annotations=ann_tuple,
-                    risk_level=current_risk.level,
-                    risk_lower_bound=current_risk.lower_bound,
-                    risk_upper_bound=current_risk.upper_bound,
-                    risk_primary_reason=current_risk.primary_reason,
-                    exposure_flags=exposure.confirmed_flags,
-                    exposure_quality=exposure.quality,
-                    priority_sort_key=priority_result.sort_key,
-                )
-            )
-
-    risk_comp = (
-        not is_first_observation
-        and "SELECTION_CHANGED" not in ann_tuple
-        and prior_risk is not None
-        and prior_risk.contract == current_risk.contract
-        and prior_risk.quality == "OBSERVED"
-        and current_risk.quality == "OBSERVED"
-        and prior_risk.level is not None
-        and current_risk.level is not None
-        and prior_risk.structure_na == current_risk.structure_na
-        and prior_risk.support_na == current_risk.support_na
-        and prior_risk.acute_shock_na == current_risk.acute_shock_na
-    )
-    if risk_comp:
-        assert (
-            prior_risk is not None
-            and prior_risk.level is not None
-            and current_risk.level is not None
-        )
-        pr_rk = RISK_RANKS[prior_risk.level]
-        cr_rk = RISK_RANKS[current_risk.level]
-        r_ev = (
-            "RISK_WORSENED"
-            if cr_rk > pr_rk
-            else "RISK_IMPROVED"
-            if cr_rk < pr_rk
-            else None
-        )
-        if r_ev is not None and (current_primary_id, r_ev) not in seen:
-            seen.add((current_primary_id, r_ev))
-            scen = primary_state.scenario if primary_state else "NONE"
-            disp = primary_state.display_maturity if primary_state else "NONE"
-            why, wait, inv = _radar_texts(r_ev, scen, disp, current_risk, prior_risk)
-            raw_events.append(
-                RadarEventRecord(
-                    trade_date=trade_date,
-                    entity_type="STOCK",
-                    entity_id=ts_code,
-                    event_type=r_ev,
-                    episode_id=current_primary_id,
-                    event_id=primary_state.event_id if primary_state else None,
-                    scenario=scen,
-                    is_primary_event=False,
-                    priority_group=p_group,
-                    priority_rank=priority_rank,
-                    why_now=why,
-                    waiting_for=wait,
-                    invalid_if=inv,
-                    annotations=ann_tuple,
-                    risk_level=current_risk.level,
-                    risk_lower_bound=current_risk.lower_bound,
-                    risk_upper_bound=current_risk.upper_bound,
-                    risk_primary_reason=current_risk.primary_reason,
-                    exposure_flags=exposure.confirmed_flags,
-                    exposure_quality=exposure.quality,
-                    priority_sort_key=priority_result.sort_key,
-                )
-            )
-
-    raw_events.sort(
-        key=lambda ev: (
-            order_map.get(ev.event_type, len(RADAR_PRIMARY_PRIORITY)),
-            ev.priority_group,
-            ev.priority_sort_key if ev.priority_sort_key is not None else (),
-            ev.entity_id,
-            ev.episode_id or "",
-            ev.event_id or "",
-        )
-    )
-    return [
-        replace(ev, is_primary_event=(idx == 0)) for idx, ev in enumerate(raw_events)
-    ]
-
-
-def cap_radar_board_events(
-    events: Sequence[RadarEventRecord],
-    *,
-    max_sectors: int = 15,
-    max_stocks: int = 30,
-) -> tuple[list[RadarEventRecord], list[RadarEventRecord]]:
-    """按首页/看板配额严格截断：独立板块 <= 15、独立个股 <= 30（保持主展示优先序）。"""
-    order_map = {name: idx for idx, name in enumerate(RADAR_PRIMARY_PRIORITY)}
-    sorted_all = sorted(
-        events,
-        key=lambda ev: (
-            order_map.get(ev.event_type, len(RADAR_PRIMARY_PRIORITY)),
-            ev.priority_group,
-            ev.priority_rank if ev.priority_rank is not None else 10**9,
-            ev.entity_id,
-        ),
-    )
-    sec_out: list[RadarEventRecord] = []
-    stk_out: list[RadarEventRecord] = []
-    seen_sec: set[str] = set()
-    seen_stk: set[str] = set()
-    for ev in sorted_all:
-        if ev.entity_type == "SECTOR":
-            if ev.entity_id not in seen_sec and len(seen_sec) < max_sectors:
-                seen_sec.add(ev.entity_id)
-                sec_out.append(ev)
-        else:
-            if ev.entity_id not in seen_stk and len(seen_stk) < max_stocks:
-                seen_stk.add(ev.entity_id)
-                stk_out.append(ev)
-    return sec_out, stk_out
-
-
-def _classify_extension_from_bias(bias20_atr: float | None) -> str:
-    """将 bias20_atr 映射为四档 extension（LOW / MEDIUM / HIGH / EXTREME / UNKNOWN）。"""
-    if bias20_atr is None or not (bias20_atr == bias20_atr):
-        return "UNKNOWN"
-    if bias20_atr >= 3.0:
-        return "EXTREME"
-    if bias20_atr >= 2.0:
-        return "HIGH"
-    if bias20_atr >= 1.2:
-        return "MEDIUM"
-    return "LOW"
 
 
 # ---------- 端到端 D0 -> D1 -> D2 -> Risk/Priority/Radar/Near-Miss 编排 ----------
@@ -1355,8 +950,10 @@ def run_d0_d1_d2_risk_priority_pipeline(
     daily_limit_states_df: pl.DataFrame | None,
     stock_loo_df: pl.DataFrame | None,
     trade_cal_df: pl.DataFrame,
+    sector_metrics_df: pl.DataFrame | None = None,
     prior_d1_anchors_df: pl.DataFrame | None = None,
     prior_d2_states_df: pl.DataFrame | None = None,
+    prior_cross_section_df: pl.DataFrame | None = None,
     target_dates: Sequence[date] | None = None,
     rules: D2Rules = DEFAULT_D2_RULES,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
@@ -1372,9 +969,16 @@ def run_d0_d1_d2_risk_priority_pipeline(
             create_empty_polars_df("stock_near_miss"),
         )
 
-    # 1. 官方交易日历序号映射
+    # 1. 官方交易日历序号映射（显滤 SSE）
+    cal_src = trade_cal_df
+    if "exchange" in cal_src.columns:
+        sse_cal = cal_src.filter(
+            pl.col("exchange").cast(pl.String).str.to_uppercase() == "SSE"
+        )
+        if not sse_cal.is_empty():
+            cal_src = sse_cal
     cal = (
-        trade_cal_df.filter(pl.col("is_open") == 1)
+        cal_src.filter(pl.col("is_open") == 1)
         .select(pl.col("trade_date").unique().sort())
         .to_series()
         .to_list()
@@ -1382,7 +986,44 @@ def run_d0_d1_d2_risk_priority_pipeline(
     date_to_ord = {d: idx for idx, d in enumerate(cal)}
     ord_to_date = {idx: d for idx, d in enumerate(cal)}
 
-    # 2. 按股索引行情与扩展截面（P0-11：仅投影实际消费的少数列，彻底消除 39/59 键全宽字典 OOM）
+    # 提前确定待推进交易日列表与历史前态，以便增量模式按真实所需日期窗口精准切片 pf/ext/lim/loo（P1-B）
+    all_cs_dates = sorted(cross_section_df["trade_date"].unique().to_list())
+    run_dates = (
+        sorted([d for d in target_dates if d in date_to_ord])
+        if target_dates is not None
+        else [d for d in all_cs_dates if d in date_to_ord]
+    )
+    if not run_dates:
+        return (
+            cross_section_df,
+            create_empty_polars_df("d1_structure_anchors"),
+            create_empty_polars_df("d2_episode_state"),
+            create_empty_polars_df("stock_radar_events"),
+            create_empty_polars_df("stock_near_miss"),
+        )
+
+    first_run_dt = run_dates[0]
+    first_run_ord = date_to_ord[first_run_dt]
+    last_run_dt = run_dates[-1]
+
+    # 3. 提前恢复跨年/断档前态（P0-09：严格传入 as_of_before=first_run_dt，并对 prior_d2_states_df 显式截断 < first_run_dt）
+    anchors_by_sym, obs_by_id = restore_anchors_from_polars_df(
+        prior_d1_anchors_df, date_to_ord, as_of_before=first_run_dt
+    )
+    safe_prior_d2 = (
+        prior_d2_states_df.filter(pl.col("trade_date") < first_run_dt)
+        if (
+            prior_d2_states_df is not None
+            and not prior_d2_states_df.is_empty()
+            and "trade_date" in prior_d2_states_df.columns
+        )
+        else prior_d2_states_df
+    )
+    d2_by_sym = restore_d2_states_from_polars_df(
+        safe_prior_d2, date_to_ord, rules=rules
+    )
+
+    # 2. 按股索引行情与扩展截面（P0-11：仅投影实际消费列；P1-B：增量模式下按真实所需窗口切片，避免全历史转 Python 对象）
     _PF_NEEDED_COLS = (
         "ts_code",
         "trade_date",
@@ -1396,9 +1037,11 @@ def run_d0_d1_d2_risk_priority_pipeline(
         "hfq_prior_high20",
         "hfq_atr20_prev",
         "hfq_atr20",
-        "atr20",
-        "d0_ols20_slope",
+        "hfq_ma5",
+        "hfq_ma10",
         "hfq_ma20",
+        "ret1",
+        "ret5",
         "raw_open",
         "raw_high",
         "raw_low",
@@ -1410,9 +1053,11 @@ def run_d0_d1_d2_risk_priority_pipeline(
         "hfq_prior_high20",
         "hfq_atr20_prev",
         "hfq_atr20",
-        "atr20",
-        "d0_ols20_slope",
+        "hfq_ma5",
+        "hfq_ma10",
         "hfq_ma20",
+        "ret1",
+        "ret5",
         "raw_open",
         "raw_high",
         "raw_low",
@@ -1423,11 +1068,88 @@ def run_d0_d1_d2_risk_priority_pipeline(
     pf_present_cols = [c for c in _PF_NEEDED_COLS if c in price_features_df.columns]
     pf_meta_present = [c for c in _PF_META_COLS if c in price_features_df.columns]
 
+    pf_src = price_features_df.select(pf_present_cols)
+    if target_dates is not None:
+        # P1-2（Domain 2 R2）：增量窗口按股精确覆盖，既控 O(N) 内存又 100% 与全量等价：
+        # 1) 默认回溯 first_run_ord - 35（覆盖 D0 最长 25/31 严格连续官方会话窗）；
+        # 2) 用 O(N) Polars 求每股 < first_run_dt 的倒数第 20 根 ACTUAL Bar 日期，
+        #    杜绝长停牌（>=16~60+ 日）导致 RANGE(20 ACTUAL) / PIVOT(5 ACTUAL) 截断丢失；
+        # 3) 覆盖每股待回放历史锚及 IMPULSE_t0 的最早创建日。
+        default_min_ord = max(0, first_run_ord - 35)
+        default_min_dt = ord_to_date.get(default_min_ord)
+        sym_anchor_min_dt: dict[str, date] = {}
+        for sym_k, sym_ancs in anchors_by_sym.items():
+            for anc in sym_ancs:
+                if anc.relation != "SUPPORT":
+                    continue
+                need_anc_ord: int | None = None
+                if (
+                    anc.anchor_id not in obs_by_id
+                    and anc.test_from_ordinal < first_run_ord
+                ):
+                    need_anc_ord = max(0, anc.created_ordinal)
+                elif anc.anchor_type in {"IMPULSE_BODY", "IMPULSE_LOW"} and (
+                    first_run_ord - anc.created_ordinal <= 5
+                ):
+                    need_anc_ord = max(0, anc.created_ordinal)
+                if need_anc_ord is not None:
+                    anc_dt = ord_to_date.get(need_anc_ord)
+                    if anc_dt is not None:
+                        prev_m = sym_anchor_min_dt.get(sym_k)
+                        if prev_m is None or anc_dt < prev_m:
+                            sym_anchor_min_dt[sym_k] = anc_dt
+        if default_min_dt is not None:
+            pf_le_last = pf_src.filter(pl.col("trade_date") <= last_run_dt)
+            act_cut_df = (
+                pf_le_last.filter(
+                    (pl.col("trade_date") < first_run_dt)
+                    & (pl.col("bar_state").cast(pl.String) == "ACTUAL")
+                )
+                .select(["ts_code", "trade_date"])
+                .sort(["ts_code", "trade_date"])
+                .group_by("ts_code")
+                .agg(pl.col("trade_date").tail(21).min().alias("_act20_min_dt"))
+                .with_columns(pl.col("ts_code").cast(pl.String))
+            )
+            if sym_anchor_min_dt:
+                anc_cut_df = pl.DataFrame(
+                    {
+                        "ts_code": list(sym_anchor_min_dt.keys()),
+                        "_anc_min_dt": list(sym_anchor_min_dt.values()),
+                    },
+                    schema={"ts_code": pl.String, "_anc_min_dt": pl.Date},
+                )
+                act_cut_df = act_cut_df.join(
+                    anc_cut_df, on="ts_code", how="full", coalesce=True
+                )
+            else:
+                act_cut_df = act_cut_df.with_columns(
+                    pl.lit(None, dtype=pl.Date).alias("_anc_min_dt")
+                )
+            sym_cut_df = act_cut_df.select(
+                [
+                    pl.col("ts_code"),
+                    pl.min_horizontal(
+                        pl.lit(default_min_dt),
+                        pl.col("_act20_min_dt"),
+                        pl.col("_anc_min_dt"),
+                    ).alias("_sym_min_dt"),
+                ]
+            )
+            pf_src = (
+                pf_le_last.with_columns(
+                    pl.col("ts_code").cast(pl.String).alias("_join_ts")
+                )
+                .join(sym_cut_df, left_on="_join_ts", right_on="ts_code", how="left")
+                .filter(
+                    pl.col("trade_date")
+                    >= pl.coalesce([pl.col("_sym_min_dt"), pl.lit(default_min_dt)])
+                )
+                .drop(["_join_ts", "_sym_min_dt"])
+            )
     bars_by_sym: dict[str, list[D0BarRow]] = {}
     pf_meta: dict[tuple[str, date], dict[str, Any]] = {}
-    pf_sorted = price_features_df.select(pf_present_cols).sort(
-        ["ts_code", "trade_date"]
-    )
+    pf_sorted = pf_src.sort(["ts_code", "trade_date"])
     for row in pf_sorted.iter_rows(named=True):
         td = row["trade_date"]
         if td not in date_to_ord:
@@ -1453,9 +1175,13 @@ def run_d0_d1_d2_risk_priority_pipeline(
         "is_research_universe",
         "is_bj",
         "is_st",
+        "price_damage",
         "rps5_chg3",
         "rps20",
         "ma_slope20_atr",
+        "range_ratio",
+        "atr_ratio",
+        "vol_ratio",
         "amount_ratio5",
         "amount_ratio20",
         "rel_market_1",
@@ -1468,56 +1194,63 @@ def run_d0_d1_d2_risk_priority_pipeline(
     ext_present_cols = [c for c in _EXT_NEEDED_COLS if c in extended_cs_df.columns]
     ext_meta: dict[tuple[str, date], dict[str, Any]] = {}
     ext_src = extended_cs_df.select(ext_present_cols)
+    run_and_prev_dates: set[date] | None = None
     if target_dates is not None:
-        ext_src = ext_src.filter(pl.col("trade_date").is_in(list(target_dates)))
+        run_and_prev_dates = set(run_dates)
+        for d in run_dates:
+            prev_d = ord_to_date.get(date_to_ord[d] - 1)
+            if prev_d is not None:
+                run_and_prev_dates.add(prev_d)
+        # 额外保留 first_run_ord - 2 供首日 RANGE 前态精确重判 first_run_ord - 1 的 slope_previous
+        prev2_d = ord_to_date.get(first_run_ord - 2)
+        if prev2_d is not None:
+            run_and_prev_dates.add(prev2_d)
+        ext_src = ext_src.filter(pl.col("trade_date").is_in(list(run_and_prev_dates)))
     for row in ext_src.iter_rows(named=True):
         ext_meta[(str(row["ts_code"]), row["trade_date"])] = row
 
     lim_meta: dict[tuple[str, date], dict[str, Any]] = {}
     if daily_limit_states_df is not None and not daily_limit_states_df.is_empty():
-        for row in daily_limit_states_df.iter_rows(named=True):
+        lim_src = daily_limit_states_df
+        if run_and_prev_dates is not None and "trade_date" in lim_src.columns:
+            lim_src = lim_src.filter(
+                pl.col("trade_date").is_in(list(run_and_prev_dates))
+            )
+        for row in lim_src.iter_rows(named=True):
             lim_meta[(str(row["ts_code"]), row["trade_date"])] = row
 
     loo_meta: dict[tuple[str, date], dict[str, Any]] = {}
     if stock_loo_df is not None and not stock_loo_df.is_empty():
-        for row in stock_loo_df.iter_rows(named=True):
+        loo_src = stock_loo_df
+        if target_dates is not None and "trade_date" in loo_src.columns:
+            loo_src = loo_src.filter(pl.col("trade_date").is_in(list(run_dates)))
+        for row in loo_src.iter_rows(named=True):
             loo_meta[(str(row["ts_code"]), row["trade_date"])] = row
 
-    # 确定待推进交易日列表（若给定 target_dates 则仅推进目标日，否则推进截面全部日）
-    all_cs_dates = sorted(cross_section_df["trade_date"].unique().to_list())
-    run_dates = (
-        sorted([d for d in target_dates if d in date_to_ord])
-        if target_dates is not None
-        else [d for d in all_cs_dates if d in date_to_ord]
-    )
-    if not run_dates:
-        return (
-            cross_section_df,
-            create_empty_polars_df("d1_structure_anchors"),
-            create_empty_polars_df("d2_episode_state"),
-            create_empty_polars_df("stock_radar_events"),
-            create_empty_polars_df("stock_near_miss"),
-        )
-
-    first_run_dt = run_dates[0]
-    first_run_ord = date_to_ord[first_run_dt]
-
-    # 3. 恢复跨年/断档前态（P0-09：严格传入 as_of_before=first_run_dt，并对 prior_d2_states_df 显式截断 < first_run_dt）
-    anchors_by_sym, obs_by_id = restore_anchors_from_polars_df(
-        prior_d1_anchors_df, date_to_ord, as_of_before=first_run_dt
-    )
-    safe_prior_d2 = (
-        prior_d2_states_df.filter(pl.col("trade_date") < first_run_dt)
-        if (
-            prior_d2_states_df is not None
-            and not prior_d2_states_df.is_empty()
-            and "trade_date" in prior_d2_states_df.columns
-        )
-        else prior_d2_states_df
-    )
-    d2_by_sym = restore_d2_states_from_polars_df(
-        safe_prior_d2, date_to_ord, rules=rules
-    )
+    # 索引板块指标供板块 Radar 事件生产（P1-22a；增量模式仅保留 run_dates + prev_td）
+    sec_rows_by_date: dict[date, list[dict[str, Any]]] = {}
+    if sector_metrics_df is not None and not sector_metrics_df.is_empty():
+        sec_cols = [
+            c
+            for c in (
+                "trade_date",
+                "sector_level",
+                "sector_code",
+                "sector_name",
+                "rs5_pct",
+                "qual_tier",
+                "rotation_state",
+                "has_suspended_birth_member",
+            )
+            if c in sector_metrics_df.columns
+        ]
+        sec_src = sector_metrics_df.select(sec_cols)
+        if run_and_prev_dates is not None:
+            sec_src = sec_src.filter(
+                pl.col("trade_date").is_in(list(run_and_prev_dates))
+            )
+        for row in sec_src.iter_rows(named=True):
+            sec_rows_by_date.setdefault(row["trade_date"], []).append(row)
 
     # 预构建每只股票的 bar 索引表（date -> idx）
     sym_date_idx: dict[str, dict[date, int]] = {
@@ -1581,12 +1314,24 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         )
                     continue
                 r_td = r_bar.trade_date
-                r_pf_prev = pf_meta.get((code, ord_to_date.get(replay_ord - 1)))
-                r_atr_prev = (
-                    to_fraction(r_pf_prev.get("atr20"), positive=True)
-                    if r_pf_prev is not None
-                    else None
+                # P0-15：修复回放读取不存在列 "atr20"，统一读取当日行 hfq_atr20_prev，并支持动态 MA 与中阳留存回放
+                r_pf_cur = pf_meta.get((code, r_td), {})
+                r_atr_prev = to_fraction(
+                    r_pf_cur.get("hfq_atr20_prev"), nonnegative=True
                 )
+                r_dyn_line: Fraction | None = None
+                if anc.anchor_type == "DYNAMIC_MA5":
+                    r_dyn_line = to_fraction(r_pf_cur.get("hfq_ma5"), positive=True)
+                elif anc.anchor_type == "DYNAMIC_MA20":
+                    r_dyn_line = to_fraction(r_pf_cur.get("hfq_ma20"), positive=True)
+                r_imp_t0: Fraction | None = None
+                if anc.anchor_type in {"IMPULSE_BODY", "IMPULSE_LOW"}:
+                    t0_b = bar_by_ord.get(anc.created_ordinal)
+                    r_imp_t0 = (
+                        t0_b.hfq_close
+                        if (t0_b is not None and t0_b.is_valid_actual_close)
+                        else None
+                    )
                 r_clv: Fraction | None = None
                 if r_bar.is_valid_actual_ohlc and r_bar.hfq_high != r_bar.hfq_low:
                     assert (
@@ -1604,6 +1349,9 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         prior=None,
                         atr_previous=r_atr_prev,
                         clv=r_clv,
+                        dynamic_lower=r_dyn_line,
+                        dynamic_upper=r_dyn_line,
+                        impulse_close_t0=r_imp_t0,
                     )
                 elif cur_obs is not None and cur_obs.ordinal == replay_ord - 1:
                     cur_obs = observe_support_anchor(
@@ -1612,6 +1360,9 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         prior=cur_obs,
                         atr_previous=r_atr_prev,
                         clv=r_clv,
+                        dynamic_lower=r_dyn_line,
+                        dynamic_upper=r_dyn_line,
+                        impulse_close_t0=r_imp_t0,
                     )
                 elif (
                     cur_obs is not None
@@ -1640,21 +1391,62 @@ def run_d0_d1_d2_risk_priority_pipeline(
     prior_range_anchor_by_sym: dict[tuple[str, str], D1Anchor] = {}
     prior_range_qual_by_sym: dict[tuple[str, str], bool] = {}
 
-    prior_anchor_last_obs_ord: dict[str, int] = {
-        aid: obs.ordinal for aid, obs in obs_by_id.items()
-    }
+    prev_first_td = ord_to_date.get(first_run_ord - 1)
+    prev2_first_td = ord_to_date.get(first_run_ord - 2)
     for sym_k, a_list in anchors_by_sym.items():
+        latest_range: dict[str, D1Anchor] = {}
         for a_item in sorted(a_list, key=lambda x: x.created_ordinal):
             if a_item.anchor_type in {"RANGE_FLOOR", "RANGE_CEILING"}:
-                prior_range_anchor_by_sym[(sym_k, a_item.anchor_type)] = a_item
-                # 前一会话确有创建或经 RANGE_DEDUP_REUSED 延续观测均置 True
-                last_ord = prior_anchor_last_obs_ord.get(
-                    a_item.anchor_id, a_item.created_ordinal
-                )
-                prior_range_qual_by_sym[(sym_k, a_item.anchor_type)] = (
-                    a_item.created_ordinal == first_run_ord - 1
-                    or last_ord == first_run_ord - 1
-                )
+                latest_range[a_item.anchor_type] = a_item
+        if not latest_range:
+            continue
+        blist_k = bars_by_sym.get(sym_k, [])
+        idx_map_k = sym_date_idx.get(sym_k, {})
+        statuses_k = sym_statuses.get(sym_k, {})
+        prev_b_idx = idx_map_k.get(prev_first_td) if prev_first_td is not None else None
+        for r_type, a_item in latest_range.items():
+            prior_range_anchor_by_sym[(sym_k, r_type)] = a_item
+            if a_item.created_ordinal == first_run_ord - 1:
+                prior_range_qual_by_sym[(sym_k, r_type)] = True
+                continue
+            # 精确复算 first_run_ord - 1 当日是否满足 RANGE 条件（避免用 SUPPORT 的 last_obs_date 误判停牌/已破位日为 qualified，
+            # 同时准确恢复 RESISTANCE RANGE_CEILING 的连续 RANGE_DEDUP_REUSED 状态）
+            if prev_b_idx is None or prev_first_td is None:
+                prior_range_qual_by_sym[(sym_k, r_type)] = False
+                continue
+            prev_bar_k = blist_k[prev_b_idx]
+            if prev_bar_k.bar_state != "ACTUAL":
+                prior_range_qual_by_sym[(sym_k, r_type)] = False
+                continue
+            p20_rev: list[D0BarRow] = []
+            for kk in range(prev_b_idx - 1, -1, -1):
+                bkk = blist_k[kk]
+                if bkk.bar_state == "ACTUAL":
+                    p20_rev.append(bkk)
+                    if len(p20_rev) == 20:
+                        break
+            p20_act = tuple(reversed(p20_rev)) if len(p20_rev) == 20 else ()
+            prev_pf_k = pf_meta.get((sym_k, prev_first_td), {})
+            prev_atr_k = to_fraction(prev_pf_k.get("hfq_atr20_prev"), nonnegative=True)
+            prev2_ext_k = (
+                ext_meta.get((sym_k, prev2_first_td), {})
+                if prev2_first_td is not None
+                else {}
+            )
+            prev_slope_k = to_fraction(prev2_ext_k.get("ma_slope20_atr"))
+            chk_anc, _ = generate_d1_anchor(
+                r_type,
+                ts_code=sym_k,
+                today=prev_bar_k,
+                next_session_date=first_run_dt,
+                statuses_by_ordinal=statuses_k,
+                atr_previous=prev_atr_k,
+                slope_previous=prev_slope_k,
+                prior20_actual_bars=p20_act,
+                previous_range_anchor=None,
+                prior_range_qualified=False,
+            )
+            prior_range_qual_by_sym[(sym_k, r_type)] = chk_anc is not None
 
     prior_primary_has_anchor_by_sym: dict[str, bool] = {}
     if safe_prior_d2 is not None and not safe_prior_d2.is_empty():
@@ -1669,7 +1461,18 @@ def run_d0_d1_d2_risk_priority_pipeline(
                     d2_r.get("linked_anchor_id")
                 )
 
-    prior_cs_slice = cross_section_df.filter(pl.col("trade_date") < first_run_dt)
+    # P1-A：优先从显式传入的上一快照 prior_cross_section_df 恢复 < first_run_dt 的前态风险，
+    # 彻底解决增量日更重建 full_cs_win 时历史行 risk_* 全为空导致丢失 RISK_WORSENED/RISK_IMPROVED 的衔接断层
+    prior_cs_source = (
+        prior_cross_section_df
+        if (
+            prior_cross_section_df is not None
+            and not prior_cross_section_df.is_empty()
+            and "trade_date" in prior_cross_section_df.columns
+        )
+        else cross_section_df
+    )
+    prior_cs_slice = prior_cs_source.filter(pl.col("trade_date") < first_run_dt)
     if not prior_cs_slice.is_empty():
         latest_prior_cs = prior_cs_slice.filter(
             pl.col("trade_date") == pl.col("trade_date").max().over("ts_code")
@@ -1685,21 +1488,27 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 p_lvl = p_levels[0] if len(p_levels) == 1 else None
                 p_has_ep = p_code in prior_primary_id_by_sym
                 p_has_anc = prior_primary_has_anchor_by_sym.get(p_code, False)
+                # P1-23a：无损恢复持久化主因与合同版本，杜绝次日风险变化判定失真
+                p_reason_raw = pcs_r.get("risk_primary_reason")
+                p_reason = str(p_reason_raw) if p_reason_raw else None
+                p_contract_raw = pcs_r.get("risk_contract")
+                p_contract = str(p_contract_raw) if p_contract_raw else RISK_CONTRACT
                 prior_risk_by_sym[p_code] = StockRiskResult(
                     level=p_lvl,
                     quality="OBSERVED" if p_lvl is not None else "UNKNOWN_DATA",
                     possible_levels=p_levels,
                     lower_bound=p_levels[0],
                     upper_bound=p_levels[-1],
-                    primary_reason=None,
-                    primary_reason_candidates=(),
-                    confirmed_reasons=(),
-                    possible_reasons=(),
+                    primary_reason=p_reason,
+                    primary_reason_candidates=(p_reason,) if p_reason else (),
+                    confirmed_reasons=(p_reason,) if p_reason else (),
+                    possible_reasons=(p_reason,) if p_reason else (),
                     structure_na=not p_has_ep,
                     support_na=not p_has_anc,
                     acute_shock_na=(str(pcs_r.get("bar_state") or "") == "SUSPENDED"),
                     known_inputs=0,
                     applicable_inputs=0,
+                    contract=p_contract,
                 )
 
     all_d2_output: list[D2EpisodeState] = []
@@ -1744,10 +1553,18 @@ def run_d0_d1_d2_risk_priority_pipeline(
             is_st_raw = ext_r.get("is_st")
             is_st: bool | None = bool(is_st_raw) if is_st_raw is not None else None
 
-            # --- Step A: 基础特征与公共安全门 ---
-            dmg_st, _, _ = compute_d0_first_day_damage(win_bars, td)
+            # --- Step A: 基础特征与公共安全门（P0-14b：区分 core.price_damage 与 d0_first_day_damage，恢复 extension 四档+放量滞涨） ---
+            first_day_dmg_st, _, _ = compute_d0_first_day_damage(win_bars, td)
             sev_st, _, _ = compute_d0_severe_drop(win_bars, td)
             liq_st, _, _ = compute_d0_liq20(win_bars, td)
+            core_dmg_raw = ext_r.get("price_damage")
+            core_dmg_st = (
+                "TRUE"
+                if core_dmg_raw is True
+                else "FALSE"
+                if core_dmg_raw is False
+                else "UNKNOWN"
+            )
             univ_gate = "TRUE" if (is_univ and not is_bj) else "FALSE"
             actual_gate = (
                 "TRUE"
@@ -1756,21 +1573,6 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 if bar.bar_state == "SUSPENDED"
                 else "UNKNOWN"
             )
-            not_dmg_gate = (
-                "TRUE"
-                if dmg_st == "FALSE"
-                else "FALSE"
-                if dmg_st == "TRUE"
-                else "UNKNOWN"
-            )
-            not_sev_gate = (
-                "TRUE"
-                if sev_st == "FALSE"
-                else "FALSE"
-                if sev_st == "TRUE"
-                else "UNKNOWN"
-            )
-            common_gates = (univ_gate, actual_gate, not_dmg_gate, not_sev_gate, liq_st)
 
             rps5_d3 = to_fraction(ext_r.get("rps5_chg3"))
             rps20_val = to_fraction(ext_r.get("rps20"))
@@ -1783,9 +1585,56 @@ def run_d0_d1_d2_risk_priority_pipeline(
             rel_mkt1 = to_fraction(ext_r.get("rel_market_1"))
             pos60_val = to_fraction(ext_r.get("pos60"))
             liq_mean20 = to_fraction(ext_r.get("liquidity_mean20"), nonnegative=True)
-            bias20_atr = ext_r.get("bias20_atr")
-            extension = _classify_extension_from_bias(
-                float(bias20_atr) if bias20_atr is not None else None
+            bias20_atr_frac = to_fraction(ext_r.get("bias20_atr"))
+            curr_pf_ma5 = to_fraction(pf_r.get("hfq_ma5"), positive=True)
+            curr_pf_ma10 = to_fraction(pf_r.get("hfq_ma10"), positive=True)
+            curr_pf_ma20 = to_fraction(pf_r.get("hfq_ma20"), positive=True)
+            extension = classify_profile_extension(
+                bias20_atr=bias20_atr_frac,
+                ret5=pf_r.get("ret5"),
+                atr20=atr_today,
+                hfq_close=bar.hfq_close,
+                amount_ratio20=amr20,
+                ret1=pf_r.get("ret1"),
+            )
+
+            not_core_dmg_gate = (
+                "TRUE"
+                if core_dmg_st == "FALSE"
+                else "FALSE"
+                if core_dmg_st == "TRUE"
+                else "UNKNOWN"
+            )
+            not_ext_extreme_gate = (
+                "FALSE"
+                if extension == "EXTREME"
+                else "TRUE"
+                if extension in {"LOW", "MEDIUM", "HIGH"}
+                else "UNKNOWN"
+            )
+            not_first_dmg_gate = (
+                "TRUE"
+                if first_day_dmg_st == "FALSE"
+                else "FALSE"
+                if first_day_dmg_st == "TRUE"
+                else "UNKNOWN"
+            )
+            not_sev_gate = (
+                "TRUE"
+                if sev_st == "FALSE"
+                else "FALSE"
+                if sev_st == "TRUE"
+                else "UNKNOWN"
+            )
+            # ALG-28 完整公共安全门：ResearchUniverse / actual / 非core_damage / 非EXTREME extension / 非first_day_damage / 非severe_drop / d0.liq20
+            common_gates = (
+                univ_gate,
+                actual_gate,
+                not_core_dmg_gate,
+                not_ext_extreme_gate,
+                not_first_dmg_gate,
+                not_sev_gate,
+                liq_st,
             )
 
             clv_today: Fraction | None = None
@@ -1797,7 +1646,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 )
                 clv_today = (bar.hfq_close - bar.hfq_low) / (bar.hfq_high - bar.hfq_low)
 
-            # 1. 更新既有 SUPPORT 锚点的当日观察态（P15 先旧锚推进）
+            # 1. 更新既有 SUPPORT 锚点的当日观察态（P0-15：DYNAMIC_MA 逐日动态观察线；P2-10：接通中阳留存）
             sym_anchors = anchors_by_sym.setdefault(code, [])
             prior_obs_snapshot: list[D1SupportObservation] = []
             curr_obs_snapshot: list[D1SupportObservation] = []
@@ -1807,6 +1656,16 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 p_obs = obs_by_id.get(anc.anchor_id)
                 if p_obs is not None:
                     prior_obs_snapshot.append(p_obs)
+                dyn_line: Fraction | None = None
+                if anc.anchor_type == "DYNAMIC_MA5":
+                    dyn_line = curr_pf_ma5
+                elif anc.anchor_type == "DYNAMIC_MA20":
+                    dyn_line = curr_pf_ma20
+                imp_t0: Fraction | None = None
+                if anc.anchor_type in {"IMPULSE_BODY", "IMPULSE_LOW"}:
+                    t0_idx_i = sym_date_idx.get(code, {}).get(anc.created_date)
+                    if t0_idx_i is not None and blist[t0_idx_i].is_valid_actual_close:
+                        imp_t0 = blist[t0_idx_i].hfq_close
                 if p_obs is not None and p_obs.ordinal == ord_t - 1:
                     new_obs = observe_support_anchor(
                         anc,
@@ -1814,6 +1673,9 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         prior=p_obs,
                         atr_previous=atr_prev,
                         clv=clv_today,
+                        dynamic_lower=dyn_line,
+                        dynamic_upper=dyn_line,
+                        impulse_close_t0=imp_t0,
                     )
                     obs_by_id[anc.anchor_id] = new_obs
                     curr_obs_snapshot.append(new_obs)
@@ -1840,7 +1702,14 @@ def run_d0_d1_d2_risk_priority_pipeline(
                     curr_obs_snapshot.append(stale_obs)
                 elif p_obs is None and ord_t == anc.test_from_ordinal:
                     new_obs = observe_support_anchor(
-                        anc, today=bar, prior=None, atr_previous=atr_prev, clv=clv_today
+                        anc,
+                        today=bar,
+                        prior=None,
+                        atr_previous=atr_prev,
+                        clv=clv_today,
+                        dynamic_lower=dyn_line,
+                        dynamic_upper=dyn_line,
+                        impulse_close_t0=imp_t0,
                     )
                     obs_by_id[anc.anchor_id] = new_obs
                     curr_obs_snapshot.append(new_obs)
@@ -1941,7 +1810,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
             hit_scenarios = [
                 res.scenario
                 for res in (lc_res, rt_res, pb_res, tc_res)
-                if res.raw_state == "TRUE"
+                if res.admitted_events
             ]
             d0_signal_str = "|".join(hit_scenarios) if hit_scenarios else None
 
@@ -1965,7 +1834,11 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         break
             pivot5_act = tuple(reversed(pivot5_rev)) if len(pivot5_rev) == 5 else ()
             prev_pf_r = pf_meta.get((code, prev_td), {}) if prev_td is not None else {}
-            slope_prev = to_fraction(prev_pf_r.get("d0_ols20_slope"))
+            prev_ext_r = (
+                ext_meta.get((code, prev_td), {}) if prev_td is not None else {}
+            )
+            # P0-15：RANGE_FLOOR/CEILING 严格使用 core.ma_slope20_atr[t-1]（绝不误用 d0_ols20_slope）
+            slope_prev = to_fraction(prev_ext_r.get("ma_slope20_atr"))
 
             new_anchors_today: list[D1Anchor] = []
             for a_type in (
@@ -2058,45 +1931,69 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         obs_by_id[anc.anchor_id] = init_obs
                         curr_obs_snapshot.append(init_obs)
 
-            # --- Step D: D2 P16 两遍归约（严禁读 P17 风险） ---
-            is_seed_flag = ext_r.get("is_seed")
-            ma_bull_flag = ext_r.get("ma_bull")
-            seed_q = (
-                "TRUE"
-                if is_seed_flag is True
-                else "FALSE"
-                if is_seed_flag is False
-                else "UNKNOWN"
+            # --- Step D: D2 P16 两遍归约（P0-14b：严格按 ALG-19/20/30 计算 SEED/PREWATCH/WARM 并使用 core.price_damage） ---
+            # P1-25：prev_bar 严格核验上一官方交易日序号，防止单股缺行跨日错位
+            prev_bar = (
+                blist[b_idx - 1]
+                if (b_idx >= 1 and blist[b_idx - 1].ordinal == ord_t - 1)
+                else None
             )
-            prewatch_q = (
-                "TRUE"
-                if (seed_q == "TRUE" and rps20_val is not None and rps20_val >= 75)
-                else "FALSE"
-                if (seed_q == "FALSE" or (rps20_val is not None and rps20_val < 75))
-                else "UNKNOWN"
+            prev_pf_ma20 = to_fraction(prev_pf_r.get("hfq_ma20"), positive=True)
+            d2_quals = evaluate_stock_d2_qualifications(
+                univ_gate=univ_gate,
+                actual_gate=actual_gate,
+                core_damage_state=core_dmg_st,
+                extension=extension,
+                bias20_atr=bias20_atr_frac,
+                liquidity_mean20=liq_mean20,
+                rps5_delta3=rps5_d3,
+                rps20=rps20_val,
+                curr_close=bar.hfq_close if bar.is_valid_actual_close else None,
+                curr_ma5=curr_pf_ma5,
+                curr_ma10=curr_pf_ma10,
+                curr_ma20=curr_pf_ma20,
+                prev_close=prev_bar.hfq_close
+                if (prev_bar is not None and prev_bar.is_valid_actual_close)
+                else None,
+                prev_ma20=prev_pf_ma20,
+                ma_slope20_atr=ma_slope20_atr,
+                range_ratio=to_fraction(ext_r.get("range_ratio"), nonnegative=True),
+                atr_ratio=to_fraction(ext_r.get("atr_ratio"), nonnegative=True),
+                vol_ratio=to_fraction(ext_r.get("vol_ratio"), nonnegative=True),
+                amount_ratio20=amr20,
             )
-            warm_q = (
-                "TRUE"
-                if (
-                    prewatch_q == "TRUE"
-                    and ma_bull_flag is True
-                    and rps5_d3 is not None
-                    and rps5_d3 > 0
-                )
-                else "FALSE"
-                if (
-                    prewatch_q == "FALSE"
-                    or ma_bull_flag is False
-                    or (rps5_d3 is not None and rps5_d3 <= 0)
-                )
-                else "UNKNOWN"
-            )
+            seed_q = d2_quals["SEED"]
+            prewatch_q = d2_quals["PREWATCH"]
+            warm_q = d2_quals["WARM"]
             confirmed_q = "TRUE" if all_admitted else "FALSE"
 
             line_breached_map: dict[str, str] = {}
             anchor_broken_map: dict[str, str] = {}
+            followup_complete_map: dict[str, str] = {}
+            track_until_map: dict[str, date | None] = {}
             for pep in prior_eps:
-                if not pep.episode_id or pep.exit_ordinal is not None:
+                if not pep.episode_id:
+                    continue
+                # P1-26：计算真实 followup_complete_state 与 track_until_date（CORE 退出即 CLOSED；
+                # FORMAL 满 30 个官方交易日观察窗后合法关闭为 CLOSED，绝不再永久写死 FALSE）
+                if pep.episode_class == "CORE":
+                    followup_complete_map[pep.episode_id] = "TRUE"
+                    track_until_map[pep.episode_id] = td
+                else:
+                    if pep.birth_ordinal is not None:
+                        target_end_ord = (
+                            pep.birth_ordinal + LIMIT_ACTIVE_OBSERVATION_SESSIONS
+                        )
+                        tu_dt = ord_to_date.get(target_end_ord)
+                        track_until_map[pep.episode_id] = tu_dt or pep.track_until_date
+                        followup_complete_map[pep.episode_id] = (
+                            "TRUE" if ord_t >= target_end_ord else "FALSE"
+                        )
+                    else:
+                        track_until_map[pep.episode_id] = pep.track_until_date
+                        followup_complete_map[pep.episode_id] = "FALSE"
+
+                if pep.exit_ordinal is not None:
                     continue
                 if pep.episode_class == "FORMAL":
                     if pep.birth_ordinal is None:
@@ -2120,6 +2017,9 @@ def run_d0_d1_d2_risk_priority_pipeline(
                         else:
                             anchor_broken_map[pep.episode_id] = "FALSE"
 
+            default_formal_tu = ord_to_date.get(
+                ord_t + LIMIT_ACTIVE_OBSERVATION_SESSIONS
+            )
             base_d2_day = D2DayInput(
                 ts_code=code,
                 entity_type="STOCK",
@@ -2132,12 +2032,13 @@ def run_d0_d1_d2_risk_priority_pipeline(
                     "CONFIRMED": confirmed_q,
                 },
                 actual_state=actual_gate,
-                damage_state=dmg_st,
+                damage_state=core_dmg_st,
                 extension=extension,
                 metric=rps5_d3,
                 frozen_failure_state="NOT_APPLICABLE",
                 linked_hard_breach_state="NOT_APPLICABLE",
-                followup_complete_state="FALSE",
+                followup_complete_state="TRUE",
+                track_until_date=default_formal_tu,
                 input_ref=f"{code}:{td.isoformat()}",
             )
             curr_d2_states, _ = advance_stock_d2_two_pass(
@@ -2147,6 +2048,8 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 admitted_events=all_admitted,
                 line_breached_by_ep=line_breached_map,
                 anchor_broken_by_ep=anchor_broken_map,
+                followup_complete_by_ep=followup_complete_map,
+                track_until_by_ep=track_until_map,
                 rules=rules,
             )
             d2_by_sym[code] = curr_d2_states
@@ -2161,12 +2064,16 @@ def run_d0_d1_d2_risk_priority_pipeline(
             )
 
             # --- Step E: P17 五维量价风险 R2（独立于基本面五灯，绝不反馈 P16） ---
-            prev_bar = blist[b_idx - 1] if b_idx >= 1 else None
             prev_lim_r = (
                 lim_meta.get((code, prev_td), {}) if prev_td is not None else {}
             )
-            prev_pf_ma20 = to_fraction(prev_pf_r.get("hfq_ma20"), positive=True)
-            curr_pf_ma20 = to_fraction(pf_r.get("hfq_ma20"), positive=True)
+            norm_cur_lim_st = _normalize_limit_status(lim_r.get("limit_regime_status"))
+            cur_lim_qual = (
+                "OBSERVED"
+                if norm_cur_lim_st
+                in {"ASSESSABLE", "NA_NO_PRICE_LIMIT", "NA_SUSPENDED"}
+                else None
+            )
 
             acute = evaluate_acute_shock(
                 bar_state=bar.bar_state,
@@ -2176,14 +2083,16 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 raw_close=to_fraction(pf_r.get("raw_close"), positive=True),
                 raw_preclose=to_fraction(pf_r.get("raw_pre_close"), positive=True),
                 limit_pct=to_fraction(lim_r.get("limit_pct"), positive=True),
-                limit_status=lim_r.get("limit_regime_status"),
-                limit_quality="OBSERVED"
-                if lim_r.get("limit_regime_status") == "ASSESSABLE"
-                else None,
+                limit_status=norm_cur_lim_st,
+                limit_quality=cur_lim_qual,
                 close_limit_up=lim_r.get("is_limit_up"),
                 close_limit_down=lim_r.get("is_limit_down"),
-                touched_limit_up=_tri_bool_or(
-                    lim_r.get("is_broken_limit_up"), lim_r.get("is_limit_up")
+                touched_limit_up=(
+                    lim_r.get("touched_limit_up")
+                    if "touched_limit_up" in lim_r
+                    else _tri_bool_or(
+                        lim_r.get("is_broken_limit_up"), lim_r.get("is_limit_up")
+                    )
                 ),
                 prev_session_exists=(prev_bar is not None),
                 prev_bar_state=prev_bar.bar_state if prev_bar else None,
@@ -2211,7 +2120,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 raw_close=to_fraction(pf_r.get("raw_close"), positive=True),
                 raw_preclose=to_fraction(pf_r.get("raw_pre_close"), positive=True),
                 prior20_amount_mean=liq_mean20,
-                limit_status=lim_r.get("limit_regime_status"),
+                limit_status=norm_cur_lim_st,
             )
 
             # 若当日无活跃主 episode，但存在当日触发硬失效（INVALIDATED）的 episode，
@@ -2264,8 +2173,9 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 inv_st = "NOT_APPLICABLE"
                 sh_st = "NOT_APPLICABLE"
 
+            # P0-14b：P 严格使用 core.price_damage（ALG-15），不再偷换 first_day_damage
             risk_res = compose_stock_risk_r2(
-                damage_state=dmg_st,
+                damage_state=core_dmg_st,
                 extension=extension,
                 structure_applicability=struct_app,
                 support_applicability=sup_app,
@@ -2275,13 +2185,49 @@ def run_d0_d1_d2_risk_priority_pipeline(
             )
 
             # --- Step F: Priority V1 + ImprovementAge + Near-Miss ---
-            support_anchors = [a for a in sym_anchors if a.relation == "SUPPORT"]
+            # P0-15：隔离与当前主 episode 无关的早期已损坏/未知旧锚，防止无关旧锚把 CORE_EARLY Priority 拖成 UNKNOWN
+            all_support_anchors = [a for a in sym_anchors if a.relation == "SUPPORT"]
+            if prim_st is not None and prim_st.episode_id is not None:
+                ep_birth_ord = (
+                    prim_st.birth_ordinal
+                    if prim_st.birth_ordinal is not None
+                    else ord_t
+                )
+                # FORMAL 主周期按事件谱系契约仅绑定 linked_anchor_id 与出生后(>=ep_birth_ord)支撑锚，
+                # 隔离出生前早期非绑定旧锚以防止历史破位/未知状态串扰当前 FORMAL 的 Priority 与风险；
+                # CORE_EARLY 允许引用出生前仍清晰有效的非坏/非未知支撑锚。
+                linked_id = prim_st.linked_anchor_id
+                relevant_anchors: list[D1Anchor] = []
+                for a in all_support_anchors:
+                    a_obs = obs_by_id.get(a.anchor_id)
+                    if linked_id is not None and a.anchor_id == linked_id:
+                        relevant_anchors.append(a)
+                    elif a.created_ordinal >= ep_birth_ord:
+                        if a_obs is None or a_obs.state != "BROKEN":
+                            relevant_anchors.append(a)
+                    elif (
+                        prim_st.episode_class == "CORE"
+                        and a_obs is not None
+                        and a_obs.state not in {"BROKEN", "UNKNOWN"}
+                        and a_obs.acceptance != "UNKNOWN"
+                    ):
+                        # CORE_EARLY 允许引用出生前仍清晰有效的非坏支撑锚，但严禁被出生前历史坏/未知旧锚污染
+                        relevant_anchors.append(a)
+            else:
+                relevant_anchors = [
+                    a
+                    for a in all_support_anchors
+                    if (
+                        a.anchor_id not in obs_by_id
+                        or obs_by_id[a.anchor_id].state != "BROKEN"
+                    )
+                ]
             active_support_obs = [
                 obs_by_id[a.anchor_id]
-                for a in support_anchors
+                for a in relevant_anchors
                 if a.anchor_id in obs_by_id
             ]
-            support_scope_complete = len(active_support_obs) == len(support_anchors)
+            support_scope_complete = len(active_support_obs) == len(relevant_anchors)
             struct_rk, struct_lbl = resolve_structure_rank(
                 active_support_obs, scope_complete=support_scope_complete
             )
@@ -2447,6 +2393,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
 
         for code, ctx in day_context.items():
             risk_r: StockRiskResult = ctx["risk"]
+            exp_r: ExposureResult = ctx["exposure"]
             imp_a: ImprovementAge = ctx["imp_age"]
             p_rank = rank_map.get(code)
             cs_patch_rows.append(
@@ -2457,8 +2404,13 @@ def run_d0_d1_d2_risk_priority_pipeline(
                     "_d1_structure": ctx["d1_structure"],
                     "_d2_state": ctx["d2_state"],
                     "_active_d2_episode_count": ctx["active_d2_episode_count"],
+                    "_risk_level": risk_r.level,
                     "_risk_lower_bound": float(RISK_RANKS[risk_r.lower_bound]),
                     "_risk_upper_bound": float(RISK_RANKS[risk_r.upper_bound]),
+                    "_risk_primary_reason": risk_r.primary_reason,
+                    "_risk_contract": risk_r.contract,
+                    "_exposure_flags": ",".join(exp_r.confirmed_flags),
+                    "_exposure_quality": exp_r.quality,
                     "_improvement_age_status": imp_a.status,
                     "_improvement_age_sessions": imp_a.age_sessions,
                     "_priority_v1_rank": p_rank,
@@ -2473,7 +2425,7 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 current_primary_id=ctx["prim_id"],
                 current_risk=risk_r,
                 prior_risk=prior_risk_by_sym.get(code),
-                exposure=ctx["exposure"],
+                exposure=exp_r,
                 priority_result=day_priority_results[code],
                 priority_rank=p_rank,
                 is_first_observation=ctx["is_first_obs"],
@@ -2481,6 +2433,25 @@ def run_d0_d1_d2_risk_priority_pipeline(
             all_radar_records.extend(radar_evs)
             prior_risk_by_sym[code] = risk_r
             prior_primary_id_by_sym[code] = ctx["prim_id"]
+
+        # P1-22a：生产并汇总当日板块 Radar 事件（entity_type="SECTOR"），首日观测不伪造升级
+        curr_sec_rows = sec_rows_by_date.get(td, [])
+        prev_sec_rows = sec_rows_by_date.get(prev_td, []) if prev_td is not None else []
+        if curr_sec_rows and prev_sec_rows:
+            prev_sec_by_code = {
+                str(r["sector_code"]): r
+                for r in prev_sec_rows
+                if str(r.get("sector_level") or "") == "L2" and r.get("sector_code")
+            }
+            sec_radar_dicts = generate_sector_radar_rows_for_day(
+                trade_date=td,
+                curr_rows=curr_sec_rows,
+                prev_by_code=prev_sec_by_code,
+                is_first_observation=False,
+                target_levels=("L2",),
+            )
+            for sr in sec_radar_dicts:
+                all_radar_records.append(RadarEventRecord(**sr))
 
     # 4. 组装四张派生表并回填 daily_cross_section
     all_anchors_flat = [a for alist in anchors_by_sym.values() for a in alist]
@@ -2566,8 +2537,13 @@ def run_d0_d1_d2_risk_priority_pipeline(
                 "_d1_structure": pl.String,
                 "_d2_state": pl.String,
                 "_active_d2_episode_count": pl.Int32,
+                "_risk_level": pl.String,
                 "_risk_lower_bound": pl.Float64,
                 "_risk_upper_bound": pl.Float64,
+                "_risk_primary_reason": pl.String,
+                "_risk_contract": pl.String,
+                "_exposure_flags": pl.String,
+                "_exposure_quality": pl.String,
                 "_improvement_age_status": pl.String,
                 "_improvement_age_sessions": pl.Int32,
                 "_priority_v1_rank": pl.Int32,
@@ -2600,6 +2576,10 @@ def run_d0_d1_d2_risk_priority_pipeline(
                     .otherwise(pl.col("active_d2_episode_count"))
                     .alias("active_d2_episode_count"),
                     pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_risk_level").cast(pl.String))
+                    .otherwise(pl.col("risk_level").cast(pl.String))
+                    .alias("risk_level"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
                     .then(pl.col("_risk_lower_bound"))
                     .otherwise(pl.col("risk_lower_bound"))
                     .alias("risk_lower_bound"),
@@ -2607,6 +2587,22 @@ def run_d0_d1_d2_risk_priority_pipeline(
                     .then(pl.col("_risk_upper_bound"))
                     .otherwise(pl.col("risk_upper_bound"))
                     .alias("risk_upper_bound"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_risk_primary_reason").cast(pl.String))
+                    .otherwise(pl.col("risk_primary_reason").cast(pl.String))
+                    .alias("risk_primary_reason"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_risk_contract").cast(pl.String))
+                    .otherwise(pl.col("risk_contract").cast(pl.String))
+                    .alias("risk_contract"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_exposure_flags").cast(pl.String))
+                    .otherwise(pl.col("exposure_flags").cast(pl.String))
+                    .alias("exposure_flags"),
+                    pl.when(pl.col("_cs_patched").fill_null(False))
+                    .then(pl.col("_exposure_quality").cast(pl.String))
+                    .otherwise(pl.col("exposure_quality").cast(pl.String))
+                    .alias("exposure_quality"),
                     pl.when(pl.col("_cs_patched").fill_null(False))
                     .then(pl.col("_improvement_age_status").cast(pl.String))
                     .otherwise(pl.col("improvement_age_status").cast(pl.String))
@@ -2628,8 +2624,13 @@ def run_d0_d1_d2_risk_priority_pipeline(
                     "_d1_structure",
                     "_d2_state",
                     "_active_d2_episode_count",
+                    "_risk_level",
                     "_risk_lower_bound",
                     "_risk_upper_bound",
+                    "_risk_primary_reason",
+                    "_risk_contract",
+                    "_exposure_flags",
+                    "_exposure_quality",
                     "_improvement_age_status",
                     "_improvement_age_sessions",
                     "_priority_v1_rank",

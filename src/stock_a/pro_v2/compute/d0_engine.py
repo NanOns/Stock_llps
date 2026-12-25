@@ -18,6 +18,29 @@ from fractions import Fraction
 import math
 from typing import Any, Mapping, Sequence
 
+from stock_a.pro_v2.compute.thresholds import (
+    D0_CONT_AMR_MAX,
+    D0_CONT_AMR_MIN,
+    D0_CONT_CLV_MIN,
+    D0_CONT_RPS20_MIN,
+    D0_DAMAGE_CLOSE_MA20_MAX,
+    D0_LAUNCH_AMR_MIN,
+    D0_LAUNCH_CLV_MIN,
+    D0_LIQ20_THRESHOLD_CNY,
+    D0_PB_CLV_MIN,
+    D0_PB_CONTRACTION_MAX,
+    D0_PB_DRAWDOWN_MAX,
+    D0_PB_DRAWDOWN_MIN,
+    D0_PB_MA10_TOLERANCE,
+    D0_PB_MA20_CONTROL_MIN,
+    D0_PB_OLS_R2_MIN,
+    D0_RECOVERY_AMR_MIN,
+    D0_RECOVERY_CLOSE_MA20_MIN,
+    D0_RECOVERY_CLV_MIN,
+    D0_SEVERE_DROP_FLOOR_RET1,
+    D0_SEVERE_DROP_RET1_MAX,
+)
+
 D0_ENGINE_CONTRACT = "PRO_V2_D0_ENGINE_R1"
 D0_SCENARIOS: tuple[str, ...] = (
     "LAUNCH_CONFIRM",
@@ -26,26 +49,27 @@ D0_SCENARIOS: tuple[str, ...] = (
     "TREND_CONTINUE",
 )
 
-# 冻结精确分数阈值（杜绝浮点尾差）
-_LAUNCH_CLV_MIN = Fraction(3, 5)  # 0.60
-_LAUNCH_AMR_MIN = Fraction(6, 5)  # 1.20
-_RECOVERY_CLV_MIN = Fraction(11, 20)  # 0.55
-_RECOVERY_AMR_MIN = Fraction(21, 20)  # 1.05
-_RECOVERY_CLOSE_MA20_MIN = Fraction(49, 50)  # 0.98
-_DAMAGE_CLOSE_MA20_MAX = Fraction(97, 100)  # < 0.97
-_SEVERE_DROP_RET1_MAX = Fraction(-2, 25)  # <= -0.08
-_LIQ20_THRESHOLD_CNY = Fraction(20_000_000, 1)  # >= 20,000,000 元
-_PB_DRAWDOWN_MIN = Fraction(3, 100)  # 0.03
-_PB_DRAWDOWN_MAX = Fraction(12, 100)  # 0.12
-_PB_MA20_CONTROL_MIN = Fraction(97, 100)  # 0.97
-_PB_OLS_R2_MIN = Fraction(2, 5)  # 0.40
-_PB_CONTRACTION_MAX = Fraction(17, 20)  # 0.85
-_PB_CLV_MIN = Fraction(11, 20)  # 0.55
-_PB_MA10_TOLERANCE = Fraction(101, 100)  # 1.01
-_CONT_RPS20_MIN = Fraction(70, 1)  # 70
-_CONT_AMR_MIN = Fraction(4, 5)  # 0.80
-_CONT_AMR_MAX = Fraction(5, 2)  # 2.50
-_CONT_CLV_MIN = Fraction(11, 20)  # 0.55
+# 冻结精确分数阈值统一引用 thresholds.py 单一真相
+_LAUNCH_CLV_MIN = D0_LAUNCH_CLV_MIN
+_LAUNCH_AMR_MIN = D0_LAUNCH_AMR_MIN
+_RECOVERY_CLV_MIN = D0_RECOVERY_CLV_MIN
+_RECOVERY_AMR_MIN = D0_RECOVERY_AMR_MIN
+_RECOVERY_CLOSE_MA20_MIN = D0_RECOVERY_CLOSE_MA20_MIN
+_DAMAGE_CLOSE_MA20_MAX = D0_DAMAGE_CLOSE_MA20_MAX
+_SEVERE_DROP_RET1_MAX = D0_SEVERE_DROP_RET1_MAX
+_SEVERE_DROP_FLOOR_RET1 = D0_SEVERE_DROP_FLOOR_RET1
+_LIQ20_THRESHOLD_CNY = D0_LIQ20_THRESHOLD_CNY
+_PB_DRAWDOWN_MIN = D0_PB_DRAWDOWN_MIN
+_PB_DRAWDOWN_MAX = D0_PB_DRAWDOWN_MAX
+_PB_MA20_CONTROL_MIN = D0_PB_MA20_CONTROL_MIN
+_PB_OLS_R2_MIN = D0_PB_OLS_R2_MIN
+_PB_CONTRACTION_MAX = D0_PB_CONTRACTION_MAX
+_PB_CLV_MIN = D0_PB_CLV_MIN
+_PB_MA10_TOLERANCE = D0_PB_MA10_TOLERANCE
+_CONT_RPS20_MIN = D0_CONT_RPS20_MIN
+_CONT_AMR_MIN = D0_CONT_AMR_MIN
+_CONT_AMR_MAX = D0_CONT_AMR_MAX
+_CONT_CLV_MIN = D0_CONT_CLV_MIN
 
 
 def to_fraction(
@@ -480,8 +504,12 @@ def compute_d0_severe_drop(
     ret1 = curr_bar.hfq_close / prev_bar.hfq_close - 1
     if ret1 <= _SEVERE_DROP_RET1_MAX:
         return "TRUE", "SEVERE_DROP_RET1_TRUE", ret1
-    if ret1 > 0:
-        return "FALSE", "SEVERE_DROP_EXCLUDED_BY_POSITIVE_RET1", ret1
+    # P1-25：floor_bound = -ln(0.96) 对应 ret1 = -0.04；凡 ret1 > -0.04（含 ret1 == 0 平盘与上涨）
+    # 数学上恒有 logret1 > ln(0.96) >= -max(-ln(0.96), 2*sigma20)，无需前 20 日波动率即可确证 FALSE
+    if ret1 >= 0:
+        return "FALSE", "SEVERE_DROP_EXCLUDED_BY_NON_NEGATIVE_RET1", ret1
+    if ret1 > _SEVERE_DROP_FLOOR_RET1:
+        return "FALSE", "SEVERE_DROP_EXCLUDED_BY_FLOOR_RET1", ret1
     if len(bars) < 22:
         return "UNKNOWN", "OFFICIAL_WINDOW_LEFT_TRUNCATED", ret1
     prior_21 = bars[-22:-1]
@@ -790,6 +818,7 @@ def evaluate_launch_confirm(
                 value=close_val,
                 threshold=phc20_val,
                 operator=">",
+                soft_kind="breakout_price",
             )
 
         # 2. ret1 > 0
@@ -932,7 +961,48 @@ def evaluate_recovery_turn(
     """评估 D0 RECOVERY_TURN（R5/R20 竞争 + 5 项动量/量能条件）与正式准入。"""
     ok, win_err = _validate_strict_window(bars, target_date, 1)
     if not ok:
-        raise ValueError(f"RECOVERY_TURN 官方会话窗口无效: {win_err}")
+        # P0-17a：单股缺行/断档严禁 ValueError 炸穿全市场，优雅降级单股 UNKNOWN
+        reason = win_err or "OFFICIAL_WINDOW_INVALID"
+        unk_preds = {
+            k: D0PredicateResult("UNKNOWN", reason)
+            for k in (
+                "trigger",
+                "positive_ret1",
+                "clv",
+                "rps5_delta3",
+                "amr",
+                "close_ma20",
+            )
+        }
+        curr_ord = bars[-1].ordinal if bars else 0
+        adm = admit_d0_event(
+            ts_code=ts_code,
+            trade_date=target_date,
+            ordinal=curr_ord,
+            next_ordinal=curr_ord + 1,
+            scenario="RECOVERY_TURN",
+            raw_state="UNKNOWN",
+            common_gates=common_gates,
+            close=None,
+            evidence_ref=f"{evidence_ref_prefix}:{ts_code}:{target_date.isoformat()}",
+            window_ref=f"{target_date.isoformat()}:RECOVERY_INVALID",
+            role=role,
+        )
+        return D0ScenarioResult(
+            scenario="RECOVERY_TURN",
+            raw_state="UNKNOWN",
+            main_reason=f"UNKNOWN:{reason}",
+            predicates=unk_preds,
+            admissions=(adm,),
+            admitted_events=(),
+            extra={
+                "r5_state": "UNKNOWN",
+                "r20_state": "UNKNOWN",
+                "prior5_below": None,
+                "ma5": None,
+                "ma20": None,
+            },
+        )
 
     n = len(bars)
     curr = bars[-1]
@@ -1146,7 +1216,31 @@ def evaluate_strong_pullback(
     """逐父评估 STRONG_PULLBACK（13 项谓词）并绑定旧 support 锚执行正式准入。"""
     ok, win_err = _validate_strict_window(bars, target_date, 1)
     if not ok:
-        raise ValueError(f"STRONG_PULLBACK 官方会话窗口无效: {win_err}")
+        # P0-17a：单股缺行/断档优雅降级单股 UNKNOWN，严禁炸穿全市场
+        reason = win_err or "OFFICIAL_WINDOW_INVALID"
+        curr_ord = bars[-1].ordinal if bars else 0
+        adm = admit_d0_event(
+            ts_code=ts_code,
+            trade_date=target_date,
+            ordinal=curr_ord,
+            next_ordinal=curr_ord + 1,
+            scenario="STRONG_PULLBACK",
+            raw_state="UNKNOWN",
+            common_gates=common_gates,
+            close=None,
+            evidence_ref=f"{evidence_ref_prefix}:{ts_code}:{target_date.isoformat()}",
+            window_ref=f"{target_date.isoformat()}:PB_INVALID",
+            coordinate_id=coordinate_id,
+            role=role,
+        )
+        return D0ScenarioResult(
+            scenario="STRONG_PULLBACK",
+            raw_state="UNKNOWN",
+            main_reason=f"UNKNOWN:{reason}",
+            predicates={},
+            admissions=(adm,),
+            admitted_events=(),
+        )
 
     n = len(bars)
     i = n - 1
@@ -1561,11 +1655,28 @@ def evaluate_strong_pullback(
         empty_reason="NO_ELIGIBLE_FORMAL_PARENT",
         prior_lineage_unknown=prior_lineage_unknown,
     )
+    # P2-11：多父评估时不机械保留首父，按 TRUE > UNKNOWN > 最少失败谓词数（最接近通过）选代表性 predicates
+    best_preds: dict[str, D0PredicateResult] = first_preds
+    if parent_details:
+
+        def _parent_rank_key(det: Mapping[str, Any]) -> tuple[int, int]:
+            st = str(det.get("raw_state") or "FALSE")
+            preds_m = det.get("predicates") or {}
+            fail_cnt = sum(1 for v in preds_m.values() if v.state != "TRUE")
+            if st == "TRUE":
+                return (0, fail_cnt)
+            if st == "UNKNOWN":
+                return (1, fail_cnt)
+            return (2, fail_cnt)
+
+        best_det = min(parent_details, key=_parent_rank_key)
+        best_preds = best_det.get("predicates") or first_preds
+
     return D0ScenarioResult(
         scenario="STRONG_PULLBACK",
         raw_state=raw_sum,
         main_reason=sum_reason,
-        predicates=first_preds,
+        predicates=best_preds,
         admissions=tuple(admissions),
         admitted_events=tuple(admitted),
         parent_details=tuple(parent_details),
@@ -1592,7 +1703,44 @@ def evaluate_trend_continue(
     """逐父评估 TREND_CONTINUE（8 项谓词 + 原始 LOO 确认）与正式准入。"""
     ok, win_err = _validate_strict_window(bars, target_date, 1)
     if not ok:
-        raise ValueError(f"TREND_CONTINUE 官方会话窗口无效: {win_err}")
+        # P0-17a：单股缺行/断档优雅降级单股 UNKNOWN，严禁炸穿全市场
+        reason = win_err or "OFFICIAL_WINDOW_INVALID"
+        unk_preds = {
+            k: D0PredicateResult("UNKNOWN", reason)
+            for k in (
+                "ma_alignment",
+                "core_ma_slope20_atr",
+                "rps20",
+                "positive_ret1",
+                "above_core_prior_high20",
+                "clv",
+                "amr20_band",
+                "loo_confirmed_raw",
+            )
+        }
+        curr_ord = bars[-1].ordinal if bars else 0
+        adm = admit_d0_event(
+            ts_code=ts_code,
+            trade_date=target_date,
+            ordinal=curr_ord,
+            next_ordinal=curr_ord + 1,
+            scenario="TREND_CONTINUE",
+            raw_state="UNKNOWN",
+            common_gates=common_gates,
+            close=None,
+            evidence_ref=f"{evidence_ref_prefix}:{ts_code}:{target_date.isoformat()}",
+            window_ref=f"{target_date.isoformat()}:CONTINUE_INVALID",
+            coordinate_id=coordinate_id,
+            role=role,
+        )
+        return D0ScenarioResult(
+            scenario="TREND_CONTINUE",
+            raw_state="UNKNOWN",
+            main_reason=f"UNKNOWN:{reason}",
+            predicates=unk_preds,
+            admissions=(adm,),
+            admitted_events=(),
+        )
 
     n = len(bars)
     i = n - 1
@@ -1688,6 +1836,7 @@ def evaluate_trend_continue(
             value=close_val,
             threshold=core_prior_high20,
             operator=">",
+            soft_kind="breakout_price",
         ),
         "clv": D0PredicateResult(
             clv_st,
@@ -1716,11 +1865,15 @@ def evaluate_trend_continue(
     base_raw = tri_and([p.state for p in predicates.values()])
 
     if not parents:
-        raw_sum, sum_reason = _reduce_parent_raws(
-            (),
-            empty_reason="NO_ELIGIBLE_FORMAL_PARENT",
-            prior_lineage_unknown=prior_lineage_unknown,
-        )
+        # P1-25：严格遵守 Kleene AND：当 8 项基本谓词已证 FALSE 时，FALSE AND UNKNOWN == FALSE
+        if base_raw == "FALSE":
+            raw_sum, sum_reason = "FALSE", "TREND_CONTINUE_RAW_FALSE"
+        else:
+            raw_sum, sum_reason = _reduce_parent_raws(
+                (),
+                empty_reason="NO_ELIGIBLE_FORMAL_PARENT",
+                prior_lineage_unknown=prior_lineage_unknown,
+            )
         adm = admit_d0_event(
             ts_code=ts_code,
             trade_date=target_date,
@@ -1794,11 +1947,14 @@ def evaluate_trend_continue(
             }
         )
 
-    raw_sum, sum_reason = _reduce_parent_raws(
-        raw_pairs,
-        empty_reason="NO_ELIGIBLE_FORMAL_PARENT",
-        prior_lineage_unknown=prior_lineage_unknown,
-    )
+    if base_raw == "FALSE":
+        raw_sum, sum_reason = "FALSE", "TREND_CONTINUE_RAW_FALSE"
+    else:
+        raw_sum, sum_reason = _reduce_parent_raws(
+            raw_pairs,
+            empty_reason="NO_ELIGIBLE_FORMAL_PARENT",
+            prior_lineage_unknown=prior_lineage_unknown,
+        )
     return D0ScenarioResult(
         scenario="TREND_CONTINUE",
         raw_state=raw_sum,
