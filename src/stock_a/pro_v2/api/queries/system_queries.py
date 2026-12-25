@@ -412,6 +412,25 @@ def get_status(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         )
 
 
+def get_initialize_status(ctx: Any) -> dict[str, Any]:
+    """GET /api/v2/initialize/status：统一经 build_v2_envelope 返回含 state 的初始化状态（闭合 R2-P2-23）。"""
+    raw_st = dict(ctx.orchestrator.get_initialize_status())
+    initialized = bool(raw_st.get("initialized"))
+    latest_td = raw_st.get("latest_trade_date")
+    state_val = raw_st.get("state") or (
+        "LAKE_UNINITIALIZED"
+        if not initialized
+        else ("READY" if latest_td is not None else "EMPTY_SNAPSHOT")
+    )
+    raw_st["state"] = state_val
+    return build_v2_envelope(
+        raw_st,
+        snapshot_seq=int(raw_st.get("snapshot_seq") or 0),
+        trade_date=raw_st.get("trade_date") or latest_td,
+        schema_contract_version=raw_st.get("schema_contract_version"),
+    )
+
+
 def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
     from stock_a.pro_v2.client.pilot_drill import has_verified_stage2_in_pg
     from stock_a.pro_v2.scheduler.stage3_init_pipeline import PILOT_MAX_SYMBOLS
@@ -591,16 +610,24 @@ def get_jobs_plan(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         or today_shanghai()
     )
     include_ext = _parse_bool_param(query.get("include_extended_waves"), True)
-    plan = ctx.orchestrator.plan_daily_catchup(
-        target_end_date=end_d, include_extended_waves=include_ext
+    plan = dict(
+        ctx.orchestrator.plan_daily_catchup(
+            target_end_date=end_d, include_extended_waves=include_ext
+        )
     )
-    with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
-        active = get_active_snapshot(conn)
+    # R2-P2-23：直接复用 plan_daily_catchup 单次 PG 连接取回的快照信封元数据，避免二次建连握手
+    snap_seq = plan.pop("_snapshot_seq", None)
+    schema_ver = plan.pop("_schema_contract_version", None)
+    if snap_seq is None:
+        with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
+            active = get_active_snapshot(conn)
+        snap_seq = active.snapshot_seq if active else 0
+        schema_ver = active.schema_contract_version if active else None
     return build_v2_envelope(
         plan,
-        snapshot_seq=active.snapshot_seq if active else 0,
+        snapshot_seq=int(snap_seq or 0),
         trade_date=end_d,
-        schema_contract_version=active.schema_contract_version if active else None,
+        schema_contract_version=schema_ver,
     )
 
 
@@ -941,37 +968,77 @@ def get_diagnostics_lineage(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 ).fetchall():
                     score_tier_counts[str(r[0])] = int(r[1])
 
-            # 3) 物理单位与值域自检（基于落盘真实数据）
+            # 3) 物理单位与值域自检（基于落盘真实数据；闭合 R2-P1-23：收紧 pct_chg 100× 百分比尺度拦截）
             clv_expr = (
-                "SUM(CASE WHEN clv IS NOT NULL AND (clv < -1e-9 OR clv > 1.0 + 1e-9) THEN 1 ELSE 0 END)"
+                "SUM(CASE WHEN cs.clv IS NOT NULL AND (cs.clv < -1e-9 OR cs.clv > 1.0 + 1e-9) THEN 1 ELSE 0 END)"
                 if "clv" in cs_cols
                 else "0"
             )
             pos60_expr = (
-                "SUM(CASE WHEN pos60 IS NOT NULL AND (pos60 < -1e-9 OR pos60 > 1.0 + 1e-9) THEN 1 ELSE 0 END)"
+                "SUM(CASE WHEN cs.pos60 IS NOT NULL AND (cs.pos60 < -1e-9 OR cs.pos60 > 1.0 + 1e-9) THEN 1 ELSE 0 END)"
                 if "pos60" in cs_cols
                 else "0"
             )
             comp_expr = (
-                "SUM(CASE WHEN composite_score IS NOT NULL AND (composite_score < -1e-9 OR composite_score > 100.0 + 1e-9) THEN 1 ELSE 0 END)"
+                "SUM(CASE WHEN cs.composite_score IS NOT NULL AND (cs.composite_score < -1e-9 OR cs.composite_score > 100.0 + 1e-9) THEN 1 ELSE 0 END)"
                 if "composite_score" in cs_cols
                 else "0"
             )
+            if leased.has_table("limit_daily_status"):
+                lds_src = leased.read_parquet_sql("limit_daily_status")
+                lds_join_sql = (
+                    f"LEFT JOIN (SELECT ts_code, CAST(limit_regime_status AS VARCHAR) AS lrs "
+                    f"FROM {lds_src} WHERE trade_date = ? "
+                    f"QUALIFY ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY "
+                    f"CASE WHEN CAST(limit_regime_status AS VARCHAR) = 'NO_LIMIT_REGIME' THEN 0 ELSE 1 END, "
+                    f"CAST(limit_regime_status AS VARCHAR)) = 1) lds ON cs.ts_code = lds.ts_code"
+                )
+                lds_params: list[Any] = [eff_date]
+                non_nolimit_cond = "(lds.lrs IS NULL OR lds.lrs <> 'NO_LIMIT_REGIME')"
+                regime_source = "limit_daily_status"
+            elif leased.has_table("dims/stock_basic"):
+                sb_chk_src = leased.read_parquet_sql("dims/stock_basic")
+                lds_join_sql = (
+                    f"LEFT JOIN (SELECT ts_code, list_date FROM {sb_chk_src} "
+                    f"QUALIFY ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY list_date DESC NULLS LAST) = 1) sb_chk "
+                    f"ON cs.ts_code = sb_chk.ts_code"
+                )
+                lds_params = []
+                # 兜底老快照无 limit_daily_status 时用 20 自然日覆盖长假+上市前 5 交易日无涨跌幅窗口
+                non_nolimit_cond = "(sb_chk.list_date IS NULL OR CAST(cs.trade_date AS DATE) > sb_chk.list_date + INTERVAL 20 DAY)"
+                regime_source = "stock_basic_calendar_approx"
+            else:
+                lds_join_sql = ""
+                lds_params = []
+                non_nolimit_cond = "TRUE"
+                regime_source = "none"
+
             chk = leased.cursor.execute(
                 f"""
                 SELECT
                     COUNT(*) AS total_rows,
-                    SUM(CASE WHEN raw_amount IS NOT NULL AND raw_amount < 0 THEN 1 ELSE 0 END) AS neg_amt,
-                    SUM(CASE WHEN pct_chg IS NOT NULL AND ABS(pct_chg) > 20.0 THEN 1 ELSE 0 END) AS pct_scale_anom,
+                    SUM(CASE WHEN cs.raw_amount IS NOT NULL AND cs.raw_amount < 0 THEN 1 ELSE 0 END) AS neg_amt,
+                    SUM(CASE WHEN cs.pct_chg IS NOT NULL AND ABS(cs.pct_chg) > 20.0 THEN 1 ELSE 0 END) AS extreme_over_2000,
+                    SUM(CASE WHEN cs.pct_chg IS NOT NULL AND {non_nolimit_cond} AND ABS(cs.pct_chg) > 0.35 THEN 1 ELSE 0 END) AS non_nolimit_over_35,
+                    MEDIAN(ABS(cs.pct_chg)) FILTER (WHERE cs.pct_chg IS NOT NULL) AS med_abs_pct,
                     {clv_expr} AS clv_oob,
                     {pos60_expr} AS pos60_oob,
                     {comp_expr} AS score_oob
-                FROM {cs_src}
-                WHERE trade_date = ?
+                FROM {cs_src} cs
+                {lds_join_sql}
+                WHERE cs.trade_date = ?
                 """,
-                [eff_date],
+                [*lds_params, eff_date],
             ).fetchone()
             tot_r = int(chk[0] or 0) if chk else 0
+            ext_over_2000 = int(chk[2] or 0) if chk else 0
+            non_nl_over_35 = int(chk[3] or 0) if chk else 0
+            med_abs_pct = _clean_num(chk[4]) if chk else None
+            med_scale_fail = med_abs_pct is not None and med_abs_pct > 0.30
+            pct_violations = max(
+                non_nl_over_35 + ext_over_2000,
+                1 if med_scale_fail else 0,
+            )
             unit_checks.extend(
                 [
                     {
@@ -983,30 +1050,35 @@ def get_diagnostics_lineage(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     },
                     {
                         "check_id": "pct_chg_ratio_scale",
-                        "status": "PASS" if (chk and int(chk[2] or 0) == 0) else "FAIL",
+                        "status": "PASS" if pct_violations == 0 else "FAIL",
                         "checked_rows": tot_r,
-                        "violation_count": int(chk[2] or 0) if chk else 0,
+                        "violation_count": pct_violations,
+                        "median_abs_pct_chg": med_abs_pct,
+                        "non_nolimit_over_35pct_count": non_nl_over_35,
+                        "extreme_over_2000pct_count": ext_over_2000,
+                        "median_scale_violation": med_scale_fail,
+                        "regime_source": regime_source,
                         "unit": "ratio",
                     },
                     {
                         "check_id": "clv_unit_interval_0_1",
-                        "status": "PASS" if (chk and int(chk[3] or 0) == 0) else "FAIL",
+                        "status": "PASS" if (chk and int(chk[5] or 0) == 0) else "FAIL",
                         "checked_rows": tot_r,
-                        "violation_count": int(chk[3] or 0) if chk else 0,
+                        "violation_count": int(chk[5] or 0) if chk else 0,
                         "unit": "ratio_0_1",
                     },
                     {
                         "check_id": "pos60_unit_interval_0_1",
-                        "status": "PASS" if (chk and int(chk[4] or 0) == 0) else "FAIL",
+                        "status": "PASS" if (chk and int(chk[6] or 0) == 0) else "FAIL",
                         "checked_rows": tot_r,
-                        "violation_count": int(chk[4] or 0) if chk else 0,
+                        "violation_count": int(chk[6] or 0) if chk else 0,
                         "unit": "ratio_0_1",
                     },
                     {
                         "check_id": "composite_score_bounds_0_100",
-                        "status": "PASS" if (chk and int(chk[5] or 0) == 0) else "FAIL",
+                        "status": "PASS" if (chk and int(chk[7] or 0) == 0) else "FAIL",
                         "checked_rows": tot_r,
-                        "violation_count": int(chk[5] or 0) if chk else 0,
+                        "violation_count": int(chk[7] or 0) if chk else 0,
                         "unit": "score_0_100",
                     },
                 ]

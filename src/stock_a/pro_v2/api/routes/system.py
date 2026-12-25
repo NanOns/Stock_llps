@@ -31,7 +31,7 @@ def build_system_routes(get_router: Callable[[], Any]) -> APIRouter:
 
     @sub.get("/initialize/status", tags=["调度与运维"], summary="查询数据湖初始化状态")
     def initialize_status() -> Response:
-        return strict_json(get_router().orchestrator.get_initialize_status())
+        return strict_json(get_router()._get_initialize_status())
 
     @sub.post("/initialize/run", tags=["调度与运维"], summary="触发最小初始化")
     def initialize_run(payload: InitializeRunRequest | None = None) -> Response:

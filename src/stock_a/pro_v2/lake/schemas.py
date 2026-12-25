@@ -667,8 +667,12 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "ts_code:cat end_date:date ann_date:date holder_name:str hold_amount:f64 hold_ratio:f64 hold_float_ratio:f64 hold_change:f64 holder_type:str"
     ),
     "symbol_details/fundamentals_pit": _s(
-        "ts_code:cat end_date:date pit_ann_date:date update_flag:str revenue:f64 n_income_attr_p:f64 n_cashflow_act:f64 "
-        "total_assets:f64 roe:f64 debt_to_assets:f64 current_ratio:f64 grossprofit_margin:f64 f_score:u8 sue:f64 sloan_accrual:f64"
+        "ts_code:cat end_date:date pit_ann_date:date update_flag:str revenue:f64 oper_cost:f64 "
+        "n_income_attr_p:f64 n_cashflow_act:f64 total_assets:f64 total_liab:f64 "
+        "total_cur_assets:f64 total_cur_liab:f64 total_share:f64 profit_dedt:f64 "
+        "roe:f64 debt_to_assets:f64 current_ratio:f64 grossprofit_margin:f64 "
+        "pit_conflict:bool f_score:u8 f_score_pass_mask:i32 f_score_valid_mask:i32 "
+        "f_score_report_end_date:date f_score_status:cat sue:f64 sloan_accrual:f64"
     ),
     "symbol_details/dividend": _s(
         "ts_code:cat end_date:date ann_date:date imp_ann_date:date ex_date:date div_proc:str stk_div:f64 cash_div_tax:f64"

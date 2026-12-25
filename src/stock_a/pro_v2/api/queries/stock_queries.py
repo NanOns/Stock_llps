@@ -982,7 +982,7 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         def _col(name: str, cast_sql: str = "DOUBLE") -> str:
             return f"cs.{name}" if name in cs_actual_cols else f"NULL::{cast_sql}"
 
-        # 预设动态加权与 LOW_RISK 硬门槛（与 scoring_engine.apply_score_preset 100% 数学同构）
+        # 预设动态加权与 LOW_RISK 硬门槛（与 scoring_engine.apply_score_preset 100% 数学同构，闭合 R2-P1-20 / R2-P2-13）
         if has_v3_scores:
             is_full_sql = (
                 "(COALESCE(CAST(cs.score_coverage_mask AS INTEGER), 0) = 15 "
@@ -991,19 +991,15 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 "AND cs.score_flow IS NOT NULL "
                 "AND cs.score_fundamental_group_pct IS NOT NULL)"
             )
-            preset_score_sql = (
-                f"CASE WHEN {is_full_sql} THEN "
-                f"({w_m} * cs.score_momentum + {w_s} * cs.score_safety "
-                f"+ {w_f} * cs.score_flow + {w_fd} * cs.score_fundamental_group_pct) "
-                f"ELSE NULL END"
-            )
             if preset == "LOW_RISK":
                 app_mask_sql = (
                     "CASE WHEN CAST(cs.fundamental_applicable_group AS VARCHAR) = 'FINANCIAL' "
                     "THEN 15 ELSE 31 END"
                 )
                 low_risk_ok_sql = (
-                    f"(COALESCE(CAST(cs.unknown_risk_count AS INTEGER), 99) = 0 "
+                    f"(cs.is_research_universe = TRUE "
+                    f"AND cs.is_st = FALSE "
+                    f"AND COALESCE(CAST(cs.unknown_risk_count AS INTEGER), 99) = 0 "
                     f"AND ((COALESCE(CAST(cs.risk_flags AS INTEGER), 0) "
                     f"& COALESCE(CAST(cs.risk_valid_mask AS INTEGER), 0) "
                     f"& ({app_mask_sql})) = 0))"
@@ -1011,6 +1007,13 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 preset_elig_sql = f"({is_full_sql} AND {low_risk_ok_sql})"
             else:
                 preset_elig_sql = is_full_sql
+            # R2-P2-13：未达硬门槛者 preset_composite_score 与 preset_composite_rank 双置空
+            preset_score_sql = (
+                f"CASE WHEN {preset_elig_sql} THEN "
+                f"({w_m} * cs.score_momentum + {w_s} * cs.score_safety "
+                f"+ {w_f} * cs.score_flow + {w_fd} * cs.score_fundamental_group_pct) "
+                f"ELSE NULL END"
+            )
             preset_rank_sql = (
                 f"CASE WHEN {preset_elig_sql} THEN "
                 f"ROW_NUMBER() OVER ("
@@ -1122,6 +1125,22 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             where_parts.append("sc.preset_composite_rank IS NOT NULL")
         elif eff_universe == "PRICE_BASE":
             where_parts.append("sc.score_price_base IS NOT NULL")
+
+        # R2-P1-20：LOW_RISK 预设在 FULL_4D / PRICE_BASE / ALL 全模式强制过滤 ST、退市/非研究股与已检出基本面重雷股
+        if preset == "LOW_RISK" and eff_universe != "FULL_4D":
+            lr_sc_app_mask = (
+                "CASE WHEN CAST(sc.fundamental_applicable_group AS VARCHAR) = 'FINANCIAL' "
+                "THEN 15 ELSE 31 END"
+                if has_v3_scores
+                else "31"
+            )
+            where_parts.append("sc.is_research_universe = TRUE")
+            where_parts.append("sc.is_st = FALSE")
+            where_parts.append(
+                f"((COALESCE(CAST(sc.risk_flags AS INTEGER), 0) "
+                f"& COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) "
+                f"& ({lr_sc_app_mask})) = 0)"
+            )
 
         if only_universe:
             where_parts.append("sc.is_research_universe = TRUE")
@@ -1368,6 +1387,11 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                     "fundamental": w_fd,
                 },
                 "ranking_universe": eff_universe,
+                "low_risk_gate_note": (
+                    "当前处于降级/全池视图，已强制过滤 ST、退市及已检出基本面重雷股；存在未知风险灯或四维未齐标的其预设分与排名均已双置空"
+                    if (preset == "LOW_RISK" and eff_universe != "FULL_4D")
+                    else None
+                ),
                 "score_tier_summary": score_tier_summary,
                 "items": items,
                 "total_count": total_count,

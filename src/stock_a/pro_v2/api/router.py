@@ -76,6 +76,9 @@ class ProV2ApiRouter:
     def _get_sectors_board(self, query: dict[str, str]) -> dict[str, Any]:
         return market_queries.get_sectors_board(self, query)
 
+    def _get_initialize_status(self) -> dict[str, Any]:
+        return system_queries.get_initialize_status(self)
+
     def _post_initialize_run(self, body: dict[str, Any]) -> dict[str, Any]:
         return system_queries.post_initialize_run(self, body)
 

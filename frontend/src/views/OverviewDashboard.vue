@@ -232,27 +232,43 @@ const stockSignalColumns = [
   {
     title: "命中理由 (hit_reasons)",
     key: "hit_reasons",
-    width: 210,
-    render: (row) =>
-      h(
-        "div",
-        { style: { display: "flex", flexWrap: "wrap", gap: "4px" } },
-        (row.hit_reasons || []).map((rsn) =>
+    width: 240,
+    render: (row) => {
+      const tags = (row.hit_reasons || []).map((rsn) =>
+        h(
+          NTag,
+          {
+            size: "tiny",
+            round: true,
+            type: rsn.startsWith("WATCH_")
+              ? "error"
+              : rsn === "COMPOSITE_TOP"
+                ? "success"
+                : "info",
+          },
+          () => rsn,
+        ),
+      );
+      if (row.fundamental_risk_evaluated === false) {
+        tags.push(
           h(
             NTag,
             {
               size: "tiny",
               round: true,
-              type: rsn.startsWith("WATCH_")
-                ? "error"
-                : rsn === "COMPOSITE_TOP"
-                  ? "success"
-                  : "info",
+              type: "warning",
+              title: "W4 基本面排雷尚未就绪或未评估，当前为降级放行标的",
             },
-            () => rsn,
+            () => "基本面排雷未评估",
           ),
-        ),
-      ),
+        );
+      }
+      return h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "4px" } },
+        tags,
+      );
+    },
   },
   {
     title: "主榜 / 基础分",

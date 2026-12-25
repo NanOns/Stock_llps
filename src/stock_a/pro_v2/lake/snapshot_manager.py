@@ -859,6 +859,13 @@ class SnapshotManager:
                 if parent is not None and not can_reuse_parent and parent_files:
                     if _parent_files_have_rows(parent_files):
                         if eff_mode != "FULL_PARTITION" or not has_payload_entry:
+                            if parent_contract == CURRENT_SCHEMA_CONTRACT_VERSION:
+                                raise ValueError(
+                                    f"SCHEMA_EVOLUTION_REBUILD_REQUIRED: 同契约"
+                                    f"（{CURRENT_SCHEMA_CONTRACT_VERSION}）下表 {table_name} "
+                                    f"物理 Schema 已演进，禁止硬链接复用或增量混并旧列文件，"
+                                    f"必须使用 FULL_PARTITION 全量重建"
+                                )
                             raise ValueError(
                                 f"CROSS_CONTRACT_REBUILD_REQUIRED: 跨契约切换"
                                 f"（{parent_contract} -> {CURRENT_SCHEMA_CONTRACT_VERSION}）"

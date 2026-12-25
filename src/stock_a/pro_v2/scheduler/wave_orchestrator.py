@@ -30,13 +30,6 @@ from stock_a.pro_v2.client.tushare_market_fetcher import (
     build_security_alias_map_df,
     normalize_ts_code,
 )
-from stock_a.pro_v2.compute.core_profile import build_daily_cross_section
-from stock_a.pro_v2.compute.price_features import (
-    build_price_panel,
-    compute_price_features_incremental,
-    compute_price_features_panel,
-)
-from stock_a.pro_v2.compute.rolling_percentiles import compute_valuation_pct5y_df
 from stock_a.pro_v2.compute.thresholds import (
     BLOCK_DISCOUNT_WINDOW_DAYS,
     INST_NET_BUY_LOOKBACK_SESSIONS,
@@ -45,6 +38,10 @@ from stock_a.pro_v2.compute.thresholds import (
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
 from stock_a.pro_v2.lake.schemas import CURRENT_SCHEMA_CONTRACT_VERSION
 from stock_a.pro_v2.lake.snapshot_manager import SnapshotManager
+from stock_a.pro_v2.scheduler.catchup_planner import (
+    build_daily_catchup_plan,
+    load_sse_open_dates_cached,
+)
 from stock_a.pro_v2.scheduler.pg_state import (
     PRO_V2_PUBLISH_LOCK_KEY,
     connect_v2,
@@ -61,6 +58,49 @@ from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
     W0_W1_ALL_CORE_SOURCES,
     W1_CORE_SOURCES,
 )
+
+# 延迟绑定重型计算引擎（Numba/LLVM），消除只读 API / jobs/plan 启动时的冷导入开销（闭合 R2-P2-23），
+# 同时通过 PEP 562 __getattr__ 100% 兼容外部模块属性访问与 monkeypatch.setattr 拦截。
+_LAZY_COMPUTE_EXPORTS: dict[str, tuple[str, str]] = {
+    "build_daily_cross_section": (
+        "stock_a.pro_v2.compute.core_profile",
+        "build_daily_cross_section",
+    ),
+    "build_price_panel": (
+        "stock_a.pro_v2.compute.price_features",
+        "build_price_panel",
+    ),
+    "compute_price_features_incremental": (
+        "stock_a.pro_v2.compute.price_features",
+        "compute_price_features_incremental",
+    ),
+    "compute_price_features_panel": (
+        "stock_a.pro_v2.compute.price_features",
+        "compute_price_features_panel",
+    ),
+    "compute_valuation_pct5y_df": (
+        "stock_a.pro_v2.compute.rolling_percentiles",
+        "compute_valuation_pct5y_df",
+    ),
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_COMPUTE_EXPORTS:
+        mod_name, attr_name = _LAZY_COMPUTE_EXPORTS[name]
+        import importlib
+
+        val = getattr(importlib.import_module(mod_name), attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve_compute_fn(name: str) -> Any:
+    existing = globals().get(name)
+    if existing is not None:
+        return existing
+    return __getattr__(name)
 
 
 @dataclass(frozen=True)
@@ -334,7 +374,7 @@ def _extend_base_panel_for_long_suspended_symbols(
                 )
             min_d = daily_old["trade_date"].min()
             if isinstance(min_d, date):
-                raw_hist_df = build_price_panel(
+                raw_hist_df = _resolve_compute_fn("build_price_panel")(
                     trade_cal_df=cal_df,
                     stock_basic_df=stock_basic_df,
                     daily_df=daily_old,
@@ -798,93 +838,27 @@ class WaveOrchestrator:
                     )
         return unregistered
 
+    @staticmethod
+    def _load_sse_open_dates_cached(raw_root: Path) -> tuple[date, ...]:
+        """委托 catchup_planner.load_sse_open_dates_cached。"""
+        return load_sse_open_dates_cached(raw_root)
+
     def plan_daily_catchup(
         self,
         *,
         target_end_date: date,
         include_extended_waves: bool = True,
     ) -> dict[str, Any]:
-        """纯只读日更计划预览（不发网络请求、不改库）：展示断档日、跨年标记与单源缺口清单（含历史未登记源）。"""
-        from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import ALL_TRACKED_WAVE_CODES
-
-        with connect_v2(config=self.config, dsn=self.dsn, read_only=True) as conn:
-            active = get_active_snapshot(conn)
-            if active is None or active.latest_trade_date is None:
-                return {
-                    "initialized": False,
-                    "can_run": False,
-                    "reason": "数据湖尚未初始化，请先执行初始化",
-                    "latest_trade_date": None,
-                    "target_end_date": target_end_date.isoformat(),
-                    "new_dates": [],
-                    "crosses_year_boundary": False,
-                    "missing_source_dates": [],
-                    "skipped_ready_sources_count": 0,
-                    "waves_covered": list(ALL_TRACKED_WAVE_CODES),
-                }
-
-            raw_root = self.config.raw_root
-            cal_df = _read_raw_single(raw_root, "trade_cal.parquet")
-            new_dates = self._extract_open_dates(
-                cal_df, active.latest_trade_date + timedelta(days=1), target_end_date
-            )
-            missing_rows = list_missing_wave_sources(
-                conn, end_date=target_end_date, wave_codes=ALL_TRACKED_WAVE_CODES
-            )
-            hist_unreg = self._find_unregistered_expected_sources(
-                conn,
-                cal_df=cal_df,
-                end_date=min(active.latest_trade_date, target_end_date),
-                include_extended_waves=include_extended_waves,
-                fetcher=self._fetcher,
-                fin_fetcher=self._fin_fetcher,
-            )
-            all_missing = list(missing_rows) + hist_unreg
-            missing_by_date: dict[date, list[dict[str, str]]] = {}
-            for m in all_missing:
-                missing_by_date.setdefault(m["trade_date"], []).append(
-                    {
-                        "wave_code": str(m["wave_code"]),
-                        "source_name": str(m["source_name"]),
-                        "status": str(m["status"]),
-                    }
-                )
-
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT COUNT(*)
-                    FROM stock.wave_source_status
-                    WHERE trade_date <= %s
-                      AND status IN ('READY', 'LEGALLY_EMPTY')
-                    """,
-                    (target_end_date,),
-                )
-                skipped_ready = int(cur.fetchone()[0])
-
-        crosses_year = any(d.year != active.latest_trade_date.year for d in new_dates)
-        return {
-            "initialized": True,
-            "can_run": bool(new_dates or missing_by_date),
-            "latest_trade_date": active.latest_trade_date.isoformat(),
-            "target_end_date": target_end_date.isoformat(),
-            "new_dates": [d.isoformat() for d in new_dates],
-            "new_date_count": len(new_dates),
-            "crosses_year_boundary": crosses_year,
-            "missing_source_dates": [
-                {"trade_date": d.isoformat(), "sources": srcs}
-                for d, srcs in sorted(missing_by_date.items())
-            ],
-            "missing_source_count": len(all_missing),
-            "skipped_ready_sources_count": skipped_ready,
-            "waves_covered": list(ALL_TRACKED_WAVE_CODES),
-            "summary": (
-                f"预计补齐 {len(new_dates)} 个断档新日"
-                f"{'（含跨年）' if crosses_year else ''}、"
-                f"{len(missing_by_date)} 个历史单源缺口日（共 {len(all_missing)} 项），"
-                f"自动跳过 {skipped_ready} 项已就绪源"
-            ),
-        }
+        """纯只读日更计划预览（委托 catchup_planner 单次 PG 往返，闭合 R2-P2-23）。"""
+        return build_daily_catchup_plan(
+            config=self.config,
+            dsn=self.dsn,
+            target_end_date=target_end_date,
+            include_extended_waves=include_extended_waves,
+            fetcher=self._fetcher,
+            fin_fetcher=self._fin_fetcher,
+            connect_fn=connect_v2,
+        )
 
     @staticmethod
     def _resolve_latest_ready_date(
@@ -980,6 +954,15 @@ class WaveOrchestrator:
                 break
         return {
             "ok": True,
+            "state": (
+                "LAKE_UNINITIALIZED"
+                if active is None
+                else (
+                    "READY"
+                    if active.latest_trade_date is not None
+                    else "EMPTY_SNAPSHOT"
+                )
+            ),
             "initialized": active is not None,
             "active_snapshot_dir": active.active_snapshot_dir if active else None,
             "snapshot_seq": active.snapshot_seq if active else 0,
@@ -2065,7 +2048,7 @@ class WaveOrchestrator:
                                 start_date=earliest_dirty,
                                 end_date=compute_end_date,
                             )
-                            new_base = build_price_panel(
+                            new_base = _resolve_compute_fn("build_price_panel")(
                                 trade_cal_df=cal_df,
                                 stock_basic_df=stock_basic_df,
                                 daily_df=daily_new,
@@ -2131,7 +2114,7 @@ class WaveOrchestrator:
                                     end_date=earliest_dirty - timedelta(days=1),
                                 )
                                 prior_base_raw = (
-                                    build_price_panel(
+                                    _resolve_compute_fn("build_price_panel")(
                                         trade_cal_df=cal_df,
                                         stock_basic_df=stock_basic_df,
                                         daily_df=daily_pre,
@@ -2145,7 +2128,9 @@ class WaveOrchestrator:
                                     else pl.DataFrame()
                                 )
                                 prior_pf_win = (
-                                    compute_price_features_panel(prior_base_raw)
+                                    _resolve_compute_fn("compute_price_features_panel")(
+                                        prior_base_raw
+                                    )
                                     if not prior_base_raw.is_empty()
                                     else pl.DataFrame()
                                 )
@@ -2177,7 +2162,9 @@ class WaveOrchestrator:
                                 pl.col("trade_date") < earliest_dirty
                             )
 
-                            dirty_feats = compute_price_features_incremental(
+                            dirty_feats = _resolve_compute_fn(
+                                "compute_price_features_incremental"
+                            )(
                                 prior_base_panel=prior_base_ext,
                                 new_base_panel=new_base,
                                 target_start_date=earliest_dirty,
@@ -2214,7 +2201,9 @@ class WaveOrchestrator:
                                 start_date=price_warmup_start,
                                 end_date=compute_end_date,
                             )
-                            full_cs_win, full_ext_cs_win = build_daily_cross_section(
+                            full_cs_win, full_ext_cs_win = _resolve_compute_fn(
+                                "build_daily_cross_section"
+                            )(
                                 price_features_df=all_feats,
                                 stock_basic_df=stock_basic_df,
                                 daily_basic_df=basic_win_short,

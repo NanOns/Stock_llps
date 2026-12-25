@@ -869,6 +869,38 @@ def build_forecast_express_panel(
     return records
 
 
+F_SCORE_ITEM_KEYS: tuple[str, ...] = (
+    "roa_positive",
+    "cfo_positive",
+    "delta_roa_positive",
+    "cfo_gt_net_income",
+    "delta_leverage_down",
+    "delta_current_ratio_up",
+    "no_equity_dilution",
+    "delta_gross_margin_up",
+    "delta_asset_turnover_up",
+)
+
+
+def encode_f_score_masks(f_res: dict[str, Any] | None) -> tuple[int, int]:
+    """将 compute_f_score_for_symbol 返回的 9 分项编码为 (pass_mask, valid_mask)（bit 0..8）。"""
+    if not f_res:
+        return 0, 0
+    items = f_res.get("items") or []
+    by_key = {str(it.get("key") or ""): it.get("passed") for it in items}
+    pass_mask = 0
+    valid_mask = 0
+    for idx, key in enumerate(F_SCORE_ITEM_KEYS):
+        passed = by_key.get(key)
+        if passed is True:
+            bit = 1 << idx
+            pass_mask |= bit
+            valid_mask |= bit
+        elif passed is False:
+            valid_mask |= 1 << idx
+    return pass_mask, valid_mask
+
+
 def compute_f_score_for_symbol(
     *,
     ts_code: str,
@@ -1957,14 +1989,18 @@ def build_fundamentals_pit_table(
         cf_p = by_sym_cf.get(sym, {})
         fi_p = by_sym_fi.get(sym, {})
         det = details_by_sym[sym]
-        f_score_val = det["f_score_detail"]["f_score"]
-        f_end = det["f_score_detail"].get("report_end_date")
+        f_det = det["f_score_detail"]
+        f_score_val = f_det["f_score"]
+        f_end = f_det.get("report_end_date")
+        f_status = f_det.get("status")
+        f_pass_m, f_valid_m = encode_f_score_masks(f_det)
         sue_val = det["sue_detail"]["sue"]
         sue_end = det["sue_detail"].get("report_end_date")
         sloan_val = det["sloan_detail"]["sloan_accrual"]
         sloan_end = det["sloan_detail"].get("report_end_date")
 
         all_dates = sorted(set(inc_p) | set(bs_p) | set(cf_p) | set(fi_p))
+        latest_ed = all_dates[-1] if all_dates else None
         for ed in all_dates:
             r_inc = inc_p.get(ed)
             r_bs = bs_p.get(ed)
@@ -2004,6 +2040,11 @@ def build_fundamentals_pit_table(
                 if r_bs and not r_bs.pit_conflict
                 else None
             )
+            t_share = (
+                r_bs.values.get("total_share")
+                if r_bs and not r_bs.pit_conflict
+                else None
+            )
             debt_ratio = (
                 (liab / assets)
                 if (liab is not None and assets is not None and assets > 0)
@@ -2022,6 +2063,13 @@ def build_fundamentals_pit_table(
                     else None
                 )
             )
+            # 严格仅三表冲突置 pit_conflict=True（r_fi 冲突仅将其指标列置 None，严禁广播污染三表 F-Score 判定）
+            any_conflict = any(
+                r is not None and r.pit_conflict for r in (r_inc, r_bs, r_cf)
+            )
+            is_f_row = (f_end is not None and ed == f_end) or (
+                f_end is None and ed == latest_ed
+            )
             out_rows.append(
                 {
                     "ts_code": sym,
@@ -2030,6 +2078,11 @@ def build_fundamentals_pit_table(
                     "update_flag": uf,
                     "revenue": (
                         r_inc.values.get("revenue")
+                        if r_inc and not r_inc.pit_conflict
+                        else None
+                    ),
+                    "oper_cost": (
+                        r_inc.values.get("oper_cost")
                         if r_inc and not r_inc.pit_conflict
                         else None
                     ),
@@ -2044,6 +2097,15 @@ def build_fundamentals_pit_table(
                         else None
                     ),
                     "total_assets": assets,
+                    "total_liab": liab,
+                    "total_cur_assets": ca,
+                    "total_cur_liab": cl,
+                    "total_share": t_share,
+                    "profit_dedt": (
+                        r_fi.values.get("profit_dedt")
+                        if r_fi and not r_fi.pit_conflict
+                        else None
+                    ),
                     "roe": (
                         r_fi.values.get("roe")
                         if r_fi and not r_fi.pit_conflict
@@ -2056,9 +2118,20 @@ def build_fundamentals_pit_table(
                         if r_fi and not r_fi.pit_conflict
                         else None
                     ),
-                    "f_score": f_score_val if ed == f_end else None,
-                    "sue": sue_val if ed == sue_end else None,
-                    "sloan_accrual": sloan_val if ed == sloan_end else None,
+                    "pit_conflict": any_conflict,
+                    "f_score": f_score_val
+                    if (f_end is not None and ed == f_end)
+                    else None,
+                    "f_score_pass_mask": f_pass_m if is_f_row else None,
+                    "f_score_valid_mask": f_valid_m if is_f_row else None,
+                    "f_score_report_end_date": f_end if is_f_row else None,
+                    "f_score_status": f_status if is_f_row else None,
+                    "sue": sue_val if (sue_end is not None and ed == sue_end) else None,
+                    "sloan_accrual": (
+                        sloan_val
+                        if (sloan_end is not None and ed == sloan_end)
+                        else None
+                    ),
                 }
             )
 
@@ -2357,6 +2430,60 @@ def compute_symbol_pit_factors_from_index(
     }
 
 
+def _build_sw_l1_pit_lookup(
+    sw_members_df: pl.DataFrame | None,
+) -> dict[str, list[tuple[date, date | None, str]]]:
+    """按 ts_code 预索引左闭右开申万 L1 区间（in_date <= T < out_date），与 resolve_sw_pit_membership 100% 同构。"""
+    if sw_members_df is None or sw_members_df.is_empty():
+        return {}
+    cols = set(sw_members_df.columns)
+    if not {"ts_code", "l1_code", "in_date"}.issubset(cols):
+        return {}
+    has_out = "out_date" in cols
+    sel_cols = ["ts_code", "l1_code", "in_date"] + (["out_date"] if has_out else [])
+    sub = sw_members_df.select(sel_cols)
+    out: dict[str, list[tuple[date, date | None, str]]] = {}
+    for row in sub.iter_rows(named=True):
+        sym = row.get("ts_code")
+        l1 = row.get("l1_code")
+        ind = row.get("in_date")
+        if not sym or l1 is None or not isinstance(ind, date):
+            continue
+        l1_s = str(l1).strip()
+        if not l1_s:
+            continue
+        outd = row.get("out_date") if has_out else None
+        outd_v = outd if isinstance(outd, date) else None
+        out.setdefault(str(sym), []).append((ind, outd_v, l1_s))
+    return out
+
+
+def _resolve_sw_l1_at_date(
+    sym: str,
+    as_of: date,
+    sw_intervals: dict[str, list[tuple[date, date | None, str]]],
+    fallback_map: dict[str, str | None] | None,
+) -> str | None:
+    """左闭右开 [in_date, out_date) 查 PIT 申万一级行业；同日多行业冲突置 None（严禁盲选）。"""
+    if sw_intervals:
+        hits = {
+            l1
+            for ind, outd, l1 in sw_intervals.get(sym, ())
+            if ind <= as_of and (outd is None or as_of < outd)
+        }
+        if len(hits) == 1:
+            return next(iter(hits))
+        if len(hits) > 1:
+            return None
+        # 若该股存在 sw_members_df 区间但当日未命中，严格返回 None（不回退静态终态表防前视）
+        if sym in sw_intervals:
+            return None
+    if fallback_map:
+        v = fallback_map.get(sym)
+        return str(v).strip() if v is not None and str(v).strip() else None
+    return None
+
+
 def build_fundamentals_pit_history_table(
     *,
     as_of_date: date,
@@ -2364,43 +2491,34 @@ def build_fundamentals_pit_history_table(
     balancesheet_df: pl.DataFrame | None = None,
     cashflow_df: pl.DataFrame | None = None,
     fina_indicator_df: pl.DataFrame | None = None,
+    dividend_df: pl.DataFrame | None = None,
+    sw_members_df: pl.DataFrame | None = None,
+    sw_l1_by_symbol: dict[str, str | None] | None = None,
+    dividend_data_available: bool | None = None,
+    preindexed_fin: FundamentalsPitIndex | None = None,
 ) -> pl.DataFrame:
-    """按真实公告/修订事件时点生成保留历史版本的 fundamentals_pit 明细表（P0-07）。
+    """按真实公告/修订事件时点生成保留历史版本的 fundamentals_pit 明细表（P0-07 / R2-P1-19 / R2-P2-18）。
 
     每当同一 (ts_code, end_date) 在新的 pit_ann_date <= as_of_date 出现首次披露或修订，
-    均保留该 pit_ann_date 当时可见的完整报表值，绝不覆盖抹除早期公告版本，亦不贴回未来复合因子。
+    均保留该 pit_ann_date 当时可见的完整报表原列（含 oper_cost / total_liab / total_cur_assets /
+    total_cur_liab / total_share / profit_dedt / pit_conflict）及该时点严格 PIT 计算的
+    权威 f_score / f_score_pass_mask / f_score_valid_mask / f_score_report_end_date /
+    f_score_status / sue / sloan_accrual，绝不覆盖抹除早期公告版本，亦不贴回未来数据。
     """
     from stock_a.pro_v2.lake.schemas import create_empty_polars_df, sanitize_df
 
     raw_frames = (
-        ("inc", income_df, ("revenue", "oper_cost", "n_income", "n_income_attr_p")),
-        (
-            "bs",
-            balancesheet_df,
-            (
-                "total_assets",
-                "total_liab",
-                "total_cur_assets",
-                "total_cur_liab",
-                "total_share",
-            ),
-        ),
-        (
-            "cf",
-            cashflow_df,
-            ("n_cashflow_act", "stot_out_inv_act", "n_incr_cash_cash_equ"),
-        ),
-        (
-            "fi",
-            fina_indicator_df,
-            ("roe", "debt_to_assets", "current_ratio", "grossprofit_margin"),
-        ),
+        ("inc", income_df, _INC_VALUE_COLS, True),
+        ("bs", balancesheet_df, _BS_VALUE_COLS, True),
+        ("cf", cashflow_df, _CF_VALUE_COLS, True),
+        ("fi", fina_indicator_df, _FI_VALUE_COLS, False),
     )
     ann_dates_by_key: dict[tuple[str, date], set[date]] = {}
     rows_by_table_key: dict[str, dict[tuple[str, date], list[dict[str, Any]]]] = {
-        tag: {} for tag, _, _ in raw_frames
+        tag: {} for tag, _, _, _ in raw_frames
     }
-    for tag, df, _ in raw_frames:
+    sym_pit_max_end: dict[tuple[str, date], date] = {}
+    for tag, df, _, req_cons in raw_frames:
         if df is None or df.is_empty():
             continue
         for row in df.iter_rows(named=True):
@@ -2414,15 +2532,51 @@ def build_fundamentals_pit_history_table(
                 or pit_dt > as_of_date
             ):
                 continue
-            rt = row.get("report_type")
-            if rt is not None and str(rt).strip() not in ("", "1"):
-                continue
-            key = (str(sym), ed)
+            if req_cons:
+                rt = row.get("report_type")
+                if rt is not None and str(rt).strip() not in ("", "1"):
+                    continue
+            sym_s = str(sym)
+            key = (sym_s, ed)
             ann_dates_by_key.setdefault(key, set()).add(pit_dt)
             rows_by_table_key[tag].setdefault(key, []).append({**row, "_pit": pit_dt})
+            prev_max_ed = sym_pit_max_end.get((sym_s, pit_dt))
+            if prev_max_ed is None or ed > prev_max_ed:
+                sym_pit_max_end[(sym_s, pit_dt)] = ed
 
     if not ann_dates_by_key:
         return create_empty_polars_df("symbol_details/fundamentals_pit")
+
+    pit_idx = (
+        preindexed_fin
+        if preindexed_fin is not None
+        else build_fundamentals_pit_index(
+            income_df=income_df,
+            balancesheet_df=balancesheet_df,
+            cashflow_df=cashflow_df,
+            fina_indicator_df=fina_indicator_df,
+            dividend_df=dividend_df,
+        )
+    )
+    sw_intervals = _build_sw_l1_pit_lookup(sw_members_df)
+    div_avail = (
+        bool(dividend_data_available)
+        if dividend_data_available is not None
+        else (dividend_df is not None and not dividend_df.is_empty())
+    )
+
+    # 每个唯一 (sym, pit_dt) 仅在当日严格 PIT 计算 1 次权威 F-Score / SUE / Sloan
+    unique_sym_pits = sorted(sym_pit_max_end.keys())
+    pit_factors_cache: dict[tuple[str, date], dict[str, Any] | None] = {}
+    for sym_s, pit_dt in unique_sym_pits:
+        sw_l1 = _resolve_sw_l1_at_date(sym_s, pit_dt, sw_intervals, sw_l1_by_symbol)
+        pit_factors_cache[(sym_s, pit_dt)] = compute_symbol_pit_factors_from_index(
+            ts_code=sym_s,
+            as_of_date=pit_dt,
+            sw_l1_code=sw_l1,
+            pit_index=pit_idx,
+            dividend_data_available=div_avail,
+        )
 
     def _pick_at(cands: list[dict[str, Any]], cutoff: date, val_cols: tuple[str, ...]):
         elig = [c for c in cands if c["_pit"] <= cutoff]
@@ -2439,28 +2593,22 @@ def build_fundamentals_pit_history_table(
             r_inc = _pick_at(
                 rows_by_table_key["inc"].get((sym, ed), []),
                 pit_dt,
-                ("revenue", "oper_cost", "n_income", "n_income_attr_p"),
+                _INC_VALUE_COLS,
             )
             r_bs = _pick_at(
                 rows_by_table_key["bs"].get((sym, ed), []),
                 pit_dt,
-                (
-                    "total_assets",
-                    "total_liab",
-                    "total_cur_assets",
-                    "total_cur_liab",
-                    "total_share",
-                ),
+                _BS_VALUE_COLS,
             )
             r_cf = _pick_at(
                 rows_by_table_key["cf"].get((sym, ed), []),
                 pit_dt,
-                ("n_cashflow_act", "stot_out_inv_act", "n_incr_cash_cash_equ"),
+                _CF_VALUE_COLS,
             )
             r_fi = _pick_at(
                 rows_by_table_key["fi"].get((sym, ed), []),
                 pit_dt,
-                ("roe", "debt_to_assets", "current_ratio", "grossprofit_margin"),
+                _FI_VALUE_COLS,
             )
             uf = next(
                 (
@@ -2490,6 +2638,11 @@ def build_fundamentals_pit_history_table(
                 if (r_bs and not r_bs[1])
                 else None
             )
+            t_share = (
+                _safe_float(r_bs[0].get("total_share"))
+                if (r_bs and not r_bs[1])
+                else None
+            )
             debt_ratio = (
                 (liab / assets)
                 if (liab is not None and assets is not None and assets > 0)
@@ -2508,6 +2661,40 @@ def build_fundamentals_pit_history_table(
                     else None
                 )
             )
+            # 严格仅三表冲突置 pit_conflict=True（r_fi 冲突仅将其指标列置 None，严禁广播污染三表 F-Score 判定）
+            any_conflict = any(
+                r is not None and bool(r[1]) for r in (r_inc, r_bs, r_cf)
+            )
+
+            fac = pit_factors_cache.get((sym, pit_dt))
+            f_val = None
+            f_pass_m = None
+            f_valid_m = None
+            f_rep_ed = None
+            f_status = None
+            sue_val = None
+            sloan_val = None
+            if fac is not None:
+                f_det = fac["f_score_detail"]
+                f_end = f_det.get("report_end_date")
+                max_ed_at_pit = sym_pit_max_end.get((sym, pit_dt))
+                if f_end is not None and ed == f_end:
+                    f_val = f_det.get("f_score")
+                    f_pass_m, f_valid_m = encode_f_score_masks(f_det)
+                    f_rep_ed = f_end
+                    f_status = f_det.get("status")
+                elif f_end is None and ed == max_ed_at_pit:
+                    f_val = None
+                    f_pass_m, f_valid_m = 0, 0
+                    f_rep_ed = None
+                    f_status = f_det.get("status")
+                sue_det = fac["sue_detail"]
+                if sue_det.get("report_end_date") == ed:
+                    sue_val = sue_det.get("sue")
+                sloan_det = fac["sloan_detail"]
+                if sloan_det.get("report_end_date") == ed:
+                    sloan_val = sloan_det.get("sloan_accrual")
+
             out_rows.append(
                 {
                     "ts_code": sym,
@@ -2516,6 +2703,11 @@ def build_fundamentals_pit_history_table(
                     "update_flag": uf,
                     "revenue": (
                         _safe_float(r_inc[0].get("revenue"))
+                        if (r_inc and not r_inc[1])
+                        else None
+                    ),
+                    "oper_cost": (
+                        _safe_float(r_inc[0].get("oper_cost"))
                         if (r_inc and not r_inc[1])
                         else None
                     ),
@@ -2530,6 +2722,15 @@ def build_fundamentals_pit_history_table(
                         else None
                     ),
                     "total_assets": assets,
+                    "total_liab": liab,
+                    "total_cur_assets": ca,
+                    "total_cur_liab": cl,
+                    "total_share": t_share,
+                    "profit_dedt": (
+                        _safe_float(r_fi[0].get("profit_dedt"))
+                        if (r_fi and not r_fi[1])
+                        else None
+                    ),
                     "roe": (
                         _safe_float(r_fi[0].get("roe"))
                         if (r_fi and not r_fi[1])
@@ -2542,9 +2743,14 @@ def build_fundamentals_pit_history_table(
                         if (r_fi and not r_fi[1])
                         else None
                     ),
-                    "f_score": None,
-                    "sue": None,
-                    "sloan_accrual": None,
+                    "pit_conflict": any_conflict,
+                    "f_score": f_val,
+                    "f_score_pass_mask": f_pass_m,
+                    "f_score_valid_mask": f_valid_m,
+                    "f_score_report_end_date": f_rep_ed,
+                    "f_score_status": f_status,
+                    "sue": sue_val,
+                    "sloan_accrual": sloan_val,
                 }
             )
     return sanitize_df(

@@ -2,7 +2,8 @@
 import { NTabPane, NTabs, NTag } from "naive-ui";
 import { onBeforeUnmount, ref, watch } from "vue";
 import { apiGet } from "../api/client.js";
-import { fmtAmt as _fmtAmt, fmtNum, fmtPct } from "../utils/format.js";
+import { fmtAmt as _fmtAmt, fmtNum, fmtPct, fmtShares } from "../utils/format.js";
+import StockChipsTabPanel from "./StockChipsTabPanel.vue";
 
 const props = defineProps({
   profile: { type: Object, default: null },
@@ -30,6 +31,9 @@ function fmtMetricVal(val, metric) {
   if (val === null || val === undefined) return "—";
   if (metric?.is_ratio || metric?.unit === "ratio") {
     return fmtPct(val, 2, false);
+  }
+  if (metric?.unit === "shares") {
+    return fmtShares(val);
   }
   if (metric?.unit === "number") {
     return fmtNum(val, 2);
@@ -323,7 +327,18 @@ onBeforeUnmount(() => {
             <!-- F-Score 9 分项明细表 -->
             <div v-if="tabData.finance.f_score_detail" style="margin-top: 10px">
               <div class="c-muted" style="font-size: 11px; margin-bottom: 4px">
-                改造 F-Score 9 分项明细（报告期 {{ tabData.finance.f_score_detail.report_end_date || "—" }} · {{ tabData.finance.f_score_detail.reason || "—" }}）
+                改造 F-Score 9 分项明细（报告期 {{ tabData.finance.f_score_detail.report_end_date || "—" }} ·
+                总分 {{ tabData.finance.f_score_detail.f_score != null ? `${tabData.finance.f_score}/9` : "—" }} ·
+                {{ tabData.finance.f_score_detail.reason || "—" }}）
+                <NTag
+                  v-if="tabData.finance.f_score_detail.pit_conflict"
+                  size="tiny"
+                  round
+                  type="error"
+                  style="margin-left: 4px"
+                >
+                  PIT 财报冲突阻断
+                </NTag>
               </div>
               <table
                 v-if="tabData.finance.f_score_detail.items?.length"
@@ -385,62 +400,7 @@ onBeforeUnmount(() => {
         </NTabPane>
 
         <NTabPane name="chips" tab="筹码与股东">
-          <div v-if="tabData.chips" class="num">
-            <div class="core-kv">
-              <div>
-                <span>股东户数 / 十大流通股东</span>
-                <b>
-                  {{ tabData.chips.holdernumber?.length || 0 }} 期 /
-                  {{ tabData.chips.top10_floatholders?.length || 0 }} 条
-                </b>
-              </div>
-              <div>
-                <span>增减持 / 回购 / 大宗</span>
-                <b>
-                  {{ tabData.chips.holdertrade?.length || 0 }} /
-                  {{ tabData.chips.repurchase?.length || 0 }} /
-                  {{ tabData.chips.block_trade?.length || 0 }}
-                </b>
-              </div>
-              <div>
-                <span>质押记录</span>
-                <b>
-                  {{ tabData.chips.pledge?.length || 0 }} 条
-                  <span v-if="tabData.chips.pledge_pit_caveat">({{ tabData.chips.pledge_pit_caveat }})</span>
-                </b>
-              </div>
-            </div>
-
-            <table v-if="tabData.chips.holdertrade?.length" class="mini-detail-tbl" style="width: 100%; font-size: 11px; margin-top: 8px">
-              <thead>
-                <tr><th>公告日</th><th>股东</th><th>增/减</th><th>变动比例</th><th>区间起止</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="(ht, idx) in tabData.chips.holdertrade.slice(0, 8)" :key="idx">
-                  <td>{{ ht.ann_date || "—" }}</td>
-                  <td>{{ ht.holder_name || "—" }}</td>
-                  <td>{{ ht.in_de || "—" }}</td>
-                  <td>{{ fmtPct(ht.change_ratio, 2, false) }}</td>
-                  <td>{{ ht.begin_date || "—" }} ~ {{ ht.close_date || "—" }}</td>
-                </tr>
-              </tbody>
-            </table>
-
-            <table v-if="tabData.chips.block_trade?.length" class="mini-detail-tbl" style="width: 100%; font-size: 11px; margin-top: 8px">
-              <thead>
-                <tr><th>大宗日期</th><th>成交价</th><th>成交额</th><th>折价率</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="(bt, idx) in tabData.chips.block_trade.slice(0, 8)" :key="idx">
-                  <td>{{ bt.trade_date }}</td>
-                  <td>{{ fmtNum(bt.price, 2) }}</td>
-                  <td>{{ fmtAmt(bt.amount) }}</td>
-                  <td>{{ fmtPct(bt.discount_ratio, 2, true) }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div v-else class="c-muted" style="font-size: 12px">点击标签按需加载股东、质押、回购与大宗明细</div>
+          <StockChipsTabPanel :chips="tabData.chips" />
         </NTabPane>
       </NTabs>
     </div>

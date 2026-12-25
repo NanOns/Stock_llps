@@ -22,6 +22,21 @@ export function fmtAmt(v, wanDigits = 1) {
   return n.toFixed(0);
 }
 
+export function fmtShares(v, signed = false) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  const sign = signed && n > 0 ? "+" : "";
+  const abs = Math.abs(n);
+  if (abs >= 1e8) return `${sign}${(n / 1e8).toFixed(2)}亿股`;
+  if (abs >= 1e4) return `${sign}${(n / 1e4).toFixed(2)}万股`;
+  return `${sign}${n.toFixed(0)}股`;
+}
+
+export function fmtInt(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+  return Math.round(Number(v)).toLocaleString("zh-CN");
+}
+
 export function colorClass(v) {
   if (v === null || v === undefined || !Number.isFinite(Number(v))) return "c-flat";
   return Number(v) > 0 ? "c-up" : Number(v) < 0 ? "c-down" : "c-flat";

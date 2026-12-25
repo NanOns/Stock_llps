@@ -1186,13 +1186,37 @@ def materialize_m4_domain(
                     raw_root, target_cross_section_df, parent_prev_fin_df
                 )
 
-    if fin_zero_change_ok:
+    # 检测父快照 symbol_details/fundamentals_pit 是否存在同契约 Schema 演进漂移（如旧 15 列 -> 新 26 列），
+    # 若漂移则阻断财报零变更早退，自动从 raw/ 全量重建物化最新列集合（闭合 8D 域2 P1-01）
+    fin_parent_schema_evolved = False
+    if parent_snapshot_dir is not None:
+        fp_parent_p = (
+            parent_snapshot_dir / "symbol_details" / "fundamentals_pit.parquet"
+        )
+        if fp_parent_p.is_file():
+            try:
+                import pyarrow.parquet as pq
+
+                from stock_a.pro_v2.lake.schemas import (
+                    compute_arrow_schema_hash,
+                    compute_table_schema_hash,
+                )
+
+                if compute_arrow_schema_hash(
+                    pq.read_schema(fp_parent_p)
+                ) != compute_table_schema_hash("symbol_details/fundamentals_pit"):
+                    fin_parent_schema_evolved = True
+            except OSError:
+                fin_parent_schema_evolved = False
+
+    if fin_zero_change_ok and not fin_parent_schema_evolved:
         income_df = pl.DataFrame()
         balancesheet_df = pl.DataFrame()
         cashflow_df = pl.DataFrame()
         fina_indicator_df = pl.DataFrame()
         dividend_df = pl.DataFrame()
     else:
+        fin_zero_change_ok = False
         income_df = read_raw_domain(raw_root, "income")
         balancesheet_df = read_raw_domain(raw_root, "balancesheet")
         cashflow_df = read_raw_domain(raw_root, "cashflow")
@@ -1429,11 +1453,24 @@ def materialize_m4_domain(
             return df_in
         return df_in.filter(pl.col("ts_code").cast(pl.String).is_in(sorted(scope_syms)))
 
-    # 6.1 symbol_details/fundamentals_pit
+    # 6.1 symbol_details/fundamentals_pit（联动 dividend 变更股 + 父快照 Schema 演进自动全表重建，闭合 8D 域1 P1-01/P1-02 与域2 P1-01）
     fin_mode, fin_syms = _resolve_w4_table_plan(
         "symbol_details/fundamentals_pit",
         (income_df, balancesheet_df, cashflow_df, fina_indicator_df),
     )
+    if fin_parent_schema_evolved:
+        fin_mode, fin_syms = "full", None
+    elif is_incremental_snap and changed_w4_symbols_by_table is not None:
+        if "symbol_details/dividend" in changed_w4_symbols_by_table:
+            div_changed_entry = changed_w4_symbols_by_table["symbol_details/dividend"]
+            if div_changed_entry is None:
+                fin_mode, fin_syms = "full", None
+            elif len(div_changed_entry) > 0:
+                if fin_mode == "skip":
+                    fin_mode, fin_syms = "partial", set(div_changed_entry)
+                elif fin_mode == "partial" and fin_syms is not None:
+                    fin_syms = set(fin_syms) | set(div_changed_entry)
+
     if fin_mode != "skip":
         inc_for_det = _scope_raw_for(income_df, fin_syms)
         bs_for_det = _scope_raw_for(balancesheet_df, fin_syms)
@@ -1444,18 +1481,30 @@ def materialize_m4_domain(
             not df.is_empty()
             for df in (inc_for_det, bs_for_det, cf_for_det, fi_for_det)
         )
-        if has_fin_raw or emit_partial_fin:
+        if has_fin_raw or emit_partial_fin or fin_parent_schema_evolved:
             if has_fin_raw:
                 from stock_a.pro_v2.compute.financial_pit_engine import (
                     build_fundamentals_pit_history_table,
                 )
 
+                # 严禁回退使用最新终态截面 sw_l1_code 倒签历史（防前视泄漏）；
+                # 仅以 raw/sw_industry_members 左闭右开 PIT 区间判定，缺行业表时诚实标 UNKNOWN_INDUSTRY
+                sw_mem_for_det = read_raw_domain(raw_root, "sw_industry_members")
+                div_for_det = _scope_raw_for(dividend_df, fin_syms)
+                div_avail_det = ready_map.get(
+                    "dividend", dividend_df is not None and not dividend_df.is_empty()
+                )
                 fund_pit_df = build_fundamentals_pit_history_table(
                     as_of_date=as_of_date,
                     income_df=inc_for_det,
                     balancesheet_df=bs_for_det,
                     cashflow_df=cf_for_det,
                     fina_indicator_df=fi_for_det,
+                    dividend_df=div_for_det,
+                    sw_members_df=sw_mem_for_det
+                    if not sw_mem_for_det.is_empty()
+                    else None,
+                    dividend_data_available=div_avail_det,
                 )
             else:
                 fund_pit_df = create_empty_polars_df("symbol_details/fundamentals_pit")
@@ -1463,7 +1512,12 @@ def materialize_m4_domain(
                 fund_pit_df = _merge_w4_detail_incremental(
                     "symbol_details/fundamentals_pit", fund_pit_df, fin_syms
                 )
-            if not fund_pit_df.is_empty() or emit_empty_hist or emit_partial_fin:
+            if (
+                not fund_pit_df.is_empty()
+                or emit_empty_hist
+                or emit_partial_fin
+                or fin_parent_schema_evolved
+            ):
                 payloads["symbol_details/fundamentals_pit"] = sanitize_df(
                     fund_pit_df, "symbol_details/fundamentals_pit"
                 )

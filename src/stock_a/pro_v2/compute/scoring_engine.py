@@ -1920,21 +1920,10 @@ def apply_score_preset(
         & pl.col("score_flow").is_not_null()
         & pl.col("score_fundamental_group_pct").is_not_null()
     )
-    work = cs_df.with_columns(
-        pl.when(is_full)
-        .then(
-            w_m * pl.col("score_momentum").cast(pl.Float64)
-            + w_s * pl.col("score_safety").cast(pl.Float64)
-            + w_f * pl.col("score_flow").cast(pl.Float64)
-            + w_fd * pl.col("score_fundamental_group_pct").cast(pl.Float64)
-        )
-        .otherwise(None)
-        .alias("preset_composite_score")
-    )
 
     elig_expr: pl.Expr = is_full
     if key == "LOW_RISK":
-        # 金融适用前 4 灯 (0x0F)，非金融适用全部 5 灯 (0x1F)
+        # 金融适用前 4 灯 (0x0F)，非金融适用全部 5 灯 (0x1F)；同步守住非 ST 与正式研究总体（R2-P1-20 / R2-P2-13）
         app_mask = (
             pl.when(
                 pl.col("fundamental_applicable_group").cast(pl.String) == "FINANCIAL"
@@ -1947,6 +1936,27 @@ def apply_score_preset(
         fund_hits_zero = (rf & rv & app_mask) == 0
         unk_zero = pl.col("unknown_risk_count").cast(pl.UInt8) == 0
         elig_expr = is_full & unk_zero & fund_hits_zero
+        if "is_research_universe" in cs_df.columns:
+            elig_expr = elig_expr & pl.col("is_research_universe").cast(pl.Boolean).eq(
+                True
+            ).fill_null(False)
+        if "is_st" in cs_df.columns:
+            elig_expr = elig_expr & pl.col("is_st").cast(pl.Boolean).eq(
+                False
+            ).fill_null(False)
+
+    # R2-P2-13：未达 LOW_RISK 硬门槛者同步将 preset_composite_score 与 preset_composite_rank 双置空
+    work = cs_df.with_columns(
+        pl.when(elig_expr)
+        .then(
+            w_m * pl.col("score_momentum").cast(pl.Float64)
+            + w_s * pl.col("score_safety").cast(pl.Float64)
+            + w_f * pl.col("score_flow").cast(pl.Float64)
+            + w_fd * pl.col("score_fundamental_group_pct").cast(pl.Float64)
+        )
+        .otherwise(None)
+        .alias("preset_composite_score")
+    )
 
     return _assign_stable_daily_ranks(
         work,

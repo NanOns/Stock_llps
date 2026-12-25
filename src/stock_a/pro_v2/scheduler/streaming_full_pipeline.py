@@ -965,17 +965,37 @@ def run_streaming_full_init_pipeline(
         timings["raw_io_s"] += time.perf_counter() - t_io
 
         t_c3b = time.perf_counter()
-        # 6.1 fundamentals_pit
+        # 6.1 fundamentals_pit（持久化原列 + 权威 F-Score 9 分项掩码 / SUE / Sloan，复用预索引避免重复扫盘）
+        ready_map_early = source_ready_flags or {}
+        div_avail_stream = ready_map_early.get(
+            "dividend", dividend_df is not None and not dividend_df.is_empty()
+        )
+        preindexed_fin_shared = None
         if any(
             not d.is_empty()
             for d in (income_df, balancesheet_df, cashflow_df, fina_indicator_df)
         ):
+            from stock_a.pro_v2.compute.financial_pit_engine import (
+                build_fundamentals_pit_index,
+            )
+
+            preindexed_fin_shared = build_fundamentals_pit_index(
+                income_df=income_df,
+                balancesheet_df=balancesheet_df,
+                cashflow_df=cashflow_df,
+                fina_indicator_df=fina_indicator_df,
+                dividend_df=dividend_df,
+            )
             fund_pit_df = build_fundamentals_pit_history_table(
                 as_of_date=compute_end,
                 income_df=income_df,
                 balancesheet_df=balancesheet_df,
                 cashflow_df=cashflow_df,
                 fina_indicator_df=fina_indicator_df,
+                dividend_df=dividend_df,
+                sw_members_df=sw_mem_df,
+                dividend_data_available=div_avail_stream,
+                preindexed_fin=preindexed_fin_shared,
             )
             if not fund_pit_df.is_empty() or include_empty_m4:
                 small_payloads["symbol_details/fundamentals_pit"] = sanitize_df(
@@ -1194,12 +1214,16 @@ def run_streaming_full_init_pipeline(
     # =========================================================================
     # Stage D：按年流式向量化 M4 回填 + 行业 W2 资金结算 + Step 5 双榜评分 + 最终 zstd 落盘
     # =========================================================================
-    # 一次性构建跨 6 年复用的财报/分红预索引与跨年状态衔接字典（零重复全表 to_dicts / 元旦重算）
-    preindexed_fin_all: Any = None
+    # 一次性构建跨 6 年复用的财报/分红预索引与跨年状态衔接字典（直接复用 Stage C 已建索引，零重复扫盘）
+    preindexed_fin_all: Any = preindexed_fin_shared if not skip_m4 else None
     fin_carry_state_all: dict[str, Any] = {}
-    if not skip_m4 and any(
-        not d.is_empty()
-        for d in (income_df, balancesheet_df, cashflow_df, fina_indicator_df)
+    if (
+        preindexed_fin_all is None
+        and not skip_m4
+        and any(
+            not d.is_empty()
+            for d in (income_df, balancesheet_df, cashflow_df, fina_indicator_df)
+        )
     ):
         from stock_a.pro_v2.compute.financial_pit_engine import (
             build_fundamentals_pit_index,
