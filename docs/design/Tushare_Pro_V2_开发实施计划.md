@@ -1,7 +1,7 @@
-# Stock A × Tushare Pro V2 分阶段开发实施计划书（V2.1）
+# Stock A × Tushare Pro V2 分阶段开发实施计划书（V2.2）
 
-> **文档版本**：V2.1（`REVISED_AFTER_ROUND3_USER_DECISION`｜对齐 `PRD / TDD FINAL V2.6` + 2026-12-24 用户实用口径拍板：正常使用支持断档日更/跨年更新/单源缺日补齐、历史错漏直接重初始化、不导入老库、202 公开因子按需扩展）  
-> **编制日期**：2026-12-24  
+> **文档版本**：V2.2（`REVISED_AFTER_20261225_ZERO_TRUST_AUDIT`｜对齐 `PRD / TDD FINAL V2.7` + 2026-12-24 实用收敛 + **2026-12-25 Phase 0–3 零信任六维深审后用户拍板定案**：冻结 G3 Stage 3 与 Phase 4，先按 Batch 1–7 彻底返修 01–29 全部 85 项缺陷并重跑 Stage 2 验收）  
+> **编制日期**：2026-12-25  
 > **目标分支**：`feat/tushare-pro-v2`（完全独立分支，100% 不碰 `dev` / `main`、老库 `stock_a` 与生产端口 `28765`）  
 > **目标数据库**：独立新库 `127.0.0.1:5432/stock_a_v2`（schema `stock`，属主 `stock_a`，原生无前缀表，增量前向迁移 `0001` / `0002` ...）  
 > **目标数据湖**：`G:/Stock_A_Data/lake/`（纯正式数据，由 `config/runtime.defaults.json` `pro_v2.lake_root` 显式配置，可直接整目录备份；真实分配块稳态目标 `≤ 8–10 GB`，全量重建峰值 `≤ 13 GB`）；运行临时工作区 `G:/Stock_A_Data/work_tmp/`（`pro_v2.work_root`，与 `lake/` 同盘平级存放 `_staging/_inbox/_trash`）  
@@ -12,18 +12,23 @@
 ## 0. 已锁定权威基准与二轮审计后定案口径
 
 ### 0.1 唯一权威文档与环境基准
-1. **PRD 终稿（FINAL V2.6）**：`G:\codex work\Stock A\docs\requirements\Tushare_Pro_V2_产品需求.md`
-2. **TDD 终稿（FINAL V2.6）**：`G:\codex work\Stock A\docs\design\Tushare_Pro_V2_技术详细设计.md`
+1. **PRD 终稿（FINAL V2.7）**：`G:\codex work\Stock A\docs\requirements\Tushare_Pro_V2_产品需求.md`
+2. **TDD 终稿（FINAL V2.7）**：`G:\codex work\Stock A\docs\design\Tushare_Pro_V2_技术详细设计.md`
 3. **T1 账号连通实测档案（39 探测 PASS）**：`G:\codex_tmp\test_temp\Stock A\t1_probe_result_20261223.json`（注：T1 为连通与样本探针，**不等于 31 接口全历史/全字段永久权限证明**；例如 `top_inst` 官方文档标 5000 分但本账号实测可用，保留实测证据且失权时仅降级依赖项）。
 4. **长期开发质量与独立验收规范**：`G:\codex work\Stock A\docs\design\Stock_A_开发与独立验收通用清单_含双端提示词.md`（已纳入 Git 并同步 `AGENTS.md` A30 与 `GEMINI.md` §4.1，适用于 Pro V2 全部后续开发、算法、修复与重构；按业务风险选用，不改原有业务需求、金融算法与阶段划分）。
 5. **凭据与隔离**：`config/private/tushare.credentials.json` 不入 Git、禁打印；PG 优先 `STOCK_A_V2_PG_DSN`，否则读 `postgresql.credentials.json` 覆写 `dbname="stock_a_v2"` 并强校验 `SELECT current_database() = 'stock_a_v2'`；彻底取消 `akshare`。
 
-### 0.2 已由用户拍板的核心口径（含 2026-12-24 实用收敛）
+### 0.2 已由用户拍板的核心口径（含 2026-12-24 实用收敛与 2026-12-25 深审定案）
 1. **估值 5 年分位并列算法**：采用与现役旧核 `research/fundamental.py:66` 100% 等价的**中秩公式 `(小于数 + 0.5 × 等于数) / 总数`**（全同 250 样本返回 `0.5`，归属 A 类等价），仅 `PE_TTM / PB / dv_ttm` 算 5 年分位（当前 `PE/PB <= 0` 不给低估分位，股息率为 0 单标），`PS_TTM / 总市值 / 流通市值 / 换手` 仅展示原值。
 2. **因子分期范围与去重**：M6 先完成声明式因子框架、代表性核心因子、`AGY_V4` / `Astra V4` 适配与回测闭环上线；Tushare `doc_id=486` 其余 **202 项具名公开因子**作为后续按需扩展池分批补齐（**不强绑进 M6 上线门槛**；`yoy_roe` 与 `delta_roe` 独立注册不去重；99 项缺公式单列 `FORMULA_UNAVAILABLE`）。
-3. **温度计、财报与龙虎/北向冻结口径**：温度计各有效维度等权（切换前 EOD 5 / FULL 6，切换后 EOD 4 / FULL 5，缺必要维置 `UNKNOWN` 不重权），250 日分位统一中秩公式 `100 × (较小数 + 0.5 × 同值数) / N`；成交额先算三板 20 日均额再取 250 日分位；北向仅展示净流入不展示占比；预告正基数下限 `>= 30%` 命中高增长、同报告期快报优先；折价大宗 30 日与回购 90 日统一自然日（含当日）；龙虎榜机构净买优先 `1D` 按 `(ts_code, trade_date, side, exalter, buy, sell)` 常规去重汇总；正式排序维持 `priority_v1`。
-4. **正常使用必保能力与务实边界**：**必须支持断档日更、跨年连续更新与单源某交易日缺失自动补齐**（行情、指数、龙虎榜、两融、大宗等）；直接以 `ts_code` 为主键；**不从老库 `stock_a` 导入数据**；不做三套严格不可变分钟级实录与离线全湖灾备重建演练（仅入观察池冻结入池价与理由）；历史静默数据错误直接通过区间重刷或重新初始化处理。
-5. **旧业务去留与门禁口径**：**`FEP_BASELINE` 保留**（工作项 30 按需统计，3 入口 × 4 条件日期平权）；`RPS_PULSE_GROUPS` 由 `daily_cross_section` + `backtest_engine` 替代；`/api/v2/export/daily-brief` 后置；保留 Phase 0–6 与 **01–38 工作项**，Phase 1 先修 01–05，前移 06–09 首个页面闭环，Phase 6 退役旧代码前须经用户确认或 `CHATGPT_AUDIT_PASS`。
+3. **温度计、财报与龙虎/北向冻结口径**：温度计各有效维度等权（切换前 EOD 5 / FULL 6，切换后 EOD 4 / FULL 5，缺必要维置 `UNKNOWN` 不重权），250 日分位统一中秩公式 `100 × (较小数 + 0.5 × 同值数) / N`；**四轴环境趋势轴与压力轴严格恢复 ALG-26 冻结公式（与旧核 100% 一致）**；成交额先算三板 20 日均额再取 250 日分位；北向仅展示净流入不展示占比；预告正基数下限 `>= 30%` 命中高增长、同报告期快报优先、首页按 `(prev_open_date, T]` 涵盖周末公告；折价大宗 30 日与回购 90 日统一自然日（含当日）；**龙虎榜 1D 机构净买升级为 5 键 `(ts_code, trade_date, exalter, buy, sell)`（剔 `side`）去重汇总消除双榜双计**；正式排序维持 `priority_v1`。
+4. **正常使用必保能力与务实边界**：**必须支持断档日更、跨年连续更新与单源某交易日缺失自动补齐**（行情、指数、龙虎榜、两融、大宗等，含 W2/W4 北京时间发布截止窗门禁防早触发焊死 `LEGALLY_EMPTY` 及按股财报/质押/十大股东/披露日/TDX GN 增量更新）；直接以 `ts_code` 为主键；**不从老库 `stock_a` 导入数据**；不做三套严格不可变分钟级实录与离线全湖灾备重建演练（仅入观察池冻结入池价与理由）；历史静默数据错误直接通过区间重刷或重新初始化处理。
+5. **旧业务去留与门禁口径**：**`FEP_BASELINE` 保留**（工作项 30 按需统计，3 入口 × 4 条件日期平权）；`RPS_PULSE_GROUPS` 由 `daily_cross_section` + `backtest_engine` 替代；`/api/v2/export/daily-brief` 后置；保留 Phase 0–6 与 **01–38 工作项**，Phase 6 退役旧代码前须经用户确认或 `CHATGPT_AUDIT_PASS`。
+6. **2026-12-25 Phase 0–3 零信任深审后用户拍板定案**：
+   - **门禁冻结与修复优先**：**立即冻结 G3 Stage 3（5 年全量初始化）与 Phase 4（工作项 `30–35`）**，严格按 **Batch 1 → Batch 7** 根因修复作战图彻底修复 `01–29` 全部 30 P0 / 36 净 P1 / 19 P2（共 85 项缺陷），重跑新 Stage 2 真实全市场短窗验收并获独立复审 `LOCAL_AUDIT_PASS` 后再重新评估放行 Stage 3 与 Phase 4；
+   - **R03 与观察池边界定案**：R03 停牌 `<= 20` 日估价出生篮子之 `U0/H0` 按有效交易成员（剔除停牌股）计算并保留估价出生标记（B 类登记）；观察池停牌日视图沿用最近 `ACTUAL` 交易日收盘价展示观察收益并标注「停牌沿用上日」（日轨明细仍如实记 `hfq_close=NULL`）；
+   - **存储结构拆分与死定义裁撤**：将 `r03_frozen_baskets` 拆分为 `r03_birth_baskets`（出生冻结成员静态表，每事件仅落盘 1 次）+ `r03_basket_daily_state`（每日篮子状态摘要表）；**正式裁撤全仓 0 生产/0 消费的 `w1_core_freeze` 与 `top10_holders` 死定义**；
+   - **性能实测门禁与测试库隔离底线**：Batch 1 首要清理本机 `stock_a_v2` 残留的 `2090-12-29` 合成脏水印并严禁外置测试直接 `DELETE FROM stock.active_snapshot`；Batch 5 以 **5,500 股 × 1,500 日真实满载基准实测**作为硬验收标准（不以小样本外推）。
 
 ---
 
@@ -49,11 +54,11 @@
 | 阶段 | 映射工作项 | 核心目标 | 工程小时参考 | 当前状态 | 放行红线（Hard Gate） | 回执文件 |
 | :---: | :---: | :--- | :---: | :---: | :--- | :--- |
 | **Phase 0** | `01`（局部补正） | 环境、守卫、`runtime_config`、R15 首提交、8 表迁移与底座 | 既有完成（补正含入 01） | `LOCAL_AUDIT_PASS` | 保留既有 P0 证据；01 中已同步修正矛盾原文、应用 `0002` 前向迁移并落盘 `schema_migrations` | `RESULT_V2_P0.md` |
-| **Phase 1（含返修）** | **`01–05`** | 31 接口采集、快照发布、DuckDB 游标池、断点续传；**闭合日常关键缺陷（分页丢数、龙虎榜去重与键、申万坏日期、增量误覆盖整年/整日、缺分片 MERGED、周月 K 缺口与 `stot_out_inv_act` 补采）**；已分离 `lake/` 与 `work_tmp/` | `25–50 h`（返修） | **`LOCAL_AUDIT_PASS`**（经 3 轮独立只读审计 + 全量修复 + 4 套外置定向反例实跑 + 定点复核签发 `LOCAL_AUDIT_PASS`；含 `0003` 前向迁移落库） | 保留既有 50 股连通证据；闭合分页/校验/范围合并/断点续传/K 线核心缺陷并补齐 `schema_migrations` 与 `stot_out_inv_act` 才放行后续 | `RESULT_V2_P1.md` + `RESULT_V2_P1_FIX.md` |
-| **Phase 1.5 / 首个页面闭环** | **`06–09`** | **前移交付**：V2 独立启动、基础路由、三管道与 Core/Profile/RPS、初始化与 W0/W1 最小日更闭环 | `25–50 h` | **`LOCAL_AUDIT_PASS`**（经原 5 轮审计 + 2026-12-24 3 轮穿透审计与定点复核，闭合 `TushareMarketFetcher` 构造/关键字签名、管道 C/OLS20/AMR20、`namechange` PIT、双 `READY` 推进、子集拒覆写与前端周月 K 诚信徽标/轮询等全部 P0/P1 并签发 `LOCAL_AUDIT_PASS`） | 停旧启新走正式页面：空湖可达初始化、样本可切日看图与解释落选股、一键补日、重启不碰老库 | `RESULT_V2_P1_UI.md` + `RESULT_V2_P1_FIX.md` |
-| **Phase 2** | **`10–19`** | 涨停四态/1..30 成熟/共性、申万 L2 R03/LOO/Rotation、D0/D1/D2 12 步、风险/Priority/Radar/Near-Miss 与 **【硬门禁 G2】** | `64–128 h` | **`LOCAL_AUDIT_PASS`**（已完成 Phase 2 大阶段 4 域独立只读审计、全部 1 P0 + 15 P1 修复、第 2 轮金融专属全量复审与工程域定点复核，双双签发 `LOCAL_AUDIT_PASS`） | **【G2】** A 类（含估值中秩）离散 100% 一致、连续 `≤ 1e-6`；B 类逐条手算单列；31 旧源码单元对应项零遗漏 | `RESULT_V2_P2_10_14.md` + `RESULT_V2_P2.md` + `RESULT_V2_P2_AUDIT.md` |
-| **Phase 3** | **`20–29`** | 财报 PIT/F-Score/SUE/Sloan/FUND_CHANGE、资金筹码五灯三正向、双轨温度计、观察池、五波段调度（断档/跨年/单源缺日补齐）、50 股真实全波段小试与 **【硬门禁 G3】** | `60–122 h` | **`LOCAL_AUDIT_PASS`**（`20–28` 已完成线上终审 24 项地基加固、全市场宽度纯 Polars 向量化重构、真实 50 股 × 22 日全 5 波段 + 按股历史财报综合闭环验收与增量全量零差异对账，以及独立只读复审 `LOCAL_AUDIT_PASS`；`29` G3 全池短窗与 5 年全量待用户确认放行） | **【G3】** 50 股全波段+单源物理自洽 PASS → 短窗全池测容量 → 获用户确认后扩展 5 年全量；T3–T5 实测分段达标；断档日更/跨年/单源缺日补齐验收通过 | `RESULT_Pro_V2_20_24.md` + `RESULT_V2_P3_25_29.md` + `RESULT_V2_REWORK_P0_P3_20261224.md` + `RESULT_V2_P0_P3_CLOSURE_20261224.md` |
-| **Phase 4** | **`30–35`**（202 因子按需扩展） | 13 规则/M5/Forward/**FEP_BASELINE**、因子注册表、回测 15 项裁判（信号+组合+自动研究）、**代表性核心因子 + `AGY_V4` + `Astra V4` 闭环** | `46–92 h`（核心框架与代表项） | `TODO` | 13 规则正负样本与 FEP 日期平权 PASS；回测 15 项裁判与手算基准 PASS；V4 七项硬证据与代表性因子全链闭环 PASS（其余 202 公开因子按需后续扩展） | `RESULT_V2_P4.md` |
+| **Phase 1（含返修）** | **`01–05`** | 31 接口采集、快照发布、DuckDB 游标池、断点续传、基础底座与 K 线聚合 | `25–50 h` | **`REWORK_REQUIRED`**（2026-12-25 零信任六维深审检出 4 P0 / 6 净 P1 / 3 P2：`P0-01..04`，归入 Batch 1 / 5 / 7 返修） | 闭合恢复探针拼错、申万 `industry_code` 下钻、维表实体键、周/月 K `ATR20`/前高/停牌锚定与 `sanitize_df` 强校验 | `Stock_A_Pro_V2_Phase0_3_ZeroTrust_Audit_Report_20261225.md` |
+| **Phase 1.5 / 首个页面闭环** | **`06–09`** | **前移交付**：V2 独立启动、基础路由、三管道与 Core/Profile/RPS、初始化与 W0/W1 最小日更闭环 | `25–50 h` | **`REWORK_REQUIRED`**（2026-12-25 深审检出 4 P0 / 4 净 P1 / 3 P2：`P0-05..08`，归入 Batch 1 / 2 / 4 / 5 / 6 返修） | 消除 5 年 18.2m / 日更 2300d 伪增量、断档跳日黑洞、缺失 `run_disclosure_date_backfill`、共享 spill 互删与复牌 `pct_chg=NULL` | `Stock_A_Pro_V2_Phase0_3_ZeroTrust_Audit_Report_20261225.md` |
+| **Phase 2** | **`10–19`** | 涨停四态/1..30 成熟/共性、申万 L2 R03/LOO/Rotation、D0/D1/D2 12 步、风险/Priority/Radar/Near-Miss 与 **【硬门禁 G2】** | `64–128 h` | **`REWORK_REQUIRED`**（2026-12-25 深审检出 10 P0 / 13 净 P1 / 6 P2：`P0-09..18`，真实 Stage 2 活捉 `rankable=0 / risk_exact=0`，归入 Batch 2 / 5 / 6 / 7 返修） | **【G2】** 真实上游端到端全链与现役旧核 Parity 100% 闭合；5 年满预热与单日增量性能达标；拆 `r03_birth_baskets` + `r03_basket_daily_state` | `Stock_A_Pro_V2_Phase0_3_ZeroTrust_Audit_Report_20261225.md` |
+| **Phase 3** | **`20–29`** | 财报 PIT/F-Score/SUE/Sloan/FUND_CHANGE、资金筹码五灯三正向、双轨温度计、观察池、五波段调度、50 股小试与 **【硬门禁 G3】** | `60–122 h` | **`REWORK_REQUIRED（G3 Stage 3 已冻结）`**（2026-12-25 深审检出 12 P0 / 13 净 P1 / 7 P2：`P0-19..30`，含龙虎榜双榜双计、分红预告压平、五灯 100% 假安全、ALG-26 反相、早触发焊死 `LEGALLY_EMPTY`、8 域永不停更、G3 死锁/8h 单锁与 `stock_a_v2` `2090-12-29` 脏污染，归入 Batch 1 / 3 / 4 / 5 / 6 / 7 返修） | **【G3 冻结】** 须先闭合 Batch 1–7、完成 5,500×1,500 真实满载压测与新 Stage 2 全量体检（0 物理违例、`rankable>0`、行业资金非空、PG 零污染），获独立审计 `LOCAL_AUDIT_PASS` 后再请用户放行 Stage 3 | `Stock_A_Pro_V2_Phase0_3_ZeroTrust_Audit_Report_20261225.md` |
+| **Phase 4** | **`30–35`**（202 因子按需扩展） | 13 规则/M5/Forward/**FEP_BASELINE**、因子注册表、回测 15 项裁判（信号+组合+自动研究）、**代表性核心因子 + `AGY_V4` + `Astra V4` 闭环** | `46–92 h`（核心框架与代表项） | **`BLOCKED`（冻结待 Batch 1–7 返修闭合）** | 须先完成 Phase 0–3 Batch 1–7 根因返修并重新通过 Stage 2 真实验收 | `RESULT_V2_P4.md` |
 | **Phase 5** | **`36–37`** | 收齐 19 路由全方法与 8 主导航（10+ 前端断点）、个人资产备份恢复、**T6 1920×1080 浏览器验收**与断网冷启动 | `11–22 h` | `TODO` | 19 路由与 8 主导航全通；**V2 正式前端运行路径** `rg` 0 旧路由引用（旧实现留到 38 才删）；T6 与个人资产恢复演练 PASS | `RESULT_V2_P5.md` |
 | **Phase 6** | **`38`** | 按保留清单分批退场旧来源/协调器/旧读写与旧路由（路径搬迁与改库名另行独立决策） | `5–12 h` | `TODO` | **【G1】** 须已获 Phase 2/3/5 `LOCAL_AUDIT_PASS` 且**经用户明确确认（或 ChatGPT 线上终审 `CHATGPT_AUDIT_PASS`）**；全仓 AST 0 死链、静态守卫全绿 | `RESULT_V2_P6.md` |
 
@@ -63,7 +68,8 @@
 
 > **工时与进度维护说明**：
 > - 表中小时数为从 `b2ec7a1` 继续的主执行者有效工程小时粗预算（含编码、检查、局部验证与一次修复），为计划假设而非承诺日期；每完成 `05 / 09 / 19 / 29 / 34` 按实测有效工时滚动校准剩余估算。
-> - **进度状态实时维护**：每次完成某项工作后必须同步更新下表「当前状态」与「遗漏 / 待验证 / 需配合备注」两列（状态枚举见 §1.2）。最近同步时间：**2026-12-24**。
+> - **进度状态实时维护**：每次完成某项工作后必须同步更新下表「当前状态」与「遗漏 / 待验证 / 需配合备注」两列（状态枚举见 §1.2）。最近同步时间：**2026-12-25**。
+> - **重要状态覆盖声明（2026-12-25）**：下表 `01–29` 历史 `LOCAL_AUDIT_PASS` 为阶段自审记录；经 2026-12-25 全量零信任六维深审（实锤 30 P0 / 36 净 P1 / 19 P2），**工作项 `01–29` 现统一回退为 `REWORK_REQUIRED`，G3 Stage 3 与 `30–35` 冻结**，当前唯一活跃返修基准以 **§1.2 全局看板与 §2.2 Batch 1–7 作战表** 为准（完成各批返修并重跑 Stage 2 验收后再逐项刷新下表）。
 
 | 项 | 原阶段归属 | 前置依赖 | 当前状态 | 应完成的核心工作 | 独立通过条件 | 参考小时 | 遗漏 / 待验证 / 需配合备注 |
 | :-: | :--- | :---: | :---: | :--- | :--- | :---: | :--- |
@@ -112,6 +118,20 @@ M6 先完成因子注册框架、代表性核心因子、`AGY_V4` / `Astra V4` �
 - **三批推进**：Batch A（打通代表项全链，归 M6）→ Batch B（参数化同族窗口矩阵，按需扩展）→ Batch C（财报衍生、回归与核定项如 `fcf_to_market = (n_cashflow_act - stot_out_inv_act)/mv`，按需扩展）；
 - **透明台账**：按 `已确认 / 支持且已验算 / 可算待做 / 不适用或缺字段 / FORMULA_UNAVAILABLE(99)` 五栏记录，按需物化避免稠密膨胀。
 
+### 2.2 Phase 0–3 零信任深审后分批根因返修作战表（Batch 1–7｜2026-12-25 用户拍板冻结 G3 与 Phase 4，优先闭合）
+
+> 对应完整零信任审计报告：`Stock_A_Pro_V2_Phase0_3_ZeroTrust_Audit_Report_20261225.md`（实锤 **30 P0 / 36 净 P1 / 19 P2 = 85 项缺陷**）。本表作为当前唯一返修推进看板，每完成一批更新状态并落双目录回执。
+
+| 批次 | 当前状态 | 目标缺陷编号 | 核心根因改造范围 | 独立放行硬门禁 | 预算工时 |
+| :-: | :---: | :--- | :--- | :--- | :---: |
+| **Batch 1** | `TODO` | `P0-01, 02, 03, 04, 07a, 18a, 30a`；`P1-01..03, 05, 07, 28`；`P2-01..03, 15` | 清理 `stock_a_v2` `2090-12-29` 脏行；修恢复探针 `self.config.postgresql`；申万下钻改 `industry_code`；统一 `namechange/sw/forecast` 键与 `clear_ranges`；周/月 K `ATR20`/前高/停牌锚定/`INCOMPLETE` OHLC 置空；收紧 `sanitize_df`/锁文件/迁移 `0004`/视图注释；裁撤 `w1_core_freeze` 与 `top10_holders` 死定义 | 无 `probe_dsn` 恢复实证 PASS；申万 L1→L2→L3 100% 命中；周/月 K 手算对账 PASS；`stock_a_v2` 异连接零残留 | 8–14 h |
+| **Batch 2** | `TODO` | `P0-08, 09, 10, 12, 13, 14, 15, 17`；`P1-10, 13..17, 21..26`；`P2-07, 08, 10, 11, 16` | 补齐 `daily_states` 缺失 7 列与限价枚举；导出 `ma_slope20_atr`；`P` 恢复 `core.price_damage`、恢复 `extension` 冻结四档与 D0/D2 门；修复牌/首日 `pct_chg`；修 `dq5` 3 会话差与共同成员交集；修新股 `ordinal` 与哨兵限价；R03 估价出生 `U0/H0` 按有效交易股算（B 类）；修 D1 回放 `hfq_atr20_prev`/`CORE_EARLY` 隔离/`RANGE` 斜率/`DYNAMIC_MA`；修 D0 缺行降级与 D2 `json` 编码 `preserved_episode_ids`/Pass 1-2 顺序；落盘全市场风险明细与板块 Radar | 真实上游端到端全链：`rankable_rows > 0`、`TREND_CONTINUE > 0`；与旧核 `sector_native/d0/d1/d2/risk/priority` 100% Parity；全部反例翻绿 | 18–30 h |
+| **Batch 3** | `TODO` | `P0-19, 20, 21, 22, 23, 29`；`P1-29, 30, 31`；`P2-13, 14` | 1D 机构净买升级 5 键（剔 `side`）+ 保 `MULTI_DAY`；分红/预告全历史修订落盘 + 查询端按 `as_of_date` 动态裁决 + 首页覆盖周末公告；五灯覆盖按真实 90/30 日全窗核验 + 质押周频登记；`stk_holdertrade` 显传 `fields` 拉 `begin_date/close_date`；恢复 ALG-26 冻结趋势/压力轴并接入 `hk_closed_dates`；回填 `sector_daily_metrics` 资金流与估值分位中位数 | Stage 2 实证：`000573/002086` 排名恢复准确、`000833` 12-11 分红预案可读、短窗 90/30 日诚实 `UNKNOWN`、减持去重生效、ALG-26 旧核 100% 一致、行业资金/估值非空 | 14–22 h |
+| **Batch 4** | `TODO` | `P0-06, 07b, 25, 26, 27, 28`；`P1-34a, 37b, 38, 39`；`P2-04, 05, 17, 18` | 重写 `w0_w1_fetcher` 先 `daily` 后 `W0_EOD_VERIFY`（`vol>0` 优先）且 `adj/basic/limit` 独立在市池核验；W2/W4 加北京时间发布截止窗门禁；日更补齐按股财报/质押/十大股东/披露日/TDX GN 增量与周六游标、修断档连续性与失败新日续跑；重构 Stage 3 无长锁分片断点 + `index_daily` 区间拉取 + 防休眠 + 统一登记 `STAGE2_SHORT_WINDOW`；修观察池双 Episode 隔离、入池即算日轨、退出/笔记校验与停牌日沿用上日展示 | `CE-11..CE-17` 全部翻绿；18:30 早触发后 21:10 补拉成功；Stage 3 压测读端零阻塞、请求量压回 ~58,000 次内 | 16–26 h |
+| **Batch 5** | `TODO` | `P0-05, 11, 16, 24`；`P1-06, 16b, 34b, 37a`；`P2-06` | `price_features/core_profile/limit/R03/LOO/D0-D2-Risk/M4` 全面 `@njit`/Polars 列式向量化与按股流式化；拆分 `r03_birth_baskets + r03_basket_daily_state`；及时修剪终态/破位旧锚；废除 2,300d 伪增量改父快照前态真增量，`UPSERT_DATES` 跳过父快照重算 `sanitize_df`；观察池仅更 `ACTIVE` 改批量 SQL | **本机 5,500 股 × 1,500 日真实满载实测硬门禁**：全量 ≤ 30s、单日增量 ≤ 2s、进程树峰值内存 ≤ 2.5 GB（硬顶 ≤ 8 GB） | 24–40 h |
+| **Batch 6** | `TODO` | `P0-08b`；`P1-11, 12, 18, 19, 21b, 22b, 24b, 27, 31b, 32, 35, 36`；`P2-05a, 09, 12, 19` | 补齐 `post_stocks_screen` 全维白名单与 `priority_v1` 默认排序；补齐财务 Tab F-Score 9 分项/SUE/Sloan/完整 `FUND_CHANGE` 与资金 Tab 融资净买/60 日龙虎榜明细；修 `StockFundamentalTabs` 百分比显示、`TopBar` 绿灯、`TradingKlineChart` 残缺周与 `upper_bound`、`SectorsBoard` 三态与坐标、`WatchPoolView` 预警/D2 与自选股 UI、`OperationsCenter` 计划预览/取消/恢复/完整初始化与无限轮询、`get_diagnostics` 磁盘与未成熟统计 | API 全路由字段/单位逐项对账 PASS；`vite build` 零错；前端 100% 消费闭环 | 12–20 h |
+| **Batch 7** | `TODO` | `P0-18b, 30b`；`P1-07b, 13b, 20, 33, 39b` | 废除“假穿刺”测试，重建真实上游串联 + 独立手算 + 全链旧核 Parity + 隔离测试（禁裸删共享库 `active_snapshot`）+ 5,500×1,500 规模回归；清理重跑真实 Stage 2 全市场短窗实采与体检 | 30 P0 + 36 P1 永久自动回归 100% 绿；新 Stage 2 实采 0 违例、`rankable>0`、行业资金非空、PG 零残留；独立审计签发 `LOCAL_AUDIT_PASS` | 10–16 h |
+
 ---
 
 ## 3. 工期估算、全量请求下界与分段性能验收标准
@@ -151,7 +171,7 @@ M6 先完成因子注册框架、代表性核心因子、`AGY_V4` / `Astra V4` �
 | :---: | :--- | :--- |
 | **G1** | **禁止提前删旧路由与现役纯核**：Phase 0–5 全程推进以本地独立只读子 Agent（`Gemini Helium (Medium)`）签发 `LOCAL_AUDIT_PASS` 放行；**进入 Phase 6（工作项 38）执行旧代码退役与旧路由注销前，必须已获 Phase 2/3/5 `LOCAL_AUDIT_PASS` 且经用户明确确认（或 ChatGPT 线上终审 `CHATGPT_AUDIT_PASS`）**，与 `AGENTS.md` A29 100% 对齐 | Phase 6 前置 |
 | **G2** | **Parity 三类拆分门禁**：A 类冻结项（含估值中秩）同输入离散 100% 一致、连续 `≤ 1e-6`；B 类获准变更逐条独立手算并单列差异；换源差独立报告；保护 P3/P4 才有消费者的旧核直至结果验完 | 工作项 `19`（及 `21/24/26/30` 跨层核验） |
-| **G3** | **全量初始化分段放行**：50 股全波段 + 跨源对照（28）→ 全池短窗测容量与速率 → 用户确认后按检查点扩至目标历史（29） | 工作项 `28 → 29` |
+| **G3** | **全量初始化分段放行（2026-12-25 拍板冻结）**：50 股全波段 + 单源物理自洽（28）→ **须先闭合 Batch 1–7 返修并通过 5,500×1,500 真实满载压测与新 Stage 2 全池短窗体检** → 用户再次确认后按断点续传短锁方案扩至 5 年目标历史（29） | 工作项 `28 → Batch 1–7 → 29` |
 | **G4** | **双库双分支物理隔离**：全程 100% 不碰老库 `stock_a`（**不从老库导入任何数据**），日常启动强校验当前库确为 `stock_a_v2`；未来正式改库名时保留显式目标库校验且老库同名时禁覆盖 | 全程 |
 | **G5** | **无未来函数与双坐标边界**：历史日回看与回测严守 `trade_date <= T` 与财报 `ann_date <= T`；入观察池冻结入池价与理由；TDX GN 历史物理排除；RAW 与 QFQ/HFQ 禁混用 | 全程 |
 
