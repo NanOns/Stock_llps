@@ -87,6 +87,9 @@ def render_latest_views_sql(snapshots_root: Path, snapshot_dir: str) -> str:
         "-- Stock A x Tushare Pro V2 当前活跃快照只读视图脚本（自动原子生成，请勿手工修改）",
         f"-- 活跃快照：{snapshot_dir}",
         "-- 使用提示：在 DataGrip 连接 datagrip_views.duckdb 后全选运行本脚本，左侧视图与字段即自带中文注释。",
+        "-- 租约与宽限期提示：外部 DuckDB/DataGrip 直连不持有 PG snapshot_leases 跨进程读租约；",
+        "-- 若后台发生新快照发布并超过延迟 GC 宽限期（默认保留 >=2 代及 24h 宽限），旧快照目录可能被移入 _trash 回收。",
+        "-- 如外部查询提示文件不存在，请重新运行本 latest_views.sql 脚本刷新视图至最新活跃快照。",
         "",
     ]
     created_views: dict[str, list[str]] = {}

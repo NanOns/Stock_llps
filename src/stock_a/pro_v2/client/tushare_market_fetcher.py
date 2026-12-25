@@ -22,24 +22,29 @@ from tenacity import (
 
 from stock_a.pro_v2.client.rate_limiter import (
     EXCHANGE_SHARDS,
-    TS_CODE_PREFIX_SHARDS,
     TokenBucketRateLimiter,
     should_split_response,
     split_date_range,
 )
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config, load_tushare_token
 from stock_a.pro_v2.lake.schemas import (
-    OPEN_END_DATE_SENTINEL,
     TUSHARE_31_UNIT_SPECS,
     apply_unit_standardization,
     create_empty_polars_df,
+    get_open_end_date_sentinel,
     sanitize_df,
 )
 
-# 规范证券代码正则：支持标准 6 位后缀及 T 前缀 5-6 位历史退市/吸收合并代码
+# 规范证券代码正则：支持标准 6 位后缀、T 前缀 5-6 位退市码以及带/不带点号前缀码（与 normalize_ts_code 100% 同构）
 _RE_SUFFIX_CODE = re.compile(r"^(?:T[0-9]{5,6}|[0-9]{6})\.(SH|SZ|BJ)$")
-_RE_PREFIX_CODE = re.compile(r"^(SH|SZ|BJ)\.(?:T[0-9]{5,6}|[0-9]{6})$")
+_RE_PREFIX_CODE = re.compile(r"^(SH|SZ|BJ)\.?(T[0-9]{5,6}|[0-9]{6})$")
 _RE_PURE_6 = re.compile(r"^[0-9]{6}$")
+_RE_NAMECHANGE_VALID_CODE = re.compile(
+    r"(?i)^(?:[0-9]{6}\.(?:SH|SZ|BJ)|T[0-9]{5,6}\.(?:SH|SZ|BJ)|(?:SH|SZ|BJ)\.?(?:[0-9]{6}|T[0-9]{5,6}))$"
+)
+_RE_MARGIN_FALLBACK_STOCK_CODE = re.compile(
+    r"^(?:T[0-9]{5,6}|(?:00|30|60|68|43|83|87|92)[0-9]{4})\.(?:SH|SZ|BJ)$"
+)
 _RE_ST_NAME = re.compile(r"(?i)^(?:\*?ST|S\*?ST|G\*?ST|PT)")
 _RE_DELIST_PERIOD_NAME = re.compile(r"(?:退$|^退市)")
 _RE_CONCEPT_MEMBER = re.compile(rb"^([012])#([0-9]{6})$")
@@ -72,7 +77,7 @@ def normalize_ts_code(raw: str) -> str:
     prefix_match = _RE_PREFIX_CODE.fullmatch(text)
     if prefix_match:
         market = prefix_match.group(1)
-        body = text.split(".", 1)[1]
+        body = prefix_match.group(2)
         return f"{body}.{market}"
     if _RE_PURE_6.fullmatch(text):
         if text.startswith("6"):
@@ -335,16 +340,47 @@ class TushareProClient:
             raise RuntimeError(
                 f"{api_name} 分页合并后仅 {merged.height} 行，少于首查 {first.height} 行，拒绝静默丢数"
             )
-        spec_keys = [
-            k
-            for k in TUSHARE_31_UNIT_SPECS[api_name].dedup_keys
-            if k in first.columns and k in merged.columns
-        ]
-        if spec_keys and not first.is_empty():
-            first_keys = first.select(spec_keys).unique()
-            merged_keys = merged.select(spec_keys).unique()
+        spec = TUSHARE_31_UNIT_SPECS[api_name]
+        # 将清洗后 dedup_keys 逆映射回原始返回列名（如 trade_date->cal_date, pit_ann_date->f_ann_date/ann_date），
+        # 避免因列名尚未清洗导致分页丢键校验退化；若含清洗后才派生的序号键（row_seq/seq_no），回退全量公共列核验
+        rev_rename = {new_c: old_c for old_c, new_c in spec.rename_cols.items()}
+        check_keys: list[str] = []
+        had_derived_missing = False
+        for k in spec.dedup_keys:
+            if k in first.columns and k in merged.columns:
+                if k not in check_keys:
+                    check_keys.append(k)
+            elif (
+                k in rev_rename
+                and rev_rename[k] in first.columns
+                and rev_rename[k] in merged.columns
+            ):
+                rk = rev_rename[k]
+                if rk not in check_keys:
+                    check_keys.append(rk)
+            elif k == "pit_ann_date":
+                mapped_pit = [
+                    c
+                    for c in ("f_ann_date", "ann_date")
+                    if c in first.columns and c in merged.columns
+                ]
+                if mapped_pit:
+                    for mc in mapped_pit:
+                        if mc not in check_keys:
+                            check_keys.append(mc)
+                else:
+                    had_derived_missing = True
+            else:
+                had_derived_missing = True
+        if had_derived_missing or not check_keys:
+            common_cols = [c for c in first.columns if c in merged.columns]
+            if common_cols:
+                check_keys = common_cols
+        if check_keys and not first.is_empty():
+            first_keys = first.select(check_keys).unique()
+            merged_keys = merged.select(check_keys).unique()
             missing_keys = first_keys.join(
-                merged_keys, on=spec_keys, how="anti", nulls_equal=True
+                merged_keys, on=check_keys, how="anti", nulls_equal=True
             )
             if not missing_keys.is_empty():
                 sample = missing_keys.head(3).to_dicts()
@@ -422,11 +458,11 @@ class TushareMarketFetcher:
 
     # ---------- #2 stock_basic & dims/security_alias_map ----------
     def fetch_stock_basic(self) -> pl.DataFrame:
-        """按 SSE/SZSE/BSE × L/D/P 分拉合并名录，显式传全量 fields，兼容 T 前缀退市码。"""
+        """按 SSE/SZSE/BSE × L/D/P 分拉合并名录（带 >=90% 触顶自动分页保护），显式传全量 fields，兼容 T 前缀退市码。"""
         frames: list[pl.DataFrame] = []
         for exchange in EXCHANGE_SHARDS:
             for list_status in ("L", "D", "P"):
-                df = self.client.query(
+                df = self.client.query_paginated_safe(
                     "stock_basic",
                     fields=STOCK_BASIC_FIELDS,
                     params={"exchange": exchange, "list_status": list_status},
@@ -472,6 +508,7 @@ class TushareMarketFetcher:
                         else "PRIMARY_IDENTITY"
                     )
                 )
+                open_end_sentinel = get_open_end_date_sentinel()
                 rows.append(
                     {
                         "canonical_security_id": f"CN:{ts_code}",
@@ -479,11 +516,12 @@ class TushareMarketFetcher:
                         "alias_code": str(rec["symbol"] or ts_code.split(".")[0]),
                         "alias_name": str(rec["name"] or ""),
                         "effective_start": rec["list_date"],
-                        "effective_end": rec["delist_date"] or OPEN_END_DATE_SENTINEL,
+                        "effective_end": rec["delist_date"] or open_end_sentinel,
                         "relation_kind": kind,
                     }
                 )
         if namechange_df is not None and not namechange_df.is_empty():
+            open_end_sentinel = get_open_end_date_sentinel()
             for rec in namechange_df.select(
                 ["ts_code", "name", "start_date", "end_date"]
             ).iter_rows(named=True):
@@ -495,7 +533,7 @@ class TushareMarketFetcher:
                         "alias_code": ts_code.split(".")[0],
                         "alias_name": str(rec["name"] or ""),
                         "effective_start": rec["start_date"],
-                        "effective_end": rec["end_date"] or OPEN_END_DATE_SENTINEL,
+                        "effective_end": rec["end_date"] or open_end_sentinel,
                         "relation_kind": "HISTORICAL_NAME",
                     }
                 )
@@ -572,30 +610,36 @@ class TushareMarketFetcher:
                 raise ValueError(
                     f"namechange 存在 end_date < start_date 非法区间：{bad_span.head(3).to_dicts()}"
                 )
-        # 过滤上游全市场 namechange 混入的非标准早期特殊代码（如 X19363.SH），仅保留标准 A 股/退市整理代码
+        # 过滤上游全市场 namechange 混入的非标准早期特殊代码（如 X19363.SH），完整保留 6 位码及 T 前缀 5-6 位退市码
         df = df.filter(
             pl.col("ts_code")
             .cast(pl.String)
             .str.strip_chars()
-            .str.contains(
-                r"(?i)^(?:\d{6}\.(?:SH|SZ|BJ)|T\d{5}\.(?:SH|SZ)|(?:SH|SZ|BJ)\.?\d{6})$"
-            )
+            .str.contains(_RE_NAMECHANGE_VALID_CODE.pattern)
         )
         if df.is_empty():
-            return df
+            return create_empty_polars_df("dims/namechange")
         df = df.with_columns(
             pl.col("ts_code")
             .cast(pl.String)
             .map_elements(normalize_ts_code, return_dtype=pl.String)
             .alias("ts_code")
         )
-        # 同 (ts_code, start_date, ann_date) 去重：保留不同 ann_date 的历史修订版本以支持严格 PIT ann_date <= T 回看
-        df = (
-            df.sort(
-                ["ts_code", "start_date", "ann_date"],
-                descending=[False, False, False],
-                nulls_last=False,
+        # 同 (ts_code, start_date, ann_date) 去重前按全量内容列稳定排序，彻底消除输入行序依赖
+        dedup_sort_cols = [
+            c
+            for c in (
+                "ts_code",
+                "start_date",
+                "ann_date",
+                "end_date",
+                "name",
+                "change_reason",
             )
+            if c in df.columns
+        ]
+        df = (
+            df.sort(dedup_sort_cols, nulls_last=False)
             .unique(
                 subset=["ts_code", "start_date", "ann_date"],
                 keep="last",
@@ -630,6 +674,7 @@ class TushareMarketFetcher:
             .drop("_cur_plus_1d")
         )
         prev_day_of_next = pl.col("_next_start").dt.offset_by("-1d")
+        open_end_sentinel = get_open_end_date_sentinel()
         clipped_end = (
             pl.when(pl.col("_next_start").is_not_null())
             .then(
@@ -640,7 +685,7 @@ class TushareMarketFetcher:
                 .then(prev_day_of_next)
                 .otherwise(pl.col("end_date"))
             )
-            .otherwise(pl.col("end_date").fill_null(OPEN_END_DATE_SENTINEL))
+            .otherwise(pl.col("end_date").fill_null(open_end_sentinel))
         )
         name_str = pl.col("name").cast(pl.String, strict=False).fill_null("")
         df = df.with_columns(
@@ -1007,13 +1052,11 @@ class TushareMarketFetcher:
         if allowed is not None:
             df = df.filter(pl.col("ts_code").is_in(sorted(allowed)))
         else:
-            # 无 stock_basic 兜底时按 A 股合法号段剔除 ETF/LOF/基金（51/56/58/15/16/18 开头）
+            # 无 stock_basic 兜底时按 A 股合法号段（含 T 前缀 5-6 位退市码）剔除 ETF/LOF/基金（51/56/58/15/16/18 开头）
             df = df.filter(
                 pl.col("ts_code")
                 .cast(pl.String)
-                .str.contains(
-                    r"^(?:T)?(?:00|30|60|68|43|83|87|92)[0-9]{4}\.(?:SH|SZ|BJ)$"
-                )
+                .str.contains(_RE_MARGIN_FALLBACK_STOCK_CODE.pattern)
             )
         return _sanitize_raw_floats(_dedup_by_spec(df, "margin_detail"))
 
@@ -1194,10 +1237,10 @@ class TushareMarketFetcher:
 
     # ---------- #17 index_classify ----------
     def fetch_sw_industry_classify(self, *, src: str = "SW2021") -> pl.DataFrame:
-        """拉取申万 2021 一/二/三级行业目录。"""
+        """拉取申万 2021 一/二/三级行业目录（带 >=90% 触顶自动分页保护）。"""
         frames: list[pl.DataFrame] = []
         for level in ("L1", "L2", "L3"):
-            df = self.client.query(
+            df = self.client.query_paginated_safe(
                 "index_classify", params={"src": src, "level": level}
             )
             if not df.is_empty():
@@ -1217,7 +1260,7 @@ class TushareMarketFetcher:
     def fetch_sw_industry_members(
         self, classify_df: pl.DataFrame | None = None
     ) -> pl.DataFrame:
-        """显式分拉 is_new='Y'/'N' 合并申万 PIT 历史成分；触顶 >=90% 自动下钻 L2/L3。"""
+        """显式分拉 is_new='Y'/'N' 合并申万 PIT 历史成分；触顶 >=90% 按 industry_code->parent_code 自动下钻 L2/L3。"""
         cls_df = (
             classify_df
             if classify_df is not None
@@ -1226,65 +1269,74 @@ class TushareMarketFetcher:
         if cls_df.is_empty():
             return create_empty_polars_df("dims/sw_industry_members")
         limit = TUSHARE_31_UNIT_SPECS["index_member_all"].row_limit
-        l1_codes = (
-            cls_df.filter(pl.col("level") == "L1")["index_code"]
-            .cast(pl.String)
-            .to_list()
+        has_industry_code = "industry_code" in cls_df.columns
+        select_cols = ["level", "index_code", "parent_code"] + (
+            ["industry_code"] if has_industry_code else []
         )
-        l2_by_l1: dict[str, list[str]] = {}
-        l3_by_l2: dict[str, list[str]] = {}
-        for rec in cls_df.select(["level", "index_code", "parent_code"]).iter_rows(
-            named=True
-        ):
-            lvl = str(rec["level"])
-            code = str(rec["index_code"])
-            parent = str(rec["parent_code"] or "")
-            if lvl == "L2":
-                l2_by_l1.setdefault(parent, []).append(code)
+        # Tushare index_classify 中 L2/L3 的 parent_code 指向父级的 industry_code（如 110000），
+        # 而 index_member_all 查询参数 l1_code/l2_code/l3_code 接收的是 index_code（如 801010.SI）。
+        l1_entries: list[tuple[str, str]] = []
+        l2_by_parent: dict[str, list[tuple[str, str]]] = {}
+        l3_by_parent: dict[str, list[str]] = {}
+        for rec in cls_df.select(select_cols).iter_rows(named=True):
+            lvl = str(rec["level"] or "").strip()
+            idx_code = str(rec["index_code"] or "").strip()
+            ind_code = str(rec.get("industry_code") or "").strip()
+            parent = str(rec["parent_code"] or "").strip()
+            if lvl == "L1":
+                l1_entries.append((idx_code, ind_code))
+            elif lvl == "L2":
+                l2_by_parent.setdefault(parent, []).append((idx_code, ind_code))
             elif lvl == "L3":
-                l3_by_l2.setdefault(parent, []).append(code)
+                l3_by_parent.setdefault(parent, []).append(idx_code)
 
         frames: list[pl.DataFrame] = []
-        for l1_code in l1_codes:
+        for l1_index_code, l1_ind_code in l1_entries:
             for is_new in ("Y", "N"):
                 part = self.client.query(
                     "index_member_all",
                     fields=INDEX_MEMBER_FIELDS,
-                    params={"l1_code": l1_code, "is_new": is_new},
+                    params={"l1_code": l1_index_code, "is_new": is_new},
                 )
                 if not should_split_response(part.height, limit):
                     if not part.is_empty():
                         frames.append(part)
                     continue
-                l2_list = l2_by_l1.get(l1_code, [])
+                l2_list = (
+                    l2_by_parent.get(l1_ind_code) if l1_ind_code else None
+                ) or l2_by_parent.get(l1_index_code, [])
                 if not l2_list:
                     raise RuntimeError(
-                        f"index_member_all L1={l1_code} (is_new={is_new}) 触顶 {part.height}/{limit} 且无 L2 下钻目录"
+                        f"index_member_all L1={l1_index_code}(industry_code={l1_ind_code}) (is_new={is_new}) "
+                        f"触顶 {part.height}/{limit} 且无 L2 下钻目录"
                     )
-                for l2_code in l2_list:
+                for l2_index_code, l2_ind_code in l2_list:
                     p2 = self.client.query(
                         "index_member_all",
                         fields=INDEX_MEMBER_FIELDS,
-                        params={"l2_code": l2_code, "is_new": is_new},
+                        params={"l2_code": l2_index_code, "is_new": is_new},
                     )
                     if not should_split_response(p2.height, limit):
                         if not p2.is_empty():
                             frames.append(p2)
                         continue
-                    l3_list = l3_by_l2.get(l2_code, [])
+                    l3_list = (
+                        l3_by_parent.get(l2_ind_code) if l2_ind_code else None
+                    ) or l3_by_parent.get(l2_index_code, [])
                     if not l3_list:
                         raise RuntimeError(
-                            f"index_member_all L2={l2_code} (is_new={is_new}) 触顶 {p2.height}/{limit} 且无 L3 下钻目录"
+                            f"index_member_all L2={l2_index_code}(industry_code={l2_ind_code}) (is_new={is_new}) "
+                            f"触顶 {p2.height}/{limit} 且无 L3 下钻目录"
                         )
-                    for l3_code in l3_list:
+                    for l3_index_code in l3_list:
                         p3 = self.client.query(
                             "index_member_all",
                             fields=INDEX_MEMBER_FIELDS,
-                            params={"l3_code": l3_code, "is_new": is_new},
+                            params={"l3_code": l3_index_code, "is_new": is_new},
                         )
                         if should_split_response(p3.height, limit):
                             raise RuntimeError(
-                                f"index_member_all L3={l3_code} (is_new={is_new}) 仍触顶 {p3.height}/{limit}，存在截断风险"
+                                f"index_member_all L3={l3_index_code} (is_new={is_new}) 仍触顶 {p3.height}/{limit}，存在截断风险"
                             )
                         if not p3.is_empty():
                             frames.append(p3)
@@ -1323,12 +1375,13 @@ class TushareMarketFetcher:
             .map_elements(normalize_ts_code, return_dtype=pl.String)
             .alias("ts_code")
         )
+        open_end_sentinel = get_open_end_date_sentinel()
         if "out_date" in df.columns:
             df = df.with_columns(
-                pl.col("out_date").fill_null(OPEN_END_DATE_SENTINEL).alias("out_date")
+                pl.col("out_date").fill_null(open_end_sentinel).alias("out_date")
             )
         else:
-            df = df.with_columns(pl.lit(OPEN_END_DATE_SENTINEL).alias("out_date"))
+            df = df.with_columns(pl.lit(open_end_sentinel).alias("out_date"))
         if "is_new" in df.columns:
             df = df.with_columns((pl.col("is_new") == "Y").alias("_is_new_rank"))
         else:
@@ -1473,7 +1526,6 @@ def parse_tdx_gn_bytes(raw_bytes: bytes, *, observed_date: date) -> pl.DataFrame
 
 __all__ = [
     "EXCLUDED_NON_CONCEPT_GN_IDS",
-    "TS_CODE_PREFIX_SHARDS",
     "TushareMarketFetcher",
     "TushareProClient",
     "atomic_write_parquet",

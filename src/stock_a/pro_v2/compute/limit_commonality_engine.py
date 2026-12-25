@@ -33,7 +33,7 @@ from typing import Any
 import polars as pl
 
 from stock_a.pro_v2.config import RegimeCalendarContract, load_pro_v2_config
-from stock_a.pro_v2.lake.schemas import OPEN_END_DATE_SENTINEL, sanitize_df
+from stock_a.pro_v2.lake.schemas import get_open_end_date_sentinel, sanitize_df
 
 TARGET_BOARDS: tuple[str, ...] = ("MAIN_BOARD", "GEM", "STAR_BOARD")
 OUTCOME_HORIZONS: tuple[int, ...] = (1, 3, 5, 10, 20, 30)
@@ -1492,10 +1492,11 @@ def compute_sector_limit_commonality_and_evolution(
         for c in ("ts_code", "in_date", "out_date", "l1_code", "l2_code", "l3_code")
         if c in sw_members_df.columns
     ]
+    open_end_sentinel = get_open_end_date_sentinel()
     for row in sw_members_df.select(sw_cols).iter_rows(named=True):
         sym = str(row["ts_code"])
         in_d = row["in_date"]
-        out_d = row.get("out_date") or OPEN_END_DATE_SENTINEL
+        out_d = row.get("out_date") or open_end_sentinel
         if in_d is None:
             continue
         codes = {

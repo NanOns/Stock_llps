@@ -9,12 +9,13 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 import psycopg
+import pyarrow.parquet as pq
 
 from stock_a.pro_v2.client.rate_limiter import TushareDailyQuotaError, today_shanghai
 from stock_a.pro_v2.client.tushare_fin_chip_fetcher import TushareFinChipFetcher
@@ -249,11 +250,11 @@ class BackfillRunner:
                 raise FileNotFoundError(
                     f"分片 {domain}/{batch_window_id}/{shard_key} 预期 {row_count} 行但物理文件缺失（含 0 行完成证据）：{path}"
                 )
-            actual_df = pl.read_parquet(path)
-            if actual_df.height != row_count:
+            actual_rows = int(pq.read_metadata(path).num_rows)
+            if actual_rows != row_count:
                 raise ValueError(
                     f"分片 {domain}/{batch_window_id}/{shard_key} 物理行数与账本不符："
-                    f"实际 {actual_df.height} != 预期 {row_count} ({path})"
+                    f"实际 {actual_rows} != 预期 {row_count} ({path})"
                 )
             files.append(path)
         with publish_lock_guard(conn):
@@ -362,6 +363,18 @@ class BackfillRunner:
                         if not part.is_empty():
                             frames.append(part)
                 except TushareDailyQuotaError as err:
+                    # 触发配额挂起前先把前面已完成并写盘的分片合桶入 raw/，避免遗留滞留 _inbox
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=eff_scope,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                        accumulated_stocks = 0
                     upsert_backfill_checkpoint(
                         pg_conn,
                         domain=domain,
@@ -650,8 +663,10 @@ class BackfillRunner:
             connect_v2(config=self.config, dsn=self.dsn, read_only=False) as conn,
         ):
             # 1. 全局维表与静态目录 (#1, #2, #3, #4, #17, #18, TDX GN)
+            # 交易日历末端向后超前 40 天，确保末月/末周 K 线自然周期闭合判定不报 CALENDAR_NOT_COVERED
             t0 = time.monotonic()
-            trade_cal_df = self.market_fetcher.fetch_trade_cal(start_date, end_date)
+            cal_end_date = end_date + timedelta(days=40)
+            trade_cal_df = self.market_fetcher.fetch_trade_cal(start_date, cal_end_date)
             with publish_lock_guard(conn):
                 self.snapshot_manager.merge_df_into_raw(conn, "trade_cal", trade_cal_df)
             _record("trade_cal", trade_cal_df, int((time.monotonic() - t0) * 1000))

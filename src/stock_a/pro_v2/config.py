@@ -10,14 +10,29 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from stock_a.application.runtime_config import load_runtime_config
-from stock_a.contracts.loader import load_market_reference_indices_contract
-
 PRO_V2_TARGET_DB = "stock_a_v2"
 PRO_V2_TARGET_SCHEMA = "stock"
 PRO_V2_RUNTIME_CONTRACT = "STOCK-A-PRO-V2-RUNTIME/R1"
 PRO_V2_REGIME_CONTRACT = "STOCK-A-PRO-V2-REGIME-CALENDAR/R1"
+PRO_V2_INDICES_CONTRACT = "STOCK-A-MARKET-REFERENCE-INDICES/R1"
+_RUNTIME_DEFAULTS_CONTRACT = "STOCK-A-RUNTIME-DEFAULTS/R10"
 _TOKEN_ENV_NAME = "STOCK_A_TUSHARE_TOKEN"
+
+
+def _locate_runtime_defaults_file() -> tuple[Path, Path]:
+    """沿当前包目录向上定位唯一仓库配置槽位 config/runtime.defaults.json（零盘符硬编码、禁静默跨盘回退）。"""
+    cursor = Path(__file__).resolve().parent
+    while True:
+        candidate_root = cursor / "config"
+        candidate_file = candidate_root / "runtime.defaults.json"
+        if candidate_file.is_file():
+            return candidate_root, candidate_file
+        if cursor.parent == cursor:
+            raise ProV2ConfigError(
+                "CONFIG_MISSING",
+                "未能在当前程序根目录下找到唯一正式配置 config/runtime.defaults.json",
+            )
+        cursor = cursor.parent
 
 
 class ProV2ConfigError(ValueError):
@@ -101,7 +116,6 @@ class ProV2Config:
     staging_root: Path
     inbox_root: Path
     trash_root: Path
-    w1_freeze_root: Path
     duckdb_spill_root: Path
     tdx_root: Path
     postgresql: ProV2PostgresConfig
@@ -242,6 +256,81 @@ def load_tushare_token(private_root: Path | None = None) -> str:
     return raw_token.strip()
 
 
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"JSON 禁止非标准常量：{value}")
+
+
+def _load_runtime_defaults_json() -> dict[str, Any]:
+    """独立读取并核验唯一正式配置文件 config/runtime.defaults.json（零旧链应用层依赖）。"""
+    raw_config_root, raw_config_file = _locate_runtime_defaults_file()
+    try:
+        config_root = raw_config_root.resolve(strict=True)
+        config_path = raw_config_file.resolve(strict=True)
+        config_path.relative_to(config_root)
+    except ValueError as err:
+        raise ProV2ConfigError(
+            "CONFIG_PATH_REJECTED", "正式配置文件经链接跳出唯一配置根"
+        ) from err
+    except OSError as err:
+        raise ProV2ConfigError(
+            "CONFIG_MISSING", f"唯一正式运行配置无法访问：{err}"
+        ) from err
+    if not config_path.is_file():
+        raise ProV2ConfigError("CONFIG_MISSING", "唯一正式运行配置不是普通文件")
+    try:
+        doc = json.loads(
+            config_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, UnicodeError, ValueError) as err:
+        raise ProV2ConfigError(
+            "CONFIG_INVALID_JSON", f"正式运行配置 JSON 解析失败：{err}"
+        ) from err
+    if not isinstance(doc, dict) or doc.get("contract") != _RUNTIME_DEFAULTS_CONTRACT:
+        raise ProV2ConfigError(
+            "CONFIG_CONTRACT_INVALID",
+            f"runtime.defaults.json 合同标识不匹配（期望 {_RUNTIME_DEFAULTS_CONTRACT}）",
+        )
+    return doc
+
+
+def _load_market_reference_indices_json(config_root: Path) -> dict[str, Any]:
+    """独立读取并核验 config/contracts/market-reference-indices.json（零旧链 contracts 依赖）。"""
+    try:
+        root = config_root.resolve(strict=True)
+        target = (root / "contracts" / "market-reference-indices.json").resolve(
+            strict=True
+        )
+        target.relative_to(root)
+    except ValueError as err:
+        raise ProV2ConfigError(
+            "INDICES_CONTRACT_OUTSIDE_ROOT", "参考指数合同路径跳出配置根"
+        ) from err
+    except OSError as err:
+        raise ProV2ConfigError(
+            "INDICES_CONTRACT_MISSING", f"参考指数合同无法访问：{err}"
+        ) from err
+    try:
+        doc = json.loads(
+            target.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, UnicodeError, ValueError) as err:
+        raise ProV2ConfigError(
+            "INDICES_CONTRACT_INVALID", f"参考指数合同 JSON 解析失败：{err}"
+        ) from err
+    if (
+        not isinstance(doc, dict)
+        or doc.get("contract") != PRO_V2_INDICES_CONTRACT
+        or not isinstance(doc.get("indices"), list)
+    ):
+        raise ProV2ConfigError(
+            "INDICES_CONTRACT_INVALID",
+            f"market-reference-indices.json 合同标识或 indices 节点非法",
+        )
+    return doc
+
+
 def _require_pos_int(raw: Any, label: str, *, min_value: int = 1) -> int:
     if type(raw) is not int or raw < min_value:
         raise ProV2ConfigError(
@@ -254,7 +343,7 @@ def load_pro_v2_config(
     *, ensure_lake_dirs: bool = False, validate_volume: bool = True
 ) -> ProV2Config:
     """加载并强校验 Tushare Pro V2 全套运行配置。"""
-    runtime_cfg, _ = load_runtime_config()
+    runtime_cfg = _load_runtime_defaults_json()
     v2 = runtime_cfg.get("pro_v2")
     if not isinstance(v2, dict) or v2.get("contract") != PRO_V2_RUNTIME_CONTRACT:
         raise ProV2ConfigError(
@@ -309,7 +398,6 @@ def load_pro_v2_config(
             staging_root,
             inbox_root,
             trash_root,
-            derived / "w1_core_freeze",
             Path(v2["duckdb_spill_root"]),
         ):
             d.mkdir(parents=True, exist_ok=True)
@@ -321,7 +409,7 @@ def load_pro_v2_config(
         raise ProV2ConfigError(
             "PRO_V2_PG_TARGET_INVALID", "pro_v2.postgresql 须固定指向 stock_a_v2.stock"
         )
-    idx_doc = load_market_reference_indices_contract(config_root)
+    idx_doc = _load_market_reference_indices_json(config_root)
     enabled_items = [
         x
         for x in idx_doc["indices"]
@@ -348,7 +436,6 @@ def load_pro_v2_config(
         staging_root=staging_root,
         inbox_root=inbox_root,
         trash_root=trash_root,
-        w1_freeze_root=derived / "w1_core_freeze",
         duckdb_spill_root=Path(v2["duckdb_spill_root"]),
         tdx_root=Path(v2["tdx_root"]),
         postgresql=ProV2PostgresConfig(
@@ -396,7 +483,7 @@ def load_pro_v2_config(
 @lru_cache(maxsize=1)
 def get_default_regime_calendar() -> RegimeCalendarContract:
     """从官方合同文件读取默认制度变更日历（零硬编码日期）。"""
-    runtime_cfg, _ = load_runtime_config()
+    runtime_cfg = _load_runtime_defaults_json()
     config_root = Path(runtime_cfg["paths"]["configuration_root"]).resolve(strict=True)
     return load_regime_calendar_contract(config_root)
 
@@ -404,9 +491,9 @@ def get_default_regime_calendar() -> RegimeCalendarContract:
 @lru_cache(maxsize=1)
 def get_style_scissor_index_codes() -> tuple[str, str]:
     """从官方市场参考指数合同读取大盘/小盘风格剪刀差指数对 (HS300, CSI1000)。"""
-    runtime_cfg, _ = load_runtime_config()
+    runtime_cfg = _load_runtime_defaults_json()
     config_root = Path(runtime_cfg["paths"]["configuration_root"]).resolve(strict=True)
-    idx_contract = load_market_reference_indices_contract(config_root)
+    idx_contract = _load_market_reference_indices_json(config_root)
     by_official = {
         str(item["official_code"]): str(item["ts_code"])
         for item in idx_contract.get("indices", [])
@@ -427,7 +514,7 @@ def get_style_scissor_index_codes() -> tuple[str, str]:
 @lru_cache(maxsize=1)
 def load_dev_server_binding() -> tuple[str, int]:
     """从 runtime.defaults.json 读取 DEV 本地服务绑定地址与端口（零硬编码端口）。"""
-    runtime_cfg, _ = load_runtime_config()
+    runtime_cfg = _load_runtime_defaults_json()
     dev_srv = runtime_cfg.get("services", {}).get("development", {})
     host = str(dev_srv.get("host") or "").strip()
     port = dev_srv.get("port")

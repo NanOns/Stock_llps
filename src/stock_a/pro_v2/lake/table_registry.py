@@ -56,9 +56,9 @@ TABLE_DATE_COL: dict[str, str] = {
 # UPSERT_SYMBOL_DAY 显式替换键（复合键表按真实业务键替换，避免误删同股同日他项）
 TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
     "dims/stock_basic": ("ts_code",),
-    "dims/namechange": ("ts_code", "start_date", "name"),
+    "dims/namechange": ("ts_code", "start_date", "ann_date"),
     "dims/sw_industry_classify": ("index_code",),
-    "dims/sw_industry_members": ("ts_code", "l1_code", "l2_code", "l3_code", "in_date"),
+    "dims/sw_industry_members": ("ts_code", "in_date"),
     "price_features_by_sym": ("ts_code", "trade_date"),
     "daily_cross_section": ("ts_code", "trade_date"),
     "d1_structure_anchors": ("ts_code", "anchor_id"),
@@ -78,7 +78,7 @@ TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
     "symbol_details/block_trade": ("ts_code", "trade_date"),
     "symbol_details/top10": ("ts_code", "end_date"),
     "symbol_details/fundamentals_pit": ("ts_code", "pit_ann_date", "end_date"),
-    "symbol_details/dividend": ("ts_code", "ann_date", "end_date"),
+    "symbol_details/dividend": ("ts_code", "end_date", "ann_date", "div_proc"),
     "symbol_details/forecast_express": (
         "ts_code",
         "source_kind",
@@ -86,14 +86,20 @@ TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
         "pit_ann_date",
     ),
     "symbol_details/holdernumber": ("ts_code", "ann_date", "end_date"),
-    "symbol_details/holdertrade": ("ts_code", "ann_date"),
+    "symbol_details/holdertrade": (
+        "ts_code",
+        "ann_date",
+        "holder_name",
+        "in_de",
+        "change_vol",
+    ),
     "symbol_details/pledge": ("ts_code", "end_date"),
     "symbol_details/repurchase": ("ts_code", "ann_date"),
 }
 
 
-# 不属于快照目录内的独立冻结表
-EXTERNAL_SNAPSHOT_TABLES: frozenset[str] = frozenset({"w1_core_freeze"})
+# 不属于快照目录内的独立表集合（已裁撤无消费者的 w1_core_freeze 死定义）
+EXTERNAL_SNAPSHOT_TABLES: frozenset[str] = frozenset()
 
 # 按实体生命周期原地演化的窄事件表与基础维表：在 UPSERT_DATES 模式下强制改用业务主键 anti-join，
 # 绝不按日期整日抹除同日其他股票未触及的锚点或历史名录记录。

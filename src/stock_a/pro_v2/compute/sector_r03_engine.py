@@ -25,7 +25,7 @@ from typing import Any
 
 import polars as pl
 
-from stock_a.pro_v2.lake.schemas import OPEN_END_DATE_SENTINEL, sanitize_df
+from stock_a.pro_v2.lake.schemas import get_open_end_date_sentinel, sanitize_df
 
 MAX_SUSPENSION_QUOTE_AGE = 20
 _WILSON_Z = "1.96"
@@ -1436,11 +1436,12 @@ def build_sector_r03_and_loo(
         )
         if c in sw_members_df.columns
     ]
+    open_end_sentinel = get_open_end_date_sentinel()
     for row in sw_members_df.select(sw_cols).iter_rows(named=True):
         in_d = row.get("in_date")
         if in_d is None:
             continue
-        out_d = row.get("out_date") or OPEN_END_DATE_SENTINEL
+        out_d = row.get("out_date") or open_end_sentinel
         lvl_map = {
             "L1": (
                 str(row["l1_code"]) if row.get("l1_code") else None,

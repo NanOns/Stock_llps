@@ -14,7 +14,18 @@ import pyarrow.parquet as pq
 
 from stock_a.pro_v2.config import get_default_regime_calendar
 
-OPEN_END_DATE_SENTINEL = get_default_regime_calendar().open_end_date
+
+def get_open_end_date_sentinel() -> date:
+    """延迟读取制度日历中的开放结束日哨兵（严格禁止模块导入期读盘）。"""
+    return get_default_regime_calendar().open_end_date
+
+
+def __getattr__(name: str) -> object:
+    """兼容旧按名读取 OPEN_END_DATE_SENTINEL（仅在属性访问时惰性加载，导入期零 I/O）。"""
+    if name == "OPEN_END_DATE_SENTINEL":
+        return get_open_end_date_sentinel()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _TYPE_MAP: dict[str, pa.DataType] = {
     "cat": pa.dictionary(pa.int32(), pa.string()),
@@ -115,9 +126,13 @@ FINA_INDICATOR_PERCENT_COLS: frozenset[str] = _words(
     "adminexp_of_gr finaexp_of_gr gc_of_gr op_of_gr ebit_of_gr roe roe_waa roe_dt roa npta roic "
     "roe_yearly roa2_yearly debt_to_assets ca_to_assets nca_to_assets tbassets_to_totalassets "
     "int_to_talcap eqt_to_talcapital currentdebt_to_debt longdeb_to_debt roa_yearly roa_dp "
-    "profit_to_op q_saleexp_to_gr q_gc_to_gr q_roe q_dt_roe q_npta q_ocf_to_sales basic_eps_yoy "
-    "dt_eps_yoy cfps_yoy op_yoy ebt_yoy netprofit_yoy dt_netprofit_yoy ocf_yoy roe_yoy bps_yoy "
-    "assets_yoy eqt_yoy tr_yoy or_yoy q_sales_yoy q_op_qoq equity_yoy"
+    "profit_to_op q_netprofit_margin q_gsprofit_margin q_exp_to_sales q_profit_to_gr "
+    "q_saleexp_to_gr q_adminexp_to_gr q_finaexp_to_gr q_impair_to_gr_ttm q_gc_to_gr "
+    "q_opincome_to_ebt q_investincome_to_ebt q_dtprofit_to_profit q_roe q_dt_roe q_npta "
+    "q_ocf_to_sales q_ocf_to_or basic_eps_yoy dt_eps_yoy cfps_yoy op_yoy ebt_yoy netprofit_yoy "
+    "dt_netprofit_yoy ocf_yoy roe_yoy bps_yoy assets_yoy eqt_yoy tr_yoy or_yoy "
+    "q_sales_yoy q_sales_qoq q_op_yoy q_op_qoq q_profit_yoy q_profit_qoq "
+    "q_netprofit_yoy q_netprofit_qoq q_dtprofit_yoy q_dtprofit_qoq equity_yoy"
 )
 
 # 显式登记原值保留的比率/倍数/金额/天数/每股列（与百分数白名单严格互斥）
@@ -191,10 +206,17 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {"vol": 100.0, "amount": 1000.0, "pct_chg": 0.01},
         {},
         ("ts_code", "trade_date"),
-        note="手->股,千元->元",
+        force_float_cols=("open", "high", "low", "close", "pre_close", "change"),
+        note="手->股,千元->元；OHLC/昨收纳入严格浮点校验防脏字符串",
     ),
     "adj_factor": ApiUnitSpec(
-        "adj_factor", 6000, {}, {}, ("ts_code", "trade_date"), note="原始官方复权因子"
+        "adj_factor",
+        6000,
+        {},
+        {},
+        ("ts_code", "trade_date"),
+        force_float_cols=("adj_factor",),
+        note="原始官方复权因子",
     ),
     "daily_basic": ApiUnitSpec(
         "daily_basic",
@@ -210,6 +232,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         {"vol": 100.0, "amount": 1000.0, "pct_chg": 0.01},
         {},
         ("ts_code", "trade_date"),
+        force_float_cols=("open", "high", "low", "close", "pre_close", "change"),
         note="8大核心指数",
     ),
     "stk_limit": ApiUnitSpec(
@@ -301,6 +324,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "diluted_eps",
             "total_revenue",
             "revenue",
+            "oper_cost",
             "n_income",
             "n_income_attr_p",
         ),
@@ -374,7 +398,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "last_parent_net": 10000.0,
         },
         {},
-        ("ts_code", "end_date", "pit_ann_date", "type"),
+        ("ts_code", "end_date", "pit_ann_date", "update_flag", "type"),
         force_float_cols=(
             "p_change_min",
             "p_change_max",
@@ -382,7 +406,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "net_profit_max",
             "last_parent_net",
         ),
-        note="万元->元；官方表无update_flag，不以固定零冒充更正证据",
+        note="万元->元；T1实测含 update_flag/first_ann_date，纳入去重键防同日修订误吞",
     ),
     "express": ApiUnitSpec(
         "express",
@@ -506,17 +530,6 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "sw_l2_loo_confirmed_raw:f64 r03_support_sector_code:cat r03_support_level:cat r03_loo_qual_tier:cat "
         "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 f_score:u8 sue:f64 sloan_accrual:f64 "
         "moneyflow_net_yuan:f64 moneyflow_net_ratio:f64 exclusion_reason:str"
-    ),
-    "w1_core_freeze": _s(
-        "trade_date:date ts_code:cat observed_at:str pit_coverage_status:cat "
-        "bar_state:cat is_research_universe:bool is_bj:bool is_st:bool sw_l1_code:cat sw_l2_code:cat "
-        "raw_close:f64 pct_chg:f64 raw_amount:f64 turnover_rate:f64 turnover_rate_f:f64 total_mv:f64 circ_mv:f64 "
-        "pe_ttm:f64 pb:f64 ps_ttm:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 "
-        "ma_bull:bool rps5:f64 rps20:f64 sw_l2_loo_confirmed_raw:f64 "
-        "d0_signal:cat d1_structure:cat d2_state:cat priority_v1_rank:i32 "
-        "r03_support_sector_code:cat r03_loo_qual_tier:cat "
-        "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 "
-        "trigger_reason:str exclusion_reason:str rule_version:str w1_snapshot_seq:i64"
     ),
     "d1_structure_anchors": _s(
         "anchor_id:str ts_code:cat anchor_type:cat relation:cat source_event_id:str "
@@ -798,7 +811,6 @@ TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "dims/sw_industry_members": ("ts_code", "in_date"),
     "price_features_by_sym": ("ts_code", "trade_date"),
     "daily_cross_section": ("trade_date", "ts_code"),
-    "w1_core_freeze": ("trade_date", "ts_code"),
     "d1_structure_anchors": ("ts_code", "anchor_id"),
     "d2_episode_state": ("trade_date", "ts_code", "episode_id"),
     "stock_radar_events": (
@@ -840,6 +852,56 @@ TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
+# 明确具有唯一业务主键的全湖表（sanitize_df 校验非空批次不得含重复主键）
+TABLE_UNIQUE_KEYS: dict[str, tuple[str, ...]] = {
+    "dims/trade_cal": ("exchange", "trade_date"),
+    "dims/index_daily": ("ts_code", "trade_date"),
+    "dims/stock_basic": ("ts_code",),
+    "dims/namechange": ("ts_code", "start_date", "ann_date"),
+    "dims/sw_industry_classify": ("index_code",),
+    "dims/sw_industry_members": ("ts_code", "in_date"),
+    "price_features_by_sym": ("ts_code", "trade_date"),
+    "daily_cross_section": ("trade_date", "ts_code"),
+    "d1_structure_anchors": ("ts_code", "anchor_id"),
+    "d2_episode_state": ("trade_date", "ts_code", "episode_id"),
+    "stock_radar_events": (
+        "trade_date",
+        "entity_type",
+        "entity_id",
+        "event_type",
+        "episode_id",
+    ),
+    "stock_near_miss": ("trade_date", "ts_code", "scenario", "path_id"),
+    "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
+    "limit_events": ("trade_date", "ts_code"),
+    "limit_board_coverage_day": ("trade_date", "board_group"),
+    "sector_daily_metrics": ("trade_date", "sector_level", "sector_code"),
+    "tdx_gn_today_only": ("observed_date", "gn_code", "ts_code"),
+    "market_thermometer": ("trade_date",),
+    "symbol_details/moneyflow_margin": ("ts_code", "trade_date"),
+    "symbol_details/top_list_inst": (
+        "ts_code",
+        "trade_date",
+        "board_span",
+        "reason",
+        "side",
+        "seq_no",
+    ),
+    "symbol_details/block_trade": ("ts_code", "trade_date", "row_seq"),
+    "symbol_details/top10": ("ts_code", "end_date", "ann_date", "holder_name"),
+    "symbol_details/fundamentals_pit": (
+        "ts_code",
+        "end_date",
+        "pit_ann_date",
+        "update_flag",
+    ),
+    "symbol_details/dividend": ("ts_code", "end_date", "ann_date", "div_proc"),
+    "symbol_details/holdernumber": ("ts_code", "end_date", "ann_date"),
+    "symbol_details/pledge": ("ts_code", "end_date"),
+    "symbol_details/repurchase": ("ts_code", "ann_date", "proc", "end_date"),
+}
+
+
 VALID_BAR_STATES: frozenset[str] = frozenset(
     {
         "ACTUAL",
@@ -857,12 +919,14 @@ def sanitize_df(
     table_name: str,
     *,
     strict_columns: bool = False,
+    check_unique_keys: bool = True,
 ) -> pl.DataFrame:
-    """按目标全湖 Schema 校验必选业务键、日期、数值与状态枚举、补齐合法可空列、强转类型并清洗浮点 NaN/±Inf。
+    """按目标全湖 Schema 校验必选业务键、唯一键、日期、数值（防整数溢出与小数截断）与状态枚举。
 
     安全红线：
     - 0 行输入（即便不含目标列）直接返回目标 0 行强类型空表，绝不凭空生成 1 行全 NULL；
-    - 非空输入缺少必选业务键列、必选业务键含 NULL、日期列或数值列字符串解析产生新增 NULL 一律抛 ValueError。
+    - 非空输入缺少必选业务键列、必选业务键含 NULL、唯一键重复、日期或数值非法/溢出、
+      bar_state 缺失或含 NULL/未知枚举一律抛 ValueError。
     """
     schema = get_table_schema(table_name)
     if df.height == 0:
@@ -884,6 +948,7 @@ def sanitize_df(
     exprs: list[pl.Expr] = []
     date_checks: list[tuple[str, int]] = []
     numeric_str_checks: list[tuple[str, int]] = []
+    int_overflow_checks: list[tuple[str, int, pl.DataType]] = []
     for field in schema:
         target = _pa_to_pl_dtype(field.type)
         if field.name not in df.columns:
@@ -934,7 +999,29 @@ def sanitize_df(
                     .cast(target, strict=False)
                     .alias(field.name)
                 )
+            elif src_dtype in (pl.Float32, pl.Float64):
+                non_null_cnt = int(df.select(col_expr.is_not_null().sum()).item())
+                bad_float_cnt = int(
+                    df.select(
+                        (
+                            col_expr.is_not_null()
+                            & (
+                                col_expr.is_nan()
+                                | col_expr.is_infinite()
+                                | (col_expr != col_expr.floor())
+                            )
+                        ).sum()
+                    ).item()
+                )
+                if bad_float_cnt > 0:
+                    raise ValueError(
+                        f"表 {table_name} 整数列 {field.name} 含 {bad_float_cnt} 条 NaN/Inf 或非整数小数，拒绝静默截断"
+                    )
+                int_overflow_checks.append((field.name, non_null_cnt, target))
+                exprs.append(col_expr.cast(target, strict=False).alias(field.name))
             else:
+                non_null_cnt = int(df.select(col_expr.is_not_null().sum()).item())
+                int_overflow_checks.append((field.name, non_null_cnt, target))
                 exprs.append(col_expr.cast(target, strict=False).alias(field.name))
         elif isinstance(target, pl.Date):
             if isinstance(src_dtype, (pl.String, pl.Categorical)):
@@ -979,7 +1066,16 @@ def sanitize_df(
         )
         if actual_non_null < expected_non_null:
             raise ValueError(
-                f"表 {table_name} 数值列 {col_name} 含无法解析的非法数值字符串"
+                f"表 {table_name} 数值列 {col_name} 含无法解析或越界的非法数值字符串"
+                f"（有效非空 {actual_non_null}/{expected_non_null}）"
+            )
+    for col_name, expected_non_null, target_dtype in int_overflow_checks:
+        actual_non_null = int(
+            result.select(pl.col(col_name).is_not_null().sum()).item()
+        )
+        if actual_non_null < expected_non_null:
+            raise ValueError(
+                f"表 {table_name} 整数列 {col_name} 发生类型溢出，无法无损转为 {target_dtype}"
                 f"（有效非空 {actual_non_null}/{expected_non_null}）"
             )
     for req_key in required_keys:
@@ -988,17 +1084,28 @@ def sanitize_df(
             raise ValueError(
                 f"表 {table_name} 必选业务键列 {req_key} 含 {null_cnt} 条 NULL 记录"
             )
-    if "bar_state" in df.columns and "bar_state" in result.columns:
+    if "bar_state" in schema_names:
+        null_bs = int(result.select(pl.col("bar_state").is_null().sum()).item())
+        if null_bs > 0:
+            raise ValueError(
+                f"表 {table_name} bar_state 含 {null_bs} 条 NULL 记录（非空批次严禁缺失 bar_state）"
+            )
         bad_states = (
             result.select(pl.col("bar_state").cast(pl.String))
-            .filter(
-                pl.col("bar_state").is_not_null()
-                & ~pl.col("bar_state").is_in(list(VALID_BAR_STATES))
-            )
+            .filter(~pl.col("bar_state").is_in(list(VALID_BAR_STATES)))
             .to_series()
             .unique()
             .to_list()
         )
         if bad_states:
             raise ValueError(f"表 {table_name} 含非法 bar_state 枚举值：{bad_states}")
+    if check_unique_keys:
+        u_keys = TABLE_UNIQUE_KEYS.get(table_name)
+        if u_keys and all(k in result.columns for k in u_keys):
+            dup_mask = result.select(list(u_keys)).is_duplicated()
+            if bool(dup_mask.any()):
+                sample = result.filter(dup_mask).select(list(u_keys)).head(3).to_dicts()
+                raise ValueError(
+                    f"表 {table_name} 存在重复唯一业务键 {u_keys}：{sample}"
+                )
     return result

@@ -1683,17 +1683,23 @@ class WaveOrchestrator:
                         "stock_near_miss": dirty_near_miss,
                         **dirty_m4_payloads,
                     }
+                    full_replace_dims: list[str] = []
                     if norm_codes is None and not stock_basic_df.is_empty():
                         catchup_payloads["dims/stock_basic"] = stock_basic_df
+                        full_replace_dims.append("dims/stock_basic")
                     if norm_codes is None and not namechange_df.is_empty():
                         catchup_payloads["dims/namechange"] = namechange_df
+                        full_replace_dims.append("dims/namechange")
                     if not sw_cls_refreshed.is_empty():
                         catchup_payloads["dims/sw_industry_classify"] = sw_cls_refreshed
+                        full_replace_dims.append("dims/sw_industry_classify")
                     if not sw_mem_refreshed.is_empty():
                         catchup_payloads["dims/sw_industry_members"] = sw_mem_refreshed
+                        full_replace_dims.append("dims/sw_industry_members")
 
                     # P0-04：对所有按 dirty_dates_list 完整重算的日级稀疏派生表显式声明 clear_ranges；
-                    # 注意：d1_structure_anchors 为 ENTITY_KEY_UPSERT_TABLES 实体演进表，严禁放进 clear_ranges 整日删行！
+                    # P0-18a：d1_structure_anchors 通过 entity_clear_scopes 按 (dirty_dates, norm_codes)
+                    # 精准清除重算日幽灵锚，同时完整保留 created_date < earliest_dirty 的历史活跃演进锚。
                     sparse_clear_ranges: dict[str, list[date]] = {
                         "limit_events": dirty_dates_list,
                         "limit_board_coverage_day": dirty_dates_list,
@@ -1706,11 +1712,19 @@ class WaveOrchestrator:
                         "symbol_details/top_list_inst": dirty_dates_list,
                         "symbol_details/block_trade": dirty_dates_list,
                     }
+                    entity_clear_scopes = {
+                        "d1_structure_anchors": (
+                            dirty_dates_list,
+                            list(norm_codes) if norm_codes is not None else None,
+                        )
+                    }
                     pub = self.snapshot_manager.publish_snapshot(
                         conn,
                         table_payloads=catchup_payloads,
                         write_mode="UPSERT_DATES",
                         clear_ranges=sparse_clear_ranges,
+                        entity_clear_scopes=entity_clear_scopes,
+                        full_replace_tables=full_replace_dims,
                         latest_trade_date=latest_td,
                         job_run_id=job_id,
                         probe_dsn=self.dsn,

@@ -22,6 +22,7 @@ from stock_a.pro_v2.client.tushare_market_fetcher import (
 from stock_a.pro_v2.lake.schemas import (
     TUSHARE_31_UNIT_SPECS,
     apply_unit_standardization,
+    create_empty_polars_df,
 )
 
 NUM_HASH_BUCKETS = 16
@@ -282,9 +283,11 @@ class TushareFinChipFetcher:
         if df.is_empty():
             return df
         df = apply_unit_standardization(df, "forecast")
-        df = parse_date_columns(df, ("ann_date", "end_date"))
-        if "pit_ann_date" not in df.columns and "ann_date" in df.columns:
-            df = df.with_columns(pl.col("ann_date").alias("pit_ann_date"))
+        date_cols = [
+            c for c in ("ann_date", "end_date", "first_ann_date") if c in df.columns
+        ]
+        df = parse_date_columns(df, date_cols)
+        df = _ensure_pit_and_update_flag(df, use_f_ann_date=False)
         return _sanitize_raw_floats(_dedup_by_spec(df, "forecast"))
 
     # ---------- #25 express ----------
@@ -296,7 +299,7 @@ class TushareFinChipFetcher:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> pl.DataFrame:
-        """拉取业绩快报（按 ann_date 或 ts_code；yoy_net_profit 原值保留元金额绝不 /100）。"""
+        """拉取业绩快报（按 ann_date 或 ts_code；无 ts_code 区间扫描按自然日逐日拉取 ann_date；yoy_net_profit 原值保留元金额绝不 /100）。"""
         if ann_date is not None:
             df = self.client.query_paginated_safe(
                 "express", params={"ann_date": format_ts_date(ann_date)}
@@ -311,7 +314,23 @@ class TushareFinChipFetcher:
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         elif start_date is not None and end_date is not None:
-            df = self.client.query_date_range_safe("express", start_date, end_date)
+            # Tushare express 接口按 start_date/end_date 裸拉缺少 ts_code 时存在限流/缺日隐患，
+            # 与 fetch_forecast 对齐按自然日逐日调用 ann_date 以完整覆盖周末与节假日公告。
+            if (end_date - start_date).days > 366:
+                raise ValueError(
+                    f"fetch_express 无 ts_code 按自然日区间扫描跨度不得超过 366 天"
+                    f"（当前 {start_date}..{end_date}），历史全量请按 ts_code 分股拉取"
+                )
+            parts: list[pl.DataFrame] = []
+            cur_d = start_date
+            while cur_d <= end_date:
+                part = self.client.query_paginated_safe(
+                    "express", params={"ann_date": format_ts_date(cur_d)}
+                )
+                if not part.is_empty():
+                    parts.append(part)
+                cur_d += timedelta(days=1)
+            df = _concat_frames(parts)
         else:
             raise ValueError("fetch_express 须提供 ann_date、ts_code 或日期区间")
         if df.is_empty():
@@ -479,11 +498,27 @@ class TushareFinChipFetcher:
 
     @staticmethod
     def clean_block_trade(raw: pl.DataFrame) -> pl.DataFrame:
-        """标准化大宗交易：单位缩放并按 (ts_code, trade_date) 赋予递增 row_seq 保留全部合法同笔。"""
+        """标准化大宗交易：空表保完整 Schema，单位缩放、按全量内容确定性排序后再赋递增 row_seq。"""
         if raw.is_empty():
-            return raw
+            return create_empty_polars_df("symbol_details/block_trade")
         df = apply_unit_standardization(raw, "block_trade")
         df = parse_date_columns(df, ("trade_date",))
+        det_sort_cols = [
+            c
+            for c in (
+                "ts_code",
+                "trade_date",
+                "price",
+                "vol",
+                "amount",
+                "discount_ratio",
+                "buyer",
+                "seller",
+            )
+            if c in df.columns
+        ]
+        if det_sort_cols:
+            df = df.sort(det_sort_cols, nulls_last=True)
         df = df.with_columns(
             (pl.int_range(pl.len()).over(["ts_code", "trade_date"]) + 1)
             .cast(pl.Int32)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import threading
@@ -20,7 +21,9 @@ from tenacity import (
     RetryCallState,
     Retrying,
     retry_if_exception,
+    retry_if_exception_type,
     stop_after_attempt,
+    wait_incrementing,
 )
 
 if os.name == "nt":
@@ -52,24 +55,6 @@ _NON_RETRYABLE_PROGRAMMING_ERRORS = (
 T = TypeVar("T")
 
 EXCHANGE_SHARDS: tuple[str, ...] = ("SSE", "SZSE", "BSE")
-TS_CODE_PREFIX_SHARDS: tuple[str, ...] = (
-    "000",
-    "001",
-    "002",
-    "003",
-    "300",
-    "301",
-    "600",
-    "601",
-    "603",
-    "605",
-    "688",
-    "689",
-    "43",
-    "83",
-    "87",
-    "92",
-)
 
 
 class RateLimitState(str, Enum):
@@ -182,43 +167,73 @@ class DailyQuotaLedger:
                 self._load_state_locked()
 
     @contextmanager
-    def _file_lock(self) -> Iterator[None]:
-        """跨进程文件互斥锁（序列化多入口并发读改写配额账本，防相互覆盖丢失计数）。"""
+    def _file_lock(self, *, timeout_seconds: float = 30.0) -> Iterator[None]:
+        """跨进程文件互斥锁（固定 1 字节锁文件防无限追加膨胀，抗初始化写字节竞态并带超时保护）。"""
         if self.state_path is None:
             yield
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.state_path.with_name(f"{self.state_path.name}.lock")
-        fh = open(lock_path, "a+b")
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        fd = os.open(str(lock_path), flags)
+        locked = False
+        retryable_errnos = {
+            errno.EACCES,
+            errno.EAGAIN,
+            errno.EDEADLK,
+            errno.EPERM,
+        }
+        retryable_winerrors = {5, 32, 33}
         try:
             if os.name == "nt":
-                fh.seek(0)
-                if fh.tell() == 0:
-                    fh.write(b"0")
-                    fh.flush()
-                fh.seek(0)
+                deadline = time.monotonic() + max(0.1, float(timeout_seconds))
                 while True:
                     try:
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                        # 纳入带超时重试循环：若并发进程已先持锁并写入首字节，遇瞬态锁冲突重试而不崩溃
+                        if os.fstat(fd).st_size == 0:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            os.write(fd, b"0")
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
                         break
-                    except OSError:
+                    except OSError as err:
+                        winerr = getattr(err, "winerror", None)
+                        is_transient = (
+                            err.errno in retryable_errnos
+                            or winerr in retryable_winerrors
+                        )
+                        if not is_transient:
+                            raise
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"获取配额账本文件锁超时（>{timeout_seconds:.1f}s）：{lock_path}"
+                            ) from err
                         time.sleep(0.01)
+                # 持锁后若历史遗留锁文件大于 1 字节则安全截回 1 字节
+                if os.fstat(fd).st_size > 1:
+                    os.ftruncate(fd, 1)
             else:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
             yield
         finally:
             try:
-                if os.name == "nt":
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                if locked:
+                    if os.name == "nt":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
-                fh.close()
+                os.close(fd)
 
-    def _load_state_locked(self, *, target_date: date | None = None) -> None:
+    def _load_state_locked(self, *, target_date: date | None = None) -> bool:
+        """从磁盘加载配额账本；返回 True 表示磁盘日期已跨日须写盘清零。"""
         if self.state_path is None or not self.state_path.is_file():
-            return
+            return False
         raw_text = self.state_path.read_text(encoding="utf-8")
         try:
             payload = json.loads(raw_text)
@@ -240,7 +255,7 @@ class DailyQuotaLedger:
             self.ledger_date = check_date
             self.by_api = {}
             self.total_calls = 0
-            return
+            return True
         saved_by_api = payload.get("by_api")
         if not isinstance(saved_by_api, dict):
             raise RuntimeError(
@@ -256,6 +271,7 @@ class DailyQuotaLedger:
         self.ledger_date = check_date
         self.by_api = parsed_by_api
         self.total_calls = sum(parsed_by_api.values())
+        return False
 
     def _save_state_locked(
         self,
@@ -283,7 +299,13 @@ class DailyQuotaLedger:
             tmp.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-            os.replace(tmp, self.state_path)
+            retrying = Retrying(
+                retry=retry_if_exception_type(PermissionError),
+                stop=stop_after_attempt(6),
+                wait=wait_incrementing(start=0.02, increment=0.03),
+                reraise=True,
+            )
+            retrying(os.replace, tmp, self.state_path)
         finally:
             if tmp.exists():
                 try:
@@ -293,10 +315,11 @@ class DailyQuotaLedger:
 
     def _roll_if_needed(self, today: date | None = None) -> None:
         current = today or today_shanghai()
+        disk_rolled = False
         if self.state_path is not None and self.state_path.is_file():
-            self._load_state_locked(target_date=current)
-        if current != self.ledger_date:
-            # 先落盘再改内存状态，避免落盘失败导致内存与磁盘不一致
+            disk_rolled = self._load_state_locked(target_date=current)
+        if disk_rolled or current != self.ledger_date:
+            # 跨日先落盘清零再更新内存状态，确保磁盘与内存日期严格一致
             self._save_state_locked(ledger_date=current, total_calls=0, by_api={})
             self.ledger_date = current
             self.total_calls = 0

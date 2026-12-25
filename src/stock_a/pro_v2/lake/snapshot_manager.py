@@ -145,7 +145,6 @@ class SnapshotManager:
             self.config.staging_root,
             self.config.inbox_root,
             self.config.trash_root,
-            self.config.w1_freeze_root,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -218,6 +217,13 @@ class SnapshotManager:
             touched_years: set[int] = set(d.year for d in clear_list)
             grouped: dict[int, pl.DataFrame] = {}
             if not incoming_df.is_empty():
+                null_td_cnt = int(
+                    incoming_df.select(pl.col("trade_date").is_null().sum()).item()
+                )
+                if null_td_cnt > 0:
+                    raise ValueError(
+                        f"年分区域 {domain} 存在 trade_date 为 NULL 的记录（共 {null_td_cnt} 行），禁止静默丢弃"
+                    )
                 with_year = incoming_df.with_columns(
                     pl.col("trade_date").dt.year().alias("_part_year")
                 )
@@ -225,7 +231,9 @@ class SnapshotManager:
                     "_part_year", maintain_order=True
                 ):
                     if year_val is None:
-                        continue
+                        raise ValueError(
+                            f"年分区域 {domain} 存在 trade_date 为 NULL 的记录（共 {part_df.height} 行），禁止静默丢弃"
+                        )
                     yv = int(year_val)
                     grouped[yv] = part_df.drop("_part_year")
                     touched_years.add(yv)
@@ -408,6 +416,9 @@ class SnapshotManager:
         table_payloads: dict[str, pl.DataFrame | dict[int, pl.DataFrame]] | None = None,
         write_mode: str = "UPSERT_DATES",
         clear_ranges: dict[str, Sequence[date]] | None = None,
+        entity_clear_scopes: dict[str, tuple[Sequence[date], Sequence[str] | None]]
+        | None = None,
+        full_replace_tables: Sequence[str] | frozenset[str] | set[str] | None = None,
         latest_trade_date: date | None = None,
         job_run_id: int | None = None,
         now: datetime | None = None,
@@ -420,8 +431,22 @@ class SnapshotManager:
         - FULL_PARTITION：按整表或整年分区替换；
         - UPSERT_SYMBOL_DAY：按显式业务键（ts_code+日期/复合键）精准合并父快照；
         - CLEAR_RANGE：配合 clear_ranges 显式清除指定日期，空表不静默删旧日。
+        - entity_clear_scopes：实体演进表（如 d1_structure_anchors）在重算修订日时，显式声明
+          (clear_dates, clear_symbols_or_None) 以精准清除重算日幽灵实体而不伤早日演进实体。
+        - full_replace_tables：显式指定在 UPSERT_DATES 批次中执行整表替换的全量维表（防上游撤回残留旧行）。
         """
         assert_lock_alive(conn)
+        # 在连接尚存活时预缓存写连接目标库身份三元组（psycopg3 连接断连 closed=True 后访问 conn.info.host 会抛 OperationalError）
+        conn_identity: tuple[str, int, str] | None = None
+        try:
+            info = getattr(conn, "info", None)
+            c_host = getattr(info, "host", None) if info is not None else None
+            c_port = getattr(info, "port", None) if info is not None else None
+            c_db = getattr(info, "dbname", None) if info is not None else None
+            if c_host is not None and c_port is not None and c_db is not None:
+                conn_identity = (str(c_host), int(c_port), str(c_db))
+        except (psycopg.Error, ValueError, TypeError):
+            conn_identity = None
         validate_same_volume(self.config.staging_root, self.config.snapshots_root)
         validate_same_volume(self.config.trash_root, self.config.snapshots_root)
         valid_modes = {
@@ -451,6 +476,33 @@ class SnapshotManager:
         )
         if unknown_clear:
             raise ValueError(f"clear_ranges 包含未登记或外部独立表：{unknown_clear}")
+        entity_clear_map = entity_clear_scopes or {}
+        unknown_ec = sorted(
+            t
+            for t in entity_clear_map
+            if t not in LAKE_TABLE_SCHEMAS
+            or t in EXTERNAL_SNAPSHOT_TABLES
+            or t not in ENTITY_KEY_UPSERT_TABLES
+        )
+        if unknown_ec:
+            raise ValueError(
+                f"entity_clear_scopes 包含未登记或非实体演进表：{unknown_ec}"
+            )
+        full_replace_set = frozenset(full_replace_tables or ())
+        unknown_fr = sorted(
+            t
+            for t in full_replace_set
+            if t not in LAKE_TABLE_SCHEMAS or t in EXTERNAL_SNAPSHOT_TABLES
+        )
+        if unknown_fr:
+            raise ValueError(
+                f"full_replace_tables 包含未登记或外部独立表：{unknown_fr}"
+            )
+        missing_fr_payload = sorted(t for t in full_replace_set if t not in payloads)
+        if missing_fr_payload:
+            raise ValueError(
+                f"full_replace_tables 指定了未提供 payload 的表：{missing_fr_payload}"
+            )
 
         parent = get_active_snapshot(conn)
         next_seq = (parent.snapshot_seq + 1) if parent is not None else 1
@@ -479,8 +531,19 @@ class SnapshotManager:
                 if table_name in EXTERNAL_SNAPSHOT_TABLES:
                     continue
                 is_partitioned = table_name in YEAR_PARTITIONED_SNAPSHOT_TABLES
+                has_payload_entry = table_name in payloads
                 payload = payloads.get(table_name)
                 clear_dates = list(clear_map.get(table_name, ()))
+                ec_scope = entity_clear_map.get(table_name)
+                ec_dates: list[date] = list(ec_scope[0]) if ec_scope is not None else []
+                ec_symbols: list[str] | None = (
+                    list(ec_scope[1])
+                    if (ec_scope is not None and ec_scope[1] is not None)
+                    else None
+                )
+                eff_mode = (
+                    "FULL_PARTITION" if table_name in full_replace_set else write_mode
+                )
                 sort_cols, rg_size = TABLE_SORT_AND_ROWGROUP.get(
                     table_name, ((), 25_000)
                 )
@@ -493,15 +556,23 @@ class SnapshotManager:
                         if (parent_root is not None and (parent_root / rel).is_file())
                         else None
                     )
-                    if isinstance(payload, pl.DataFrame) or clear_dates:
+                    if isinstance(payload, pl.DataFrame) or clear_dates or ec_dates:
+                        if table_name in full_replace_set and (
+                            not isinstance(payload, pl.DataFrame) or payload.is_empty()
+                        ):
+                            raise ValueError(
+                                f"整表替换表 {table_name} 拒绝在 full_replace_tables 下传入空表静默清空历史"
+                            )
                         df = self._apply_snapshot_write_mode(
                             table_name=table_name,
                             parent_file=parent_file,
                             incoming_df=payload
                             if isinstance(payload, pl.DataFrame)
                             else None,
-                            write_mode=write_mode,
+                            write_mode=eff_mode,
                             clear_dates=clear_dates,
+                            entity_clear_dates=ec_dates,
+                            entity_clear_symbols=ec_symbols,
                         )
                         if sort_cols and not df.is_empty():
                             df = df.sort(list(sort_cols))
@@ -518,15 +589,29 @@ class SnapshotManager:
                 # 年分区表：按脏年份写出新数据，未脏年份通过 safe_hardlink_or_copy 零拷贝复用
                 dirty_years: dict[int, pl.DataFrame] = {}
                 date_col_spec = TABLE_DATE_COL.get(table_name)
+                is_full_df_replace = (
+                    eff_mode == "FULL_PARTITION"
+                    and has_payload_entry
+                    and isinstance(payload, pl.DataFrame)
+                )
                 if isinstance(payload, dict):
                     for y_key, y_df in payload.items():
                         yv_int = int(y_key)
-                        sanitized_y = sanitize_df(y_df, table_name)
+                        sanitized_y = sanitize_df(y_df, table_name, strict_columns=True)
                         if (
                             date_col_spec
                             and not sanitized_y.is_empty()
                             and date_col_spec in sanitized_y.columns
                         ):
+                            null_dt_cnt = int(
+                                sanitized_y.select(
+                                    pl.col(date_col_spec).is_null().sum()
+                                ).item()
+                            )
+                            if null_dt_cnt > 0:
+                                raise ValueError(
+                                    f"年分区表 {table_name} (year={yv_int}) 主日期列 {date_col_spec} 含 {null_dt_cnt} 行 NULL，禁止静默丢弃"
+                                )
                             years_present = (
                                 sanitized_y[date_col_spec]
                                 .dt.year()
@@ -547,23 +632,37 @@ class SnapshotManager:
                         else ("end_date" if "end_date" in payload.columns else None)
                     )
                     if date_col and not payload.is_empty():
-                        sanitized = sanitize_df(payload, table_name)
+                        sanitized = sanitize_df(
+                            payload, table_name, strict_columns=True
+                        )
                         with_y = sanitized.with_columns(
                             pl.col(date_col).dt.year().alias("_part_year")
                         )
                         for (yv,), grp in with_y.group_by(
                             "_part_year", maintain_order=True
                         ):
-                            if yv is not None:
-                                dirty_years[int(yv)] = grp.drop("_part_year")
+                            if yv is None:
+                                raise ValueError(
+                                    f"年分区表 {table_name} 主日期列 {date_col} 存在 {grp.height} 行 NULL，禁止静默丢弃"
+                                )
+                            dirty_years[int(yv)] = grp.drop("_part_year")
                 clear_by_year: dict[int, list[date]] = {}
                 for d in clear_dates:
                     clear_by_year.setdefault(d.year, []).append(d)
-                all_dirty_years = set(dirty_years) | set(clear_by_year)
+                ec_by_year: dict[int, list[date]] = {}
+                for d in ec_dates:
+                    ec_by_year.setdefault(d.year, []).append(d)
+                all_dirty_years = (
+                    set(dirty_years) | set(clear_by_year) | set(ec_by_year)
+                )
 
                 has_real_partition = False
-                # 1) 复用父快照未脏年份（跳过 year=0000 占位若本轮已有真实年份）
-                if parent_root is not None and (parent_root / table_name).is_dir():
+                # 1) 复用父快照未脏年份（FULL_PARTITION 传整张 DataFrame 时整表替换，绝不硬链复用父快照旧年）
+                if (
+                    not is_full_df_replace
+                    and parent_root is not None
+                    and (parent_root / table_name).is_dir()
+                ):
                     for y_dir in sorted((parent_root / table_name).glob("year=*")):
                         src_file = y_dir / "part.parquet"
                         if not src_file.is_file():
@@ -584,11 +683,11 @@ class SnapshotManager:
                         if yv != 0:
                             has_real_partition = True
 
-                # 2) 写出本轮脏年份（UPSERT_DATES / UPSERT_SYMBOL_DAY / CLEAR_RANGE 与父快照合并）
+                # 2) 写出本轮脏年份（UPSERT_DATES / UPSERT_SYMBOL_DAY / CLEAR_RANGE / FULL_PARTITION）
                 for yv in sorted(all_dirty_years):
                     parent_file = (
                         parent_root / _snapshot_table_rel_path(table_name, year=yv)
-                        if parent_root is not None
+                        if (not is_full_df_replace and parent_root is not None)
                         else None
                     )
                     if parent_file is not None and not parent_file.is_file():
@@ -597,8 +696,10 @@ class SnapshotManager:
                         table_name=table_name,
                         parent_file=parent_file,
                         incoming_df=dirty_years.get(yv),
-                        write_mode=write_mode,
+                        write_mode=eff_mode,
                         clear_dates=clear_by_year.get(yv, ()),
+                        entity_clear_dates=ec_by_year.get(yv, ()),
+                        entity_clear_symbols=ec_symbols,
                     )
                     if sort_cols and not df.is_empty():
                         df = df.sort(list(sort_cols))
@@ -651,21 +752,15 @@ class SnapshotManager:
                 if effective_probe_dsn:
                     can_probe = True
                 else:
-                    try:
-                        info = getattr(conn, "info", None)
-                        c_host = getattr(info, "host", None)
-                        c_port = getattr(info, "port", None)
-                        c_db = getattr(info, "dbname", None)
-                        pg_cfg = self.config.pg
-                        if (
-                            c_host == pg_cfg.host
-                            and int(c_port) == int(pg_cfg.port)
-                            and c_db == pg_cfg.database
-                        ):
-                            can_probe = True
-                            effective_probe_dsn = None
-                    except Exception:
-                        can_probe = False
+                    pg_cfg = self.config.postgresql
+                    if (
+                        conn_identity is not None
+                        and conn_identity[0] == str(pg_cfg.host)
+                        and conn_identity[1] == int(pg_cfg.port)
+                        and conn_identity[2] == str(pg_cfg.database)
+                    ):
+                        can_probe = True
+                        effective_probe_dsn = None
                 if can_probe:
                     try:
                         with connect_v2(
@@ -744,14 +839,26 @@ class SnapshotManager:
         incoming_df: pl.DataFrame | None,
         write_mode: str,
         clear_dates: Sequence[date] = (),
+        entity_clear_dates: Sequence[date] = (),
+        entity_clear_symbols: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """按显式写模式合并父快照与新数据，严禁无键/无日期列时静默退化为全表/整分区覆写。"""
         sanitized_new = (
-            sanitize_df(incoming_df, table_name)
+            sanitize_df(incoming_df, table_name, strict_columns=True)
             if incoming_df is not None
             else sanitize_df(pl.DataFrame(), table_name)
         )
-        if write_mode == "FULL_PARTITION" and not clear_dates:
+        date_col = TABLE_DATE_COL.get(table_name)
+        if write_mode == "FULL_PARTITION":
+            if clear_dates:
+                if date_col is None or date_col not in sanitized_new.columns:
+                    raise ValueError(
+                        f"表 {table_name} 未登记日期列，禁止在 FULL_PARTITION 下传递 clear_dates"
+                    )
+                if not sanitized_new.is_empty():
+                    return sanitized_new.filter(
+                        ~pl.col(date_col).is_in(list(clear_dates))
+                    )
             return sanitized_new
 
         if parent_file is not None and parent_file.is_file():
@@ -759,11 +866,10 @@ class SnapshotManager:
         else:
             old_df = sanitize_df(pl.DataFrame(), table_name)
 
-        date_col = TABLE_DATE_COL.get(table_name)
         if clear_dates:
             if table_name in ENTITY_KEY_UPSERT_TABLES and write_mode != "CLEAR_RANGE":
                 raise ValueError(
-                    f"实体演进表 {table_name} 禁止在 {write_mode} 下通过 clear_ranges 按日期整日删行（防误伤同日未重算实体）"
+                    f"实体演进表 {table_name} 禁止在 {write_mode} 下通过 clear_ranges 按日期整日删行（请改用 entity_clear_scopes）"
                 )
             if date_col is None or date_col not in old_df.columns:
                 raise ValueError(
@@ -771,6 +877,28 @@ class SnapshotManager:
                 )
             if not old_df.is_empty():
                 old_df = old_df.filter(~pl.col(date_col).is_in(list(clear_dates)))
+
+        if entity_clear_dates:
+            if date_col is None or date_col not in old_df.columns:
+                raise ValueError(
+                    f"实体演进表 {table_name} 未登记主日期列，禁止执行 entity_clear_scopes"
+                )
+            if not old_df.is_empty():
+                if entity_clear_symbols is not None:
+                    if "ts_code" not in old_df.columns:
+                        raise ValueError(
+                            f"实体演进表 {table_name} 缺少 ts_code 列，禁止按证券子集执行 entity_clear_scopes"
+                        )
+                    old_df = old_df.filter(
+                        ~(
+                            pl.col(date_col).is_in(list(entity_clear_dates))
+                            & pl.col("ts_code").is_in(list(entity_clear_symbols))
+                        )
+                    )
+                else:
+                    old_df = old_df.filter(
+                        ~pl.col(date_col).is_in(list(entity_clear_dates))
+                    )
 
         if write_mode == "CLEAR_RANGE":
             if sanitized_new.is_empty():
@@ -794,7 +922,9 @@ class SnapshotManager:
                 if old_df.is_empty():
                     return sanitized_new
                 key_df = sanitized_new.select(list(key_cols)).unique()
-                kept_old = old_df.join(key_df, on=list(key_cols), how="anti")
+                kept_old = old_df.join(
+                    key_df, on=list(key_cols), how="anti", nulls_equal=True
+                )
                 return (
                     pl.concat([kept_old, sanitized_new], how="diagonal_relaxed")
                     if not kept_old.is_empty()
@@ -827,7 +957,9 @@ class SnapshotManager:
             if old_df.is_empty():
                 return sanitized_new
             key_df = sanitized_new.select(list(key_cols)).unique()
-            kept_old = old_df.join(key_df, on=list(key_cols), how="anti")
+            kept_old = old_df.join(
+                key_df, on=list(key_cols), how="anti", nulls_equal=True
+            )
             return (
                 pl.concat([kept_old, sanitized_new], how="diagonal_relaxed")
                 if not kept_old.is_empty()
@@ -929,6 +1061,10 @@ class SnapshotManager:
                 deleted.append(name)
             except OSError:
                 skipped_locked.append(name)
+
+        # 收束 GC 末尾只读 SELECT 隐式开启的事务，防止复用连接挂起 IDLE IN TRANSACTION
+        if not conn.closed and not conn.autocommit:
+            conn.rollback()
 
         return SnapshotGCReport(
             kept=tuple(kept),

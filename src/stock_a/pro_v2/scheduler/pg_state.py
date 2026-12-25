@@ -258,7 +258,16 @@ def publish_lock_guard(
             try:
                 if conn.info.transaction_status == TransactionStatus.INERROR:
                     conn.rollback()
+                was_idle = conn.info.transaction_status == TransactionStatus.IDLE
                 release_publish_lock(conn, lock_key=lock_key)
+                # 解锁 SELECT pg_advisory_unlock 在非 autocommit 模式下会隐式开启事务；
+                # 若解锁前连接本就空闲，立即 rollback 收束空只读事务，避免残留 IDLE IN TRANSACTION
+                if (
+                    was_idle
+                    and not conn.autocommit
+                    and conn.info.transaction_status == TransactionStatus.INTRANS
+                ):
+                    conn.rollback()
             except psycopg.Error:
                 pass
 
