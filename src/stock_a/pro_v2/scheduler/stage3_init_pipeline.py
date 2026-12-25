@@ -1323,15 +1323,8 @@ def run_staged_init_pipeline(
         raise ValueError(f"初始化日期区间非法：{start_date} > {end_date}")
     norm_codes = sorted({normalize_ts_code(c) for c in ts_codes}) if ts_codes else None
 
-    # P2-05：不仅检查 norm_codes is None，传入 > PILOT_MAX_SYMBOLS 大列表同样强制走 G3 门禁，杜绝绕过！
-    is_large_pool = (norm_codes is None) or (len(norm_codes) > PILOT_MAX_SYMBOLS)
-    if (end_date - start_date).days > 120 and is_large_pool:
-        if user_confirmed_g3 is not True or stage2_verified is not True:
-            raise PermissionError(
-                "G3_USER_CONFIRMATION_REQUIRED: 大范围历史初始化（超过 120 自然日且标的数超过小试上限）"
-                "必须先通过 Stage 2 全池短窗实测（stage2_verified=True）并经用户显式确认（user_confirmed_g3=True）"
-            )
-
+    # P2-05 / V3-P0-09：下沉 has_verified_stage2_in_pg(conn) 至本入口，彻底消灭外部布尔参数 stage2_verified 旁路，
+    # 且强制核验 schema_contract_version='v3.0' AND gate_verified=TRUE（拒绝旧 'v2.7' SUCCESS）。
     effective_job_kind = (
         str(job_kind_override).strip()
         if job_kind_override and str(job_kind_override).strip()
@@ -1341,6 +1334,26 @@ def run_staged_init_pipeline(
             else "MINIMAL_INIT"
         )
     )
+    is_large_pool = (norm_codes is None) or (len(norm_codes) > PILOT_MAX_SYMBOLS)
+    requires_stage3_g3 = (
+        (end_date - start_date).days > 120 and is_large_pool
+    ) or effective_job_kind == "STAGE3_FULL_HISTORY"
+    if requires_stage3_g3:
+        if user_confirmed_g3 is not True:
+            raise PermissionError(
+                "G3_USER_CONFIRMATION_REQUIRED: 大范围历史初始化（超过 120 自然日且标的数超过小试上限）"
+                "必须先通过 V3.0 Stage 2 全池短窗实测并经用户显式确认（user_confirmed_g3=True）"
+            )
+        from stock_a.pro_v2.client.pilot_drill import has_verified_stage2_in_pg
+
+        with connect_v2(config=orch.config, dsn=orch.dsn, read_only=True) as gate_conn:
+            pg_stage2_ok = has_verified_stage2_in_pg(gate_conn)
+        if not pg_stage2_ok:
+            raise PermissionError(
+                "G3_STAGE2_REQUIRED: PG stock.job_runs 中未查到已通过 6 项原子门禁（gate_verified=TRUE）"
+                "且 schema_contract_version='v3.0' 的 STAGE2_SHORT_WINDOW SUCCESS 记录"
+                "（已拒绝外部 stage2_verified 旁路及旧 'v2.7' 记录）"
+            )
     eff_batch_id = (
         batch_window_id
         or f"{effective_job_kind}_{start_date.strftime('%Y%m%d')}_{end_date.strftime('%Y%m%d')}"
@@ -2243,7 +2256,7 @@ def run_staged_init_pipeline(
                 raw_root, "stk_limit", start_date=start_date, end_date=compute_end
             )
 
-            # 从内存 staged_statuses + 按股域就绪状态构造 M4 就绪映射（无需提前污染 PG 即可准确算五灯！）
+            # 从内存 staged_statuses + 按股域就绪状态构造 M4 / W2 / W3 就绪与失败映射（含 moneyflow / margin_detail）
             m4_ready_dates_by_src: dict[str, set[date]] = {
                 s: set()
                 for s in (
@@ -2254,7 +2267,12 @@ def run_staged_init_pipeline(
                     "stk_holdernumber",
                     "dividend",
                     "top_inst",
+                    "moneyflow",
+                    "margin_detail",
                 )
+            }
+            m4_failed_dates_by_src: dict[str, set[date]] = {
+                s: set() for s in m4_ready_dates_by_src
             }
             m4_latest_by_src: dict[str, tuple[date, str]] = {}
             for s_rec in staged_statuses:
@@ -2264,6 +2282,13 @@ def run_staged_init_pipeline(
                 if sn in m4_ready_dates_by_src and td_v <= compute_end:
                     if st_v in {"READY", "LEGALLY_EMPTY"}:
                         m4_ready_dates_by_src[sn].add(td_v)
+                    elif st_v in {
+                        "FAILED",
+                        "WAIT_SOURCE_READY",
+                        "PENDING",
+                        "TRUNCATED",
+                    }:
+                        m4_failed_dates_by_src[sn].add(td_v)
                     prev_rec = m4_latest_by_src.get(sn)
                     if prev_rec is None or td_v >= prev_rec[0]:
                         m4_latest_by_src[sn] = (td_v, st_v)
@@ -2351,27 +2376,16 @@ def run_staged_init_pipeline(
                     d for d in recent_5 if top_inst_by_day.get(d) not in ready_ok
                 }
 
-            (
-                cross_section,
-                limit_events_df,
-                limit_cov_df,
-                sector_metrics_df,
-                r03_baskets_df,
-                d1_anchors_df,
-                d2_states_df,
-                radar_events_df,
-                near_miss_df,
-                m4_payloads,
-            ) = orch._run_limit_and_sector_pipeline(
+            dag_out = orch._run_v3_linear_dag_pipeline(
                 price_features_df=price_feats,
                 cross_section_df=cross_section,
                 extended_cs_df=extended_cs,
                 stock_basic_df=stock_basic_df,
                 sw_members_df=sw_mem_df,
+                sw_classify_df=sw_cls_df,
                 stk_limit_df=stk_limit_all,
                 trade_cal_df=cal_df,
                 as_of_date=compute_end,
-                prior_baskets_df=None,
                 target_dates=None,
                 daily_df=daily_all,
                 daily_basic_df=basic_all,
@@ -2381,22 +2395,20 @@ def run_staged_init_pipeline(
                 source_ready_flags=m4_ready_flags or None,
                 top_inst_missing_dates=m4_top_inst_missing or None,
                 ready_dates_by_source=m4_ready_dates_by_src,
+                failed_dates_by_source=m4_failed_dates_by_src,
+                thermometer_full_history=True,
             )
 
             payloads: dict[str, pl.DataFrame] = {
                 "dims/trade_cal": cal_df,
                 "dims/stock_basic": stock_basic_df,
                 "price_features_by_sym": price_feats,
-                "daily_cross_section": cross_section,
-                "limit_events": limit_events_df,
-                "limit_board_coverage_day": limit_cov_df,
-                "sector_daily_metrics": sector_metrics_df,
-                "r03_frozen_baskets": r03_baskets_df,
-                "d1_structure_anchors": d1_anchors_df,
-                "d2_episode_state": d2_states_df,
-                "stock_radar_events": radar_events_df,
-                "stock_near_miss": near_miss_df,
-                **m4_payloads,
+                "daily_cross_section": dag_out.daily_cross_section,
+                "limit_events": dag_out.limit_events,
+                "limit_daily_status": dag_out.limit_daily_status,
+                "limit_board_coverage_day": dag_out.limit_board_coverage_day,
+                "sector_daily_metrics": dag_out.sector_daily_metrics,
+                **dag_out.m4_payloads,
             }
             if not namechange_df.is_empty():
                 payloads["dims/namechange"] = namechange_df
@@ -2407,7 +2419,14 @@ def run_staged_init_pipeline(
             if not tdx_df.is_empty():
                 payloads["tdx_gn_today_only"] = tdx_df
 
-            # ---------- 阶段 4：秒级短锁原子提交全部确认水印 + 快照发布 + 完结 job_runs ----------
+            cov_start_d = compute_open_dates[0] if compute_open_dates else start_date
+            cov_end_d = latest_td
+            is_stage2_gated = effective_job_kind == "STAGE2_SHORT_WINDOW"
+
+            from stock_a.pro_v2.lake.schemas import CURRENT_SCHEMA_CONTRACT_VERSION
+            from stock_a.pro_v2.scheduler.pg_state import mark_job_run_verifying_gate
+
+            # ---------- 阶段 4：秒级短锁原子提交水印 + 快照发布（Stage 2 绝不先写 SUCCESS，先落 VERIFYING_GATE） ----------
             with publish_lock_guard(conn):
                 for s_rec in staged_statuses:
                     upsert_wave_source_status(conn, **s_rec)
@@ -2489,28 +2508,104 @@ def run_staged_init_pipeline(
                     latest_trade_date=latest_td,
                     job_run_id=job_id,
                     probe_dsn=orch.dsn,
+                    schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                 )
 
-                elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                final_status = "SUCCESS" if not missing_records else "WAIT_SOURCE_READY"
-                summary = (
-                    f"初始化({effective_job_kind})完成：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
-                    f"{stock_basic_df.height} 只证券，快照 seq={pub.snapshot_seq}"
-                    + (
-                        f"，尚有 {len(missing_records)} 项单源待补"
-                        if missing_records
-                        else "，核心 W0/W1 齐全"
+                if is_stage2_gated and not missing_records:
+                    # 严禁在 6 项门禁全过前提前写 SUCCESS！先原子写入 VERIFYING_GATE 中间态并释锁
+                    mark_job_run_verifying_gate(
+                        conn,
+                        job_run_id=job_id,
+                        snapshot_seq_after=pub.snapshot_seq,
+                        summary_text=(
+                            f"Stage 2 快照 seq={pub.snapshot_seq} 已发布，"
+                            f"正在执行 V3.0 六项原子质量门禁校验"
+                        ),
+                        coverage_start_date=cov_start_d,
+                        coverage_end_date=cov_end_d,
                     )
+                    conn.commit()
+                else:
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    final_status = (
+                        "SUCCESS" if not missing_records else "WAIT_SOURCE_READY"
+                    )
+                    summary = (
+                        f"初始化({effective_job_kind})完成：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
+                        f"{stock_basic_df.height} 只证券，快照 seq={pub.snapshot_seq}"
+                        + (
+                            f"，尚有 {len(missing_records)} 项单源待补"
+                            if missing_records
+                            else "，核心 W0/W1 齐全"
+                        )
+                    )
+                    finish_job_run(
+                        conn,
+                        job_run_id=job_id,
+                        status=final_status,
+                        elapsed_ms=elapsed_ms,
+                        snapshot_seq_after=pub.snapshot_seq,
+                        summary_text=summary,
+                        gate_verified=False,
+                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                        coverage_start_date=cov_start_d,
+                        coverage_end_date=cov_end_d,
+                    )
+                    conn.commit()
+
+            # Stage 2 原子门禁阶段：释锁执行 6 项 V3 质量门禁，全过才落 SUCCESS + gate_verified=TRUE
+            if is_stage2_gated and not missing_records:
+                from stock_a.pro_v2.client.pilot_drill import (
+                    _run_post_init_quality_gate,
                 )
-                finish_job_run(
-                    conn,
-                    job_run_id=job_id,
-                    status=final_status,
-                    elapsed_ms=elapsed_ms,
-                    snapshot_seq_after=pub.snapshot_seq,
-                    summary_text=summary,
+
+                gate_res = _run_post_init_quality_gate(
+                    config=orch.config,
+                    dsn=orch.dsn,
+                    start_date=start_date,
+                    end_date=compute_end,
+                    include_extended_waves=include_extended_waves,
+                    require_downstream_nonempty=True,
                 )
-                conn.commit()
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                if gate_res["ok"]:
+                    final_status = "SUCCESS"
+                    summary = (
+                        f"Stage 2 全池短窗六项质量门禁全部通过：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
+                        f"{stock_basic_df.height} 只证券，快照 seq={pub.snapshot_seq} (v3.0)"
+                    )
+                    finish_job_run(
+                        conn,
+                        job_run_id=job_id,
+                        status="SUCCESS",
+                        elapsed_ms=elapsed_ms,
+                        snapshot_seq_after=pub.snapshot_seq,
+                        summary_text=summary,
+                        gate_verified=True,
+                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                        coverage_start_date=cov_start_d,
+                        coverage_end_date=cov_end_d,
+                    )
+                    conn.commit()
+                else:
+                    final_status = "FAILED"
+                    fail_msg = "; ".join(gate_res["gate_failures"])[:450]
+                    summary = f"Stage 2 六项质量门禁未通过：{fail_msg}"
+                    finish_job_run(
+                        conn,
+                        job_run_id=job_id,
+                        status="FAILED",
+                        elapsed_ms=elapsed_ms,
+                        snapshot_seq_after=pub.snapshot_seq,
+                        summary_text=summary,
+                        error_code="STAGE2_QUALITY_GATE_FAILED",
+                        error_message=fail_msg,
+                        gate_verified=False,
+                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                        coverage_start_date=cov_start_d,
+                        coverage_end_date=cov_end_d,
+                    )
+                    conn.commit()
 
             result_obj = OrchestratorRunResult(
                 job_run_id=job_id,

@@ -18,6 +18,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+import math
+import numpy as np
 import polars as pl
 
 from stock_a.pro_v2.client.tushare_fin_chip_fetcher import BUCKETED_RAW_DOMAINS
@@ -28,21 +30,38 @@ from stock_a.pro_v2.compute.financial_pit_engine import (
     build_dividend_history_projection,
     build_forecast_express_history_panel,
     build_fundamentals_pit_table,
-    select_pit_statement_periods,
 )
 from stock_a.pro_v2.compute.fund_flow_engine import (
     build_block_trade_panel,
     build_top_inst_raw_and_1d_summary,
     compute_moneyflow_and_margin_panel,
 )
+from stock_a.pro_v2.compute.sector_rrg_engine import finalize_sector_strength_with_m4
 from stock_a.pro_v2.compute.thermometer_engine import compute_market_thermometer_series
 from stock_a.pro_v2.compute.thresholds import (
     BLOCK_DISCOUNT_WINDOW_DAYS,
     HEAVY_REDUCTION_WINDOW_DAYS,
     PLEDGE_MAX_AGE_DAYS,
     REPURCHASE_WINDOW_DAYS,
+    SCORE_FLOW_5D_MIN_VALID_DAYS,
+    SCORE_FLOW_5D_WINDOW,
+    SCORE_FLOW_20D_MIN_VALID_DAYS,
+    SCORE_FLOW_20D_WINDOW,
+    SECTOR_MONEYFLOW_MIN_COVERAGE,
 )
 from stock_a.pro_v2.lake.schemas import create_empty_polars_df, sanitize_df
+
+try:
+    from numba import njit, prange
+except ImportError:  # pragma: no cover
+
+    def njit(*args, **kwargs):
+        def _dec(fn):
+            return fn
+
+        return _dec
+
+    prange = range
 
 # 全历史物化 M4 详情表清单（全市场日更下允许受控整表替换，彻底消除上游撤回幽灵）
 M4_FULL_HISTORY_DETAIL_TABLES: tuple[str, ...] = (
@@ -264,33 +283,301 @@ def _is_calendar_window_fully_ready(
     return True
 
 
+@njit(parallel=True, cache=True)
+def _compute_rolling_flow_ratios_nb(
+    sym_starts: np.ndarray,
+    sym_ends: np.ndarray,
+    sess_idx: np.ndarray,
+    net_yuan: np.ndarray,
+    raw_amount: np.ndarray,
+    w5: int,
+    min5: int,
+    w20: int,
+    min20: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """20 核按股并行计算官方会话窗口滚动资金比 flow_5d_ratio (5日>=4有效) 与 flow_20d_ratio (20日>=16有效)。
+
+    严格沿官方交易日序号 `sess_idx` 判断滑窗（停牌/缺失占槽不凑天数）；
+    同一有效日需同时具备有限 `net_yuan` 与正有限 `raw_amount`。
+    """
+    n = sess_idx.shape[0]
+    out5 = np.full(n, np.nan, dtype=np.float64)
+    out20 = np.full(n, np.nan, dtype=np.float64)
+    n_syms = sym_starts.shape[0]
+    for si in prange(n_syms):
+        s = sym_starts[si]
+        e = sym_ends[si]
+        l5 = s
+        sum_n5 = 0.0
+        sum_a5 = 0.0
+        cnt5 = 0
+
+        l20 = s
+        sum_n20 = 0.0
+        sum_a20 = 0.0
+        cnt20 = 0
+
+        for i in range(s, e):
+            cur_idx = sess_idx[i]
+            nv = net_yuan[i]
+            av = raw_amount[i]
+            is_val = math.isfinite(nv) and math.isfinite(av) and av > 0.0
+            if is_val:
+                sum_n5 += nv
+                sum_a5 += av
+                cnt5 += 1
+                sum_n20 += nv
+                sum_a20 += av
+                cnt20 += 1
+
+            lo5 = cur_idx - w5 + 1
+            while l5 <= i and sess_idx[l5] < lo5:
+                onv = net_yuan[l5]
+                oav = raw_amount[l5]
+                if math.isfinite(onv) and math.isfinite(oav) and oav > 0.0:
+                    sum_n5 -= onv
+                    sum_a5 -= oav
+                    cnt5 -= 1
+                l5 += 1
+
+            lo20 = cur_idx - w20 + 1
+            while l20 <= i and sess_idx[l20] < lo20:
+                onv = net_yuan[l20]
+                oav = raw_amount[l20]
+                if math.isfinite(onv) and math.isfinite(oav) and oav > 0.0:
+                    sum_n20 -= onv
+                    sum_a20 -= oav
+                    cnt20 -= 1
+                l20 += 1
+
+            if cnt5 >= min5 and sum_a5 > 0.0:
+                out5[i] = sum_n5 / sum_a5
+            if cnt20 >= min20 and sum_a20 > 0.0:
+                out20[i] = sum_n20 / sum_a20
+
+    return out5, out20
+
+
+def _compute_rolling_flow_df(
+    mf_margin_df: pl.DataFrame,
+    daily_df: pl.DataFrame,
+    open_dates: list[date],
+) -> pl.DataFrame:
+    """计算全量 (trade_date, ts_code) 的 5/20 官方会话滚动主力资金比（严格官方会话窗口）。"""
+    empty = pl.DataFrame(
+        schema={
+            "trade_date": pl.Date,
+            "ts_code": pl.String,
+            "flow_5d_ratio": pl.Float64,
+            "flow_20d_ratio": pl.Float64,
+        }
+    )
+    if mf_margin_df.is_empty() or daily_df.is_empty() or not open_dates:
+        return empty
+    amt_col = "raw_amount" if "raw_amount" in daily_df.columns else "amount"
+    if amt_col not in daily_df.columns:
+        return empty
+
+    cal_map = pl.DataFrame(
+        {
+            "trade_date": sorted(open_dates),
+            "_sess_idx": list(range(len(open_dates))),
+        },
+        schema={"trade_date": pl.Date, "_sess_idx": pl.Int32},
+    )
+    d_amt = (
+        daily_df.select(
+            [
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("ts_code").cast(pl.String),
+                pl.col(amt_col).cast(pl.Float64).alias("_amt"),
+            ]
+        )
+        .filter(
+            pl.col("_amt").is_not_null()
+            & pl.col("_amt").is_finite()
+            & (pl.col("_amt") > 0.0)
+        )
+        .unique(subset=["trade_date", "ts_code"], keep="last")
+    )
+    mf = (
+        mf_margin_df.select(
+            [
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("ts_code").cast(pl.String),
+                pl.col("moneyflow_net_yuan").cast(pl.Float64).alias("_net"),
+            ]
+        )
+        .filter(pl.col("_net").is_not_null() & pl.col("_net").is_finite())
+        .unique(subset=["trade_date", "ts_code"], keep="last")
+    )
+    joined = (
+        mf.join(d_amt, on=["trade_date", "ts_code"], how="inner")
+        .join(cal_map, on="trade_date", how="inner")
+        .sort(["ts_code", "_sess_idx"])
+    )
+    if joined.is_empty():
+        return empty
+
+    syms = joined["ts_code"].to_list()
+    starts: list[int] = []
+    ends: list[int] = []
+    gs = 0
+    for i in range(1, len(syms)):
+        if syms[i] != syms[gs]:
+            starts.append(gs)
+            ends.append(i)
+            gs = i
+    starts.append(gs)
+    ends.append(len(syms))
+
+    out5, out20 = _compute_rolling_flow_ratios_nb(
+        np.asarray(starts, dtype=np.int64),
+        np.asarray(ends, dtype=np.int64),
+        np.ascontiguousarray(joined["_sess_idx"].to_numpy(), dtype=np.int32),
+        np.ascontiguousarray(joined["_net"].to_numpy(), dtype=np.float64),
+        np.ascontiguousarray(joined["_amt"].to_numpy(), dtype=np.float64),
+        int(SCORE_FLOW_5D_WINDOW),
+        int(SCORE_FLOW_5D_MIN_VALID_DAYS),
+        int(SCORE_FLOW_20D_WINDOW),
+        int(SCORE_FLOW_20D_MIN_VALID_DAYS),
+    )
+    return joined.select(["trade_date", "ts_code"]).with_columns(
+        [
+            pl.Series("flow_5d_ratio", out5, dtype=pl.Float64).fill_nan(None),
+            pl.Series("flow_20d_ratio", out20, dtype=pl.Float64).fill_nan(None),
+        ]
+    )
+
+
+def _read_parent_detail_table(
+    parent_snapshot_dir: Path | None, table_name: str
+) -> pl.DataFrame | None:
+    """从父快照读取既有 M4 明细表（供按变更股向量化局部增量合并）。"""
+    if parent_snapshot_dir is None:
+        return None
+    tdir = parent_snapshot_dir / table_name
+    if not tdir.is_dir():
+        return None
+    files = sorted(tdir.glob("year=*/part.parquet"))
+    if not files:
+        single = tdir / "part.parquet"
+        if single.is_file():
+            files = [single]
+    if not files:
+        return None
+    frames = [pl.read_parquet(f) for f in files]
+    non_empty = [f for f in frames if not f.is_empty()]
+    if not non_empty:
+        return create_empty_polars_df(table_name)
+    return pl.concat(non_empty, how="vertical_relaxed")
+
+
 def backfill_sector_daily_metrics_m4(
     sector_metrics_df: pl.DataFrame,
     cross_section_df: pl.DataFrame,
+    *,
+    moneyflow_failed_dates: set[date] | None = None,
+    moneyflow_min_coverage: float = SECTOR_MONEYFLOW_MIN_COVERAGE,
 ) -> pl.DataFrame:
-    """用回填完 M4 资金流与估值分位的正式研究池日截面，纯 Polars 列式回填 sector_daily_metrics（P0-29）。
+    """用回填完 M4 资金流与估值分位的日截面，由同一规范有效成员集聚合行业资金并结算完整主线分。
 
-    - moneyflow_net_yuan：按 (trade_date, sector_level, sector_code) 汇总当日正式研究池有效成员的主力净流入额，
-      若该板块当日全成员均无资金流数据则诚实保持 None（严禁无证补 0）；
-    - median_pe_ttm_pct5y：若上游已有非空值则保留，若为空且当日成员存在非空 pe_ttm_pct5y 则按中位数回填。
+    严格遵守 TDD §4.2 / §5.1：
+    - 彻底废除 `pl.coalesce` 留旧值：仅对明确属于 `moneyflow_failed_dates`（采集失败/待就绪，非 `LEGALLY_EMPTY`）的日期
+      保留父快照旧资金值；`READY / LEGALLY_EMPTY` 日期直接以本轮聚合结果覆盖（合法空/撤回严格置 NULL）；
+    - 由同一规范非冲突有效活跃成员集同步聚合 `moneyflow_net_yuan` 分子、`moneyflow_covered_amount` 分母
+      与 `moneyflow_covered_active` 计数，确保资金覆盖率 `moneyflow_covered_active / active_count >= 0.80` 精确；
+    - 随后调用 `finalize_sector_strength_with_m4` 结算 L1/L2 完整 `sector_strength_score` 与 `sector_score_coverage_mask`（L3 恒 NULL）。
     """
-    if sector_metrics_df.is_empty() or cross_section_df.is_empty():
+    if sector_metrics_df.is_empty():
         return sector_metrics_df
+    if cross_section_df.is_empty():
+        return finalize_sector_strength_with_m4(
+            sector_metrics_df, moneyflow_min_coverage=moneyflow_min_coverage
+        )
 
-    cs = cross_section_df.with_columns(pl.col("ts_code").cast(pl.String))
+    cs = cross_section_df.with_columns(
+        [
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("ts_code").cast(pl.String),
+        ]
+    )
+    # 严格限定沪深三板正式研究总体（物理排除 .BJ / 非研究股，同时剔除 PRE_LISTING / POST_DELISTING）
     if "is_research_universe" in cs.columns:
         cs = cs.filter(pl.col("is_research_universe") == True)  # noqa: E712
     else:
         cs = cs.filter(~pl.col("ts_code").str.ends_with(".BJ"))
     if "is_bj" in cs.columns:
         cs = cs.filter(pl.col("is_bj").fill_null(False) == False)  # noqa: E712
-    if cs.is_empty():
-        return sector_metrics_df
 
-    has_mf = "moneyflow_net_yuan" in cs.columns
-    has_pe = "pe_ttm_pct5y" in cs.columns
+    if "bar_state" in cs.columns:
+        cs_in_mkt = cs.filter(
+            ~pl.col("bar_state")
+            .cast(pl.String)
+            .is_in(["PRE_LISTING", "POST_DELISTING"])
+        )
+        is_actual_expr = pl.col("bar_state").cast(pl.String) == "ACTUAL"
+    else:
+        cs_in_mkt = cs
+        is_actual_expr = pl.lit(True)
+
+    if cs_in_mkt.is_empty():
+        return finalize_sector_strength_with_m4(
+            sector_metrics_df, moneyflow_min_coverage=moneyflow_min_coverage
+        )
+
+    has_mf = "moneyflow_net_yuan" in cs_in_mkt.columns
+    has_amt = "raw_amount" in cs_in_mkt.columns
+    has_pe = "pe_ttm_pct5y" in cs_in_mkt.columns
     if not has_mf and not has_pe:
-        return sector_metrics_df
+        return finalize_sector_strength_with_m4(
+            sector_metrics_df, moneyflow_min_coverage=moneyflow_min_coverage
+        )
+
+    mf_val_expr = (
+        pl.col("moneyflow_net_yuan").cast(pl.Float64, strict=False)
+        if has_mf
+        else pl.lit(None, dtype=pl.Float64)
+    )
+    amt_val_expr = (
+        pl.col("raw_amount").cast(pl.Float64, strict=False)
+        if has_amt
+        else pl.lit(None, dtype=pl.Float64)
+    )
+    mf_only_valid = is_actual_expr & mf_val_expr.is_not_null() & mf_val_expr.is_finite()
+    # 同一规范有效成员集（分子分母同源）：非冲突 + ACTUAL + 研究总体 + 资金流有限 + 正成交额
+    same_mf_member = (
+        mf_only_valid
+        & amt_val_expr.is_not_null()
+        & amt_val_expr.is_finite()
+        & (amt_val_expr > 0.0)
+    )
+    pe_val_expr = (
+        pl.col("pe_ttm_pct5y").cast(pl.Float64, strict=False)
+        if has_pe
+        else pl.lit(None, dtype=pl.Float64)
+    )
+    pe_valid = pe_val_expr.is_not_null() & pe_val_expr.is_finite()
+
+    cs_in_mkt = cs_in_mkt.with_columns(
+        [
+            same_mf_member.alias("_mf_mem"),
+            mf_only_valid.alias("_mf_any"),
+            pl.when(same_mf_member)
+            .then(mf_val_expr)
+            .otherwise(None)
+            .alias("_mf_net_m"),
+            pl.when(mf_only_valid)
+            .then(mf_val_expr)
+            .otherwise(None)
+            .alias("_mf_net_any"),
+            pl.when(same_mf_member)
+            .then(amt_val_expr)
+            .otherwise(None)
+            .alias("_mf_amt_m"),
+            pl.when(pe_valid).then(pe_val_expr).otherwise(None).alias("_pe_m"),
+        ]
+    )
 
     level_frames: list[pl.DataFrame] = []
     for lvl, col_name in (
@@ -298,71 +585,180 @@ def backfill_sector_daily_metrics_m4(
         ("L2", "sw_l2_code"),
         ("L3", "sw_l3_code"),
     ):
-        if col_name not in cs.columns:
+        if col_name not in cs_in_mkt.columns:
             continue
-        sub = cs.filter(
+        sub = cs_in_mkt.filter(
             pl.col(col_name).is_not_null()
             & (pl.col(col_name).cast(pl.String).str.strip_chars() != "")
         )
         if sub.is_empty():
             continue
-        aggs: list[pl.Expr] = []
-        if has_mf:
-            mf_expr = pl.col("moneyflow_net_yuan").cast(pl.Float64, strict=False)
-            aggs.append(
-                pl.when(mf_expr.is_finite().sum() > 0)
-                .then(pl.when(mf_expr.is_finite()).then(mf_expr).otherwise(None).sum())
-                .otherwise(None)
-                .alias("_bf_mf_net")
-            )
-        else:
-            aggs.append(pl.lit(None, dtype=pl.Float64).alias("_bf_mf_net"))
-        if has_pe:
-            pe_expr = pl.col("pe_ttm_pct5y").cast(pl.Float64, strict=False)
-            aggs.append(
-                pl.when(pe_expr.is_finite().sum() > 0)
-                .then(
-                    pl.when(pe_expr.is_finite()).then(pe_expr).otherwise(None).median()
-                )
-                .otherwise(None)
-                .alias("_bf_med_pe")
-            )
-        else:
-            aggs.append(pl.lit(None, dtype=pl.Float64).alias("_bf_med_pe"))
-
         grp = (
             sub.with_columns(
                 pl.col(col_name).cast(pl.String).str.strip_chars().alias("_sec_code")
             )
             .group_by(["trade_date", "_sec_code"])
-            .agg(aggs)
+            .agg(
+                [
+                    pl.col("_mf_mem")
+                    .sum()
+                    .cast(pl.Int32)
+                    .alias("moneyflow_covered_active"),
+                    # 优先使用分子分母同集的资金净额；仅当全行业无 raw_amount 时保留纯展示 moneyflow_net_yuan（分母/比率/主线分仍严格 NULL）
+                    pl.when(pl.col("_mf_mem").sum() > 0)
+                    .then(pl.col("_mf_net_m").sum())
+                    .when(pl.col("_mf_any").sum() > 0)
+                    .then(pl.col("_mf_net_any").sum())
+                    .otherwise(None)
+                    .alias("_bf_mf_net"),
+                    pl.when(pl.col("_mf_mem").sum() > 0)
+                    .then(pl.col("_mf_amt_m").sum())
+                    .otherwise(None)
+                    .alias("_bf_mf_amt"),
+                    pl.when(pl.col("_pe_m").is_not_null().sum() > 0)
+                    .then(pl.col("_pe_m").median())
+                    .otherwise(None)
+                    .alias("_bf_med_pe"),
+                ]
+            )
             .with_columns(pl.lit(lvl, dtype=pl.String).alias("_sec_lvl"))
         )
         level_frames.append(grp)
 
     if not level_frames:
-        return sector_metrics_df
+        return finalize_sector_strength_with_m4(
+            sector_metrics_df, moneyflow_min_coverage=moneyflow_min_coverage
+        )
 
     agg_all = pl.concat(level_frames, how="vertical")
-    out = (
-        sector_metrics_df.with_columns(
+    failed_dates_list = sorted(moneyflow_failed_dates) if moneyflow_failed_dates else []
+    keep_parent_mf = (
+        pl.col("trade_date").is_in(failed_dates_list)
+        if failed_dates_list
+        else pl.lit(False)
+    )
+
+    # 覆盖本轮日期的行业资金与估值分位（仅当 trade_date 落在本轮 cross_section_df 中才刷新）
+    cs_dates_list = sorted(cs_in_mkt["trade_date"].unique().to_list())
+    in_target_dates = pl.col("trade_date").is_in(cs_dates_list)
+
+    joined = sector_metrics_df.with_columns(
+        [
+            pl.col("trade_date").cast(pl.Date),
             pl.col("sector_level").cast(pl.String).alias("_sec_lvl"),
             pl.col("sector_code").cast(pl.String).alias("_sec_code"),
-        )
-        .join(agg_all, on=["trade_date", "_sec_lvl", "_sec_code"], how="left")
-        .with_columns(
-            [
-                pl.coalesce(["_bf_mf_net", "moneyflow_net_yuan"]).alias(
-                    "moneyflow_net_yuan"
-                ),
-                pl.coalesce(["median_pe_ttm_pct5y", "_bf_med_pe"]).alias(
-                    "median_pe_ttm_pct5y"
-                ),
-            ]
-        )
-        .drop(["_sec_lvl", "_sec_code", "_bf_mf_net", "_bf_med_pe"])
+        ]
+    ).join(agg_all, on=["trade_date", "_sec_lvl", "_sec_code"], how="left")
+
+    new_mf_net = (
+        pl.when(in_target_dates & ~keep_parent_mf)
+        .then(pl.col("_bf_mf_net"))
+        .otherwise(pl.col("moneyflow_net_yuan"))
     )
-    return sanitize_df(out, "sector_daily_metrics")
+    new_mf_amt = (
+        pl.when(in_target_dates & ~keep_parent_mf)
+        .then(pl.col("_bf_mf_amt"))
+        .otherwise(pl.col("moneyflow_covered_amount"))
+    )
+    new_mf_ratio = (
+        pl.when(
+            new_mf_net.is_not_null() & new_mf_amt.is_not_null() & (new_mf_amt > 0.0)
+        )
+        .then(new_mf_net / new_mf_amt)
+        .otherwise(None)
+    )
+    new_med_pe = (
+        pl.when(in_target_dates)
+        .then(pl.col("_bf_med_pe"))
+        .otherwise(pl.col("median_pe_ttm_pct5y"))
+    )
+
+    out = joined.with_columns(
+        [
+            new_mf_net.alias("moneyflow_net_yuan"),
+            new_mf_amt.alias("moneyflow_covered_amount"),
+            new_mf_ratio.alias("moneyflow_net_ratio"),
+            new_med_pe.alias("median_pe_ttm_pct5y"),
+            pl.col("moneyflow_covered_active").fill_null(0).cast(pl.Int32),
+        ]
+    )
+
+    # P1-03：预先留存 moneyflow_failed_dates 日的父快照原主线分与掩码，防覆盖计数为 0 时被误清零
+    parent_failed_keep: pl.DataFrame | None = None
+    if failed_dates_list:
+        parent_failed_keep = (
+            sector_metrics_df.with_columns(
+                [
+                    pl.col("trade_date").cast(pl.Date),
+                    pl.col("sector_level").cast(pl.String),
+                    pl.col("sector_code").cast(pl.String),
+                ]
+            )
+            .filter(pl.col("trade_date").is_in(failed_dates_list))
+            .select(
+                [
+                    "trade_date",
+                    "sector_level",
+                    "sector_code",
+                    pl.col("sector_strength_score").alias("_prev_full_str"),
+                    pl.col("sector_score_coverage_mask").alias("_prev_cov_mask"),
+                ]
+            )
+        )
+
+    cov_active_df = out.select(
+        [
+            pl.col("trade_date"),
+            pl.col("sector_level"),
+            pl.col("sector_code"),
+            pl.col("moneyflow_covered_active"),
+        ]
+    )
+    out = out.drop(
+        [
+            "_sec_lvl",
+            "_sec_code",
+            "_bf_mf_net",
+            "_bf_mf_amt",
+            "_bf_med_pe",
+            "moneyflow_covered_active",
+        ]
+    )
+    finalized = finalize_sector_strength_with_m4(
+        out,
+        moneyflow_covered_active_df=cov_active_df,
+        moneyflow_min_coverage=moneyflow_min_coverage,
+    )
+    if parent_failed_keep is not None and not parent_failed_keep.is_empty():
+        finalized = (
+            finalized.with_columns(
+                [
+                    pl.col("trade_date").cast(pl.Date),
+                    pl.col("sector_level").cast(pl.String),
+                    pl.col("sector_code").cast(pl.String),
+                ]
+            )
+            .join(
+                parent_failed_keep,
+                on=["trade_date", "sector_level", "sector_code"],
+                how="left",
+            )
+            .with_columns(
+                [
+                    pl.when(pl.col("trade_date").is_in(failed_dates_list))
+                    .then(pl.col("_prev_full_str"))
+                    .otherwise(pl.col("sector_strength_score"))
+                    .alias("sector_strength_score"),
+                    pl.when(pl.col("trade_date").is_in(failed_dates_list))
+                    .then(pl.col("_prev_cov_mask"))
+                    .otherwise(pl.col("sector_score_coverage_mask"))
+                    .alias("sector_score_coverage_mask"),
+                ]
+            )
+            .drop(["_prev_full_str", "_prev_cov_mask"])
+        )
+        return sanitize_df(finalized, "sector_daily_metrics")
+    return finalized
 
 
 def _build_simple_detail_projection(
@@ -410,24 +806,30 @@ def materialize_m4_domain(
     source_ready_flags: dict[str, bool] | None = None,
     top_inst_missing_dates: set[date] | None = None,
     ready_dates_by_source: dict[str, set[date]] | None = None,
+    failed_dates_by_source: dict[str, set[date]] | None = None,
     hk_closed_dates: set[date] | None = None,
+    changed_w4_symbols: set[str] | None = None,
+    parent_snapshot_dir: Path | None = None,
+    thermometer_full_history: bool = True,
 ) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
     """统一物化工作项 20–24 全域表，并逐日严格 PIT 回填 target_cross_section_df。
 
-    参数说明：
-    - full_cross_section_df / full_limit_events_df / price_features_df：含完整预热窗口，
-      供双轨市场温度计 250 日分位滚动计算，确保增量/断档/跨年与全量计算 100% 等价；
-    - target_cross_section_df：本轮需落盘的截面行（全量初始化为全部日期，日更为 dirty_dates）；
-    - target_dates：若非空，则时序派生表（market_thermometer 等）仅输出这些日期以适配 UPSERT_DATES。
+    V3.2 关键硬化：
+    - 市场温度计全历史直推（废除 310 会话截窗，`thermometer_full_history=True` 时读取权威起点至今全历史）；
+    - 8 张 W4 明细表支持 `changed_w4_symbols + parent_snapshot_dir` 局部增量更新，避免日更重写 5,500 股全历史；
+    - 回填 `flow_5d_ratio / flow_20d_ratio / margin_net_buy_ratio / is_margin_eligible`；
+    - 严格按 `ready_dates_by_source / failed_dates_by_source` 废除 `pl.coalesce` 留旧值（合法空/撤回必清旧值）。
     """
     ready_map = source_ready_flags or {}
+    failed_by_src = failed_dates_by_source or {}
 
-    # 1. 读取 raw/ 中的 M4 原始域
+    # 1. 读取 raw/ 中的 M4 原始域（温度计全历史重算时 index_daily / hsgt / margin 从权威起点全读）
+    thermo_read_start = None if thermometer_full_history else warmup_start
     index_daily_df = read_raw_domain(
         raw_root,
         "index_daily",
         date_col="trade_date",
-        start_date=warmup_start,
+        start_date=thermo_read_start,
         end_date=as_of_date,
     )
     moneyflow_df = read_raw_domain(
@@ -441,14 +843,14 @@ def materialize_m4_domain(
         raw_root,
         "moneyflow_hsgt",
         date_col="trade_date",
-        start_date=warmup_start,
+        start_date=thermo_read_start,
         end_date=as_of_date,
     )
     margin_df = read_raw_domain(
         raw_root,
         "margin",
         date_col="trade_date",
-        start_date=warmup_start,
+        start_date=thermo_read_start,
         end_date=as_of_date,
     )
     margin_detail_df = read_raw_domain(
@@ -538,7 +940,7 @@ def materialize_m4_domain(
             block_out, "symbol_details/block_trade"
         )
 
-    # 5. 双轨市场温度计（先用完整预热窗口计算 250 日分位 + ALG-26 四轴 + hk_closed_dates，再按 target_dates 截断落盘）
+    # 5. 双轨市场温度计（V3.2 废除 310 会话截窗：默认从权威起点全历史直接重算，天然零截窗尾差）
     full_sse_open_dates, sse_cal_min_date = _extract_sse_calendar(
         trade_cal_df, as_of_date=as_of_date
     )
@@ -547,10 +949,20 @@ def materialize_m4_domain(
     ]
     if not open_dates and not full_cross_section_df.is_empty():
         open_dates = sorted(full_cross_section_df["trade_date"].unique().to_list())
+
+    if thermometer_full_history and not full_cross_section_df.is_empty():
+        cs_min_d = full_cross_section_df["trade_date"].min()
+        eff_thermo_start = cs_min_d if isinstance(cs_min_d, date) else warmup_start
+        thermo_open_dates = [
+            d for d in full_sse_open_dates if eff_thermo_start <= d <= as_of_date
+        ] or open_dates
+    else:
+        thermo_open_dates = open_dates
+
     eff_hk_closed = _resolve_hk_closed_dates(raw_root, trade_cal_df, hk_closed_dates)
 
     thermo_full = compute_market_thermometer_series(
-        open_trade_dates=open_dates,
+        open_trade_dates=thermo_open_dates,
         index_daily_df=index_daily_df if not index_daily_df.is_empty() else None,
         daily_cross_section_df=full_cross_section_df
         if not full_cross_section_df.is_empty()
@@ -574,9 +986,13 @@ def materialize_m4_domain(
         hk_closed_dates=eff_hk_closed if eff_hk_closed else None,
     )
     thermo_out = (
-        thermo_full.filter(pl.col("trade_date").is_in(target_dates))
-        if (target_dates is not None and not thermo_full.is_empty())
-        else thermo_full
+        thermo_full
+        if thermometer_full_history
+        else (
+            thermo_full.filter(pl.col("trade_date").is_in(target_dates))
+            if (target_dates is not None and not thermo_full.is_empty())
+            else thermo_full
+        )
     )
     if not thermo_out.is_empty() or include_empty_tables:
         payloads["market_thermometer"] = sanitize_df(thermo_out, "market_thermometer")
@@ -591,81 +1007,130 @@ def materialize_m4_domain(
             .sort(["ts_code", "trade_date"])
         )
 
-    # 6. 财报与筹码明细表（按 as_of_date 落盘，API 读时再按请求日 T 严防穿越）
-    latest_sw_l1_map: dict[str, str | None] = {}
-    if not full_cross_section_df.is_empty():
-        latest_cs_rows = (
-            full_cross_section_df.sort(["ts_code", "trade_date"])
-            .group_by("ts_code")
-            .agg(pl.col("sw_l1_code").last().alias("sw_l1_code"))
+    # 6. 财报与筹码 8 张明细表（V3.2 支持按 changed_w4_symbols 向量化局部增量更新，避免日更重写 5,500 股全历史）
+    emit_empty_hist = include_empty_tables or include_empty_full_history_details
+    use_w4_partial = (
+        changed_w4_symbols is not None
+        and parent_snapshot_dir is not None
+        and target_dates is not None
+    )
+
+    def _merge_w4_detail_incremental(
+        table_name: str, new_partial_df: pl.DataFrame, syms_set: set[str]
+    ) -> pl.DataFrame:
+        parent_df = _read_parent_detail_table(parent_snapshot_dir, table_name)
+        if parent_df is None or parent_df.is_empty():
+            return sanitize_df(new_partial_df, table_name)
+        kept = parent_df.filter(
+            ~pl.col("ts_code").cast(pl.String).is_in(sorted(syms_set))
         )
-        for rec in latest_cs_rows.to_dicts():
-            code = str(rec.get("ts_code") or "")
-            if code:
-                latest_sw_l1_map[code] = (
-                    str(rec["sw_l1_code"]) if rec.get("sw_l1_code") else None
+        if new_partial_df.is_empty():
+            return sanitize_df(kept, table_name)
+        if kept.is_empty():
+            return sanitize_df(new_partial_df, table_name)
+        return sanitize_df(
+            pl.concat([kept, new_partial_df], how="vertical_relaxed"), table_name
+        )
+
+    if use_w4_partial and len(changed_w4_symbols or set()) == 0:
+        # 本轮无任何 W4 变更股：8 张全历史明细表由父快照硬链复用，零重写！
+        pass
+    else:
+        w4_scope = (
+            sorted(changed_w4_symbols)
+            if (use_w4_partial and changed_w4_symbols)
+            else None
+        )
+
+        def _scope_raw(df_in: pl.DataFrame) -> pl.DataFrame:
+            if w4_scope is None or df_in.is_empty() or "ts_code" not in df_in.columns:
+                return df_in
+            return df_in.filter(pl.col("ts_code").cast(pl.String).is_in(w4_scope))
+
+        inc_for_det = _scope_raw(income_df)
+        bs_for_det = _scope_raw(balancesheet_df)
+        cf_for_det = _scope_raw(cashflow_df)
+        fi_for_det = _scope_raw(fina_indicator_df)
+        div_for_det = _scope_raw(dividend_df)
+        fc_for_det = _scope_raw(forecast_df)
+        ex_for_det = _scope_raw(express_df)
+
+        # P1-04：局部增量模式下即便变更股全部被撤回为空，也必须执行剔除合并并写入空表 payload（防硬链复活父快照旧行！）
+        emit_partial_w4 = bool(use_w4_partial and changed_w4_symbols)
+        has_fin_raw = any(
+            not df.is_empty()
+            for df in (inc_for_det, bs_for_det, cf_for_det, fi_for_det)
+        )
+        if has_fin_raw or emit_partial_w4:
+            if has_fin_raw:
+                from stock_a.pro_v2.compute.financial_pit_engine import (
+                    build_fundamentals_pit_history_table,
                 )
 
-    emit_empty_hist = include_empty_tables or include_empty_full_history_details
-    has_fin_raw = any(
-        not df.is_empty()
-        for df in (income_df, balancesheet_df, cashflow_df, fina_indicator_df)
-    )
-    if has_fin_raw:
-        # P0-07：保留每个 (ts_code, end_date, pit_ann_date) 历史公告与修订版本，不覆盖旧版亦不贴回未来复合因子
-        from stock_a.pro_v2.compute.financial_pit_engine import (
-            build_fundamentals_pit_history_table,
-        )
-
-        fund_pit_df = build_fundamentals_pit_history_table(
-            as_of_date=as_of_date,
-            income_df=income_df,
-            balancesheet_df=balancesheet_df,
-            cashflow_df=cashflow_df,
-            fina_indicator_df=fina_indicator_df,
-        )
-        if not fund_pit_df.is_empty() or emit_empty_hist:
-            payloads["symbol_details/fundamentals_pit"] = sanitize_df(
-                fund_pit_df, "symbol_details/fundamentals_pit"
+                fund_pit_df = build_fundamentals_pit_history_table(
+                    as_of_date=as_of_date,
+                    income_df=inc_for_det,
+                    balancesheet_df=bs_for_det,
+                    cashflow_df=cf_for_det,
+                    fina_indicator_df=fi_for_det,
+                )
+            else:
+                fund_pit_df = create_empty_polars_df("symbol_details/fundamentals_pit")
+            if emit_partial_w4 and changed_w4_symbols:
+                fund_pit_df = _merge_w4_detail_incremental(
+                    "symbol_details/fundamentals_pit", fund_pit_df, changed_w4_symbols
+                )
+            if not fund_pit_df.is_empty() or emit_empty_hist or emit_partial_w4:
+                payloads["symbol_details/fundamentals_pit"] = sanitize_df(
+                    fund_pit_df, "symbol_details/fundamentals_pit"
+                )
+        elif emit_empty_hist:
+            payloads["symbol_details/fundamentals_pit"] = create_empty_polars_df(
+                "symbol_details/fundamentals_pit"
             )
-    elif emit_empty_hist:
-        payloads["symbol_details/fundamentals_pit"] = create_empty_polars_df(
-            "symbol_details/fundamentals_pit"
+
+        div_proj = _build_dividend_projection(div_for_det, as_of_date=as_of_date)
+        if emit_partial_w4 and changed_w4_symbols:
+            div_proj = _merge_w4_detail_incremental(
+                "symbol_details/dividend", div_proj, changed_w4_symbols
+            )
+        if not div_proj.is_empty() or emit_empty_hist or emit_partial_w4:
+            payloads["symbol_details/dividend"] = div_proj
+
+        fe_rows = build_forecast_express_history_panel(
+            fc_for_det, ex_for_det, as_of_date=as_of_date
         )
-
-    div_proj = _build_dividend_projection(dividend_df, as_of_date=as_of_date)
-    if not div_proj.is_empty() or emit_empty_hist:
-        payloads["symbol_details/dividend"] = div_proj
-
-    # P0-20：保留全历史预告/快报修订版本，不在物化期按最终日压平或写死 is_preferred_for_summary
-    fe_rows = build_forecast_express_history_panel(
-        forecast_df, express_df, as_of_date=as_of_date
-    )
-    fe_proj = (
-        sanitize_df(
-            pl.DataFrame(fe_rows, infer_schema_length=None),
-            "symbol_details/forecast_express",
+        fe_proj = (
+            sanitize_df(
+                pl.DataFrame(fe_rows, infer_schema_length=None),
+                "symbol_details/forecast_express",
+            )
+            if fe_rows
+            else create_empty_polars_df("symbol_details/forecast_express")
         )
-        if fe_rows
-        else create_empty_polars_df("symbol_details/forecast_express")
-    )
-    if not fe_proj.is_empty() or emit_empty_hist:
-        payloads["symbol_details/forecast_express"] = fe_proj
+        if emit_partial_w4 and changed_w4_symbols:
+            fe_proj = _merge_w4_detail_incremental(
+                "symbol_details/forecast_express", fe_proj, changed_w4_symbols
+            )
+        if not fe_proj.is_empty() or emit_empty_hist or emit_partial_w4:
+            payloads["symbol_details/forecast_express"] = fe_proj
 
-    for tbl, raw_df, dcol in (
-        ("symbol_details/holdernumber", holdernumber_df, "ann_date"),
-        ("symbol_details/holdertrade", holdertrade_df, "ann_date"),
-        ("symbol_details/pledge", pledge_df, "end_date"),
-        ("symbol_details/repurchase", repurchase_df, "ann_date"),
-        ("symbol_details/top10", top10_df, "ann_date"),
-    ):
-        proj = _build_simple_detail_projection(
-            raw_df, table_name=tbl, date_col=dcol, as_of_date=as_of_date
-        )
-        if not proj.is_empty() or emit_empty_hist:
-            payloads[tbl] = proj
+        for tbl, raw_df_i, dcol in (
+            ("symbol_details/holdernumber", _scope_raw(holdernumber_df), "ann_date"),
+            ("symbol_details/holdertrade", _scope_raw(holdertrade_df), "ann_date"),
+            ("symbol_details/pledge", _scope_raw(pledge_df), "end_date"),
+            ("symbol_details/repurchase", _scope_raw(repurchase_df), "ann_date"),
+            ("symbol_details/top10", _scope_raw(top10_df), "ann_date"),
+        ):
+            proj = _build_simple_detail_projection(
+                raw_df_i, table_name=tbl, date_col=dcol, as_of_date=as_of_date
+            )
+            if emit_partial_w4 and changed_w4_symbols:
+                proj = _merge_w4_detail_incremental(tbl, proj, changed_w4_symbols)
+            if not proj.is_empty() or emit_empty_hist or emit_partial_w4:
+                payloads[tbl] = proj
 
-    # 7. 回填 target_cross_section_df（严格按每个 trade_date 当日 PIT 评估，零未来泄露）
+    # 7. 回填 target_cross_section_df（严格按每个 trade_date 当日 PIT 评估 + 废 coalesce）
     cs_out = _backfill_cross_section_m4_columns(
         target_cs_df=target_cross_section_df,
         extended_cs_df=extended_cs_df,
@@ -691,6 +1156,7 @@ def materialize_m4_domain(
         top_inst_missing_dates=top_inst_missing_dates,
         ready_map=ready_map,
         ready_dates_by_source=ready_dates_by_source,
+        failed_dates_by_source=failed_by_src,
     )
     return cs_out, payloads
 
@@ -721,37 +1187,173 @@ def _backfill_cross_section_m4_columns(
     top_inst_missing_dates: set[date] | None,
     ready_map: dict[str, bool],
     ready_dates_by_source: dict[str, set[date]] | None = None,
+    failed_dates_by_source: dict[str, set[date]] | None = None,
 ) -> pl.DataFrame:
-    """逐日严格 PIT 回填 daily_cross_section 的资金流、财务三维与五灯三正向掩码。"""
+    """逐日严格 PIT 回填 daily_cross_section 的资金流、5/20日滚动资金比、两融净买比、财务三维与五灯三正向掩码。"""
     if target_cs_df.is_empty():
         return target_cs_df
 
-    cs = target_cs_df.with_columns(pl.col("ts_code").cast(pl.String))
+    cs = target_cs_df.with_columns(
+        [
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("ts_code").cast(pl.String),
+        ]
+    )
+    failed_map = failed_dates_by_source or {}
+    mf_failed_list = sorted(failed_map.get("moneyflow", set()))
+    md_failed_list = sorted(failed_map.get("margin_detail", set()))
+    keep_mf_expr = (
+        pl.col("trade_date").is_in(mf_failed_list) if mf_failed_list else pl.lit(False)
+    )
+    keep_md_expr = (
+        pl.col("trade_date").is_in(md_failed_list) if md_failed_list else pl.lit(False)
+    )
 
-    # 7.1 资金流列回填（按 (trade_date, ts_code) 精确左连接，无未来信息）
+    # 7.1 资金流、5/20 会话滚动资金比与两融净买比回填（严格按来源状态覆盖，彻底废除 pl.coalesce 留旧值）
+    roll_flow_df = _compute_rolling_flow_df(
+        mf_margin_df,
+        daily_df,
+        full_sse_open_dates if full_sse_open_dates else open_dates,
+    )
+
     if not mf_margin_df.is_empty():
         mf_cols = mf_margin_df.select(
             [
-                pl.col("trade_date"),
+                pl.col("trade_date").cast(pl.Date),
                 pl.col("ts_code").cast(pl.String),
-                pl.col("moneyflow_net_yuan").alias("_mf_net"),
-                pl.col("moneyflow_net_ratio").alias("_mf_ratio"),
+                pl.col("moneyflow_net_yuan").cast(pl.Float64).alias("_mf_net"),
+                pl.col("moneyflow_net_ratio").cast(pl.Float64).alias("_mf_ratio"),
+                pl.col("rzmre").cast(pl.Float64).alias("_rzmre"),
+                pl.col("rzche").cast(pl.Float64).alias("_rzche"),
+                (
+                    pl.col("rzye").is_not_null()
+                    | pl.col("rzmre").is_not_null()
+                    | pl.col("rzche").is_not_null()
+                    | pl.col("rqye").is_not_null()
+                    | pl.col("rzrqye").is_not_null()
+                ).alias("_in_margin_row"),
+            ]
+        ).unique(subset=["trade_date", "ts_code"], keep="last")
+        cs = cs.join(mf_cols, on=["trade_date", "ts_code"], how="left")
+    else:
+        cs = cs.with_columns(
+            [
+                pl.lit(None, dtype=pl.Float64).alias("_mf_net"),
+                pl.lit(None, dtype=pl.Float64).alias("_mf_ratio"),
+                pl.lit(None, dtype=pl.Float64).alias("_rzmre"),
+                pl.lit(None, dtype=pl.Float64).alias("_rzche"),
+                pl.lit(False, dtype=pl.Boolean).alias("_in_margin_row"),
             ]
         )
-        cs = (
-            cs.join(mf_cols, on=["trade_date", "ts_code"], how="left")
-            .with_columns(
-                [
-                    pl.coalesce(["_mf_net", "moneyflow_net_yuan"]).alias(
-                        "moneyflow_net_yuan"
-                    ),
-                    pl.coalesce(["_mf_ratio", "moneyflow_net_ratio"]).alias(
-                        "moneyflow_net_ratio"
-                    ),
-                ]
-            )
-            .drop(["_mf_net", "_mf_ratio"])
+
+    if not roll_flow_df.is_empty():
+        cs = cs.join(
+            roll_flow_df.rename({"flow_5d_ratio": "_f5_r", "flow_20d_ratio": "_f20_r"}),
+            on=["trade_date", "ts_code"],
+            how="left",
         )
+    else:
+        cs = cs.with_columns(
+            [
+                pl.lit(None, dtype=pl.Float64).alias("_f5_r"),
+                pl.lit(None, dtype=pl.Float64).alias("_f20_r"),
+            ]
+        )
+
+    # W3 margin_detail 就绪日期（用于区分非两融标 False vs W3 未就绪 NULL）
+    if ready_dates_by_source is not None and "margin_detail" in ready_dates_by_source:
+        w3_ready_list = sorted(ready_dates_by_source["margin_detail"])
+    elif not mf_margin_df.is_empty():
+        md_days = (
+            mf_margin_df.filter(
+                pl.col("rzye").is_not_null()
+                | pl.col("rzmre").is_not_null()
+                | pl.col("rzche").is_not_null()
+            )["trade_date"]
+            .unique()
+            .to_list()
+        )
+        w3_ready_list = sorted(d for d in md_days if isinstance(d, date))
+    else:
+        w3_ready_list = []
+
+    w3_ready_expr = (
+        pl.col("trade_date").is_in(w3_ready_list) if w3_ready_list else pl.lit(False)
+    )
+    circ_mv_expr = (
+        pl.col("circ_mv").cast(pl.Float64)
+        if "circ_mv" in cs.columns
+        else pl.lit(None, dtype=pl.Float64)
+    )
+    new_margin_ratio = (
+        pl.when(
+            pl.col("_rzmre").is_not_null()
+            & pl.col("_rzmre").is_finite()
+            & pl.col("_rzche").is_not_null()
+            & pl.col("_rzche").is_finite()
+            & circ_mv_expr.is_not_null()
+            & circ_mv_expr.is_finite()
+            & (circ_mv_expr > 0.0)
+        )
+        .then((pl.col("_rzmre") - pl.col("_rzche")) / circ_mv_expr)
+        .otherwise(None)
+    )
+    new_is_margin = (
+        pl.when(w3_ready_expr)
+        .then(pl.col("_in_margin_row").fill_null(False))
+        .otherwise(None)
+    )
+
+    # 若父列不存在先补齐占位再按状态条件覆盖（杜绝无脑 coalesce 残留撤回旧值）
+    for c_name, c_dtype in (
+        ("moneyflow_net_yuan", pl.Float64),
+        ("moneyflow_net_ratio", pl.Float64),
+        ("flow_5d_ratio", pl.Float64),
+        ("flow_20d_ratio", pl.Float64),
+        ("margin_net_buy_ratio", pl.Float64),
+        ("is_margin_eligible", pl.Boolean),
+    ):
+        if c_name not in cs.columns:
+            cs = cs.with_columns(pl.lit(None, dtype=c_dtype).alias(c_name))
+
+    cs = cs.with_columns(
+        [
+            pl.when(keep_mf_expr)
+            .then(pl.col("moneyflow_net_yuan"))
+            .otherwise(pl.col("_mf_net"))
+            .alias("moneyflow_net_yuan"),
+            pl.when(keep_mf_expr)
+            .then(pl.col("moneyflow_net_ratio"))
+            .otherwise(pl.col("_mf_ratio"))
+            .alias("moneyflow_net_ratio"),
+            pl.when(keep_mf_expr)
+            .then(pl.col("flow_5d_ratio"))
+            .otherwise(pl.col("_f5_r"))
+            .alias("flow_5d_ratio"),
+            pl.when(keep_mf_expr)
+            .then(pl.col("flow_20d_ratio"))
+            .otherwise(pl.col("_f20_r"))
+            .alias("flow_20d_ratio"),
+            pl.when(keep_md_expr)
+            .then(pl.col("margin_net_buy_ratio"))
+            .otherwise(new_margin_ratio)
+            .alias("margin_net_buy_ratio"),
+            pl.when(keep_md_expr)
+            .then(pl.col("is_margin_eligible"))
+            .otherwise(new_is_margin)
+            .alias("is_margin_eligible"),
+        ]
+    ).drop(
+        [
+            "_mf_net",
+            "_mf_ratio",
+            "_rzmre",
+            "_rzche",
+            "_in_margin_row",
+            "_f5_r",
+            "_f20_r",
+        ]
+    )
 
     # 7.2 预分组筹码/大宗/行情/股本，按目标日 td 逐日严格 PIT 评估五灯三正向与 F-Score/SUE/Sloan
     has_fin = any(
@@ -1234,19 +1836,14 @@ def _backfill_cross_section_m4_columns(
         cs.join(bf_df, on=["trade_date", "ts_code"], how="left")
         .with_columns(
             [
-                pl.coalesce(["_f_score", "f_score"]).alias("f_score"),
-                pl.coalesce(["_sue", "sue"]).alias("sue"),
-                pl.coalesce(["_sloan_accrual", "sloan_accrual"]).alias("sloan_accrual"),
-                pl.coalesce(["_risk_flags", "risk_flags"]).alias("risk_flags"),
-                pl.coalesce(["_risk_valid_mask", "risk_valid_mask"]).alias(
-                    "risk_valid_mask"
-                ),
-                pl.coalesce(["_positive_flags", "positive_flags"]).alias(
-                    "positive_flags"
-                ),
-                pl.coalesce(["_positive_valid_mask", "positive_valid_mask"]).alias(
-                    "positive_valid_mask"
-                ),
+                # 目标日已逐日全员重算，直接覆盖彻底废除 pl.coalesce 留旧值（撤回/失效立清）
+                pl.col("_f_score").alias("f_score"),
+                pl.col("_sue").alias("sue"),
+                pl.col("_sloan_accrual").alias("sloan_accrual"),
+                pl.col("_risk_flags").alias("risk_flags"),
+                pl.col("_risk_valid_mask").alias("risk_valid_mask"),
+                pl.col("_positive_flags").alias("positive_flags"),
+                pl.col("_positive_valid_mask").alias("positive_valid_mask"),
             ]
         )
         .drop(

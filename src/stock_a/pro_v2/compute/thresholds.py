@@ -1,6 +1,7 @@
-"""Pro V2 冻结金融业务阈值、窗口天数、展示上限与状态关键词单一真相配置表。
+"""Pro V2（V3.2 现代架构）冻结金融业务阈值、窗口天数、评分权重与状态关键词单一真相配置表。
 
-全部跨模块或单模块业务阈值、自然日/会话窗口、终止/撤回关键词统一收口于此，
+全部跨模块或单模块业务阈值、自然日/会话窗口、评分预设权重、未知扣分、RRG 参数、
+K 线按需结构注解参数、观察池退出优先级与终止/撤回关键词统一收口于此，
 业务引擎与查询层严禁在函数体内散落写死魔法数字或重复定义同一阈值。
 """
 
@@ -51,13 +52,15 @@ THERMOMETER_PRESSURE_MIN_COVERAGE_NUM: int = 4
 THERMOMETER_PRESSURE_MIN_COVERAGE_DEN: int = 5  # >= 0.80
 THERMOMETER_PRESSURE_HIGH: float = 0.05
 THERMOMETER_PRESSURE_ELEVATED: float = 0.01
+THERMOMETER_BREADTH_STRONG: Fraction = Fraction(1, 20)  # >= 0.05
+THERMOMETER_BREADTH_WEAK: Fraction = Fraction(-1, 20)  # <= -0.05
+THERMOMETER_PARTICIPATION_EXPANDING: Fraction = Fraction(6, 5)  # >= 1.20
+THERMOMETER_PARTICIPATION_THIN: Fraction = Fraction(4, 5)  # < 0.80
 
-# ---------- Core / Profile 基础初筛与价格损伤阈值 ----------
-CORE_PRICE_DAMAGE_ATR_MULT: float = 0.5
-CORE_SEED_MIN_RPS20: float = 70.0
-CORE_SEED_MIN_LIQUIDITY_MEAN20_YUAN: float = 20_000_000.0
-CORE_SEED_MAX_BIAS20_ATR: float = 3.0
+# ---------- Core 原子量价与相对市场阈值 ----------
 CORE_REL_MARKET_MAX_MISSING_RATIO: float = 0.20
+PRICE_BIAS20_ATR_MIN_RATIO: float = 1e-6
+PRICE_POS60_MIN_RANGE_RATIO: float = 1e-9
 
 # ---------- 涨跌停制度、新股保护与前置形态阈值 ----------
 LIMIT_IPO_NO_LIMIT_SESSIONS: int = 5
@@ -71,78 +74,164 @@ LIMIT_SENTINEL_RATIO_CAP: float = 3.0
 LIMIT_DELISTING_RATIO_UP_CAP: float = 1.50
 LIMIT_DELISTING_RATIO_DOWN_FLOOR: float = 0.50
 
-# ---------- 申万行业 Native / R03 Rotation 状态机阈值 ----------
+# ---------- 申万 PIT 行业覆盖门禁、自定义 RRG 与主线双轨得分阈值 ----------
 SECTOR_MIN_MEMBER_COUNT: int = 5
 SECTOR_MIN_COVERAGE_NUM: int = 4
-SECTOR_MIN_COVERAGE_DEN: int = 5
-SECTOR_WILSON_Z_STR: str = "1.96"
-SECTOR_WILSON_THRESHOLD_STR: str = "0.05"
-SECTOR_R03_MAX_SUSPENSION_QUOTE_AGE: int = 20
-SECTOR_DQ5_LOOKBACK_SESSIONS: int = 3
-SECTOR_PREWATCH_MIN_DQ5: float = 3.0
-SECTOR_WARM_MIN_RS5_PCT: float = 60.0
-SECTOR_WARM_MIN_RS20_PCT: float = 50.0
-SECTOR_WARM_MIN_BREADTH: float = 0.50
-SECTOR_WARM_MIN_MA20_WIDTH: float = 0.50
-SECTOR_CONFIRMED_MIN_RS5_PCT: float = 70.0
-SECTOR_CONFIRMED_MIN_RS20_PCT: float = 60.0
-SECTOR_CONFIRMED_MIN_BREADTH: float = 0.55
-SECTOR_CONFIRMED_MIN_MA20_WIDTH: float = 0.55
-SECTOR_CONFIRMED_MAX_TOP1: float = 0.50
-SECTOR_PULSE_MIN_DQ5: float = 10.0
-SECTOR_PULSE_MIN_BD1: float = 0.05
-SECTOR_STRONG_RPS20_THRESHOLD: float = 80.0
-SECTOR_EARLY_FAIL_MAX_BD1: float = -0.05
-SECTOR_ACCEPTED_MIN_BD1: float = -0.05
-SECTOR_EARLY_MAX_TOP1: float = 1.0 / 3.0
-SECTOR_DIFFUSION_MAX_TOP1: float = 0.50
+SECTOR_MIN_COVERAGE_DEN: int = 5  # (active + suspended) / member >= 0.80
+SECTOR_MIN_ACTIVE_NUM: int = 1
+SECTOR_MIN_ACTIVE_DEN: int = 2  # active / member >= 0.50
+SECTOR_MONEYFLOW_MIN_COVERAGE: float = 0.80
 
-# ---------- Core Profile（压缩/均线/延伸四档）冻结阈值 ----------
-PROFILE_EXT_EXTREME_BIAS20_ATR: Fraction = Fraction(4, 1)
-PROFILE_EXT_HIGH_BIAS20_ATR: Fraction = Fraction(3, 1)
-PROFILE_EXT_MEDIUM_BIAS20_ATR: Fraction = Fraction(2, 1)
-PROFILE_EXT_STALL_ATR_MULT: Fraction = Fraction(3, 1)
-PROFILE_EXT_STALL_AMR20_MIN: Fraction = Fraction(2, 1)
-PROFILE_COMP_EXPANDING_EXTREME_RATIO: Fraction = Fraction(3, 2)  # 1.5
-PROFILE_COMP_EXPANDING_RATIO: Fraction = Fraction(11, 10)  # 1.1
-PROFILE_COMP_STRONG_RANGE_MAX: Fraction = Fraction(7, 20)  # 0.35
-PROFILE_COMP_STRONG_ATR_VOL_MAX: Fraction = Fraction(7, 10)  # 0.70
-PROFILE_COMP_STRONG_AMR20_MAX: Fraction = Fraction(4, 5)  # 0.80
-PROFILE_COMP_RANGE_MAX: Fraction = Fraction(3, 5)  # 0.60
-PROFILE_COMP_ATR_VOL_MAX: Fraction = Fraction(9, 10)  # 0.90
-PROFILE_SEED_MAX_BIAS20_ATR: Fraction = Fraction(3, 1)
-PROFILE_SEED_S1_MIN_RPS5_D3: Fraction = Fraction(3, 1)
-PROFILE_SEED_S2_MIN_RPS5_D3: Fraction = Fraction(10, 1)
-PROFILE_ACTIVE_EMERGENCE_MIN_RPS5_D3: Fraction = Fraction(10, 1)
+RRG_EMA_SHORT: int = 10
+RRG_EMA_LONG: int = 60
+RRG_MOM_LAG: int = 10
+RRG_MOM_SMOOTH: int = 5
+RRG_MIN_QUALIFIED_OBS_RAW: int = 60  # 第 60 个合格观察首出 rs_raw
+RRG_MIN_QUALIFIED_OBS_MOM_LAG: int = 70  # 第 70 个合格观察首出 M_raw
+RRG_MIN_QUALIFIED_OBS_FULL: int = 74  # 第 74 个合格观察首出平滑 rs_momentum_raw
+RRG_MAX_GAP_SESSIONS: int = 5  # 连续超过 5 个官方交易日不合格则断段重置
+RRG_MIN_SECTOR_POOL: int = 5  # 同层级当日有效行业池最小家数
+RRG_MAD_SCALE: float = 1.4826
+RRG_WINSOR_SIGMA: float = 3.5
+RRG_Z_CLIP: float = 3.0
+RRG_EPS: float = 1e-12
+RRG_INIT_INDEX_VAL: float = 1000.0
+RRG_INIT_RS_VAL: float = 100.0
+RRG_CENTER_LINE: float = 100.0
+RRG_SCALE_MULT: float = 10.0
 
-# ---------- D0 四场景与公共安全门冻结精确分数阈值 ----------
-D0_LAUNCH_CLV_MIN: Fraction = Fraction(3, 5)  # 0.60
-D0_LAUNCH_AMR_MIN: Fraction = Fraction(6, 5)  # 1.20
-D0_RECOVERY_CLV_MIN: Fraction = Fraction(11, 20)  # 0.55
-D0_RECOVERY_AMR_MIN: Fraction = Fraction(21, 20)  # 1.05
-D0_RECOVERY_CLOSE_MA20_MIN: Fraction = Fraction(49, 50)  # 0.98
-D0_DAMAGE_CLOSE_MA20_MAX: Fraction = Fraction(97, 100)  # < 0.97
-D0_SEVERE_DROP_RET1_MAX: Fraction = Fraction(-2, 25)  # <= -0.08
-D0_SEVERE_DROP_FLOOR_RET1: Fraction = Fraction(-1, 25)  # -0.04（floor=-ln(0.96)）
-D0_LIQ20_THRESHOLD_CNY: Fraction = Fraction(20_000_000, 1)  # >= 20,000,000 元
-D0_PB_DRAWDOWN_MIN: Fraction = Fraction(3, 100)  # 0.03
-D0_PB_DRAWDOWN_MAX: Fraction = Fraction(12, 100)  # 0.12
-D0_PB_MA20_CONTROL_MIN: Fraction = Fraction(97, 100)  # 0.97
-D0_PB_OLS_R2_MIN: Fraction = Fraction(2, 5)  # 0.40
-D0_PB_CONTRACTION_MAX: Fraction = Fraction(17, 20)  # 0.85
-D0_PB_CLV_MIN: Fraction = Fraction(11, 20)  # 0.55
-D0_PB_MA10_TOLERANCE: Fraction = Fraction(101, 100)  # 1.01
-D0_CONT_RPS20_MIN: Fraction = Fraction(70, 1)  # 70
-D0_CONT_AMR_MIN: Fraction = Fraction(4, 5)  # 0.80
-D0_CONT_AMR_MAX: Fraction = Fraction(5, 2)  # 2.50
-D0_CONT_CLV_MIN: Fraction = Fraction(11, 20)  # 0.55
+SECTOR_PRICE_STRENGTH_WEIGHTS: tuple[float, float, float] = (0.40, 0.35, 0.25)
+SECTOR_FULL_STRENGTH_WEIGHTS: tuple[float, float, float, float] = (
+    0.40,
+    0.25,
+    0.20,
+    0.15,
+)
+SECTOR_RRG_SUB_WEIGHTS: tuple[float, float] = (0.60, 0.40)  # rs_ratio / rs_momentum
+SECTOR_BREADTH_SUB_WEIGHTS: tuple[float, float] = (0.50, 0.50)  # ma20_width / breadth
+SECTOR_ZERO_LIMIT_UP_NEUTRAL_PCT: float = 50.0
+SECTOR_TOP1_CONC_PENALTY_START: float = 0.50
+SECTOR_TOP1_CONC_PENALTY_SLOPE: float = 40.0
+SECTOR_TOP1_CONC_PENALTY_CAP: float = 20.0
 
-# ---------- D1 十类结构锚冻结精确分数阈值 ----------
-D1_BREAKOUT_CLV_MIN: Fraction = Fraction(7, 10)  # 0.70
-D1_IMPULSE_CLV_MIN: Fraction = Fraction(7, 10)  # 0.70
-D1_IMPULSE_AMR_MIN: Fraction = Fraction(6, 5)  # 1.20
-D1_RANGE_SLOPE_MAX: Fraction = Fraction(1, 10)  # 0.10
-D1_RECLAIM_CLV_MIN: Fraction = Fraction(1, 2)  # 0.50
+# ---------- 五维轻量量价风控灯阈值 ----------
+TECH_OVEREXTENDED_BIAS20_ATR: float = 3.0
+TECH_MA20_BROKEN_RATIO: float = 0.97
+TECH_SEVERE_DROP_PCT: float = -0.08
+TECH_STALL_BIAS20_ATR: float = 2.0
+TECH_STALL_AMOUNT_RATIO20: float = 2.0
+TECH_STALL_CLV_MAX: float = 0.40
+TECH_LOW_LIQUIDITY_AMOUNT_MA20: float = 20_000_000.0
+
+# ---------- 双榜分离评分、未知风险扣分表与 5 套预设矩阵 ----------
+SAFETY_BIAS20_EXCESS_START: float = 2.0
+SAFETY_BIAS20_EXCESS_SLOPE: float = 12.5
+SAFETY_BIAS20_EXCESS_CAP: float = 25.0
+SAFETY_UNKNOWN_DISCOUNT: float = 0.50
+
+# 量价五项未知/命中扣分（overextended 未知按 12.5 潜在扣分计）
+SAFETY_TECH_UNKNOWN_PENALTIES: dict[str, float] = {
+    "overextended": 12.5,
+    "ma20_broken": 15.0,
+    "severe_drop": 20.0,
+    "high_vol_stall": 12.0,
+    "low_liquidity": 15.0,
+}
+SAFETY_TECH_HIT_PENALTIES: dict[str, float] = {
+    "ma20_broken": 15.0,
+    "severe_drop": 20.0,
+    "high_vol_stall": 12.0,
+    "low_liquidity": 15.0,
+}
+# 基本面适用灯命中/未知扣分（金融业不适用 cashflow_anomaly）
+SAFETY_FUND_PENALTIES: dict[str, float] = {
+    "st_warning": 25.0,
+    "high_pledge": 18.0,
+    "heavy_reduction": 15.0,
+    "block_discount": 10.0,
+    "cashflow_anomaly": 15.0,
+}
+
+SCORE_MOMENTUM_WEIGHTS: dict[str, float] = {
+    "rps20": 0.35,
+    "rps60": 0.25,
+    "ma20_slope_atr": 0.20,
+    "sector": 0.20,
+}
+SCORE_MOMENTUM_MIN_VALID_ITEMS: int = 3
+
+SCORE_FLOW_WEIGHTS: dict[str, float] = {
+    "flow_5d_ratio": 0.40,
+    "flow_20d_ratio": 0.25,
+    "inst_net_buy_5d": 0.15,
+    "margin_net_buy_ratio": 0.10,
+    "chips_positive": 0.10,
+}
+SCORE_FLOW_5D_WINDOW: int = 5
+SCORE_FLOW_5D_MIN_VALID_DAYS: int = 4
+SCORE_FLOW_20D_WINDOW: int = 20
+SCORE_FLOW_20D_MIN_VALID_DAYS: int = 16
+SCORE_MARGIN_NON_ELIGIBLE_NEUTRAL: float = 50.0
+SCORE_POSITIVE_HIT_SCORE: float = 100.0
+SCORE_POSITIVE_MISS_SCORE: float = 50.0
+
+SCORE_FUNDAMENTAL_NON_FIN_WEIGHTS: dict[str, float] = {
+    "f_score": 0.30,
+    "sue": 0.25,
+    "sloan": 0.15,
+    "valuation": 0.20,
+    "catalyst": 0.10,
+}
+SCORE_FUNDAMENTAL_FIN_WEIGHTS: dict[str, float] = {
+    "sue": 0.45,
+    "valuation": 0.36,
+    "catalyst": 0.19,
+}
+SCORE_FUNDAMENTAL_MIN_VALID_ITEMS: int = 2
+SCORE_FUNDAMENTAL_MIN_GROUP_SIZE: int = 5
+SCORE_PERF_CATALYST_WINDOW_DAYS: int = 90  # 自然日 (T - 90, T]
+
+SCORE_PRICE_BASE_WEIGHTS: tuple[float, float] = (
+    0.65,
+    0.35,
+)  # momentum_w1 / safety_tech
+
+# 5 套风格预设四维权重（momentum / safety / flow / fundamental）
+SCORE_PRESET_WEIGHTS: dict[str, tuple[float, float, float, float]] = {
+    "BALANCED": (0.35, 0.25, 0.25, 0.15),
+    "MOMENTUM": (0.50, 0.20, 0.20, 0.10),
+    "FLOW_TREND": (0.30, 0.20, 0.40, 0.10),
+    "VALUE_QUALITY": (0.15, 0.25, 0.15, 0.45),
+    "LOW_RISK": (0.20, 0.45, 0.15, 0.20),
+}
+
+# ---------- 单股 K 线按需结构注解参数 ----------
+KLINE_ANNOT_MAX_BARS: int = 250
+KLINE_SWING_HALF_WINDOW: int = 2
+KLINE_SWING_MAX_EACH: int = 6
+KLINE_BOX_WINDOWS: tuple[int, ...] = (20, 60)
+KLINE_BOX_GUARD_ATR_MULT: float = 0.50
+KLINE_BOX_TOUCH_ATR_MULT: float = 0.10
+KLINE_GAP_LOOKBACK: int = 120
+KLINE_GAP_MAX_ITEMS: int = 4
+KLINE_GAP_REL_EPS: float = 1e-6
+KLINE_GAP_TICK_HALF_YUAN: float = 0.005
+KLINE_VOL_BAR_LOOKBACK: int = 60
+KLINE_VOL_BAR_MAX_ITEMS: int = 3
+KLINE_VOL_BAR_MIN_AMR20: float = 1.50
+KLINE_VOL_BAR_MIN_CLV: float = 0.70
+KLINE_VOL_BAR_MIN_PCT_CHG: float = 0.03
+
+# ---------- 观察池双层 10 灯位偏移与自动退出优先级 ----------
+WATCH_FUND_RISK_MASK_BITS: int = 0x1F  # bits 0-4
+WATCH_TECH_RISK_BIT_OFFSET: int = 8  # bits 8-12
+WATCH_TECH_RISK_MASK_BITS: int = 0x1F << 8
+WATCH_EXIT_PRIORITY: tuple[str, ...] = (
+    "STOP_LOSS",
+    "MAX_DRAWDOWN",
+    "MA20_BREAK",
+    "MAX_HOLD",
+)
 
 # ---------- 首页总览与雷达合同上限 ----------
 OVERVIEW_MAX_RADAR_SECTORS: int = 15

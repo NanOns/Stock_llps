@@ -316,6 +316,8 @@ def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         "job_kind_override": job_kind_override,
     }
     if sync:
+        from stock_a.pro_v2.lake.schemas import CURRENT_SCHEMA_CONTRACT_VERSION
+
         res = ctx.orchestrator.run_minimal_init(**kwargs)
         return build_v2_envelope(
             {
@@ -330,6 +332,7 @@ def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             },
             snapshot_seq=res.snapshot_seq or 0,
             trade_date=res.processed_dates[-1] if res.processed_dates else end_d,
+            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
         )
     return ctx.orchestrator.start_async(mode="INITIALIZE", kwargs=kwargs)
 

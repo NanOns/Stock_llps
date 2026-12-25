@@ -12,6 +12,8 @@ from stock_a.pro_v2.lake.schemas import (
     LAKE_TABLE_SCHEMAS,
     POSITIVE_BIT_SPEC,
     RISK_BIT_SPEC,
+    SCORE_COVERAGE_BIT_SPEC,
+    TECH_RISK_BIT_SPEC,
 )
 from stock_a.pro_v2.lake.table_registry import (
     EXTERNAL_SNAPSHOT_TABLES,
@@ -128,8 +130,9 @@ def render_latest_views_sql(snapshots_root: Path, snapshot_dir: str) -> str:
         created_views[view_name] = actual_cols
         _append_view_and_col_comments(lines, view_name, actual_cols, col_comments)
 
-    # 基于唯一位掩码字典动态展开 v_cross_section_readable
+    # 基于唯一位掩码字典动态展开 v_cross_section_readable（兼容旧 v2.7 缺列防报错）
     if "v_daily_cross_section" in created_views:
+        actual_cs_cols = set(created_views["v_daily_cross_section"])
         bit_exprs: list[str] = []
         extra_col_names: list[str] = []
         for spec in RISK_BIT_SPEC:
@@ -138,17 +141,30 @@ def render_latest_views_sql(snapshots_root: Path, snapshot_dir: str) -> str:
                 f"ELSE ((COALESCE(risk_flags, 0) & {spec.mask}) <> 0) END AS risk_{spec.key}"
             )
             extra_col_names.append(f"risk_{spec.key}")
+        if {"tech_risk_flags", "tech_risk_valid_mask"}.issubset(actual_cs_cols):
+            for spec in TECH_RISK_BIT_SPEC:
+                bit_exprs.append(
+                    f"CASE WHEN (COALESCE(tech_risk_valid_mask, 0) & {spec.mask}) = 0 THEN NULL "
+                    f"ELSE ((COALESCE(tech_risk_flags, 0) & {spec.mask}) <> 0) END AS tech_{spec.key}"
+                )
+                extra_col_names.append(f"tech_{spec.key}")
         for spec in POSITIVE_BIT_SPEC:
             bit_exprs.append(
                 f"CASE WHEN (COALESCE(positive_valid_mask, 0) & {spec.mask}) = 0 THEN NULL "
                 f"ELSE ((COALESCE(positive_flags, 0) & {spec.mask}) <> 0) END AS pos_{spec.key}"
             )
             extra_col_names.append(f"pos_{spec.key}")
+        if "score_coverage_mask" in actual_cs_cols:
+            for spec in SCORE_COVERAGE_BIT_SPEC:
+                bit_exprs.append(
+                    f"((COALESCE(score_coverage_mask, 0) & {spec.mask}) <> 0) AS cov_{spec.key}"
+                )
+                extra_col_names.append(f"cov_{spec.key}")
         extra_cols = ",\n    ".join(bit_exprs)
         lines.extend(
             [
                 "",
-                "-- 展开五维风险位掩码与三维正向催化位掩码的语义可读视图",
+                "-- 展开基本面五灯、量价五灯、三维正向催化与四维评分覆盖位掩码的语义可读视图",
                 "CREATE OR REPLACE VIEW v_cross_section_readable AS",
                 "SELECT",
                 "    *,",

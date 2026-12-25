@@ -28,10 +28,33 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fractions import Fraction
+import math
 from typing import Any
 
+import numpy as np
 import polars as pl
 
+from stock_a.pro_v2.compute._common import (
+    SwPitMembershipResult,
+    resolve_sw_pit_membership,
+)
+from stock_a.pro_v2.compute._numba_limit_core import (
+    BG_BEIJING,
+    BG_GEM,
+    BG_MAIN,
+    BG_STAR,
+    BG_UNKNOWN,
+    REASON_VOCAB,
+    REGIME_ASSESSABLE,
+    REGIME_NO_LIMIT,
+    REGIME_SUSPENDED,
+    REGIME_UNKNOWN,
+    STREAK_EXACT,
+    STREAK_LOWER_BOUND,
+    STREAK_NA_RESET,
+    STREAK_UNKNOWN,
+    evaluate_limit_and_streak_batch_nb,
+)
 from stock_a.pro_v2.compute.thresholds import (
     LIMIT_ACTIVE_OBSERVATION_SESSIONS,
     LIMIT_DELISTING_RATIO_DOWN_FLOOR,
@@ -1219,6 +1242,65 @@ def build_limit_daily_observations(
     return pl.DataFrame(obs_rows, schema=obs_schema)
 
 
+_REGIME_VOCAB: tuple[str, ...] = (
+    "UNKNOWN",
+    "ASSESSABLE",
+    "NO_LIMIT_REGIME",
+    "SUSPENDED",
+)
+_STREAK_VOCAB: tuple[str, ...] = (
+    "UNKNOWN",
+    "EXACT",
+    "LOWER_BOUND_ONLY",
+    "NA_RESET",
+)
+_BG_TO_CODE: dict[str, int] = {
+    "MAIN_BOARD": BG_MAIN,
+    "GEM": BG_GEM,
+    "STAR_BOARD": BG_STAR,
+    "BEIJING_BOARD": BG_BEIJING,
+}
+
+
+def _decode_tri_int8(arr: np.ndarray, name: str) -> pl.Series:
+    """将 -1=NULL / 0=False / 1=True 的 int8 向量零 Python 循环转为可空 Boolean Series。"""
+    s = pl.Series(name, arr, dtype=pl.Int8)
+    return (
+        pl.DataFrame({name: s})
+        .select(
+            pl.when(pl.col(name) < 0)
+            .then(None)
+            .otherwise(pl.col(name) == 1)
+            .cast(pl.Boolean)
+            .alias(name)
+        )
+        .to_series()
+    )
+
+
+def _decode_vocab(arr: np.ndarray, vocab: tuple[str, ...], name: str) -> pl.Series:
+    v_s = pl.Series("_v", list(vocab), dtype=pl.String)
+    clipped = np.clip(arr, 0, len(vocab) - 1).astype(np.uint32)
+    return v_s.gather(pl.Series(clipped)).alias(name)
+
+
+def extract_limit_daily_status(daily_limit_states_df: pl.DataFrame) -> pl.DataFrame:
+    """从全市场日级权威限价状态抽取 6 列极轻 limit_daily_status 表（对齐 V3.2 Schema）。"""
+    if daily_limit_states_df.is_empty():
+        return sanitize_df(pl.DataFrame(), "limit_daily_status")
+    sel = daily_limit_states_df.select(
+        [
+            "trade_date",
+            "ts_code",
+            "limit_regime_status",
+            "is_limit_up",
+            "is_limit_down",
+            "is_broken_limit_up",
+        ]
+    ).sort(["ts_code", "trade_date"])
+    return sanitize_df(sel, "limit_daily_status")
+
+
 def build_limit_events_and_coverage(
     *,
     price_features_df: pl.DataFrame,
@@ -1229,10 +1311,11 @@ def build_limit_events_and_coverage(
     regime_calendar: RegimeCalendarContract | None = None,
     as_of_date: date | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
-    """一次计算：
-    1. daily_limit_states_df（全股全日 up_limit/down_limit 与四态，用于回填 daily_cross_section）
-    2. limit_events_df（对齐 LAKE_TABLE_SCHEMAS['limit_events']，含涨停/跌停/炸板事件与 1..30 独立成熟收益）
-    3. limit_board_coverage_day_df（对齐 LAKE_TABLE_SCHEMAS['limit_board_coverage_day']，双 ST 覆盖表）
+    """20 核 Numba + Polars 向量化计算（彻底消除 825 万行 Python dict 与 14 列远期跨年回写）：
+
+    1. daily_limit_states_df（全股全日 up_limit/down_limit 与四态，供截面回填与 limit_daily_status 抽取）
+    2. limit_events_df（对齐 V3.2 19 列窄表 Schema，仅存涨停/跌停/炸板出生事实与事前形态）
+    3. limit_board_coverage_day_df（对齐 limit_board_coverage_day，含/不含 ST 双覆盖表）
     """
     cal = regime_calendar or _default_regime_calendar()
     sessions = _extract_open_sessions(trade_cal_df)
@@ -1255,537 +1338,527 @@ def build_limit_events_and_coverage(
                 sanitize_df(pl.DataFrame(), "limit_board_coverage_day"),
             )
         eff_as_of = eligible[-1]
-    as_of_idx = sess_idx[eff_as_of]
 
-    # 仅保留 <= eff_as_of 的行情行，严格杜绝未来泄露
-    pf_cut = price_features_df.filter(pl.col("trade_date") <= eff_as_of)
+    pf_cut = (
+        price_features_df.filter(pl.col("trade_date") <= eff_as_of)
+        .with_columns(pl.col("ts_code").cast(pl.String))
+        .sort(["ts_code", "trade_date"])
+    )
+    if pf_cut.is_empty():
+        return (
+            pl.DataFrame(schema=_DAILY_STATES_SCHEMA),
+            sanitize_df(pl.DataFrame(), "limit_events"),
+            sanitize_df(pl.DataFrame(), "limit_board_coverage_day"),
+        )
 
-    # 基础档案映射
-    basic_map: dict[str, dict[str, Any]] = {}
+    # 1) 向量化关联基础名录（板别/上市日/名录内标记）
     if not stock_basic_df.is_empty():
-        cols = [
-            c
-            for c in ("ts_code", "market", "list_date", "delist_date", "is_bj")
-            if c in stock_basic_df.columns
+        sb_rows = stock_basic_df.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("market").cast(pl.String)
+                if "market" in stock_basic_df.columns
+                else pl.lit(None, dtype=pl.String).alias("market"),
+                pl.col("list_date").cast(pl.Date)
+                if "list_date" in stock_basic_df.columns
+                else pl.lit(None, dtype=pl.Date).alias("list_date"),
+                pl.col("is_bj").cast(pl.Boolean)
+                if "is_bj" in stock_basic_df.columns
+                else pl.lit(None, dtype=pl.Boolean).alias("is_bj"),
+            ]
+        ).unique(subset=["ts_code"], keep="last")
+        sb_meta = [
+            (
+                str(r[0]),
+                resolve_board_group(str(r[0]), market=r[1], is_bj=r[3]),
+                r[2],
+                True,
+            )
+            for r in sb_rows.iter_rows()
         ]
-        for row in stock_basic_df.select(cols).iter_rows(named=True):
-            basic_map[str(row["ts_code"])] = row
+        sb_df = pl.DataFrame(
+            sb_meta,
+            schema={
+                "ts_code": pl.String,
+                "_board_group": pl.String,
+                "_list_date": pl.Date,
+                "_in_roster": pl.Boolean,
+            },
+            orient="row",
+        )
+    else:
+        sb_df = pl.DataFrame(
+            schema={
+                "ts_code": pl.String,
+                "_board_group": pl.String,
+                "_list_date": pl.Date,
+                "_in_roster": pl.Boolean,
+            }
+        )
 
-    # 截面身份/ST/行业映射
-    cs_map: dict[tuple[str, date], dict[str, Any]] = {}
+    pf_syms = pf_cut.select("ts_code").unique()
+    missing_syms = pf_syms.join(sb_df.select("ts_code"), on="ts_code", how="anti")[
+        "ts_code"
+    ].to_list()
+    if missing_syms:
+        extra_sb = pl.DataFrame(
+            [(s, resolve_board_group(s), None, False) for s in missing_syms],
+            schema=sb_df.schema,
+            orient="row",
+        )
+        sb_df = pl.concat([sb_df, extra_sb], how="vertical")
+
+    work = pf_cut.select(
+        [
+            pl.col("ts_code"),
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("bar_state").cast(pl.String),
+            pl.col("raw_open").cast(pl.Float64),
+            pl.col("raw_high").cast(pl.Float64),
+            pl.col("raw_low").cast(pl.Float64),
+            pl.col("raw_close").cast(pl.Float64),
+            (
+                pl.col("raw_pre_close").cast(pl.Float64)
+                if "raw_pre_close" in pf_cut.columns
+                else pl.lit(None, dtype=pl.Float64).alias("raw_pre_close")
+            ),
+            (
+                pl.col("hfq_close").cast(pl.Float64)
+                if "hfq_close" in pf_cut.columns
+                else pl.lit(None, dtype=pl.Float64).alias("hfq_close")
+            ),
+            (
+                pl.col("hfq_high").cast(pl.Float64)
+                if "hfq_high" in pf_cut.columns
+                else pl.lit(None, dtype=pl.Float64).alias("hfq_high")
+            ),
+            (
+                pl.col("hfq_low").cast(pl.Float64)
+                if "hfq_low" in pf_cut.columns
+                else pl.lit(None, dtype=pl.Float64).alias("hfq_low")
+            ),
+        ]
+    ).join(sb_df, on="ts_code", how="left")
+
+    # 2) 关联截面 is_st / is_delisting_period / sw_l2_code
     if cross_section_df is not None and not cross_section_df.is_empty():
-        cs_cols = [
-            c
-            for c in (
-                "ts_code",
-                "trade_date",
-                "is_st",
-                "is_research_universe",
-                "is_delisting_period",
-                "sw_l2_code",
-            )
-            if c in cross_section_df.columns
+        has_delist_col = "is_delisting_period" in cross_section_df.columns
+        cs_sel = [
+            pl.col("ts_code").cast(pl.String),
+            pl.col("trade_date").cast(pl.Date),
+            (
+                pl.col("is_st").cast(pl.Boolean)
+                if "is_st" in cross_section_df.columns
+                else pl.lit(None, dtype=pl.Boolean).alias("is_st")
+            ),
+            (
+                pl.col("is_delisting_period").cast(pl.Boolean)
+                if has_delist_col
+                else pl.lit(False, dtype=pl.Boolean).alias("is_delisting_period")
+            ),
+            (
+                pl.col("sw_l2_code").cast(pl.String)
+                if "sw_l2_code" in cross_section_df.columns
+                else pl.lit(None, dtype=pl.String).alias("sw_l2_code")
+            ),
+            pl.lit(True).alias("_has_cs_row"),
         ]
-        for row in (
+        cs_sub = (
             cross_section_df.filter(pl.col("trade_date") <= eff_as_of)
-            .select(cs_cols)
-            .iter_rows(named=True)
-        ):
-            cs_map[(str(row["ts_code"]), row["trade_date"])] = row
+            .select(cs_sel)
+            .unique(subset=["ts_code", "trade_date"], keep="last")
+        )
+        work = work.join(cs_sub, on=["ts_code", "trade_date"], how="left")
+        work = work.with_columns(
+            pl.when(pl.col("_has_cs_row").is_null())
+            .then(pl.lit(False))
+            .otherwise(pl.col("is_delisting_period"))
+            .alias("is_delisting_period")
+        ).drop("_has_cs_row")
+    else:
+        work = work.with_columns(
+            [
+                pl.lit(None, dtype=pl.Boolean).alias("is_st"),
+                pl.lit(False, dtype=pl.Boolean).alias("is_delisting_period"),
+                pl.lit(None, dtype=pl.String).alias("sw_l2_code"),
+            ]
+        )
 
-    # 权威 stk_limit 映射
-    stk_map: dict[tuple[str, date], dict[str, Any]] = {}
+    # 3) 关联权威 stk_limit
     if stk_limit_df is not None and not stk_limit_df.is_empty():
-        sl_cols = [
-            c
-            for c in ("ts_code", "trade_date", "up_limit", "down_limit", "pre_close")
-            if c in stk_limit_df.columns
-        ]
-        for row in (
+        sl_sub = (
             stk_limit_df.filter(pl.col("trade_date") <= eff_as_of)
-            .select(sl_cols)
-            .iter_rows(named=True)
-        ):
-            stk_map[(str(row["ts_code"]), row["trade_date"])] = row
-
-    # 按证券组织行
-    rows_by_sym: dict[str, dict[date, dict[str, Any]]] = defaultdict(dict)
-    pf_cols = [
-        c
-        for c in (
-            "ts_code",
-            "trade_date",
-            "bar_state",
-            "raw_open",
-            "raw_high",
-            "raw_low",
-            "raw_close",
-            "raw_pre_close",
-            "hfq_close",
-            "hfq_high",
-            "hfq_low",
+            .select(
+                [
+                    pl.col("ts_code").cast(pl.String),
+                    pl.col("trade_date").cast(pl.Date),
+                    pl.col("up_limit").cast(pl.Float64).alias("_auth_up"),
+                    pl.col("down_limit").cast(pl.Float64).alias("_auth_dn"),
+                    (
+                        pl.col("pre_close").cast(pl.Float64).alias("_auth_pre")
+                        if "pre_close" in stk_limit_df.columns
+                        else pl.lit(None, dtype=pl.Float64).alias("_auth_pre")
+                    ),
+                ]
+            )
+            .unique(subset=["ts_code", "trade_date"], keep="last")
         )
-        if c in pf_cut.columns
-    ]
-    for row in pf_cut.select(pf_cols).iter_rows(named=True):
-        rows_by_sym[str(row["ts_code"])][row["trade_date"]] = row
+        work = work.join(sl_sub, on=["ts_code", "trade_date"], how="left")
+    else:
+        work = work.with_columns(
+            [
+                pl.lit(None, dtype=pl.Float64).alias("_auth_up"),
+                pl.lit(None, dtype=pl.Float64).alias("_auth_dn"),
+                pl.lit(None, dtype=pl.Float64).alias("_auth_pre"),
+            ]
+        )
 
-    # 计算每只股票的上市会话序号辅助
-    evals_by_sym: dict[str, dict[date, LimitStateEvaluation]] = {}
-    streaks_by_sym: dict[str, dict[date, tuple[int | None, str]]] = {}
+    # 4) 关联官方会话索引，准备 20 核 Numba 数组
+    sess_df = pl.DataFrame(
+        {
+            "trade_date": sessions,
+            "_sess_idx": np.arange(len(sessions), dtype=np.int32),
+        },
+        schema={"trade_date": pl.Date, "_sess_idx": pl.Int32},
+    )
+    work = work.join(sess_df, on="trade_date", how="left").sort(
+        ["ts_code", "trade_date"]
+    )
+    n = work.height
+    ts_str = work["ts_code"].cast(pl.String)
+    starts = np.flatnonzero(
+        (ts_str != ts_str.shift(1)).fill_null(True).to_numpy()
+    ).astype(np.int64, copy=False)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = n
 
-    daily_state_records: list[dict[str, Any]] = []
-    event_records: list[dict[str, Any]] = []
+    sym_first = work.gather(starts.tolist()).select(
+        ["ts_code", "_board_group", "_list_date"]
+    )
+    n_syms = starts.shape[0]
+    sym_bg = np.zeros(n_syms, dtype=np.int8)
+    sym_list_ord = np.full(n_syms, -1, dtype=np.int32)
+    sym_list_sidx = np.full(n_syms, -1, dtype=np.int32)
+    sess_ords = np.array([d.toordinal() for d in sessions], dtype=np.int32)
+    for g, (_, bg_s, l_dt) in enumerate(sym_first.iter_rows()):
+        sym_bg[g] = _BG_TO_CODE.get(str(bg_s or ""), BG_UNKNOWN)
+        if isinstance(l_dt, date):
+            lo = l_dt.toordinal()
+            sym_list_ord[g] = lo
+            pos = int(np.searchsorted(sess_ords, lo, side="left"))
+            if pos < len(sessions):
+                sym_list_sidx[g] = pos
 
-    # 双 ST 覆盖表按 (trade_date, board_group) 聚合桶
-    cov_buckets: dict[tuple[date, str], dict[str, int]] = defaultdict(
-        lambda: {
-            "n_total": 0,
-            "k_limit_up": 0,
-            "n_total_ex_st": 0,
-            "k_limit_up_ex_st": 0,
-            "st_limit_up_count": 0,
-            "excluded_st": 0,
-            "touched_not_closed": 0,
-            "limit_data_missing": 0,
-            "unknown_outside_roster": 0,
-        }
+    td_ords = np.ascontiguousarray(
+        work["trade_date"].to_physical().cast(pl.Int64).to_numpy() + 719163,
+        dtype=np.int32,
+    )
+    td_sidx = np.ascontiguousarray(
+        work["_sess_idx"].fill_null(-1).to_numpy(), dtype=np.int32
+    )
+    bar_codes = np.ascontiguousarray(
+        work.select(
+            pl.when(pl.col("bar_state") == "ACTUAL")
+            .then(pl.lit(1, dtype=pl.Int8))
+            .when(pl.col("bar_state") == "SUSPENDED")
+            .then(pl.lit(2, dtype=pl.Int8))
+            .when(pl.col("bar_state") == "PRE_LISTING")
+            .then(pl.lit(3, dtype=pl.Int8))
+            .when(pl.col("bar_state") == "POST_DELISTING")
+            .then(pl.lit(4, dtype=pl.Int8))
+            .otherwise(pl.lit(0, dtype=pl.Int8))
+        )
+        .to_series()
+        .to_numpy(),
+        dtype=np.int8,
+    )
+    is_st_codes = np.ascontiguousarray(
+        work.select(
+            pl.when(pl.col("is_st").is_null())
+            .then(pl.lit(-1, dtype=pl.Int8))
+            .when(pl.col("is_st") == True)  # noqa: E712
+            .then(pl.lit(1, dtype=pl.Int8))
+            .otherwise(pl.lit(0, dtype=pl.Int8))
+        )
+        .to_series()
+        .to_numpy(),
+        dtype=np.int8,
+    )
+    is_delist_codes = np.ascontiguousarray(
+        work.select(
+            pl.when(pl.col("is_delisting_period").is_null())
+            .then(pl.lit(-1, dtype=pl.Int8))
+            .when(pl.col("is_delisting_period") == True)  # noqa: E712
+            .then(pl.lit(1, dtype=pl.Int8))
+            .otherwise(pl.lit(0, dtype=pl.Int8))
+        )
+        .to_series()
+        .to_numpy(),
+        dtype=np.int8,
     )
 
-    present_dates = sorted(set(pf_cut["trade_date"].drop_nulls().to_list()))
-    active_sessions = [d for d in sessions if present_dates[0] <= d <= eff_as_of]
-
-    for sym, sym_rows in sorted(rows_by_sym.items()):
-        basic = basic_map.get(sym)
-        in_roster = basic is not None
-        board_group = resolve_board_group(
-            sym,
-            market=basic.get("market") if basic else None,
-            is_bj=basic.get("is_bj") if basic else None,
+    def _f64(col: str) -> np.ndarray:
+        return np.ascontiguousarray(
+            work[col].cast(pl.Float64).fill_null(np.nan).to_numpy(), dtype=np.float64
         )
-        list_dt = basic.get("list_date") if basic else None
-        list_idx = sess_idx.get(list_dt) if list_dt is not None else None
-        if list_dt is not None and list_idx is None:
-            # list_date 可能是非交易日或早于日历起点：找第一个 >= list_date 的官方会话
-            for i_s, s_d in enumerate(sessions):
-                if s_d >= list_dt:
-                    list_idx = i_s
-                    break
 
-        sym_evals: dict[date, LimitStateEvaluation] = {}
-        for td in active_sessions:
-            r = sym_rows.get(td)
-            if r is None:
-                continue
-            cs = cs_map.get((sym, td))
-            sl = stk_map.get((sym, td))
-            # 严格保留 UNKNOWN（None）：缺截面行或缺 is_st 时严禁静默默认 False
-            is_st_val = cs.get("is_st") if cs is not None else None
-            if cs is not None and "is_delisting_period" in cs:
-                is_delist_p: bool | None = (
-                    None
-                    if cs["is_delisting_period"] is None
-                    else bool(cs["is_delisting_period"])
+    present_min_date = work["trade_date"].min()
+    active_first_sidx = sess_idx.get(present_min_date, 0)
+
+    (
+        reg_arr,
+        rsn_arr,
+        up_arr,
+        dn_arr,
+        lpct_arr,
+        lu_arr,
+        ld_arr,
+        touched_arr,
+        broken_arr,
+        one_w_arr,
+        anom_arr,
+        sdays_arr,
+        sst_arr,
+    ) = evaluate_limit_and_streak_batch_nb(
+        starts,
+        ends,
+        td_ords,
+        td_sidx,
+        sym_bg,
+        sym_list_ord,
+        sym_list_sidx,
+        bar_codes,
+        is_st_codes,
+        is_delist_codes,
+        _f64("raw_open"),
+        _f64("raw_high"),
+        _f64("raw_low"),
+        _f64("raw_close"),
+        _f64("raw_pre_close"),
+        _f64("_auth_up"),
+        _f64("_auth_dn"),
+        _f64("_auth_pre"),
+        sessions[0].toordinal(),
+        int(active_first_sidx),
+        cal.star_board_effective.toordinal(),
+        cal.gem_registration_effective.toordinal(),
+        cal.registration_main_board_effective.toordinal(),
+        cal.st_limit_10pct_effective.toordinal(),
+    )
+
+    sdays_series = (
+        pl.DataFrame({"sd": pl.Series(sdays_arr, dtype=pl.Int32)})
+        .select(
+            pl.when(pl.col("sd") < 0)
+            .then(None)
+            .otherwise(pl.col("sd"))
+            .alias("streak_days")
+        )
+        .to_series()
+    )
+
+    enriched = work.with_columns(
+        [
+            pl.col("_board_group").alias("board_group"),
+            _decode_vocab(reg_arr, _REGIME_VOCAB, "limit_regime_status"),
+            _decode_vocab(rsn_arr, REASON_VOCAB, "limit_reason"),
+            pl.Series("up_limit", up_arr, dtype=pl.Float64).fill_nan(None),
+            pl.Series("down_limit", dn_arr, dtype=pl.Float64).fill_nan(None),
+            pl.Series("limit_pct", lpct_arr, dtype=pl.Float64).fill_nan(None),
+            _decode_tri_int8(lu_arr, "is_limit_up"),
+            _decode_tri_int8(ld_arr, "is_limit_down"),
+            _decode_tri_int8(touched_arr, "touched_limit_up"),
+            _decode_tri_int8(broken_arr, "is_broken_limit_up"),
+            _decode_tri_int8(one_w_arr, "is_one_word_up"),
+            pl.Series("_is_anomaly", anom_arr == 1, dtype=pl.Boolean),
+            sdays_series,
+            _decode_vocab(sst_arr, _STREAK_VOCAB, "streak_status"),
+        ]
+    )
+
+    daily_states_df = enriched.select(list(_DAILY_STATES_SCHEMA.keys()))
+
+    # 5) 向量化聚合双 ST 覆盖表 limit_board_coverage_day
+    present_dates = sorted(enriched["trade_date"].unique().to_list())
+    cov_grid = pl.DataFrame(
+        [(d, b) for d in present_dates for b in TARGET_BOARDS],
+        schema={"trade_date": pl.Date, "board_group": pl.String},
+        orient="row",
+    )
+    target_rows = enriched.filter(pl.col("board_group").is_in(list(TARGET_BOARDS)))
+    outside_agg = (
+        target_rows.filter(~pl.col("_in_roster"))
+        .group_by(["trade_date", "board_group"])
+        .agg(pl.len().cast(pl.Int32).alias("unknown_outside_roster"))
+    )
+    roster_active = target_rows.filter(
+        pl.col("_in_roster")
+        & ~pl.col("bar_state").is_in(["PRE_LISTING", "POST_DELISTING"])
+        & (pl.col("is_delisting_period") != True)  # noqa: E712
+    )
+    is_ass = pl.col("limit_regime_status") == "ASSESSABLE"
+    is_lu_e = pl.col("is_limit_up") == True  # noqa: E712
+    is_st_e = pl.col("is_st") == True  # noqa: E712
+    is_brk_e = pl.col("is_broken_limit_up") == True  # noqa: E712
+    roster_agg = roster_active.group_by(["trade_date", "board_group"]).agg(
+        [
+            is_ass.sum().cast(pl.Int32).alias("n_total"),
+            (is_ass & is_lu_e).sum().cast(pl.Int32).alias("k_limit_up"),
+            (is_ass & ~is_st_e).sum().cast(pl.Int32).alias("n_total_ex_st"),
+            (is_ass & ~is_st_e & is_lu_e)
+            .sum()
+            .cast(pl.Int32)
+            .alias("k_limit_up_ex_st"),
+            (is_ass & is_st_e & is_lu_e)
+            .sum()
+            .cast(pl.Int32)
+            .alias("st_limit_up_count"),
+            (is_ass & is_st_e).sum().cast(pl.Int32).alias("excluded_st"),
+            (is_ass & is_brk_e).sum().cast(pl.Int32).alias("touched_not_closed"),
+            (pl.col("limit_regime_status") == "UNKNOWN")
+            .sum()
+            .cast(pl.Int32)
+            .alias("limit_data_missing"),
+        ]
+    )
+    cov_joined = (
+        cov_grid.join(roster_agg, on=["trade_date", "board_group"], how="left")
+        .join(outside_agg, on=["trade_date", "board_group"], how="left")
+        .with_columns(
+            [
+                pl.col(c).fill_null(0).cast(pl.Int32)
+                for c in (
+                    "n_total",
+                    "k_limit_up",
+                    "n_total_ex_st",
+                    "k_limit_up_ex_st",
+                    "st_limit_up_count",
+                    "excluded_st",
+                    "touched_not_closed",
+                    "limit_data_missing",
+                    "unknown_outside_roster",
                 )
-            else:
-                is_delist_p = False
-            td_idx = sess_idx.get(td)
-            ordinal: int | None = None
-            if (
-                list_dt is not None
-                and list_dt >= sessions[0]
-                and list_idx is not None
-                and td_idx is not None
-                and td >= list_dt
-            ):
-                # 严禁在 list_dt < sessions[0] 时强赋 999 绕过前 5 日保护；交由 resolve_regime_limit_pct 自然日边界裁决
-                ordinal = td_idx - list_idx + 1
-
-            ev = evaluate_limit_state_row(
-                ts_code=sym,
-                trade_date=td,
-                board_group=board_group,
-                bar_state=r.get("bar_state"),
-                is_st=is_st_val,
-                is_delisting_period=is_delist_p,
-                list_date=list_dt,
-                listing_session_ordinal=ordinal,
-                raw_open=r.get("raw_open"),
-                raw_high=r.get("raw_high"),
-                raw_low=r.get("raw_low"),
-                raw_close=r.get("raw_close"),
-                raw_pre_close=r.get("raw_pre_close"),
-                auth_up_limit=sl.get("up_limit") if sl else None,
-                auth_down_limit=sl.get("down_limit") if sl else None,
-                auth_pre_close=sl.get("pre_close") if sl else None,
-                regime_calendar=cal,
-            )
-            sym_evals[td] = ev
-
-            # 双 ST 覆盖表统计（严格区分名录内目标三板 vs 名录外；退市整理期隔离出正式分母）
-            if not in_roster:
-                if board_group in TARGET_BOARDS:
-                    cov_buckets[(td, board_group)]["unknown_outside_roster"] += 1
-                continue
-
-            if board_group not in TARGET_BOARDS:
-                continue
-            # 未上市/已退市/退市整理期不进当日覆盖表分母
-            b_state = r.get("bar_state")
-            if b_state in {"PRE_LISTING", "POST_DELISTING"} or is_delist_p is True:
-                continue
-            bucket = cov_buckets[(td, board_group)]
-            if ev.limit_regime_status == "ASSESSABLE":
-                bucket["n_total"] += 1
-                if ev.is_limit_up is True:
-                    bucket["k_limit_up"] += 1
-                if ev.is_st is True:
-                    bucket["excluded_st"] += 1
-                    if ev.is_limit_up is True:
-                        bucket["st_limit_up_count"] += 1
-                else:
-                    bucket["n_total_ex_st"] += 1
-                    if ev.is_limit_up is True:
-                        bucket["k_limit_up_ex_st"] += 1
-                if ev.is_broken_limit_up is True:
-                    bucket["touched_not_closed"] += 1
-            elif ev.limit_regime_status == "UNKNOWN":
-                bucket["limit_data_missing"] += 1
-
-        evals_by_sym[sym] = sym_evals
-        streaks = evaluate_streak_series(
-            official_sessions=active_sessions,
-            evals_by_session=sym_evals,
-            list_date=list_dt,
+            ]
         )
-        streaks_by_sym[sym] = streaks
+        .sort(["trade_date", "board_group"])
+    )
+    coverage_df = sanitize_df(cov_joined, "limit_board_coverage_day")
 
-        # 补齐下游 risk_priority_engine 所需的全部每日限价与连板状态列
-        for td, ev in sym_evals.items():
-            s_days, s_status = streaks.get(td, (None, "UNKNOWN"))
-            daily_state_records.append(
-                {
-                    "trade_date": td,
-                    "ts_code": sym,
-                    "board_group": ev.board_group,
-                    "is_st": ev.is_st,
-                    "up_limit": ev.up_limit,
-                    "down_limit": ev.down_limit,
-                    "limit_pct": ev.limit_pct,
-                    "limit_regime_status": ev.limit_regime_status,
-                    "is_limit_up": ev.is_limit_up,
-                    "is_limit_down": ev.is_limit_down,
-                    "touched_limit_up": ev.touched_limit_up,
-                    "is_broken_limit_up": ev.is_broken_limit_up,
-                    "is_one_word_up": ev.is_one_word_up,
-                    "streak_days": s_days,
-                    "streak_status": s_status,
-                }
-            )
+    # 6) 抽取 19 列极轻 limit_events 出生事件表（零 14 列远期回写，仅对涨停事件算事前形态）
+    ev_mask = (pl.col("_in_roster") == True) & (  # noqa: E712
+        (pl.col("is_limit_up") == True)  # noqa: E712
+        | (pl.col("is_limit_down") == True)  # noqa: E712
+        | (pl.col("is_broken_limit_up") == True)  # noqa: E712
+        | (pl.col("_is_anomaly") == True)  # noqa: E712
+    )
+    ev_indices = np.flatnonzero(enriched.select(ev_mask).to_series().to_numpy())
+    if ev_indices.size == 0:
+        return daily_states_df, sanitize_df(pl.DataFrame(), "limit_events"), coverage_df
 
-        # 名录外股票已计入覆盖表 unknown_outside_roster，严格隔离不写入正式 limit_events（与覆盖表/共性口径一致）
-        if not in_roster:
+    row_sym_start = np.repeat(starts, ends - starts)
+    hfq_c_arr = _f64("hfq_close")
+    hfq_h_arr = _f64("hfq_high")
+    hfq_l_arr = _f64("hfq_low")
+
+    n_ev = ev_indices.size
+    prior_pats: list[str | None] = [None] * n_ev
+    pre_ret5_arr = np.full(n_ev, np.nan, dtype=np.float64)
+    pre_pos20_arr = np.full(n_ev, np.nan, dtype=np.float64)
+
+    for k_ev, r_idx in enumerate(ev_indices):
+        if lu_arr[r_idx] != 1:
             continue
+        t0_sidx = int(td_sidx[r_idx])
+        sym_s = int(row_sym_start[r_idx])
+        if t0_sidx <= 0 or r_idx <= sym_s:
+            prior_pats[k_ev] = "LEFT_CENSORED_PRIOR"
+            continue
+        if int(td_sidx[r_idx - 1]) != t0_sidx - 1 or bar_codes[r_idx - 1] != 1:
+            prior_pats[k_ev] = "LEFT_CENSORED_PRIOR"
+            continue
+        prev_c = hfq_c_arr[r_idx - 1]
+        if math.isfinite(prev_c) and prev_c > 0.0 and (r_idx - 6) >= sym_s:
+            if int(td_sidx[r_idx - 6]) == t0_sidx - 6 and bar_codes[r_idx - 6] == 1:
+                base_c = hfq_c_arr[r_idx - 6]
+                if math.isfinite(base_c) and base_c > 0.0:
+                    pre_ret5_arr[k_ev] = prev_c / base_c - 1.0
 
-        sym_limit_lookup = {
-            d_k: (ev_k.limit_regime_status, ev_k.is_limit_up)
-            for d_k, ev_k in sym_evals.items()
-        }
+        p20 = np.nan
+        if math.isfinite(prev_c) and prev_c > 0.0 and (r_idx - 20) >= sym_s:
+            if int(td_sidx[r_idx - 20]) == t0_sidx - 20:
+                lo_v = math.inf
+                hi_v = -math.inf
+                ok20 = True
+                for j in range(r_idx - 20, r_idx):
+                    if bar_codes[j] != 1:
+                        ok20 = False
+                        break
+                    lj = hfq_l_arr[j]
+                    hj = hfq_h_arr[j]
+                    if not (math.isfinite(lj) and math.isfinite(hj)):
+                        ok20 = False
+                        break
+                    if lj < lo_v:
+                        lo_v = lj
+                    if hj > hi_v:
+                        hi_v = hj
+                if ok20 and hi_v > lo_v and lo_v <= prev_c <= hi_v:
+                    p20 = (prev_c - lo_v) / (hi_v - lo_v)
+                    pre_pos20_arr[k_ev] = p20
 
-        # 生成 limit_events 行（保留所有涨停、跌停、炸板及越界异常事件）
-        for td, ev in sym_evals.items():
-            is_event = bool(
-                ev.is_limit_up is True
-                or ev.is_limit_down is True
-                or ev.is_broken_limit_up is True
-                or ev.is_price_anomaly
-            )
-            if not is_event:
-                continue
-            streak_days, streak_status = streaks.get(td, (None, "UNKNOWN"))
-            cs = cs_map.get((sym, td))
-            sw_l2 = str(cs["sw_l2_code"]) if cs and cs.get("sw_l2_code") else None
-            t0_idx = sess_idx[td]
+        st_code = int(sst_arr[r_idx])
+        sd_val = int(sdays_arr[r_idx])
+        if st_code == STREAK_LOWER_BOUND:
+            prior_pats[k_ev] = "LEFT_CENSORED_PRIOR"
+        elif sd_val >= 2:
+            prior_pats[k_ev] = "CONTINUATION_BOARD"
+        elif not math.isfinite(p20):
+            prior_pats[k_ev] = "FIRST_BOARD_SHORT_HISTORY"
+        elif p20 >= LIMIT_PRIOR_HIGH_BREAKOUT_POS20:
+            prior_pats[k_ev] = "FIRST_BOARD_HIGH_BREAKOUT"
+        elif p20 <= LIMIT_PRIOR_LOW_REBOUND_POS20:
+            prior_pats[k_ev] = "FIRST_BOARD_LOW_REBOUND"
+        else:
+            prior_pats[k_ev] = "FIRST_BOARD_MID_TREND"
 
-            if ev.is_limit_up is True:
-                prior_pattern, pre_ret5, pre_pos20 = _compute_prior_pattern(
-                    sessions=sessions,
-                    t0_idx=t0_idx,
-                    sym_rows=sym_rows,
-                    streak_days=streak_days,
-                    streak_status=streak_status,
-                )
-                path_res = _evaluate_birth_forward_path(
-                    ts_code=sym,
-                    sessions=sessions,
-                    t0_idx=t0_idx,
-                    as_of_idx=as_of_idx,
-                    sym_rows=sym_rows,
-                    limit_state_by_date=sym_limit_lookup,
-                    collect_daily_obs=False,
-                )
-                fwd_rets = path_res.rets
-                fwd_mask = path_res.maturity_mask
-                fwd_est_mask = path_res.estimated_mask
-                fwd_status = path_res.maturity_status
-                fwd_last_dt = path_res.last_matured_date
-                fwd_mfe = path_res.mfe_30d
-                fwd_mae = path_res.mae_30d
-                fwd_mdd = path_res.mdd_30d
-                fwd_ever_relimit = path_res.ever_relimit
-            else:
-                prior_pattern, pre_ret5, pre_pos20 = None, None, None
-                fwd_rets = {h: None for h in OUTCOME_HORIZONS}
-                fwd_mask = 0
-                fwd_est_mask = 0
-                fwd_status = "NOT_APPLICABLE"
-                fwd_last_dt = None
-                fwd_mfe = None
-                fwd_mae = None
-                fwd_mdd = None
-                fwd_ever_relimit = None
-
-            event_records.append(
-                {
-                    "trade_date": td,
-                    "ts_code": sym,
-                    "board_group": ev.board_group,
-                    "is_st": ev.is_st,
-                    "limit_regime_status": ev.limit_regime_status,
-                    "limit_reason": ev.limit_reason,
-                    "up_limit": ev.up_limit,
-                    "down_limit": ev.down_limit,
-                    "raw_close": ev.raw_close,
-                    "is_limit_up": ev.is_limit_up,
-                    "is_limit_down": ev.is_limit_down,
-                    "is_broken_limit_up": ev.is_broken_limit_up,
-                    "is_one_word_up": ev.is_one_word_up,
-                    "streak_days": streak_days,
-                    "streak_status": streak_status,
-                    "sw_l2_code": sw_l2,
-                    "prior_pattern": prior_pattern,
-                    "pre_ret5": pre_ret5,
-                    "pre_pos20": pre_pos20,
-                    "fwd_ret_1d": fwd_rets[1],
-                    "fwd_ret_3d": fwd_rets[3],
-                    "fwd_ret_5d": fwd_rets[5],
-                    "fwd_ret_10d": fwd_rets[10],
-                    "fwd_ret_20d": fwd_rets[20],
-                    "fwd_ret_30d": fwd_rets[30],
-                    "fwd_maturity_mask": fwd_mask,
-                    "fwd_estimated_mask": fwd_est_mask,
-                    "fwd_maturity_status": fwd_status,
-                    "fwd_last_matured_date": fwd_last_dt,
-                    "fwd_mfe_30d": fwd_mfe,
-                    "fwd_mae_30d": fwd_mae,
-                    "fwd_mdd_30d": fwd_mdd,
-                    "fwd_ever_relimit": fwd_ever_relimit,
-                }
-            )
-
-    # 覆盖表展开为完整三板行
-    cov_records: list[dict[str, Any]] = []
-    for td in present_dates:
-        for b in TARGET_BOARDS:
-            d = cov_buckets.get((td, b))
-            if d is None:
-                cov_records.append(
-                    {
-                        "trade_date": td,
-                        "board_group": b,
-                        "n_total": 0,
-                        "k_limit_up": 0,
-                        "n_total_ex_st": 0,
-                        "k_limit_up_ex_st": 0,
-                        "st_limit_up_count": 0,
-                        "excluded_st": 0,
-                        "touched_not_closed": 0,
-                        "limit_data_missing": 0,
-                        "unknown_outside_roster": 0,
-                    }
-                )
-            else:
-                cov_records.append({"trade_date": td, "board_group": b, **d})
-
-    daily_states_df = (
-        pl.DataFrame(daily_state_records, schema=_DAILY_STATES_SCHEMA)
-        if daily_state_records
-        else pl.DataFrame(schema=_DAILY_STATES_SCHEMA)
+    ev_sub = (
+        enriched.gather(ev_indices.tolist())
+        .select(
+            [
+                "trade_date",
+                "ts_code",
+                "board_group",
+                "is_st",
+                "limit_regime_status",
+                "limit_reason",
+                "up_limit",
+                "down_limit",
+                "raw_close",
+                "is_limit_up",
+                "is_limit_down",
+                "is_broken_limit_up",
+                "is_one_word_up",
+                "streak_days",
+                "streak_status",
+                "sw_l2_code",
+            ]
+        )
+        .with_columns(
+            [
+                pl.Series("prior_pattern", prior_pats, dtype=pl.String),
+                pl.Series("pre_ret5", pre_ret5_arr, dtype=pl.Float64).fill_nan(None),
+                pl.Series("pre_pos20", pre_pos20_arr, dtype=pl.Float64).fill_nan(None),
+            ]
+        )
+        .sort(["trade_date", "ts_code"])
     )
-    events_df = sanitize_df(
-        pl.DataFrame(event_records, infer_schema_length=None)
-        if event_records
-        else pl.DataFrame(),
-        "limit_events",
-    )
-    coverage_df = sanitize_df(
-        pl.DataFrame(cov_records, infer_schema_length=None)
-        if cov_records
-        else pl.DataFrame(),
-        "limit_board_coverage_day",
-    )
+    events_df = sanitize_df(ev_sub, "limit_events")
     return daily_states_df, events_df, coverage_df
 
 
-def refresh_limit_events_maturity(
-    *,
-    existing_events_df: pl.DataFrame,
-    price_features_df: pl.DataFrame,
-    trade_cal_df: pl.DataFrame,
-    as_of_date: date,
-    dirty_dates: Sequence[date] | None = None,
-    daily_limit_states_df: pl.DataFrame | None = None,
-) -> pl.DataFrame:
-    """跨年/增量补写未成熟涨停事件的远期收益与路径特征，严格冻结出生事实列（绝不篡改）。"""
-    if existing_events_df.is_empty():
-        return sanitize_df(existing_events_df, "limit_events")
-    sessions = _extract_open_sessions(trade_cal_df)
-    sess_idx = {d: i for i, d in enumerate(sessions)}
-    if as_of_date not in sess_idx:
-        eligible = [d for d in sessions if d <= as_of_date]
-        if not eligible:
-            return sanitize_df(existing_events_df, "limit_events")
-        as_of_date = eligible[-1]
-    as_of_idx = sess_idx[as_of_date]
-
-    pf_cut = price_features_df.filter(pl.col("trade_date") <= as_of_date)
-    pf_cols = [
-        c
-        for c in (
-            "ts_code",
-            "trade_date",
-            "bar_state",
-            "hfq_close",
-            "hfq_high",
-            "hfq_low",
-        )
-        if c in pf_cut.columns
-    ]
-    rows_by_sym: dict[str, dict[date, dict[str, Any]]] = defaultdict(dict)
-    for row in pf_cut.select(pf_cols).iter_rows(named=True):
-        rows_by_sym[str(row["ts_code"])][row["trade_date"]] = row
-
-    lim_by_sym: dict[str, dict[date, tuple[str | None, bool | None]]] = defaultdict(
-        dict
-    )
-    if daily_limit_states_df is not None and not daily_limit_states_df.is_empty():
-        lim_cols = [
-            c
-            for c in ("ts_code", "trade_date", "limit_regime_status", "is_limit_up")
-            if c in daily_limit_states_df.columns
-        ]
-        for row in (
-            daily_limit_states_df.filter(pl.col("trade_date") <= as_of_date)
-            .select(lim_cols)
-            .iter_rows(named=True)
-        ):
-            lim_by_sym[str(row["ts_code"])][row["trade_date"]] = (
-                row.get("limit_regime_status"),
-                row.get("is_limit_up"),
-            )
-
-    all_matured_mask = (1 << len(OUTCOME_HORIZONS)) - 1
-    dirty_set = set(dirty_dates) if dirty_dates else set()
-    updated_rows: list[dict[str, Any]] = []
-    for row in existing_events_df.iter_rows(named=True):
-        rec = dict(row)
-        td = rec["trade_date"]
-        cur_mask = int(rec.get("fwd_maturity_mask") or 0)
-        cur_est_mask = int(rec.get("fwd_estimated_mask") or 0)
-        has_unsettled_due = any(
-            bool(cur_mask & (1 << bit_idx)) and rec.get(f"fwd_ret_{h}d") is None
-            for bit_idx, h in enumerate(OUTCOME_HORIZONS)
-        )
-        t0_i = sess_idx.get(td)
-        window_hit_dirty = False
-        if dirty_set and t0_i is not None:
-            win_end_i = min(len(sessions) - 1, t0_i + max(OUTCOME_HORIZONS))
-            window_hit_dirty = any(
-                sessions[k] in dirty_set for k in range(t0_i, win_end_i + 1)
-            )
-        if (
-            rec.get("is_limit_up") is True
-            and td <= as_of_date
-            and t0_i is not None
-            and (cur_mask < all_matured_mask or has_unsettled_due or window_hit_dirty)
-        ):
-            sym_str = str(rec["ts_code"])
-            sym_rows = rows_by_sym.get(sym_str, {})
-            t0_row = sym_rows.get(td)
-            t0_has_valid_close = (
-                t0_row is not None
-                and t0_row.get("bar_state") == "ACTUAL"
-                and t0_row.get("hfq_close") is not None
-                and float(t0_row["hfq_close"]) > 0
-            )
-            if t0_has_valid_close:
-                path_res = _evaluate_birth_forward_path(
-                    ts_code=sym_str,
-                    sessions=sessions,
-                    t0_idx=t0_i,
-                    as_of_idx=as_of_idx,
-                    sym_rows=sym_rows,
-                    limit_state_by_date=lim_by_sym.get(sym_str)
-                    if sym_str in lim_by_sym
-                    else None,
-                    collect_daily_obs=False,
-                )
-                merged_mask = cur_mask | path_res.maturity_mask
-                merged_est_mask = cur_est_mask
-                for bit_idx, h in enumerate(OUTCOME_HORIZONS):
-                    bit_val = 1 << bit_idx
-                    if not (path_res.maturity_mask & bit_val):
-                        continue
-                    col_k = f"fwd_ret_{h}d"
-                    due_i = t0_i + h
-                    due_in_dirty = bool(
-                        dirty_set
-                        and due_i < len(sessions)
-                        and any(
-                            sessions[k] in dirty_set for k in range(t0_i, due_i + 1)
-                        )
-                    )
-                    if (
-                        not (cur_mask & bit_val)
-                        or rec.get(col_k) is None
-                        or due_in_dirty
-                    ):
-                        rec[col_k] = path_res.rets[h]
-                        if path_res.estimated_mask & bit_val:
-                            merged_est_mask |= bit_val
-                        else:
-                            merged_est_mask &= ~bit_val
-                rec["fwd_maturity_mask"] = merged_mask
-                rec["fwd_estimated_mask"] = merged_est_mask
-                rec["fwd_maturity_status"] = (
-                    "ALL_MATURED"
-                    if merged_mask == all_matured_mask
-                    else "PARTIAL_MATURED"
-                    if merged_mask > 0
-                    else "NOT_DUE"
-                )
-                if path_res.last_matured_date is not None and (
-                    rec.get("fwd_last_matured_date") is None
-                    or path_res.last_matured_date > rec["fwd_last_matured_date"]
-                ):
-                    rec["fwd_last_matured_date"] = path_res.last_matured_date
-                rec["fwd_mfe_30d"] = path_res.mfe_30d
-                rec["fwd_mae_30d"] = path_res.mae_30d
-                rec["fwd_mdd_30d"] = path_res.mdd_30d
-                if (
-                    path_res.ever_relimit is not None
-                    or rec.get("fwd_ever_relimit") is None
-                ):
-                    rec["fwd_ever_relimit"] = path_res.ever_relimit
-        updated_rows.append(rec)
-
-    return sanitize_df(
-        pl.DataFrame(updated_rows, infer_schema_length=None), "limit_events"
-    )
-
-
 # ============================================================================
-# 工作项 14：分制度涨停共性与演化（修名录外污染 + 剔 ST 重算期望 + 成员迁移）
+# 工作项 14：分制度涨停共性与演化（左闭右开 PIT + 向量化加速 + 全退潮保留）
 # ============================================================================
 
 
@@ -1799,16 +1872,9 @@ def compute_sector_limit_commonality_and_evolution(
     sw_members_df: pl.DataFrame,
     trade_cal_df: pl.DataFrame,
     sector_levels: Sequence[str] = ("L1", "L2", "L3"),
+    sw_pit_result: SwPitMembershipResult | None = None,
 ) -> pl.DataFrame:
-    """按申万 PIT 行业（L1/L2/L3）× 证券板别制度计算分制度涨停共性与相邻会话演化。
-
-    保证：
-    1. 名录外股票物理隔离，不计入行业分母 n(g,b) 或分子 k(g,b)；
-    2. 全口径与剔 ST 口径分别按 Σ n(g,b) * K(b) / N(b) 独立精确计算（Fraction）；
-    3. 零期望时 lift 置 None（绝不除零）；
-    4. 相邻会话演化严格区分同家数不同成员的 continued / added / left 与行业成员迁移（migrated_in / migrated_out）；
-       前一个官方会话缺失时演化字段置 None（不跨缺口补值）。
-    """
+    """向量化计算申万 PIT（左闭右开）行业×制度涨停共性与相邻官方会话演化。"""
     out_schema = {
         "trade_date": pl.Date,
         "sector_level": pl.String,
@@ -1839,6 +1905,7 @@ def compute_sector_limit_commonality_and_evolution(
         daily_limit_states_df.is_empty()
         or sw_members_df.is_empty()
         or limit_board_coverage_df.is_empty()
+        or stock_basic_df.is_empty()
     ):
         return pl.DataFrame(schema=out_schema)
 
@@ -1847,264 +1914,317 @@ def compute_sector_limit_commonality_and_evolution(
         sessions[i]: (sessions[i - 1] if i > 0 else None) for i in range(len(sessions))
     }
 
-    # 名录内合法研究板别股票集合与上市/退市日
-    roster_board: dict[str, str] = {}
-    list_date_map: dict[str, date | None] = {}
-    delist_date_map: dict[str, date | None] = {}
-    if not stock_basic_df.is_empty():
-        cols = [
-            c
-            for c in ("ts_code", "market", "is_bj", "list_date", "delist_date")
-            if c in stock_basic_df.columns
-        ]
-        for row in stock_basic_df.select(cols).iter_rows(named=True):
-            sym = str(row["ts_code"])
-            bg = resolve_board_group(
-                sym, market=row.get("market"), is_bj=row.get("is_bj")
-            )
-            if bg in TARGET_BOARDS:
-                roster_board[sym] = bg
-                list_date_map[sym] = row.get("list_date")
-                delist_date_map[sym] = row.get("delist_date")
-
-    # 当日 ST / 退市整理期 / K线状态映射
-    st_map: dict[tuple[str, date], bool] = {}
-    delist_period_set: set[tuple[str, date]] = set()
-    outside_listing_set: set[tuple[str, date]] = set()
-    if not cross_section_df.is_empty():
-        cs_cols = [
-            c
-            for c in (
-                "ts_code",
-                "trade_date",
-                "is_st",
-                "is_delisting_period",
-                "bar_state",
-            )
-            if c in cross_section_df.columns
-        ]
-        for row in cross_section_df.select(cs_cols).iter_rows(named=True):
-            key = (str(row["ts_code"]), row["trade_date"])
-            if row.get("is_st") is not None:
-                st_map[key] = bool(row["is_st"])
-            if row.get("is_delisting_period") is True:
-                delist_period_set.add(key)
-            if row.get("bar_state") in {"PRE_LISTING", "POST_DELISTING"}:
-                outside_listing_set.add(key)
-
-    # 涨停收盘集合
-    lu_set: set[tuple[str, date]] = set()
-    if not limit_events_df.is_empty():
-        for row in (
-            limit_events_df.filter(pl.col("is_limit_up") == True)  # noqa: E712
-            .select(["ts_code", "trade_date"])
-            .iter_rows()
-        ):
-            lu_set.add((str(row[0]), row[1]))
-
-    # 每日全股限价状态索引（记录 ASSESSABLE 与 UNKNOWN 以便严格校验行业覆盖完整性）
-    assessable_by_day: dict[date, dict[str, tuple[str, bool | None, bool]]] = (
-        defaultdict(dict)
-    )
-    status_by_day: dict[date, dict[str, str]] = defaultdict(dict)
-    all_state_dates: set[date] = set()
-    for row in daily_limit_states_df.select(
-        ["trade_date", "ts_code", "limit_regime_status"]
-    ).iter_rows():
-        td, sym, status = row[0], str(row[1]), str(row[2])
-        all_state_dates.add(td)
-        bg = roster_board.get(sym)
-        if bg is None:
-            continue
-        if (sym, td) in delist_period_set or (sym, td) in outside_listing_set:
-            continue
-        status_by_day[td][sym] = status
-        if status != "ASSESSABLE":
-            continue
-        is_st = st_map.get((sym, td))
-        is_lu = (sym, td) in lu_set
-        assessable_by_day[td][sym] = (bg, is_st, is_lu)
-
-    # 市场覆盖表索引
-    mkt_cov: dict[tuple[date, str], tuple[int, int, int, int]] = {}
-    for row in limit_board_coverage_df.select(
+    sb_rows = stock_basic_df.select(
         [
-            "trade_date",
-            "board_group",
-            "n_total",
-            "k_limit_up",
-            "n_total_ex_st",
-            "k_limit_up_ex_st",
+            pl.col("ts_code").cast(pl.String),
+            pl.col("market").cast(pl.String)
+            if "market" in stock_basic_df.columns
+            else pl.lit(None, dtype=pl.String).alias("market"),
+            pl.col("is_bj").cast(pl.Boolean)
+            if "is_bj" in stock_basic_df.columns
+            else pl.lit(None, dtype=pl.Boolean).alias("is_bj"),
+            pl.col("list_date").cast(pl.Date)
+            if "list_date" in stock_basic_df.columns
+            else pl.lit(None, dtype=pl.Date).alias("list_date"),
+            pl.col("delist_date").cast(pl.Date)
+            if "delist_date" in stock_basic_df.columns
+            else pl.lit(None, dtype=pl.Date).alias("delist_date"),
         ]
-    ).iter_rows():
-        mkt_cov[(row[0], str(row[1]))] = (
-            int(row[2] or 0),
-            int(row[3] or 0),
-            int(row[4] or 0),
-            int(row[5] or 0),
+    ).unique(subset=["ts_code"], keep="last")
+    roster_recs = []
+    for sym, mkt, is_bj_v, l_dt, dl_dt in sb_rows.iter_rows():
+        bg = resolve_board_group(str(sym), market=mkt, is_bj=is_bj_v)
+        if bg in TARGET_BOARDS:
+            roster_recs.append((str(sym), bg, l_dt, dl_dt))
+    if not roster_recs:
+        return pl.DataFrame(schema=out_schema)
+    roster_df = pl.DataFrame(
+        roster_recs,
+        schema={
+            "ts_code": pl.String,
+            "_bg": pl.String,
+            "_list_date": pl.Date,
+            "_delist_date": pl.Date,
+        },
+        orient="row",
+    )
+
+    dls = (
+        daily_limit_states_df.select(
+            [
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("ts_code").cast(pl.String),
+                pl.col("limit_regime_status").cast(pl.String),
+            ]
+        )
+        .join(roster_df, on="ts_code", how="inner")
+        .filter(
+            (
+                pl.col("_list_date").is_null()
+                | (pl.col("trade_date") >= pl.col("_list_date"))
+            )
+            & (
+                pl.col("_delist_date").is_null()
+                | (pl.col("trade_date") <= pl.col("_delist_date"))
+            )
+        )
+    )
+    if dls.is_empty():
+        return pl.DataFrame(schema=out_schema)
+
+    if not cross_section_df.is_empty():
+        cs_sel = [
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("ts_code").cast(pl.String),
+            (
+                pl.col("is_st").cast(pl.Boolean)
+                if "is_st" in cross_section_df.columns
+                else pl.lit(None, dtype=pl.Boolean).alias("is_st")
+            ),
+            (
+                pl.col("is_delisting_period").cast(pl.Boolean)
+                if "is_delisting_period" in cross_section_df.columns
+                else pl.lit(False, dtype=pl.Boolean).alias("is_delisting_period")
+            ),
+            (
+                pl.col("bar_state").cast(pl.String)
+                if "bar_state" in cross_section_df.columns
+                else pl.lit(None, dtype=pl.String).alias("bar_state")
+            ),
+        ]
+        cs_sub = cross_section_df.select(cs_sel).unique(
+            subset=["trade_date", "ts_code"], keep="last"
+        )
+        dls = dls.join(cs_sub, on=["trade_date", "ts_code"], how="left")
+    else:
+        dls = dls.with_columns(
+            [
+                pl.lit(None, dtype=pl.Boolean).alias("is_st"),
+                pl.lit(False, dtype=pl.Boolean).alias("is_delisting_period"),
+                pl.lit(None, dtype=pl.String).alias("bar_state"),
+            ]
         )
 
-    # 预解析申万 PIT 区间表
-    level_col_map = {"L1": "l1_code", "L2": "l2_code", "L3": "l3_code"}
-    sw_intervals: list[tuple[str, date, date, dict[str, str | None]]] = []
-    sw_cols = [
-        c
-        for c in ("ts_code", "in_date", "out_date", "l1_code", "l2_code", "l3_code")
-        if c in sw_members_df.columns
-    ]
-    open_end_sentinel = get_open_end_date_sentinel()
-    for row in sw_members_df.select(sw_cols).iter_rows(named=True):
-        sym = str(row["ts_code"])
-        in_d = row["in_date"]
-        out_d = row.get("out_date") or open_end_sentinel
-        if in_d is None:
+    dls = dls.filter(
+        (pl.col("is_delisting_period") != True)  # noqa: E712
+        & ~pl.col("bar_state").fill_null("").is_in(["PRE_LISTING", "POST_DELISTING"])
+    )
+    if dls.is_empty():
+        return pl.DataFrame(schema=out_schema)
+
+    if not limit_events_df.is_empty():
+        lu_df = (
+            limit_events_df.filter(pl.col("is_limit_up") == True)  # noqa: E712
+            .select(
+                [
+                    pl.col("trade_date").cast(pl.Date),
+                    pl.col("ts_code").cast(pl.String),
+                    pl.lit(True).alias("_is_lu"),
+                ]
+            )
+            .unique()
+        )
+        dls = dls.join(lu_df, on=["trade_date", "ts_code"], how="left").with_columns(
+            pl.col("_is_lu").fill_null(False)
+        )
+    else:
+        dls = dls.with_columns(pl.lit(False).alias("_is_lu"))
+
+    if sw_pit_result is not None and not sw_pit_result.resolved_df.is_empty():
+        dls = dls.join(
+            sw_pit_result.resolved_df.select(
+                ["trade_date", "ts_code", "sw_l1_code", "sw_l2_code", "sw_l3_code"]
+            ),
+            on=["trade_date", "ts_code"],
+            how="left",
+        )
+    else:
+        pit_res = resolve_sw_pit_membership(
+            dls.select(["trade_date", "ts_code"]), sw_members_df
+        )
+        dls = dls.with_columns(
+            [
+                pit_res.resolved_df["sw_l1_code"],
+                pit_res.resolved_df["sw_l2_code"],
+                pit_res.resolved_df["sw_l3_code"],
+            ]
+        )
+
+    mkt_cov_df = limit_board_coverage_df.select(
+        [
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("board_group").cast(pl.String).alias("_bg"),
+            pl.col("n_total").fill_null(0).cast(pl.Int64).alias("_n_mkt"),
+            pl.col("k_limit_up").fill_null(0).cast(pl.Int64).alias("_k_mkt"),
+            pl.col("n_total_ex_st").fill_null(0).cast(pl.Int64).alias("_n_mkt_ex"),
+            pl.col("k_limit_up_ex_st").fill_null(0).cast(pl.Int64).alias("_k_mkt_ex"),
+        ]
+    )
+
+    is_ass_e = pl.col("limit_regime_status") == "ASSESSABLE"
+    is_unk_e = pl.col("limit_regime_status").is_null() | (
+        pl.col("limit_regime_status") == "UNKNOWN"
+    )
+    is_st_true = pl.col("is_st") == True  # noqa: E712
+    is_st_false = pl.col("is_st") == False  # noqa: E712
+    is_st_null = pl.col("is_st").is_null()
+    is_lu_e = pl.col("_is_lu") == True  # noqa: E712
+
+    level_col_map = {"L1": "sw_l1_code", "L2": "sw_l2_code", "L3": "sw_l3_code"}
+    all_level_parts: list[pl.DataFrame] = []
+
+    for lvl in sector_levels:
+        sc_col = level_col_map.get(lvl)
+        if sc_col is None or sc_col not in dls.columns:
             continue
-        codes = {
-            lvl: (str(row[col]) if col in row and row[col] is not None else None)
-            for lvl, col in level_col_map.items()
-        }
-        sw_intervals.append((sym, in_d, out_d, codes))
+        lvl_df = dls.filter(pl.col(sc_col).is_not_null()).rename(
+            {sc_col: "sector_code"}
+        )
+        if lvl_df.is_empty():
+            continue
 
-    dates_sorted = sorted(all_state_dates)
-    records: list[dict[str, Any]] = []
-
-    # 演化前态：key = (sector_level, sector_code)
-    # 存 (td, lu_all, lu_ex_st, complete_all, complete_ex_st, streak_all, streak_ex_st)
-    prev_sector_state: dict[
-        tuple[str, str],
-        tuple[date, frozenset[str], frozenset[str], bool, bool, int | None, int | None],
-    ] = {}
-    # 仅保留上一交易日的全市场 (lvl, sym) -> 唯一归属 sector_code，O(N) 内存杜绝 1500 日全历史字典膨胀（P1-B）
-    last_td_seen: date | None = None
-    last_sym_sector: dict[tuple[str, str], str] = {}
-
-    for td in dates_sorted:
-        day_assess = assessable_by_day.get(td, {})
-        day_statuses = status_by_day.get(td, {})
-        # 解析当日 PIT 行业成员（仅收名录内在市非退市整理期股票，隔离双行业冲突）
-        sym_lvl_codes: dict[tuple[str, str], set[str]] = defaultdict(set)
-        for sym, in_d, out_d, codes in sw_intervals:
-            if not (in_d <= td <= out_d):
-                continue
-            if sym not in roster_board:
-                continue
-            l_dt = list_date_map.get(sym)
-            dl_dt = delist_date_map.get(sym)
-            if (l_dt is not None and td < l_dt) or (dl_dt is not None and td > dl_dt):
-                continue
-            if (sym, td) in delist_period_set or (sym, td) in outside_listing_set:
-                continue
-            for lvl in sector_levels:
-                sc = codes.get(lvl)
-                if sc:
-                    sym_lvl_codes[(lvl, sym)].add(sc)
-
-        curr_sym_sector: dict[tuple[str, str], str] = {}
-        sec_members_by_lvl: dict[tuple[str, str], set[str]] = defaultdict(set)
-        for (lvl, sym), sc_set in sym_lvl_codes.items():
-            if len(sc_set) == 1:
-                only_sc = next(iter(sc_set))
-                curr_sym_sector[(lvl, sym)] = only_sc
-                sec_members_by_lvl[(lvl, only_sc)].add(sym)
-
-        prev_official = prev_session_map.get(td)
-        prev_sym_map = (
-            last_sym_sector
-            if (prev_official is not None and last_td_seen == prev_official)
-            else {}
+        by_bg = lvl_df.group_by(["trade_date", "sector_code", "_bg"]).agg(
+            [
+                is_ass_e.sum().cast(pl.Int64).alias("_n_gb"),
+                (is_ass_e & is_lu_e).sum().cast(pl.Int64).alias("_k_gb"),
+                (is_ass_e & is_st_false).sum().cast(pl.Int64).alias("_n_gb_ex"),
+                (is_ass_e & is_st_false & is_lu_e)
+                .sum()
+                .cast(pl.Int64)
+                .alias("_k_gb_ex"),
+                is_unk_e.any().alias("_has_unk_all"),
+                ((is_unk_e & ~is_st_true) | (is_ass_e & is_st_null))
+                .any()
+                .alias("_has_unk_ex"),
+            ]
+        )
+        by_bg = by_bg.join(
+            mkt_cov_df, on=["trade_date", "_bg"], how="left"
+        ).with_columns(
+            [
+                pl.col("_n_mkt").fill_null(0),
+                pl.col("_k_mkt").fill_null(0),
+                pl.col("_n_mkt_ex").fill_null(0),
+                pl.col("_k_mkt_ex").fill_null(0),
+            ]
+        )
+        by_bg = by_bg.with_columns(
+            [
+                pl.when(pl.col("_n_mkt") > 0)
+                .then(
+                    pl.col("_n_gb").cast(pl.Float64)
+                    * pl.col("_k_mkt").cast(pl.Float64)
+                    / pl.col("_n_mkt").cast(pl.Float64)
+                )
+                .otherwise(0.0)
+                .alias("_exp_part"),
+                ((pl.col("_n_mkt") == 0) & (pl.col("_n_gb") > 0)).alias("_inv_all"),
+                pl.when(pl.col("_n_mkt_ex") > 0)
+                .then(
+                    pl.col("_n_gb_ex").cast(pl.Float64)
+                    * pl.col("_k_mkt_ex").cast(pl.Float64)
+                    / pl.col("_n_mkt_ex").cast(pl.Float64)
+                )
+                .otherwise(0.0)
+                .alias("_exp_part_ex"),
+                ((pl.col("_n_mkt_ex") == 0) & (pl.col("_n_gb_ex") > 0)).alias(
+                    "_inv_ex"
+                ),
+            ]
         )
 
-        # 若昨日存在活跃涨停行业但今日全退潮（甚至无新增），只要今日有成员均已在 sec_members_by_lvl 中
-        for (lvl, sc), roster_members_set in sorted(sec_members_by_lvl.items()):
-            roster_members = frozenset(roster_members_set)
-            n_g_b: dict[str, int] = {b: 0 for b in TARGET_BOARDS}
-            k_g_b: dict[str, int] = {b: 0 for b in TARGET_BOARDS}
-            n_g_b_ex: dict[str, int] = {b: 0 for b in TARGET_BOARDS}
-            k_g_b_ex: dict[str, int] = {b: 0 for b in TARGET_BOARDS}
-            curr_lu_syms: set[str] = set()
-            curr_lu_ex_syms: set[str] = set()
-            has_unknown_all = False
-            has_unknown_ex = False
-
-            for sym in roster_members:
-                st_str = day_statuses.get(sym)
-                if st_str is None or st_str == "UNKNOWN":
-                    has_unknown_all = True
-                    if st_map.get((sym, td)) is not True:
-                        has_unknown_ex = True
-                    continue
-                info = day_assess.get(sym)
-                if info is None:
-                    # SUSPENDED / NO_LIMIT_REGIME：已知非涨停，不损害完整性
-                    continue
-                bg, is_st, is_lu = info
-                n_g_b[bg] += 1
-                if is_lu:
-                    k_g_b[bg] += 1
-                    curr_lu_syms.add(sym)
-                if is_st is False:
-                    n_g_b_ex[bg] += 1
-                    if is_lu:
-                        k_g_b_ex[bg] += 1
-                        curr_lu_ex_syms.add(sym)
-                elif is_st is None:
-                    has_unknown_ex = True
-
-            curr_complete_all = not has_unknown_all
-            curr_complete_ex = not has_unknown_ex
-
-            k_total = sum(k_g_b.values())
-            k_ex_st = sum(k_g_b_ex.values())
-
-            # 全口径与剔 ST 分制度期望
-            exp_all = Fraction(0)
-            exp_ex = Fraction(0)
-            valid_all = True
-            valid_ex = True
-            for b in TARGET_BOARDS:
-                n_mkt, k_mkt, n_mkt_ex, k_mkt_ex = mkt_cov.get((td, b), (0, 0, 0, 0))
-                if n_mkt > 0:
-                    exp_all += Fraction(n_g_b[b] * k_mkt, n_mkt)
-                elif n_g_b[b] > 0:
-                    valid_all = False
-                if n_mkt_ex > 0:
-                    exp_ex += Fraction(n_g_b_ex[b] * k_mkt_ex, n_mkt_ex)
-                elif n_g_b_ex[b] > 0:
-                    valid_ex = False
-
-            exp_all_f = float(exp_all) if valid_all else None
-            exc_all_f = float(Fraction(k_total) - exp_all) if valid_all else None
-            lift_all_f = (
-                float(Fraction(k_total) / exp_all)
-                if valid_all and exp_all > 0
-                else None
+        sec_agg = (
+            by_bg.group_by(["trade_date", "sector_code"])
+            .agg(
+                [
+                    pl.col("_k_gb").sum().cast(pl.Int32).alias("limit_up_count"),
+                    pl.col("_k_gb_ex")
+                    .sum()
+                    .cast(pl.Int32)
+                    .alias("limit_up_count_ex_st"),
+                    pl.col("_exp_part").sum().alias("_exp_sum"),
+                    pl.col("_inv_all").any().alias("_any_inv_all"),
+                    pl.col("_exp_part_ex").sum().alias("_exp_sum_ex"),
+                    pl.col("_inv_ex").any().alias("_any_inv_ex"),
+                    pl.col("_has_unk_all").any().alias("_has_unk_all"),
+                    pl.col("_has_unk_ex").any().alias("_has_unk_ex"),
+                ]
             )
+            .sort(["trade_date", "sector_code"])
+        )
 
-            exp_ex_f = float(exp_ex) if valid_ex else None
-            exc_ex_f = float(Fraction(k_ex_st) - exp_ex) if valid_ex else None
-            lift_ex_f = (
-                float(Fraction(k_ex_st) / exp_ex) if valid_ex and exp_ex > 0 else None
-            )
+        lu_rows = lvl_df.filter(is_ass_e & is_lu_e).select(
+            ["trade_date", "sector_code", "ts_code", "is_st"]
+        )
+        lu_all_by_key: dict[tuple[date, str], frozenset[str]] = {}
+        lu_ex_by_key: dict[tuple[date, str], frozenset[str]] = {}
+        lu_syms_set: set[str] = set()
+        if not lu_rows.is_empty():
+            tmp_all: dict[tuple[date, str], set[str]] = defaultdict(set)
+            tmp_ex: dict[tuple[date, str], set[str]] = defaultdict(set)
+            for td_v, sc_v, sym_v, is_st_v in lu_rows.iter_rows():
+                k = (td_v, str(sc_v))
+                s_str = str(sym_v)
+                tmp_all[k].add(s_str)
+                lu_syms_set.add(s_str)
+                if is_st_v is False:
+                    tmp_ex[k].add(s_str)
+            lu_all_by_key = {k: frozenset(v) for k, v in tmp_all.items()}
+            lu_ex_by_key = {k: frozenset(v) for k, v in tmp_ex.items()}
 
-            # 严格相邻官方会话演化（全口径 + 剔 ST 独立口径 + 覆盖完整性守卫 + 真实跨行业迁移）
-            curr_lu_fset = frozenset(curr_lu_syms)
-            curr_lu_ex_fset = frozenset(curr_lu_ex_syms)
-            prev_rec = prev_sector_state.get((lvl, sc))
+        sym_sec_on_day: dict[tuple[date, str], str] = {}
+        if lu_syms_set:
+            lu_sym_hist = lvl_df.filter(
+                pl.col("ts_code").is_in(list(lu_syms_set))
+            ).select(["trade_date", "ts_code", "sector_code"])
+            for td_v, sym_v, sc_v in lu_sym_hist.iter_rows():
+                sym_sec_on_day[(td_v, str(sym_v))] = str(sc_v)
 
-            evo_status = "UNKNOWN"
-            evo_cont: int | None = None
-            evo_add: int | None = None
-            evo_left: int | None = None
-            evo_mig_in: int | None = None
-            evo_mig_out: int | None = None
-            streak: int | None = 0 if (k_total == 0 and curr_complete_all) else None
+        n_sec = sec_agg.height
+        evo_status_l: list[str] = ["UNKNOWN"] * n_sec
+        evo_cont_l: list[int | None] = [None] * n_sec
+        evo_add_l: list[int | None] = [None] * n_sec
+        evo_left_l: list[int | None] = [None] * n_sec
+        evo_mig_in_l: list[int | None] = [None] * n_sec
+        evo_mig_out_l: list[int | None] = [None] * n_sec
+        streak_l: list[int | None] = [None] * n_sec
+        evo_cont_ex_l: list[int | None] = [None] * n_sec
+        evo_add_ex_l: list[int | None] = [None] * n_sec
+        evo_left_ex_l: list[int | None] = [None] * n_sec
+        evo_mig_in_ex_l: list[int | None] = [None] * n_sec
+        evo_mig_out_ex_l: list[int | None] = [None] * n_sec
+        streak_ex_l: list[int | None] = [None] * n_sec
 
-            evo_cont_ex: int | None = None
-            evo_add_ex: int | None = None
-            evo_left_ex: int | None = None
-            evo_mig_in_ex: int | None = None
-            evo_mig_out_ex: int | None = None
-            streak_ex: int | None = 0 if (k_ex_st == 0 and curr_complete_ex) else None
+        prev_state: dict[
+            str,
+            tuple[
+                date, frozenset[str], frozenset[str], bool, bool, int | None, int | None
+            ],
+        ] = {}
+        empty_fs: frozenset[str] = frozenset()
+
+        for row_i, (
+            td_v,
+            sc_v,
+            k_tot,
+            k_ex,
+            _es,
+            _ia,
+            _ese,
+            _ie,
+            has_unk_all,
+            has_unk_ex,
+        ) in enumerate(sec_agg.iter_rows()):
+            sc_str = str(sc_v)
+            comp_all = not bool(has_unk_all)
+            comp_ex = not bool(has_unk_ex)
+            curr_lu = lu_all_by_key.get((td_v, sc_str), empty_fs)
+            curr_lu_ex = lu_ex_by_key.get((td_v, sc_str), empty_fs)
+            prev_official = prev_session_map.get(td_v)
+            prev_rec = prev_state.get(sc_str)
+
+            st_all: int | None = 0 if (k_tot == 0 and comp_all) else None
+            st_ex: int | None = 0 if (k_ex == 0 and comp_ex) else None
 
             if (
                 prev_rec is not None
@@ -2113,119 +2233,165 @@ def compute_sector_limit_commonality_and_evolution(
             ):
                 (
                     _,
-                    prev_lu_fset,
-                    prev_lu_ex_fset,
-                    prev_comp_all,
-                    prev_comp_ex,
-                    prev_streak,
-                    prev_streak_ex,
+                    p_lu,
+                    p_lu_ex,
+                    p_comp_all,
+                    p_comp_ex,
+                    p_st_all,
+                    p_st_ex,
                 ) = prev_rec
 
-                if curr_complete_all and prev_comp_all:
-                    evo_status = "COMPLETE"
-                    continued_set = curr_lu_fset & prev_lu_fset
-                    added_set = curr_lu_fset - prev_lu_fset
-                    left_set = prev_lu_fset - curr_lu_fset
-                    # 严格迁移判定：须证实对侧属于另一个同级行业（不把新上市误算迁入、不把退市误算迁出）
-                    mig_in = frozenset(
-                        s
-                        for s in added_set
-                        if prev_sym_map.get((lvl, s)) not in (None, sc)
-                    )
-                    mig_out = frozenset(
-                        s
-                        for s in left_set
-                        if curr_sym_sector.get((lvl, s)) not in (None, sc)
-                    )
-                    evo_cont = len(continued_set)
-                    evo_add = len(added_set)
-                    evo_left = len(left_set)
-                    evo_mig_in = len(mig_in)
-                    evo_mig_out = len(mig_out)
-                    if k_total == 0:
-                        streak = 0
-                    elif prev_streak is not None:
-                        streak = prev_streak + 1
+                if comp_all and p_comp_all:
+                    evo_status_l[row_i] = "COMPLETE"
+                    if not curr_lu and not p_lu:
+                        evo_cont_l[row_i] = 0
+                        evo_add_l[row_i] = 0
+                        evo_left_l[row_i] = 0
+                        evo_mig_in_l[row_i] = 0
+                        evo_mig_out_l[row_i] = 0
+                        st_all = 0
                     else:
-                        streak = None
+                        cont = curr_lu & p_lu
+                        added = curr_lu - p_lu
+                        left = p_lu - curr_lu
+                        mig_in = sum(
+                            1
+                            for s in added
+                            if sym_sec_on_day.get((prev_official, s))
+                            not in (None, sc_str)
+                        )
+                        mig_out = sum(
+                            1
+                            for s in left
+                            if sym_sec_on_day.get((td_v, s)) not in (None, sc_str)
+                        )
+                        evo_cont_l[row_i] = len(cont)
+                        evo_add_l[row_i] = len(added)
+                        evo_left_l[row_i] = len(left)
+                        evo_mig_in_l[row_i] = mig_in
+                        evo_mig_out_l[row_i] = mig_out
+                        st_all = (
+                            0
+                            if k_tot == 0
+                            else ((p_st_all + 1) if p_st_all is not None else None)
+                        )
                 else:
-                    evo_status = "PARTIAL"
-                    streak = 0 if (k_total == 0 and curr_complete_all) else None
+                    evo_status_l[row_i] = "PARTIAL"
+                    st_all = 0 if (k_tot == 0 and comp_all) else None
 
-                if curr_complete_ex and prev_comp_ex:
-                    cont_ex = curr_lu_ex_fset & prev_lu_ex_fset
-                    add_ex = curr_lu_ex_fset - prev_lu_ex_fset
-                    left_ex = prev_lu_ex_fset - curr_lu_ex_fset
-                    mig_in_ex = frozenset(
-                        s
-                        for s in add_ex
-                        if prev_sym_map.get((lvl, s)) not in (None, sc)
-                    )
-                    mig_out_ex = frozenset(
-                        s
-                        for s in left_ex
-                        if curr_sym_sector.get((lvl, s)) not in (None, sc)
-                    )
-                    evo_cont_ex = len(cont_ex)
-                    evo_add_ex = len(add_ex)
-                    evo_left_ex = len(left_ex)
-                    evo_mig_in_ex = len(mig_in_ex)
-                    evo_mig_out_ex = len(mig_out_ex)
-                    if k_ex_st == 0:
-                        streak_ex = 0
-                    elif prev_streak_ex is not None:
-                        streak_ex = prev_streak_ex + 1
+                if comp_ex and p_comp_ex:
+                    if not curr_lu_ex and not p_lu_ex:
+                        evo_cont_ex_l[row_i] = 0
+                        evo_add_ex_l[row_i] = 0
+                        evo_left_ex_l[row_i] = 0
+                        evo_mig_in_ex_l[row_i] = 0
+                        evo_mig_out_ex_l[row_i] = 0
+                        st_ex = 0
                     else:
-                        streak_ex = None
+                        cont_ex = curr_lu_ex & p_lu_ex
+                        added_ex = curr_lu_ex - p_lu_ex
+                        left_ex = p_lu_ex - curr_lu_ex
+                        mig_in_ex = sum(
+                            1
+                            for s in added_ex
+                            if sym_sec_on_day.get((prev_official, s))
+                            not in (None, sc_str)
+                        )
+                        mig_out_ex = sum(
+                            1
+                            for s in left_ex
+                            if sym_sec_on_day.get((td_v, s)) not in (None, sc_str)
+                        )
+                        evo_cont_ex_l[row_i] = len(cont_ex)
+                        evo_add_ex_l[row_i] = len(added_ex)
+                        evo_left_ex_l[row_i] = len(left_ex)
+                        evo_mig_in_ex_l[row_i] = mig_in_ex
+                        evo_mig_out_ex_l[row_i] = mig_out_ex
+                        st_ex = (
+                            0
+                            if k_ex == 0
+                            else ((p_st_ex + 1) if p_st_ex is not None else None)
+                        )
                 else:
-                    streak_ex = 0 if (k_ex_st == 0 and curr_complete_ex) else None
+                    st_ex = 0 if (k_ex == 0 and comp_ex) else None
 
-            prev_sector_state[(lvl, sc)] = (
-                td,
-                curr_lu_fset,
-                curr_lu_ex_fset,
-                curr_complete_all,
-                curr_complete_ex,
-                streak,
-                streak_ex,
+            streak_l[row_i] = st_all
+            streak_ex_l[row_i] = st_ex
+            prev_state[sc_str] = (
+                td_v,
+                curr_lu,
+                curr_lu_ex,
+                comp_all,
+                comp_ex,
+                st_all,
+                st_ex,
             )
 
-            records.append(
-                {
-                    "trade_date": td,
-                    "sector_level": lvl,
-                    "sector_code": sc,
-                    "limit_up_count": k_total,
-                    "limit_up_count_ex_st": k_ex_st,
-                    "expected_limit_up": exp_all_f,
-                    "excess_limit_up": exc_all_f,
-                    "expected_limit_up_ex_st": exp_ex_f,
-                    "excess_limit_up_ex_st": exc_ex_f,
-                    "commonality_lift": lift_all_f,
-                    "commonality_lift_ex_st": lift_ex_f,
-                    "evolution_status": evo_status,
-                    "evolution_continued": evo_cont,
-                    "evolution_added": evo_add,
-                    "evolution_left": evo_left,
-                    "evolution_migrated_in": evo_mig_in,
-                    "evolution_migrated_out": evo_mig_out,
-                    "evolution_streak_days": streak,
-                    "evolution_continued_ex_st": evo_cont_ex,
-                    "evolution_added_ex_st": evo_add_ex,
-                    "evolution_left_ex_st": evo_left_ex,
-                    "evolution_migrated_in_ex_st": evo_mig_in_ex,
-                    "evolution_migrated_out_ex_st": evo_mig_out_ex,
-                    "evolution_streak_days_ex_st": streak_ex,
-                }
-            )
-        # 迭代末尾滑动窗口至当前日，释放旧日全市场成员映射（P1-B）
-        last_td_seen = td
-        last_sym_sector = curr_sym_sector
+        lvl_out = sec_agg.select(
+            [
+                pl.col("trade_date"),
+                pl.lit(lvl).alias("sector_level"),
+                pl.col("sector_code"),
+                pl.col("limit_up_count"),
+                pl.col("limit_up_count_ex_st"),
+                pl.when(~pl.col("_any_inv_all"))
+                .then(pl.col("_exp_sum"))
+                .otherwise(None)
+                .alias("expected_limit_up"),
+                pl.when(~pl.col("_any_inv_all"))
+                .then(pl.col("limit_up_count").cast(pl.Float64) - pl.col("_exp_sum"))
+                .otherwise(None)
+                .alias("excess_limit_up"),
+                pl.when(~pl.col("_any_inv_ex"))
+                .then(pl.col("_exp_sum_ex"))
+                .otherwise(None)
+                .alias("expected_limit_up_ex_st"),
+                pl.when(~pl.col("_any_inv_ex"))
+                .then(
+                    pl.col("limit_up_count_ex_st").cast(pl.Float64)
+                    - pl.col("_exp_sum_ex")
+                )
+                .otherwise(None)
+                .alias("excess_limit_up_ex_st"),
+                pl.when(~pl.col("_any_inv_all") & (pl.col("_exp_sum") > 0.0))
+                .then(pl.col("limit_up_count").cast(pl.Float64) / pl.col("_exp_sum"))
+                .otherwise(None)
+                .alias("commonality_lift"),
+                pl.when(~pl.col("_any_inv_ex") & (pl.col("_exp_sum_ex") > 0.0))
+                .then(
+                    pl.col("limit_up_count_ex_st").cast(pl.Float64)
+                    / pl.col("_exp_sum_ex")
+                )
+                .otherwise(None)
+                .alias("commonality_lift_ex_st"),
+            ]
+        ).with_columns(
+            [
+                pl.Series("evolution_status", evo_status_l, dtype=pl.String),
+                pl.Series("evolution_continued", evo_cont_l, dtype=pl.Int32),
+                pl.Series("evolution_added", evo_add_l, dtype=pl.Int32),
+                pl.Series("evolution_left", evo_left_l, dtype=pl.Int32),
+                pl.Series("evolution_migrated_in", evo_mig_in_l, dtype=pl.Int32),
+                pl.Series("evolution_migrated_out", evo_mig_out_l, dtype=pl.Int32),
+                pl.Series("evolution_streak_days", streak_l, dtype=pl.Int32),
+                pl.Series("evolution_continued_ex_st", evo_cont_ex_l, dtype=pl.Int32),
+                pl.Series("evolution_added_ex_st", evo_add_ex_l, dtype=pl.Int32),
+                pl.Series("evolution_left_ex_st", evo_left_ex_l, dtype=pl.Int32),
+                pl.Series(
+                    "evolution_migrated_in_ex_st", evo_mig_in_ex_l, dtype=pl.Int32
+                ),
+                pl.Series(
+                    "evolution_migrated_out_ex_st", evo_mig_out_ex_l, dtype=pl.Int32
+                ),
+                pl.Series("evolution_streak_days_ex_st", streak_ex_l, dtype=pl.Int32),
+            ]
+        )
+        all_level_parts.append(lvl_out)
 
-    return (
-        pl.DataFrame(records, schema=out_schema)
-        if records
-        else pl.DataFrame(schema=out_schema)
+    if not all_level_parts:
+        return pl.DataFrame(schema=out_schema)
+    return pl.concat(all_level_parts, how="vertical").sort(
+        ["trade_date", "sector_level", "sector_code"]
     )
 
 
@@ -2240,7 +2406,7 @@ __all__ = [
     "compute_sector_limit_commonality_and_evolution",
     "evaluate_limit_state_row",
     "evaluate_streak_series",
-    "refresh_limit_events_maturity",
+    "extract_limit_daily_status",
     "resolve_board_group",
     "resolve_regime_limit_pct",
 ]

@@ -29,17 +29,19 @@ from stock_a.pro_v2.client.tushare_market_fetcher import (
     normalize_ts_code,
 )
 from stock_a.pro_v2.compute.core_profile import build_daily_cross_section
-from stock_a.pro_v2.compute.limit_commonality_engine import (
-    OUTCOME_HORIZONS,
-)
-
-_ALL_MATURED_MASK = (1 << len(OUTCOME_HORIZONS)) - 1
 from stock_a.pro_v2.compute.price_features import (
     build_price_panel,
     compute_price_features_incremental,
     compute_price_features_panel,
 )
+from stock_a.pro_v2.compute.rolling_percentiles import compute_valuation_pct5y_df
+from stock_a.pro_v2.compute.thresholds import (
+    BLOCK_DISCOUNT_WINDOW_DAYS,
+    INST_NET_BUY_LOOKBACK_SESSIONS,
+    SCORE_FLOW_20D_WINDOW,
+)
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
+from stock_a.pro_v2.lake.schemas import CURRENT_SCHEMA_CONTRACT_VERSION
 from stock_a.pro_v2.lake.snapshot_manager import SnapshotManager
 from stock_a.pro_v2.scheduler.pg_state import (
     PRO_V2_PUBLISH_LOCK_KEY,
@@ -56,6 +58,342 @@ from stock_a.pro_v2.scheduler.w0_w1_fetcher import (
     W0_W1_ALL_CORE_SOURCES,
     W1_CORE_SOURCES,
 )
+
+
+@dataclass(frozen=True)
+class BackfillPropagationPlan:
+    """单源补缺滚动窗口传播计划（TDD §5.2，闭合 P1-37a / AUDIT-P0-09）。"""
+
+    w1_core_recompute_dates: tuple[date, ...]
+    m4_score_recompute_dates: tuple[date, ...]
+    rebuild_thermometer_full: bool
+    pending_watch_pool_repair_range: tuple[date, date] | None
+
+
+_W1_PROPAGATE_SOURCES: frozenset[str] = frozenset(
+    {
+        "daily",
+        "adj_factor",
+        "daily_basic",
+        "stk_limit",
+        "suspend_d",
+        "sw_members",
+        "sw_industry_members",
+        "index_daily",
+    }
+)
+_W4_PROPAGATE_SOURCES: frozenset[str] = frozenset(
+    {
+        "income",
+        "balancesheet",
+        "cashflow",
+        "fina_indicator",
+        "forecast",
+        "express",
+        "dividend",
+        "stk_holdernumber",
+        "stk_holdertrade",
+        "pledge_stat",
+        "repurchase",
+        "top10_floatholders",
+    }
+)
+_THERMO_PROPAGATE_SOURCES: frozenset[str] = frozenset(
+    {
+        "daily",
+        "adj_factor",
+        "stk_limit",
+        "suspend_d",
+        "index_daily",
+        "moneyflow_hsgt",
+        "margin",
+        "margin_detail",
+    }
+)
+
+
+def expand_backfill_propagation_dates(
+    *,
+    missing_sources_by_date: dict[date, set[str]],
+    new_dates: list[date],
+    open_dates: list[date],
+    as_of_date: date,
+) -> BackfillPropagationPlan:
+    """按 TDD §5.2 单源补缺规则精确展开受影响的最小滚动重算日期集合。
+
+    传播契约：
+    - 补 D 日 W1 核心源（daily/adj_factor/daily_basic/stk_limit/suspend_d/sw_members/index_daily）-> [D, as_of_date]；
+    - 补 D 日 moneyflow -> [D, D + 19 个官方会话]（覆盖 5/20 日滚动资金比）；
+    - 补 D 日 top_list / top_inst -> [D, D + 4 个官方会话]（覆盖 5 日机构净买正向）；
+    - 补 D 日 margin / margin_detail -> 个股重算 D 日 + `rebuild_thermometer_full = True`（全历史重算温度计）；
+    - 补 D 日 block_trade -> [D, D + 30 自然日] 内官方会话；
+    - 补财报/公告/筹码源 -> [D, as_of_date]；
+    - 观察池物理隔离红线：若存在早于 `as_of_date` 的历史补缺，记录 `pending_watch_pool_repair_range`，
+      严禁自动静默覆写历史 `watch_daily_track`。
+    """
+    ordered_open = sorted(d for d in set(open_dates) if d <= as_of_date)
+    pos_map = {d: i for i, d in enumerate(ordered_open)}
+
+    w1_dates: set[date] = {d for d in new_dates if d <= as_of_date}
+    m4_dates: set[date] = set(w1_dates)
+    rebuild_thermo = bool(w1_dates)
+    hist_touched: list[date] = []
+
+    def _open_slice_from(start_d: date, max_sessions: int | None = None) -> list[date]:
+        if start_d in pos_map:
+            i0 = pos_map[start_d]
+        else:
+            i0 = 0
+            while i0 < len(ordered_open) and ordered_open[i0] < start_d:
+                i0 += 1
+        if max_sessions is None:
+            return ordered_open[i0:]
+        return ordered_open[i0 : i0 + max_sessions]
+
+    for d_miss, srcs in missing_sources_by_date.items():
+        if d_miss > as_of_date or not srcs:
+            continue
+        if d_miss < as_of_date:
+            hist_touched.append(d_miss)
+        if srcs & _THERMO_PROPAGATE_SOURCES:
+            rebuild_thermo = True
+
+        if srcs & _W1_PROPAGATE_SOURCES:
+            span = _open_slice_from(d_miss, None)
+            w1_dates.update(span)
+            m4_dates.update(span)
+
+        if "moneyflow" in srcs:
+            m4_dates.update(_open_slice_from(d_miss, SCORE_FLOW_20D_WINDOW))
+
+        if srcs & {"top_list", "top_inst"}:
+            m4_dates.update(_open_slice_from(d_miss, INST_NET_BUY_LOOKBACK_SESSIONS))
+
+        if srcs & {"margin", "margin_detail"}:
+            if d_miss in pos_map or d_miss <= as_of_date:
+                m4_dates.add(d_miss)
+
+        if "block_trade" in srcs:
+            end_cal = min(
+                as_of_date, d_miss + timedelta(days=BLOCK_DISCOUNT_WINDOW_DAYS)
+            )
+            m4_dates.update(d for d in ordered_open if d_miss <= d <= end_cal)
+
+        if srcs & _W4_PROPAGATE_SOURCES:
+            m4_dates.update(_open_slice_from(d_miss, None))
+
+        if "moneyflow_hsgt" in srcs:
+            rebuild_thermo = True
+
+    repair_range: tuple[date, date] | None = None
+    if hist_touched:
+        repair_range = (min(hist_touched), max(hist_touched))
+
+    return BackfillPropagationPlan(
+        w1_core_recompute_dates=tuple(sorted(w1_dates)),
+        m4_score_recompute_dates=tuple(sorted(m4_dates)),
+        rebuild_thermometer_full=rebuild_thermo,
+        pending_watch_pool_repair_range=repair_range,
+    )
+
+
+def _extend_base_panel_for_long_suspended_symbols(
+    base_panel: pl.DataFrame,
+    *,
+    raw_root: Path,
+    parent_snap_dir: Path | None,
+    cal_df: pl.DataFrame,
+    stock_basic_df: pl.DataFrame,
+    price_warmup_start: date,
+    earliest_dirty: date,
+    min_actual_bars: int = 250,
+) -> tuple[pl.DataFrame, dict[str, int]]:
+    """三类窗口真增量前态补齐（TDD §5.2，闭合 P0-02）：
+
+    对在 `[price_warmup_start, earliest_dirty)` 内有效 `ACTUAL` 根数不足 `min_actual_bars` (250)
+    且在 `price_warmup_start` 前已上市的长停牌/复牌股，定向从父快照 `price_features_by_sym`
+    （或回退 `raw/daily+adj_factor+suspend_d`）补齐其前序连续基础面板，直至凑满 250 根 `ACTUAL`
+    或遇上市首日，确保无论停牌 150 天还是 600 天复牌，`MA250 / ATR20 / pos60 / amount_ma20`
+    与全量重算 100% 逐比特等价。
+    返回 `(extended_base_panel, sym_missing_offsets_override)`。
+    """
+    if base_panel.is_empty():
+        return base_panel, {}
+
+    bp = base_panel.with_columns(pl.col("ts_code").cast(pl.String))
+    dirty_syms_df = (
+        bp.filter(pl.col("trade_date") >= earliest_dirty).select("ts_code").unique()
+    )
+    if dirty_syms_df.is_empty():
+        return base_panel, {}
+
+    pre_actual = (
+        bp.filter(
+            (pl.col("trade_date") < earliest_dirty)
+            & (pl.col("bar_state").cast(pl.String) == "ACTUAL")
+        )
+        .group_by("ts_code")
+        .agg(pl.len().alias("_act_n"))
+    )
+    cand = (
+        dirty_syms_df.join(pre_actual, on="ts_code", how="left")
+        .with_columns(pl.col("_act_n").fill_null(0))
+        .filter(pl.col("_act_n") < min_actual_bars)
+    )
+    if cand.is_empty():
+        return base_panel, {}
+
+    if not stock_basic_df.is_empty() and "list_date" in stock_basic_df.columns:
+        sb_sub = stock_basic_df.select(
+            [pl.col("ts_code").cast(pl.String), pl.col("list_date").cast(pl.Date)]
+        ).unique(subset=["ts_code"], keep="last")
+        cand = cand.join(sb_sub, on="ts_code", how="left").filter(
+            pl.col("list_date").is_null() | (pl.col("list_date") < price_warmup_start)
+        )
+    if cand.is_empty():
+        return base_panel, {}
+
+    need_map: dict[str, int] = {
+        str(sym): max(0, int(min_actual_bars) - int(cnt))
+        for sym, cnt in cand.select(["ts_code", "_act_n"]).iter_rows()
+    }
+    need_syms = sorted(need_map.keys())
+    base_cols = [
+        "ts_code",
+        "trade_date",
+        "bar_state",
+        "is_intraday_suspend",
+        "missing_cumsum",
+        "adj_factor",
+        "raw_open",
+        "raw_high",
+        "raw_low",
+        "raw_close",
+        "raw_pre_close",
+        "raw_vol",
+        "raw_amount",
+        "hfq_open",
+        "hfq_high",
+        "hfq_low",
+        "hfq_close",
+    ]
+
+    hist_df: pl.DataFrame | None = None
+    prev_pf_root = (
+        parent_snap_dir / "price_features_by_sym"
+        if parent_snap_dir is not None
+        else None
+    )
+    if prev_pf_root is not None and prev_pf_root.is_dir():
+        pf_files = sorted(prev_pf_root.glob("year=*/part.parquet"))
+        if pf_files:
+            lf = _scan_parquet_relaxed(pf_files, columns=base_cols)
+            if lf is not None:
+                hist_df = lf.filter(
+                    pl.col("ts_code").cast(pl.String).is_in(need_syms)
+                    & (pl.col("trade_date") < price_warmup_start)
+                ).collect()
+
+    found_syms: set[str] = set()
+    if hist_df is not None and not hist_df.is_empty():
+        found_syms = set(
+            hist_df.select(pl.col("ts_code").cast(pl.String))
+            .unique()["ts_code"]
+            .to_list()
+        )
+    missing_syms = [s for s in need_syms if s not in found_syms]
+
+    if missing_syms:
+        # 对父快照缺失历史的长停牌标的按股回退从 raw/ 精准补建前序基础面板
+        daily_old = _read_raw_yearly(
+            raw_root, "daily", end_date=price_warmup_start - timedelta(days=1)
+        )
+        if not daily_old.is_empty():
+            daily_old = daily_old.filter(
+                pl.col("ts_code").cast(pl.String).is_in(missing_syms)
+            )
+        if not daily_old.is_empty():
+            adj_old = _read_raw_yearly(
+                raw_root, "adj_factor", end_date=price_warmup_start - timedelta(days=1)
+            )
+            if not adj_old.is_empty():
+                adj_old = adj_old.filter(
+                    pl.col("ts_code").cast(pl.String).is_in(missing_syms)
+                )
+            susp_old = _read_raw_yearly(
+                raw_root, "suspend_d", end_date=price_warmup_start - timedelta(days=1)
+            )
+            if not susp_old.is_empty():
+                susp_old = susp_old.filter(
+                    pl.col("ts_code").cast(pl.String).is_in(missing_syms)
+                )
+            min_d = daily_old["trade_date"].min()
+            if isinstance(min_d, date):
+                raw_hist_df = build_price_panel(
+                    trade_cal_df=cal_df,
+                    stock_basic_df=stock_basic_df,
+                    daily_df=daily_old,
+                    adj_factor_df=adj_old,
+                    suspend_d_df=susp_old,
+                    start_date=min_d,
+                    end_date=price_warmup_start - timedelta(days=1),
+                    ts_codes=missing_syms,
+                )
+                if not raw_hist_df.is_empty():
+                    if hist_df is None or hist_df.is_empty():
+                        hist_df = raw_hist_df
+                    else:
+                        hist_df = pl.concat(
+                            [hist_df, raw_hist_df], how="diagonal_relaxed"
+                        )
+
+    if hist_df is None or hist_df.is_empty():
+        return base_panel, {}
+
+    hist_df = hist_df.with_columns(
+        [
+            pl.col("ts_code").cast(pl.String),
+            pl.col("bar_state").cast(pl.String),
+        ]
+    ).sort(["ts_code", "trade_date"])
+
+    extra_parts: list[pl.DataFrame] = []
+    offset_overrides: dict[str, int] = {}
+    for sym in need_syms:
+        sub = hist_df.filter(pl.col("ts_code") == sym)
+        if sub.is_empty():
+            continue
+        req_n = need_map[sym]
+        act_dates = sub.filter(pl.col("bar_state") == "ACTUAL")["trade_date"].to_list()
+        if not act_dates:
+            continue
+        cutoff_d = act_dates[-req_n] if len(act_dates) >= req_n else act_dates[0]
+        kept = sub.filter(pl.col("trade_date") >= cutoff_d)
+        earlier = sub.filter(pl.col("trade_date") < cutoff_d)
+        if not earlier.is_empty() and "missing_cumsum" in earlier.columns:
+            last_mc = earlier["missing_cumsum"][-1]
+            offset_overrides[sym] = int(last_mc) if last_mc is not None else 0
+        else:
+            offset_overrides[sym] = 0
+        if not kept.is_empty():
+            extra_parts.append(kept.select([c for c in base_cols if c in kept.columns]))
+
+    if not extra_parts:
+        return base_panel, {}
+
+    extra_all = pl.concat(extra_parts, how="vertical_relaxed")
+    combined = (
+        pl.concat(
+            [
+                extra_all.select([c for c in bp.columns if c in extra_all.columns]),
+                bp.with_columns(pl.col("bar_state").cast(pl.String)),
+            ],
+            how="diagonal_relaxed",
+        )
+        .unique(subset=["ts_code", "trade_date"], keep="last")
+        .sort(["ts_code", "trade_date"])
+    )
+    return combined, offset_overrides
 
 
 @dataclass(frozen=True)
@@ -213,8 +551,8 @@ class WaveOrchestrator:
                     SET status = 'FAILED',
                         finished_at = NOW(),
                         error_code = 'INTERRUPTED_BY_RESTART',
-                        error_message = '进程重启或异常中断，已自动收敛为可重试状态'
-                    WHERE status = 'RUNNING'
+                        error_message = '进程重启或异常中断（含 VERIFYING_GATE 门禁中断），已自动收敛为可重试状态'
+                    WHERE status IN ('RUNNING', 'VERIFYING_GATE')
                     """
                 )
                 return int(cur.rowcount)
@@ -235,8 +573,8 @@ class WaveOrchestrator:
                     SET status = 'FAILED',
                         finished_at = NOW(),
                         error_code = 'INTERRUPTED_BY_RESTART',
-                        error_message = '进程重启或异常中断，已自动收敛为可重试状态'
-                    WHERE status = 'RUNNING'
+                        error_message = '进程重启或异常中断（含 VERIFYING_GATE 门禁中断），已自动收敛为可重试状态'
+                    WHERE status IN ('RUNNING', 'VERIFYING_GATE')
                     """
                 )
                 recovered = cur.rowcount
@@ -249,8 +587,14 @@ class WaveOrchestrator:
         *,
         as_of_date: date,
         open_dates: list[date],
-    ) -> tuple[str, dict[str, bool], set[date], dict[str, set[date]]]:
-        """从 stock.wave_source_status 按日期汇总 M4 各源真实就绪态，严禁拿末日水印套用历史（P0-08）。"""
+    ) -> tuple[
+        str,
+        dict[str, bool],
+        set[date],
+        dict[str, set[date]],
+        dict[str, set[date]],
+    ]:
+        """从 stock.wave_source_status 按日期汇总 M4/W2/W3 各源真实就绪与失败态（严禁拿末日水印套用历史）。"""
         tracked_m4 = (
             "pledge_stat",
             "stk_holdertrade",
@@ -259,10 +603,13 @@ class WaveOrchestrator:
             "stk_holdernumber",
             "dividend",
             "top_inst",
+            "moneyflow",
+            "margin_detail",
         )
         recent_5 = [d for d in sorted(open_dates) if d <= as_of_date][-5:]
         ready_ok = {"READY", "LEGALLY_EMPTY"}
         ready_dates_by_source: dict[str, set[date]] = {s: set() for s in tracked_m4}
+        failed_dates_by_source: dict[str, set[date]] = {s: set() for s in tracked_m4}
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -278,17 +625,22 @@ class WaveOrchestrator:
 
             cur.execute(
                 """
-                SELECT source_name, trade_date
+                SELECT source_name, trade_date, status
                 FROM stock.wave_source_status
                 WHERE source_name = ANY(%s)
                   AND trade_date <= %s
-                  AND status IN ('READY', 'LEGALLY_EMPTY')
                 """,
                 (list(tracked_m4), as_of_date),
             )
-            for s_name, td_val in cur.fetchall():
-                if isinstance(td_val, date):
-                    ready_dates_by_source.setdefault(str(s_name), set()).add(td_val)
+            for s_name, td_val, st_val in cur.fetchall():
+                if not isinstance(td_val, date):
+                    continue
+                sn = str(s_name)
+                st_u = str(st_val or "").upper()
+                if st_u in ready_ok:
+                    ready_dates_by_source.setdefault(sn, set()).add(td_val)
+                elif st_u in {"FAILED", "WAIT_SOURCE_READY", "PENDING", "TRUNCATED"}:
+                    failed_dates_by_source.setdefault(sn, set()).add(td_val)
 
             top_inst_statuses: dict[date, str] = {}
             if recent_5:
@@ -311,6 +663,8 @@ class WaveOrchestrator:
             "repurchase",
             "stk_holdernumber",
             "dividend",
+            "moneyflow",
+            "margin_detail",
         ):
             st = latest_by_src.get(src)
             if st is not None:
@@ -333,6 +687,7 @@ class WaveOrchestrator:
             source_ready_flags,
             top_inst_missing,
             ready_dates_by_source,
+            failed_dates_by_source,
         )
 
     def _find_unregistered_expected_sources(
@@ -1376,325 +1731,553 @@ class WaveOrchestrator:
                                 summary=summary,
                             )
 
-                        earliest_dirty = valid_dirty_targets[0]
                         compute_end_date = (
                             latest_td
                             if latest_td is not None
                             else valid_dirty_targets[-1]
                         )
 
-                        warmup_start = earliest_dirty - timedelta(days=2300)
-
-                        daily_win = _read_raw_yearly(
-                            raw_root,
-                            "daily",
-                            start_date=warmup_start,
-                            end_date=compute_end_date,
+                        # 单源补缺滚动窗口传播规划（TDD §5.2，闭合 P1-37a / AUDIT-P0-09）
+                        cal_all_to_end = self._extract_open_dates(
+                            cal_df,
+                            min(valid_dirty_targets[0], active.latest_trade_date)
+                            - timedelta(days=365),
+                            compute_end_date,
                         )
-                        adj_win = _read_raw_yearly(
-                            raw_root,
-                            "adj_factor",
-                            start_date=warmup_start,
-                            end_date=compute_end_date,
-                        )
-                        basic_win = _read_raw_yearly(
-                            raw_root,
-                            "daily_basic",
-                            start_date=warmup_start,
-                            end_date=compute_end_date,
-                        )
-                        susp_win = _read_raw_yearly(
-                            raw_root,
-                            "suspend_d",
-                            start_date=warmup_start,
-                            end_date=compute_end_date,
-                        )
-
-                        full_base = build_price_panel(
-                            trade_cal_df=cal_df,
-                            stock_basic_df=stock_basic_df,
-                            daily_df=daily_win,
-                            adj_factor_df=adj_win,
-                            suspend_d_df=susp_win,
-                            start_date=warmup_start,
-                            end_date=compute_end_date,
-                            ts_codes=norm_codes,
-                        )
-                        missing_offsets: dict[str, int] = {}
-                        prev_pf_root = (
-                            self.config.snapshots_root
-                            / active.active_snapshot_dir
-                            / "price_features_by_sym"
-                        )
-                        prev_pf_files = []
-                        if prev_pf_root.is_dir():
-                            for p in sorted(prev_pf_root.glob("year=*/part.parquet")):
-                                y_tag = p.parent.name
-                                if y_tag.startswith("year="):
-                                    try:
-                                        if int(y_tag[5:]) > warmup_start.year:
-                                            continue
-                                    except ValueError:
-                                        pass
-                                prev_pf_files.append(p)
-                        if prev_pf_files:
-                            prev_pf_hist = (
-                                pl.scan_parquet([str(p) for p in prev_pf_files])
-                                .select(["ts_code", "trade_date", "missing_cumsum"])
-                                .filter(pl.col("trade_date") < warmup_start)
-                                .group_by("ts_code")
-                                .agg(
-                                    pl.col("missing_cumsum")
-                                    .sort_by("trade_date")
-                                    .last()
-                                    .alias("mc")
-                                )
-                                .collect()
-                            )
-                            for rec in prev_pf_hist.iter_rows(named=True):
-                                if rec["mc"] is not None:
-                                    missing_offsets[str(rec["ts_code"])] = int(
-                                        rec["mc"]
-                                    )
-
-                        all_feats = compute_price_features_incremental(
-                            prior_base_panel=pl.DataFrame(),
-                            new_base_panel=full_base,
-                            target_start_date=warmup_start,
-                            warmup_sessions=2300,
-                            trade_cal_df=cal_df,
-                            missing_cumsum_offsets=missing_offsets,
-                        )
-                        dirty_feats = all_feats.filter(
-                            pl.col("trade_date") >= earliest_dirty
-                        )
-                        dirty_dates_list = sorted(
-                            dirty_feats["trade_date"].unique().to_list()
-                        )
-                        full_cs_win, full_ext_cs_win = build_daily_cross_section(
-                            price_features_df=all_feats,
-                            stock_basic_df=stock_basic_df,
-                            daily_basic_df=basic_win,
-                            namechange_df=namechange_df,
-                            sw_members_df=sw_mem_df,
-                            trade_cal_df=cal_df,
-                            target_dates=None,
-                        )
-                        stk_limit_win = _read_raw_yearly(
-                            raw_root,
-                            "stk_limit",
-                            start_date=warmup_start,
-                            end_date=compute_end_date,
-                        )
-                        prior_baskets: pl.DataFrame | None = None
-                        prev_bk_root = (
-                            self.config.snapshots_root
-                            / active.active_snapshot_dir
-                            / "r03_frozen_baskets"
-                        )
-                        if prev_bk_root.is_dir():
-                            bk_files = sorted(prev_bk_root.glob("year=*/part.parquet"))
-                            bk_lf = _scan_parquet_relaxed(bk_files)
-                            if bk_lf is not None:
-                                prior_baskets = bk_lf.filter(
-                                    pl.col("trade_date") < earliest_dirty
-                                ).collect()
-                        prior_unmatured_events: pl.DataFrame | None = None
-                        prior_touched_full_events: pl.DataFrame | None = None
-                        prev_ev_root = (
-                            self.config.snapshots_root
-                            / active.active_snapshot_dir
-                            / "limit_events"
-                        )
-                        if prev_ev_root.is_dir():
-                            ev_files = sorted(prev_ev_root.glob("year=*/part.parquet"))
-                            ev_lf = _scan_parquet_relaxed(ev_files)
-                            if ev_lf is not None:
-                                cal_before_dirty = self._extract_open_dates(
-                                    cal_df,
-                                    earliest_dirty - timedelta(days=150),
-                                    earliest_dirty - timedelta(days=1),
-                                )
-                                recheck_start = (
-                                    cal_before_dirty[-50]
-                                    if len(cal_before_dirty) >= 50
-                                    else (
-                                        cal_before_dirty[0]
-                                        if cal_before_dirty
-                                        else earliest_dirty - timedelta(days=90)
-                                    )
-                                )
-                                prior_unmatured_events = ev_lf.filter(
-                                    (pl.col("trade_date") < earliest_dirty)
-                                    & (pl.col("is_limit_up") == True)  # noqa: E712
-                                    & (
-                                        (
-                                            pl.col("fwd_maturity_mask")
-                                            < _ALL_MATURED_MASK
-                                        )
-                                        | (pl.col("trade_date") >= recheck_start)
-                                    )
-                                ).collect()
-                                if (
-                                    prior_unmatured_events is not None
-                                    and not prior_unmatured_events.is_empty()
-                                ):
-                                    touched_hist_dates = (
-                                        prior_unmatured_events["trade_date"]
-                                        .unique()
-                                        .to_list()
-                                    )
-                                    ev_lf2 = _scan_parquet_relaxed(ev_files)
-                                    if ev_lf2 is not None:
-                                        prior_touched_full_events = ev_lf2.filter(
-                                            pl.col("trade_date").is_in(
-                                                touched_hist_dates
-                                            )
-                                        ).collect()
-                        prior_d1_anchors: pl.DataFrame | None = None
-                        prev_d1_root = (
-                            self.config.snapshots_root
-                            / active.active_snapshot_dir
-                            / "d1_structure_anchors"
-                        )
-                        if prev_d1_root.is_dir():
-                            d1_files = sorted(prev_d1_root.glob("year=*/part.parquet"))
-                            d1_lf = _scan_parquet_relaxed(d1_files)
-                            if d1_lf is not None:
-                                prior_d1_anchors = d1_lf.filter(
-                                    pl.col("created_date") < earliest_dirty
-                                ).collect()
-                        prior_d2_states: pl.DataFrame | None = None
-                        prev_d2_root = (
-                            self.config.snapshots_root
-                            / active.active_snapshot_dir
-                            / "d2_episode_state"
-                        )
-                        if prev_d2_root.is_dir():
-                            d2_files = sorted(prev_d2_root.glob("year=*/part.parquet"))
-                            d2_lf = _scan_parquet_relaxed(d2_files)
-                            if d2_lf is not None:
-                                prior_d2_states = d2_lf.filter(
-                                    pl.col("trade_date") < earliest_dirty
-                                ).collect()
-                        prior_cross_section: pl.DataFrame | None = None
-                        prev_cs_root = (
-                            self.config.snapshots_root
-                            / active.active_snapshot_dir
-                            / "daily_cross_section"
-                        )
-                        if prev_cs_root.is_dir():
-                            cs_files = sorted(prev_cs_root.glob("year=*/part.parquet"))
-                            cs_target_cols = (
-                                "trade_date",
-                                "ts_code",
-                                "bar_state",
-                                "risk_level",
-                                "risk_lower_bound",
-                                "risk_upper_bound",
-                                "risk_primary_reason",
-                                "risk_contract",
-                            )
-                            cs_lf = _scan_parquet_relaxed(
-                                cs_files, columns=cs_target_cols
-                            )
-                            if cs_lf is not None:
-                                cs_schema_names = set(cs_lf.collect_schema().names())
-                                if (
-                                    "trade_date" in cs_schema_names
-                                    and "ts_code" in cs_schema_names
-                                ):
-                                    prior_cross_section = (
-                                        cs_lf.filter(
-                                            pl.col("trade_date") < earliest_dirty
-                                        )
-                                        .filter(
-                                            pl.col("trade_date")
-                                            == pl.col("trade_date")
-                                            .max()
-                                            .over("ts_code")
-                                        )
-                                        .collect()
-                                    )
-                        cal_open_for_m4 = self._extract_open_dates(
-                            cal_df, warmup_start, compute_end_date
-                        )
-                        (
-                            m4_top_inst_tier,
-                            m4_ready_flags,
-                            m4_top_inst_missing,
-                            m4_ready_dates_by_src,
-                        ) = self._resolve_m4_source_readiness(
-                            conn,
+                        prop_plan = expand_backfill_propagation_dates(
+                            missing_sources_by_date=missing_by_date,
+                            new_dates=[d for d in new_dates if d <= compute_end_date],
+                            open_dates=cal_all_to_end,
                             as_of_date=compute_end_date,
-                            open_dates=cal_open_for_m4,
                         )
-                        (
-                            dirty_cs,
-                            dirty_limit_events,
-                            dirty_limit_cov,
-                            dirty_sector_metrics,
-                            dirty_r03_baskets,
-                            dirty_d1_anchors,
-                            dirty_d2_states,
-                            dirty_radar_events,
-                            dirty_near_miss,
-                            dirty_m4_payloads,
-                        ) = self._run_limit_and_sector_pipeline(
-                            price_features_df=all_feats,
-                            cross_section_df=full_cs_win,
-                            extended_cs_df=full_ext_cs_win,
-                            stock_basic_df=stock_basic_df,
-                            sw_members_df=sw_mem_df,
-                            stk_limit_df=stk_limit_win,
-                            trade_cal_df=cal_df,
-                            as_of_date=compute_end_date,
-                            prior_baskets_df=prior_baskets,
-                            prior_unmatured_events_df=prior_unmatured_events,
-                            prior_touched_full_events_df=prior_touched_full_events,
-                            prior_d1_anchors_df=prior_d1_anchors,
-                            prior_d2_states_df=prior_d2_states,
-                            prior_cross_section_df=prior_cross_section,
-                            target_dates=dirty_dates_list,
-                            daily_df=daily_win,
-                            daily_basic_df=basic_win,
-                            warmup_start=warmup_start,
-                            include_empty_m4=False,
-                            include_empty_full_history_details=(norm_codes is None),
-                            top_inst_tier_status=m4_top_inst_tier,
-                            source_ready_flags=m4_ready_flags or None,
-                            top_inst_missing_dates=m4_top_inst_missing or None,
-                            ready_dates_by_source=m4_ready_dates_by_src,
+                        recompute_m4_dates = sorted(
+                            set(prop_plan.m4_score_recompute_dates)
+                            | ({compute_end_date} if stock_inc_updated_any else set())
                         )
+                        if not recompute_m4_dates:
+                            recompute_m4_dates = list(valid_dirty_targets)
+                        recompute_w1_dates = sorted(prop_plan.w1_core_recompute_dates)
+                        parent_snap_dir = (
+                            self.config.snapshots_root / active.active_snapshot_dir
+                        )
+                        sw_cls_df_all = _read_raw_single(
+                            raw_root, "sw_industry_classify.parquet"
+                        )
+
+                        # 确定变更的 W4 标的集合（无变更时局部增量零重写 8 张全历史明细表）
+                        changed_w4_syms: set[str] | None = None
+                        if run_stock_inc and not stock_inc_updated_any:
+                            changed_w4_syms = set()
 
                         from stock_a.pro_v2.scheduler.m4_materializer import (
                             M4_FULL_HISTORY_DETAIL_TABLES,
                         )
 
-                        effective_m4_payloads = (
-                            {
-                                k: v
-                                for k, v in dirty_m4_payloads.items()
-                                if k not in M4_FULL_HISTORY_DETAIL_TABLES
+                        # 若仅触发 W2/W4/W3 单源补缺（无新日且未补 W1 核心源）：直读父快照 Step 1–3，仅跑 Step 4–5！
+                        if not recompute_w1_dates and parent_snap_dir.is_dir():
+                            m4_earliest = recompute_m4_dates[0]
+                            daily_m4 = _read_raw_yearly(
+                                raw_root,
+                                "daily",
+                                start_date=m4_earliest - timedelta(days=120),
+                                end_date=compute_end_date,
+                            )
+                            basic_m4 = _read_raw_yearly(
+                                raw_root,
+                                "daily_basic",
+                                start_date=m4_earliest - timedelta(days=120),
+                                end_date=compute_end_date,
+                            )
+                            cal_open_for_m4 = self._extract_open_dates(
+                                cal_df,
+                                m4_earliest - timedelta(days=120),
+                                compute_end_date,
+                            )
+                            (
+                                m4_top_inst_tier,
+                                m4_ready_flags,
+                                m4_top_inst_missing,
+                                m4_ready_dates_by_src,
+                                m4_failed_dates_by_src,
+                            ) = self._resolve_m4_source_readiness(
+                                conn,
+                                as_of_date=compute_end_date,
+                                open_dates=cal_open_for_m4,
+                            )
+                            dirty_cs, dirty_sector_metrics, dirty_m4_payloads = (
+                                self._run_step4_and_step5_from_parent(
+                                    parent_snapshot_dir=parent_snap_dir,
+                                    target_dates=recompute_m4_dates,
+                                    as_of_date=compute_end_date,
+                                    stock_basic_df=stock_basic_df,
+                                    trade_cal_df=cal_df,
+                                    daily_df=daily_m4,
+                                    daily_basic_df=basic_m4,
+                                    top_inst_tier_status=m4_top_inst_tier,
+                                    source_ready_flags=m4_ready_flags or None,
+                                    top_inst_missing_dates=m4_top_inst_missing or None,
+                                    ready_dates_by_source=m4_ready_dates_by_src,
+                                    failed_dates_by_source=m4_failed_dates_by_src,
+                                    changed_w4_symbols=changed_w4_syms,
+                                    rebuild_thermometer_full=prop_plan.rebuild_thermometer_full,
+                                )
+                            )
+                            effective_m4_payloads = (
+                                {
+                                    k: v
+                                    for k, v in dirty_m4_payloads.items()
+                                    if k not in M4_FULL_HISTORY_DETAIL_TABLES
+                                }
+                                if norm_codes is not None
+                                else dirty_m4_payloads
+                            )
+                            catchup_payloads: dict[str, pl.DataFrame] = {
+                                "dims/trade_cal": cal_df,
+                                "daily_cross_section": dirty_cs,
+                                "sector_daily_metrics": dirty_sector_metrics,
+                                **effective_m4_payloads,
                             }
-                            if norm_codes is not None
-                            else dirty_m4_payloads
-                        )
-                        catchup_payloads: dict[str, pl.DataFrame] = {
-                            "dims/trade_cal": cal_df,
-                            "price_features_by_sym": dirty_feats,
-                            "daily_cross_section": dirty_cs,
-                            "limit_events": dirty_limit_events,
-                            "limit_board_coverage_day": dirty_limit_cov,
-                            "sector_daily_metrics": dirty_sector_metrics,
-                            "r03_frozen_baskets": dirty_r03_baskets,
-                            "d1_structure_anchors": dirty_d1_anchors,
-                            "d2_episode_state": dirty_d2_states,
-                            "stock_radar_events": dirty_radar_events,
-                            "stock_near_miss": dirty_near_miss,
-                            **effective_m4_payloads,
-                        }
-                        full_replace_dims: list[str] = []
+                            dirty_dates_list = recompute_m4_dates
+                            sparse_clear_ranges: dict[str, list[date]] = {
+                                "sector_daily_metrics": dirty_dates_list,
+                                "symbol_details/moneyflow_margin": dirty_dates_list,
+                                "symbol_details/top_list_inst": dirty_dates_list,
+                                "symbol_details/block_trade": dirty_dates_list,
+                            }
+                            full_replace_dims: list[str] = []
+                            if (
+                                prop_plan.rebuild_thermometer_full
+                                and "market_thermometer" in catchup_payloads
+                            ):
+                                full_replace_dims.append("market_thermometer")
+                        else:
+                            # 含新日或 W1 核心补缺：三类窗口真增量前态 + 线性 5 步 DAG
+                            earliest_dirty = min(
+                                recompute_w1_dates[0]
+                                if recompute_w1_dates
+                                else recompute_m4_dates[0],
+                                recompute_m4_dates[0],
+                            )
+                            # 价格双管道前态（需满足 MA250 根 ACTUAL + RPS120 官方会话；~550 自然日覆盖正常活跃股，长停牌股用父快照补）
+                            price_warmup_start = earliest_dirty - timedelta(days=560)
+                            # 5 年估值分位前态（1250 根 ACTUAL ≈ 2300 自然日，仅轻量读 daily_basic 3 列做 BIT 稀疏增量）
+                            val5y_warmup_start = earliest_dirty - timedelta(days=2300)
+
+                            daily_win = _read_raw_yearly(
+                                raw_root,
+                                "daily",
+                                start_date=price_warmup_start,
+                                end_date=compute_end_date,
+                            )
+                            adj_win = _read_raw_yearly(
+                                raw_root,
+                                "adj_factor",
+                                start_date=price_warmup_start,
+                                end_date=compute_end_date,
+                            )
+                            basic_win_short = _read_raw_yearly(
+                                raw_root,
+                                "daily_basic",
+                                start_date=price_warmup_start,
+                                end_date=compute_end_date,
+                            )
+                            susp_win = _read_raw_yearly(
+                                raw_root,
+                                "suspend_d",
+                                start_date=price_warmup_start,
+                                end_date=compute_end_date,
+                            )
+
+                            full_base = build_price_panel(
+                                trade_cal_df=cal_df,
+                                stock_basic_df=stock_basic_df,
+                                daily_df=daily_win,
+                                adj_factor_df=adj_win,
+                                suspend_d_df=susp_win,
+                                start_date=price_warmup_start,
+                                end_date=compute_end_date,
+                                ts_codes=norm_codes,
+                            )
+                            # P0-02：对长停牌/复牌股定向补齐前序 ACTUAL 根数至满 250 根，确保 MA250 等与全量逐比特等价
+                            full_base_ext, long_susp_offsets = (
+                                _extend_base_panel_for_long_suspended_symbols(
+                                    full_base,
+                                    raw_root=raw_root,
+                                    parent_snap_dir=parent_snap_dir,
+                                    cal_df=cal_df,
+                                    stock_basic_df=stock_basic_df,
+                                    price_warmup_start=price_warmup_start,
+                                    earliest_dirty=earliest_dirty,
+                                    min_actual_bars=250,
+                                )
+                            )
+                            missing_offsets: dict[str, int] = {}
+                            prev_pf_root = parent_snap_dir / "price_features_by_sym"
+                            prev_pf_files: list[Path] = []
+                            if prev_pf_root.is_dir():
+                                for p in sorted(
+                                    prev_pf_root.glob("year=*/part.parquet")
+                                ):
+                                    y_tag = p.parent.name
+                                    if y_tag.startswith("year="):
+                                        try:
+                                            if int(y_tag[5:]) > price_warmup_start.year:
+                                                continue
+                                        except ValueError:
+                                            pass
+                                    prev_pf_files.append(p)
+                            if prev_pf_files:
+                                prev_pf_hist = (
+                                    pl.scan_parquet([str(p) for p in prev_pf_files])
+                                    .select(["ts_code", "trade_date", "missing_cumsum"])
+                                    .filter(pl.col("trade_date") < price_warmup_start)
+                                    .group_by("ts_code")
+                                    .agg(
+                                        pl.col("missing_cumsum")
+                                        .sort_by("trade_date")
+                                        .last()
+                                        .alias("mc")
+                                    )
+                                    .collect()
+                                )
+                                for rec in prev_pf_hist.iter_rows(named=True):
+                                    if rec["mc"] is not None:
+                                        missing_offsets[str(rec["ts_code"])] = int(
+                                            rec["mc"]
+                                        )
+                            missing_offsets.update(long_susp_offsets)
+
+                            all_feats_ext = compute_price_features_panel(full_base_ext)
+                            if missing_offsets:
+                                off_df = pl.DataFrame(
+                                    {
+                                        "ts_code": list(missing_offsets.keys()),
+                                        "_mc_off": list(missing_offsets.values()),
+                                    },
+                                    schema={"ts_code": pl.String, "_mc_off": pl.Int32},
+                                )
+                                all_feats_ext = (
+                                    all_feats_ext.with_columns(
+                                        pl.col("ts_code").cast(pl.String)
+                                    )
+                                    .join(off_df, on="ts_code", how="left")
+                                    .with_columns(
+                                        (
+                                            pl.col("missing_cumsum")
+                                            + pl.col("_mc_off").fill_null(0)
+                                        )
+                                        .cast(pl.Int32)
+                                        .alias("missing_cumsum")
+                                    )
+                                    .drop("_mc_off")
+                                )
+                            all_feats = all_feats_ext.filter(
+                                pl.col("trade_date") >= price_warmup_start
+                            )
+                            dirty_feats = all_feats.filter(
+                                pl.col("trade_date") >= earliest_dirty
+                            )
+                            dirty_dates_list = sorted(
+                                set(dirty_feats["trade_date"].unique().to_list())
+                                | set(recompute_m4_dates)
+                            )
+                            full_cs_win, full_ext_cs_win = build_daily_cross_section(
+                                price_features_df=all_feats,
+                                stock_basic_df=stock_basic_df,
+                                daily_basic_df=basic_win_short,
+                                namechange_df=namechange_df,
+                                sw_members_df=sw_mem_df,
+                                trade_cal_df=cal_df,
+                                target_dates=dirty_dates_list,
+                            )
+
+                            # 5 年估值分位真增量轻读（无旁路文件，仅对 dirty_dates_list 走 BIT 稀疏快路径）
+                            basic_5y = _read_raw_yearly(
+                                raw_root,
+                                "daily_basic",
+                                start_date=val5y_warmup_start,
+                                end_date=compute_end_date,
+                            )
+                            if not basic_5y.is_empty() and not full_cs_win.is_empty():
+                                prev_pf_states_files = (
+                                    sorted(prev_pf_root.glob("year=*/part.parquet"))
+                                    if prev_pf_root.is_dir()
+                                    else []
+                                )
+                                prev_states_parts: list[pl.DataFrame] = []
+                                for p_f in prev_pf_states_files:
+                                    y_tag = p_f.parent.name
+                                    if (
+                                        y_tag.startswith("year=")
+                                        and y_tag[5:].isdigit()
+                                    ):
+                                        yv = int(y_tag[5:])
+                                        if (
+                                            yv < val5y_warmup_start.year
+                                            or yv > earliest_dirty.year
+                                        ):
+                                            continue
+                                    prev_states_parts.append(
+                                        pl.read_parquet(
+                                            p_f,
+                                            columns=[
+                                                "ts_code",
+                                                "trade_date",
+                                                "bar_state",
+                                            ],
+                                        ).filter(
+                                            pl.col("trade_date") < price_warmup_start
+                                        )
+                                    )
+                                cur_states = all_feats.select(
+                                    ["ts_code", "trade_date", "bar_state"]
+                                )
+                                all_states = (
+                                    pl.concat(
+                                        prev_states_parts + [cur_states],
+                                        how="vertical_relaxed",
+                                    )
+                                    .with_columns(pl.col("ts_code").cast(pl.String))
+                                    .unique(
+                                        subset=["ts_code", "trade_date"], keep="last"
+                                    )
+                                )
+                                val_cols = [
+                                    c
+                                    for c in ("pe_ttm", "pb", "dv_ttm")
+                                    if c in basic_5y.columns
+                                ]
+                                if val_cols:
+                                    b5_sub = basic_5y.select(
+                                        [
+                                            pl.col("ts_code").cast(pl.String),
+                                            pl.col("trade_date").cast(pl.Date),
+                                            *[
+                                                pl.col(c).cast(pl.Float64)
+                                                for c in val_cols
+                                            ],
+                                        ]
+                                    ).unique(
+                                        subset=["ts_code", "trade_date"], keep="last"
+                                    )
+                                    val_panel = all_states.join(
+                                        b5_sub, on=["ts_code", "trade_date"], how="left"
+                                    )
+                                    val_out = (
+                                        compute_valuation_pct5y_df(
+                                            val_panel, target_dates=dirty_dates_list
+                                        )
+                                        .filter(
+                                            pl.col("trade_date").is_in(dirty_dates_list)
+                                        )
+                                        .select(
+                                            [
+                                                "ts_code",
+                                                "trade_date",
+                                                pl.col("pe_ttm_pct5y").alias("_v_pe"),
+                                                pl.col("pb_pct5y").alias("_v_pb"),
+                                                pl.col("dv_ttm_pct5y").alias("_v_dv"),
+                                            ]
+                                        )
+                                    )
+                                    full_cs_win = (
+                                        full_cs_win.with_columns(
+                                            pl.col("ts_code").cast(pl.String)
+                                        )
+                                        .join(
+                                            val_out,
+                                            on=["ts_code", "trade_date"],
+                                            how="left",
+                                        )
+                                        .with_columns(
+                                            [
+                                                pl.when(
+                                                    pl.col("trade_date").is_in(
+                                                        dirty_dates_list
+                                                    )
+                                                )
+                                                .then(pl.col("_v_pe"))
+                                                .otherwise(pl.col("pe_ttm_pct5y"))
+                                                .alias("pe_ttm_pct5y"),
+                                                pl.when(
+                                                    pl.col("trade_date").is_in(
+                                                        dirty_dates_list
+                                                    )
+                                                )
+                                                .then(pl.col("_v_pb"))
+                                                .otherwise(pl.col("pb_pct5y"))
+                                                .alias("pb_pct5y"),
+                                                pl.when(
+                                                    pl.col("trade_date").is_in(
+                                                        dirty_dates_list
+                                                    )
+                                                )
+                                                .then(pl.col("_v_dv"))
+                                                .otherwise(pl.col("dv_ttm_pct5y"))
+                                                .alias("dv_ttm_pct5y"),
+                                            ]
+                                        )
+                                        .drop(["_v_pe", "_v_pb", "_v_dv"])
+                                    )
+
+                            stk_limit_win = _read_raw_yearly(
+                                raw_root,
+                                "stk_limit",
+                                start_date=price_warmup_start,
+                                end_date=compute_end_date,
+                            )
+
+                            # 为温度计与 L1/L2 RRG 权威起点全历史直推准备父快照轻量历史列（彻底废除 310/120 截窗！）
+                            def _load_parent_light(
+                                tbl: str, cols: list[str]
+                            ) -> pl.DataFrame | None:
+                                tdir = parent_snap_dir / tbl
+                                if not tdir.is_dir():
+                                    return None
+                                files = sorted(tdir.glob("year=*/part.parquet"))
+                                if not files:
+                                    return None
+                                lf = _scan_parquet_relaxed(files, columns=cols)
+                                if lf is None:
+                                    return None
+                                return lf.filter(
+                                    pl.col("trade_date") < price_warmup_start
+                                ).collect()
+
+                            hist_cs_light = _load_parent_light(
+                                "daily_cross_section",
+                                [
+                                    "trade_date",
+                                    "ts_code",
+                                    "bar_state",
+                                    "is_research_universe",
+                                    "is_bj",
+                                    "is_delisting_period",
+                                    "pct_chg",
+                                    "raw_amount",
+                                    "amount_ratio20",
+                                ],
+                            )
+                            hist_pf_light = _load_parent_light(
+                                "price_features_by_sym",
+                                [
+                                    "trade_date",
+                                    "ts_code",
+                                    "bar_state",
+                                    "hfq_close",
+                                    "hfq_ma20",
+                                    "ret5",
+                                    "ret20",
+                                    "amount_ratio20",
+                                ],
+                            )
+                            hist_le_light = _load_parent_light(
+                                "limit_events",
+                                [
+                                    "trade_date",
+                                    "ts_code",
+                                    "limit_regime_status",
+                                    "is_limit_up",
+                                    "is_broken_limit_up",
+                                    "is_limit_down",
+                                    "streak_days",
+                                    "streak_status",
+                                ],
+                            )
+                            hist_lds_light = _load_parent_light(
+                                "limit_daily_status",
+                                [
+                                    "trade_date",
+                                    "ts_code",
+                                    "limit_regime_status",
+                                    "is_limit_down",
+                                ],
+                            )
+                            hist_lc_light = _load_parent_light(
+                                "limit_board_coverage_day",
+                                ["trade_date", "board_group", "n_total"],
+                            )
+
+                            cal_open_for_m4 = self._extract_open_dates(
+                                cal_df, price_warmup_start, compute_end_date
+                            )
+                            (
+                                m4_top_inst_tier,
+                                m4_ready_flags,
+                                m4_top_inst_missing,
+                                m4_ready_dates_by_src,
+                                m4_failed_dates_by_src,
+                            ) = self._resolve_m4_source_readiness(
+                                conn,
+                                as_of_date=compute_end_date,
+                                open_dates=cal_open_for_m4,
+                            )
+
+                            dag_out = self._run_v3_linear_dag_pipeline(
+                                price_features_df=all_feats,
+                                cross_section_df=full_cs_win,
+                                extended_cs_df=full_ext_cs_win,
+                                stock_basic_df=stock_basic_df,
+                                sw_members_df=sw_mem_df,
+                                sw_classify_df=sw_cls_df_all,
+                                stk_limit_df=stk_limit_win,
+                                trade_cal_df=cal_df,
+                                as_of_date=compute_end_date,
+                                target_dates=dirty_dates_list,
+                                daily_df=daily_win,
+                                daily_basic_df=basic_win_short,
+                                warmup_start=price_warmup_start,
+                                include_empty_m4=False,
+                                include_empty_full_history_details=(norm_codes is None),
+                                top_inst_tier_status=m4_top_inst_tier,
+                                source_ready_flags=m4_ready_flags or None,
+                                top_inst_missing_dates=m4_top_inst_missing or None,
+                                ready_dates_by_source=m4_ready_dates_by_src,
+                                failed_dates_by_source=m4_failed_dates_by_src,
+                                changed_w4_symbols=changed_w4_syms,
+                                parent_snapshot_dir=parent_snap_dir,
+                                thermometer_full_history=True,
+                                thermometer_hist_cs_df=hist_cs_light,
+                                thermometer_hist_pf_df=hist_pf_light,
+                                thermometer_hist_limit_events_df=hist_le_light,
+                                thermometer_hist_limit_states_df=hist_lds_light,
+                                thermometer_hist_limit_cov_df=hist_lc_light,
+                                sector_hist_cs_df=hist_cs_light,
+                                sector_hist_pf_df=hist_pf_light,
+                            )
+
+                            effective_m4_payloads = (
+                                {
+                                    k: v
+                                    for k, v in dag_out.m4_payloads.items()
+                                    if k not in M4_FULL_HISTORY_DETAIL_TABLES
+                                }
+                                if norm_codes is not None
+                                else dag_out.m4_payloads
+                            )
+                            catchup_payloads = {
+                                "dims/trade_cal": cal_df,
+                                "price_features_by_sym": dirty_feats,
+                                "daily_cross_section": dag_out.daily_cross_section,
+                                "limit_events": dag_out.limit_events,
+                                "limit_daily_status": dag_out.limit_daily_status,
+                                "limit_board_coverage_day": dag_out.limit_board_coverage_day,
+                                "sector_daily_metrics": dag_out.sector_daily_metrics,
+                                **effective_m4_payloads,
+                            }
+                            sparse_clear_ranges = {
+                                "limit_events": dirty_dates_list,
+                                "limit_daily_status": dirty_dates_list,
+                                "limit_board_coverage_day": dirty_dates_list,
+                                "sector_daily_metrics": dirty_dates_list,
+                                "symbol_details/moneyflow_margin": dirty_dates_list,
+                                "symbol_details/top_list_inst": dirty_dates_list,
+                                "symbol_details/block_trade": dirty_dates_list,
+                            }
+                            full_replace_dims = []
+                            if "market_thermometer" in catchup_payloads:
+                                full_replace_dims.append("market_thermometer")
+
                         if norm_codes is None and not stock_basic_df.is_empty():
                             catchup_payloads["dims/stock_basic"] = stock_basic_df
                             full_replace_dims.append("dims/stock_basic")
@@ -1715,24 +2298,6 @@ class WaveOrchestrator:
                             catchup_payloads["tdx_gn_today_only"] = tdx_gn_df
                             full_replace_dims.append("tdx_gn_today_only")
 
-                        sparse_clear_ranges: dict[str, list[date]] = {
-                            "limit_events": dirty_dates_list,
-                            "limit_board_coverage_day": dirty_dates_list,
-                            "sector_daily_metrics": dirty_dates_list,
-                            "r03_frozen_baskets": dirty_dates_list,
-                            "d2_episode_state": dirty_dates_list,
-                            "stock_radar_events": dirty_dates_list,
-                            "stock_near_miss": dirty_dates_list,
-                            "symbol_details/moneyflow_margin": dirty_dates_list,
-                            "symbol_details/top_list_inst": dirty_dates_list,
-                            "symbol_details/block_trade": dirty_dates_list,
-                        }
-                        entity_clear_scopes = {
-                            "d1_structure_anchors": (
-                                dirty_dates_list,
-                                list(norm_codes) if norm_codes is not None else None,
-                            )
-                        }
                         full_replace_m4_details: list[str] = (
                             [
                                 t
@@ -1747,20 +2312,26 @@ class WaveOrchestrator:
                             table_payloads=catchup_payloads,
                             write_mode="UPSERT_DATES",
                             clear_ranges=sparse_clear_ranges,
-                            entity_clear_scopes=entity_clear_scopes,
                             full_replace_tables=full_replace_dims,
                             full_replace_allow_empty_tables=full_replace_m4_details,
                             latest_trade_date=latest_td,
                             job_run_id=job_id,
                             probe_dsn=self.dsn,
+                            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                         )
 
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
                         final_status = (
                             "SUCCESS" if not still_missing else "WAIT_SOURCE_READY"
                         )
+                        repair_note = (
+                            f"；历史补缺涉及 {prop_plan.pending_watch_pool_repair_range[0].isoformat()}.."
+                            f"{prop_plan.pending_watch_pool_repair_range[1].isoformat()}（观察池历史日轨已隔离，需显式纠错入口重算）"
+                            if prop_plan.pending_watch_pool_repair_range is not None
+                            else ""
+                        )
                         summary = (
-                            f"一键补日完成：处理 {len(valid_dirty_targets)} 个连续有效交易日"
+                            f"一键补日完成：处理 {len(dirty_dates_list)} 个受影响交易日"
                             f"（新增 {len(new_dates)} 日，补缺 {len(missing_by_date)} 日），"
                             f"快照 seq={pub.snapshot_seq}"
                             + (
@@ -1768,6 +2339,7 @@ class WaveOrchestrator:
                                 if still_missing
                                 else "，全部核心源齐全"
                             )
+                            + repair_note
                         )
                         finish_job_run(
                             conn,
@@ -1776,6 +2348,11 @@ class WaveOrchestrator:
                             elapsed_ms=elapsed_ms,
                             snapshot_seq_after=pub.snapshot_seq,
                             summary_text=summary,
+                            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                            coverage_start_date=dirty_dates_list[0]
+                            if dirty_dates_list
+                            else None,
+                            coverage_end_date=latest_td,
                         )
                         conn.commit()
                         result_obj = OrchestratorRunResult(
@@ -1881,12 +2458,19 @@ class WaveOrchestrator:
             .to_list()
         )
 
-    def _run_limit_and_sector_pipeline(self, **kwargs: Any) -> dict[str, pl.DataFrame]:
+    def _run_v3_linear_dag_pipeline(self, **kwargs: Any) -> Any:
         from stock_a.pro_v2.scheduler.pipeline_steps import (
-            run_limit_and_sector_pipeline,
+            run_v3_linear_dag_pipeline,
         )
 
-        return run_limit_and_sector_pipeline(self, **kwargs)
+        return run_v3_linear_dag_pipeline(self, **kwargs)
+
+    def _run_step4_and_step5_from_parent(self, **kwargs: Any) -> Any:
+        from stock_a.pro_v2.scheduler.pipeline_steps import (
+            run_step4_and_step5_from_parent,
+        )
+
+        return run_step4_and_step5_from_parent(self, **kwargs)
 
     def _fetch_and_record_w0_w1_for_date(
         self,
@@ -1916,7 +2500,9 @@ class WaveOrchestrator:
 
 
 __all__ = [
+    "BackfillPropagationPlan",
     "OrchestratorRunResult",
     "W1_CORE_SOURCES",
     "WaveOrchestrator",
+    "expand_backfill_propagation_dates",
 ]

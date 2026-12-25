@@ -17,7 +17,7 @@ from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
 from stock_a.pro_v2.compute.financial_pit_engine import filter_pit_dividends
 from stock_a.pro_v2.compute.fund_flow_engine import compute_rolling_moneyflow_summary
-from stock_a.research.fundamental import compare_reports
+from stock_a.pro_v2.compute._common import compare_reports
 
 
 def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:

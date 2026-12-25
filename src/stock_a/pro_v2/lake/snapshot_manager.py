@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -28,10 +30,15 @@ from stock_a.pro_v2.config import (
     validate_same_volume,
 )
 from stock_a.pro_v2.lake.schemas import (
+    CURRENT_SCHEMA_CONTRACT_VERSION,
     LAKE_TABLE_SCHEMAS,
+    LEGACY_SCHEMA_CONTRACT_VERSION,
     POSITIVE_BIT_SPEC,
     RISK_BIT_SPEC,
     TUSHARE_31_UNIT_SPECS,
+    compute_all_table_schema_hashes,
+    compute_arrow_schema_hash,
+    get_table_schema,
     sanitize_df,
     write_empty_placeholder,
 )
@@ -55,6 +62,7 @@ from stock_a.pro_v2.lake.table_registry import (
     TABLE_DATE_COL,
     TABLE_SORT_AND_ROWGROUP,
     TABLE_SYMBOL_DAY_KEYS,
+    V3_SCHEMA_CHANGED_TABLES,
     YEAR_PARTITIONED_RAW_DOMAINS,
     YEAR_PARTITIONED_SNAPSHOT_TABLES,
 )
@@ -67,6 +75,8 @@ from stock_a.pro_v2.lake.views_renderer import (
 )
 
 _RE_SNAPSHOT_DIR = re.compile(r"^v_(\d{8}_\d{6})_(\d{6})_([0-9a-f]{6})$")
+MANIFEST_FILENAME = "manifest.json"
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 @dataclass(frozen=True)
@@ -80,6 +90,95 @@ class SnapshotPublishResult:
     written_files: int
     placeholder_files: int
     latest_views_sql: Path
+    schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION
+
+
+def read_snapshot_manifest(snapshot_root: Path) -> dict[str, Any] | None:
+    """读取快照目录下的 manifest.json；历史旧快照（v2.7）无此文件时返回 None。"""
+    m_path = snapshot_root / MANIFEST_FILENAME
+    if not m_path.is_file():
+        return None
+    data = json.loads(m_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data.get("schema_contract_version"):
+        raise ValueError(f"快照清单文件损坏或缺少 schema_contract_version：{m_path}")
+    return data
+
+
+def resolve_snapshot_contract_version(
+    snapshot_root: Path,
+    *,
+    pg_version: str | None = None,
+) -> str:
+    """解析物理快照目录的契约版本：有 manifest 按 manifest 校验，无 manifest 统一降级为 v2.7。"""
+    manifest = read_snapshot_manifest(snapshot_root)
+    if manifest is not None:
+        m_ver = str(manifest["schema_contract_version"])
+        if pg_version is not None and str(pg_version) != m_ver:
+            raise ValueError(
+                f"快照契约版本分裂：PG={pg_version} 与 manifest.json={m_ver} 不一致（{snapshot_root}）"
+            )
+        return m_ver
+    return str(pg_version) if pg_version else LEGACY_SCHEMA_CONTRACT_VERSION
+
+
+def _list_parent_table_files(parent_root: Path, table_name: str) -> list[Path]:
+    if table_name in YEAR_PARTITIONED_SNAPSHOT_TABLES:
+        t_dir = parent_root / table_name
+        if not t_dir.is_dir():
+            return []
+        return sorted(t_dir.glob("year=*/part.parquet"))
+    p = parent_root / f"{table_name}.parquet"
+    return [p] if p.is_file() else []
+
+
+def _parent_files_have_rows(files: list[Path]) -> bool:
+    for f in files:
+        try:
+            if pq.read_metadata(f).num_rows > 0:
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _evaluate_parent_table_reuse(
+    *,
+    table_name: str,
+    parent_root: Path | None,
+    parent_manifest: dict[str, Any] | None,
+    parent_contract: str,
+    current_hashes: dict[str, str],
+) -> tuple[bool, bool, list[Path]]:
+    """判定父快照指定表是否允许复用文件及是否允许跳过父分区重复 sanitize_df。
+
+    返回 (can_reuse_files, trust_parent_skip_sanitize, parent_files)：
+    - 同契约（v3.0 -> v3.0）且 manifest.table_schema_hashes 一致：允许复用且跳过父分区重复清洗；
+    - 跨契约（如 v2.7 -> v3.0）：变更表强拒复用；未变更表（dims/* 与未改动 symbol_details/*）
+      经物理 Parquet Schema 逐文件哈希核验一致后允许硬链复用，但不跳过清洗。
+    """
+    if parent_root is None:
+        return False, False, []
+    parent_files = _list_parent_table_files(parent_root, table_name)
+    if not parent_files:
+        return False, False, []
+
+    target_hash = current_hashes[table_name]
+    if parent_contract == CURRENT_SCHEMA_CONTRACT_VERSION and parent_manifest:
+        m_hashes = parent_manifest.get("table_schema_hashes") or {}
+        if m_hashes.get(table_name) == target_hash:
+            return True, True, parent_files
+
+    if table_name in V3_SCHEMA_CHANGED_TABLES:
+        return False, False, parent_files
+
+    # 跨契约未变更表：逐文件核验物理 Arrow Schema 哈希完全匹配方可复用
+    for pf in parent_files:
+        try:
+            if compute_arrow_schema_hash(pq.read_schema(pf)) != target_hash:
+                return False, False, parent_files
+        except OSError:
+            return False, False, parent_files
+    return True, False, parent_files
 
 
 @dataclass(frozen=True)
@@ -427,6 +526,7 @@ class SnapshotManager:
         job_run_id: int | None = None,
         now: datetime | None = None,
         probe_dsn: str | None = None,
+        schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION,
     ) -> SnapshotPublishResult:
         """在 PG 发布锁内原子构建、硬链接复用、补 0 行占位并发布新不可变快照。
 
@@ -462,6 +562,11 @@ class SnapshotManager:
         if write_mode not in valid_modes:
             raise ValueError(
                 f"非法快照写模式：{write_mode}，允许值：{sorted(valid_modes)}"
+            )
+        if str(schema_contract_version) != CURRENT_SCHEMA_CONTRACT_VERSION:
+            raise ValueError(
+                f"CONTRACT_VERSION_MISMATCH: 发布快照契约版本必须为 {CURRENT_SCHEMA_CONTRACT_VERSION!r}，"
+                f"收到 {schema_contract_version!r}"
             )
 
         payloads = table_payloads or {}
@@ -532,6 +637,23 @@ class SnapshotManager:
             if parent is not None
             else None
         )
+        parent_manifest = (
+            read_snapshot_manifest(parent_root)
+            if (parent_root is not None and parent_root.is_dir())
+            else None
+        )
+        parent_contract = (
+            resolve_snapshot_contract_version(
+                parent_root, pg_version=parent.schema_contract_version
+            )
+            if (parent is not None and parent_root is not None and parent_root.is_dir())
+            else (
+                parent.schema_contract_version
+                if parent is not None
+                else CURRENT_SCHEMA_CONTRACT_VERSION
+            )
+        )
+        current_schema_hashes = compute_all_table_schema_hashes()
 
         reused_files = 0
         written_files = 0
@@ -561,12 +683,34 @@ class SnapshotManager:
                     table_name, ((), 25_000)
                 )
 
+                can_reuse_parent, skip_parent_sanitize, parent_files = (
+                    _evaluate_parent_table_reuse(
+                        table_name=table_name,
+                        parent_root=parent_root,
+                        parent_manifest=parent_manifest,
+                        parent_contract=parent_contract,
+                        current_hashes=current_schema_hashes,
+                    )
+                )
+                if parent is not None and not can_reuse_parent and parent_files:
+                    if _parent_files_have_rows(parent_files):
+                        if eff_mode != "FULL_PARTITION" or not has_payload_entry:
+                            raise ValueError(
+                                f"CROSS_CONTRACT_REBUILD_REQUIRED: 跨契约切换"
+                                f"（{parent_contract} -> {CURRENT_SCHEMA_CONTRACT_VERSION}）"
+                                f"禁止硬链接复用或增量混并变更表 {table_name}，必须使用 FULL_PARTITION 全量重建"
+                            )
+
                 if not is_partitioned:
                     rel = _snapshot_table_rel_path(table_name)
                     dst = staging_dir / rel
                     parent_file = (
                         parent_root / rel
-                        if (parent_root is not None and (parent_root / rel).is_file())
+                        if (
+                            can_reuse_parent
+                            and parent_root is not None
+                            and (parent_root / rel).is_file()
+                        )
                         else None
                     )
                     if isinstance(payload, pl.DataFrame) or clear_dates or ec_dates:
@@ -591,6 +735,7 @@ class SnapshotManager:
                             clear_dates=clear_dates,
                             entity_clear_dates=ec_dates,
                             entity_clear_symbols=ec_symbols,
+                            skip_parent_sanitize=skip_parent_sanitize,
                         )
                         if sort_cols and not df.is_empty():
                             df = df.sort(list(sort_cols))
@@ -604,7 +749,7 @@ class SnapshotManager:
                         placeholder_files += 1
                     continue
 
-                # 年分区表：按脏年份写出新数据，未脏年份通过 safe_hardlink_or_copy 零拷贝复用
+                # 年分区表：按脏年份写出新数据，未脏年份仅在同契约/未变更时通过 safe_hardlink_or_copy 零拷贝复用
                 dirty_years: dict[int, pl.DataFrame] = {}
                 date_col_spec = TABLE_DATE_COL.get(table_name)
                 is_full_df_replace = (
@@ -675,9 +820,10 @@ class SnapshotManager:
                 )
 
                 has_real_partition = False
-                # 1) 复用父快照未脏年份（FULL_PARTITION 传整张 DataFrame 时整表替换，绝不硬链复用父快照旧年）
+                # 1) 复用父快照未脏年份（仅同契约/未变更表且非 FULL_PARTITION 整表替换时允许硬链复用）
                 if (
-                    not is_full_df_replace
+                    can_reuse_parent
+                    and not is_full_df_replace
                     and parent_root is not None
                     and (parent_root / table_name).is_dir()
                 ):
@@ -705,7 +851,11 @@ class SnapshotManager:
                 for yv in sorted(all_dirty_years):
                     parent_file = (
                         parent_root / _snapshot_table_rel_path(table_name, year=yv)
-                        if (not is_full_df_replace and parent_root is not None)
+                        if (
+                            can_reuse_parent
+                            and not is_full_df_replace
+                            and parent_root is not None
+                        )
                         else None
                     )
                     if parent_file is not None and not parent_file.is_file():
@@ -718,6 +868,7 @@ class SnapshotManager:
                         clear_dates=clear_by_year.get(yv, ()),
                         entity_clear_dates=ec_by_year.get(yv, ()),
                         entity_clear_symbols=ec_symbols,
+                        skip_parent_sanitize=skip_parent_sanitize,
                     )
                     if sort_cols and not df.is_empty():
                         df = df.sort(list(sort_cols))
@@ -738,6 +889,19 @@ class SnapshotManager:
                     write_empty_placeholder(table_name, dst_file)
                     placeholder_files += 1
 
+            # 原子写出 <snapshot_dir>/manifest.json 绑定契约版本与全部 26 表 Schema 哈希
+            built_ts = (now or datetime.now(_SHANGHAI_TZ)).astimezone(_SHANGHAI_TZ)
+            manifest_payload = {
+                "schema_contract_version": CURRENT_SCHEMA_CONTRACT_VERSION,
+                "snapshot_seq": int(next_seq),
+                "built_at": built_ts.isoformat(),
+                "table_schema_hashes": current_schema_hashes,
+            }
+            _atomic_write_text(
+                json.dumps(manifest_payload, ensure_ascii=False, indent=2),
+                staging_dir / MANIFEST_FILENAME,
+            )
+
             # 原子切换前再次确认 PG 发布锁活性
             assert_lock_alive(conn)
             renamed = False
@@ -750,6 +914,7 @@ class SnapshotManager:
                 snapshot_seq=next_seq,
                 latest_trade_date=effective_trade_date,
                 updated_by_job_id=job_run_id,
+                schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
             )
             conn.commit()
         except Exception:
@@ -859,6 +1024,7 @@ class SnapshotManager:
         clear_dates: Sequence[date] = (),
         entity_clear_dates: Sequence[date] = (),
         entity_clear_symbols: Sequence[str] | None = None,
+        skip_parent_sanitize: bool = False,
     ) -> pl.DataFrame:
         """按显式写模式合并父快照与新数据，严禁无键/无日期列时静默退化为全表/整分区覆写。"""
         sanitized_new = (
@@ -880,7 +1046,17 @@ class SnapshotManager:
             return sanitized_new
 
         if parent_file is not None and parent_file.is_file():
-            old_df = sanitize_df(pl.read_parquet(parent_file), table_name)
+            raw_old = pl.read_parquet(parent_file)
+            expected_cols = list(get_table_schema(table_name).names)
+            if (
+                skip_parent_sanitize
+                and write_mode in {"UPSERT_DATES", "UPSERT_SYMBOL_DAY", "CLEAR_RANGE"}
+                and raw_old.columns == expected_cols
+            ):
+                # P1-06：同契约同 Schema 哈希父快照已清洗落盘，增量合并免重复重扫父分区历史行
+                old_df = raw_old
+            else:
+                old_df = sanitize_df(raw_old, table_name)
         else:
             old_df = sanitize_df(pl.DataFrame(), table_name)
 

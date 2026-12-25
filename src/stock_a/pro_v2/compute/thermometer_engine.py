@@ -15,7 +15,8 @@
      （与温度计子维 HS300/MA60 - 1 物理分离）；
    - 压力轴：严格使用正式研究池 跌停数 / 可判定数（ASSESSABLE），覆盖率 assessable / active_non_suspended >= 4/5 (0.8)，
      精确 Fraction 阈值 >= 5/100 (HIGH) / >= 1/100 (ELEVATED) / 其余 LOW；
-   - 宽度/参与/2 日滞后显示直接复用 stock_a.domain.market_presentation 纯数学核。
+   - 宽度/参与/2 日滞后显示直接复用 `stock_a.pro_v2.compute._common` 纯数学核；
+   - 参与轴正式升级为管道 A（`ACTUAL` 序列）沪深三板研究总体（非退市整理期）`amount_ratio20` 中位数（M 类升级）。
 """
 
 from __future__ import annotations
@@ -29,13 +30,13 @@ from typing import Any
 import numpy as np
 import polars as pl
 
-from stock_a.domain.market_presentation import (
+from stock_a.pro_v2.compute._common import (
     classify_market_breadth,
     classify_market_participation,
     market_environment_label,
     reduce_market_environment_display_series,
+    safe_float as _safe_float,
 )
-from stock_a.pro_v2.compute._common import safe_float as _safe_float
 from stock_a.pro_v2.compute.fund_flow_engine import (
     compute_market_margin_delta,
     evaluate_hsgt_series,
@@ -386,24 +387,35 @@ def _compute_daily_market_aggregates(
                 if isinstance(td, date) and cn > 0:
                     mkt02_delta3_by_day[td] = float(rec["pos_diff"]) / cn
 
-    # 3) 成交参与中位数（d0_amr20）：纯 Polars 过滤 + group_by median，彻底消除 825 万个 Fraction 对象
+    # 3) 成交参与中位数（V3.2 M 类升级：管道 A `amount_ratio20`，优先 price_features_df，回退 daily_cross_section_df）
+    part_src_df: pl.DataFrame | None = None
     if (
         price_features_df is not None
         and not price_features_df.is_empty()
-        and "d0_amr20" in price_features_df.columns
+        and "amount_ratio20" in price_features_df.columns
     ):
+        part_src_df = price_features_df
+    elif (
+        daily_cross_section_df is not None
+        and not daily_cross_section_df.is_empty()
+        and "amount_ratio20" in daily_cross_section_df.columns
+    ):
+        part_src_df = daily_cross_section_df
+
+    if part_src_df is not None:
         pf_sel = [
             c
-            for c in ("trade_date", "ts_code", "bar_state", "d0_amr20")
-            if c in price_features_df.columns
+            for c in ("trade_date", "ts_code", "bar_state", "amount_ratio20")
+            if c in part_src_df.columns
         ]
-        pf_f = price_features_df.select(pf_sel).with_columns(
+        pf_f = part_src_df.select(pf_sel).with_columns(
             pl.col("ts_code").cast(pl.String)
         )
         pf_f = pf_f.filter(
             ~pl.col("ts_code").str.ends_with(".BJ")
-            & pl.col("d0_amr20").is_not_null()
-            & (pl.col("d0_amr20") >= 0)
+            & pl.col("amount_ratio20").is_not_null()
+            & pl.col("amount_ratio20").is_finite()
+            & (pl.col("amount_ratio20") >= 0)
         )
         if "bar_state" in pf_f.columns:
             pf_f = pf_f.filter(
@@ -416,7 +428,7 @@ def _compute_daily_market_aggregates(
                 eligible_pairs_df, on=["trade_date", "ts_code"], how="semi"
             )
         amr_df = pf_f.group_by("trade_date").agg(
-            pl.col("d0_amr20").median().alias("med_amr")
+            pl.col("amount_ratio20").median().alias("med_amr")
         )
         for rec in amr_df.iter_rows(named=True):
             td = rec["trade_date"]
@@ -503,7 +515,7 @@ def _compute_daily_market_aggregates(
             cov_df = cov_df.filter(
                 pl.col("board_group")
                 .cast(pl.String, strict=False)
-                .is_in(["MAIN", "GEM", "STAR"])
+                .is_in(["MAIN_BOARD", "GEM", "STAR_BOARD"])
             )
         cov_agg = cov_df.group_by("trade_date").agg(
             pl.col("n_total").fill_null(0).sum().alias("assessable_n")

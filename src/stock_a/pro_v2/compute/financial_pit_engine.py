@@ -37,7 +37,7 @@ from stock_a.pro_v2.compute.thresholds import (
     HIGH_GROWTH_YOY_THRESHOLD,
     SUE_MEDIAN_FLOOR_RATIO,
 )
-from stock_a.research.fundamental import compare_reports
+from stock_a.pro_v2.compute._common import compare_reports
 
 # 标准会计报告期月日 -> 季度序号
 _QUARTER_MONTH_DAY: dict[tuple[int, int], int] = {

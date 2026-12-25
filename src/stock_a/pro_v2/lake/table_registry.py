@@ -1,18 +1,14 @@
-"""全湖派生表与原始域的分区、日期列、业务唯一键及排序元数据注册表。"""
+"""全湖派生表与原始域的分区、日期列、业务唯一键、排序及契约元数据注册表（V3.2 物理契约 v3.0，26 表）。"""
 
 from __future__ import annotations
 
-# 快照内按 year=YYYY 分区的派生表集合
+# 快照内按 year=YYYY 分区的派生表集合（已物理退役基线 5 表，新增 limit_daily_status）
 YEAR_PARTITIONED_SNAPSHOT_TABLES: frozenset[str] = frozenset(
     {
         "price_features_by_sym",
         "daily_cross_section",
-        "d1_structure_anchors",
-        "d2_episode_state",
-        "stock_radar_events",
-        "stock_near_miss",
-        "r03_frozen_baskets",
         "limit_events",
+        "limit_daily_status",
         "sector_daily_metrics",
         "symbol_details/moneyflow_margin",
         "symbol_details/top_list_inst",
@@ -30,12 +26,8 @@ TABLE_DATE_COL: dict[str, str] = {
     "dims/sw_industry_members": "in_date",
     "price_features_by_sym": "trade_date",
     "daily_cross_section": "trade_date",
-    "d1_structure_anchors": "created_date",
-    "d2_episode_state": "trade_date",
-    "stock_radar_events": "trade_date",
-    "stock_near_miss": "trade_date",
-    "r03_frozen_baskets": "trade_date",
     "limit_events": "trade_date",
+    "limit_daily_status": "trade_date",
     "limit_board_coverage_day": "trade_date",
     "sector_daily_metrics": "trade_date",
     "tdx_gn_today_only": "observed_date",
@@ -61,18 +53,8 @@ TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
     "dims/sw_industry_members": ("ts_code", "in_date"),
     "price_features_by_sym": ("ts_code", "trade_date"),
     "daily_cross_section": ("ts_code", "trade_date"),
-    "d1_structure_anchors": ("ts_code", "anchor_id"),
-    "d2_episode_state": ("ts_code", "trade_date", "episode_id"),
-    "stock_radar_events": (
-        "trade_date",
-        "entity_type",
-        "entity_id",
-        "event_type",
-        "episode_id",
-    ),
-    "stock_near_miss": ("trade_date", "ts_code", "scenario", "path_id"),
-    "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
     "limit_events": ("ts_code", "trade_date"),
+    "limit_daily_status": ("ts_code", "trade_date"),
     "symbol_details/moneyflow_margin": ("ts_code", "trade_date"),
     "symbol_details/top_list_inst": ("ts_code", "trade_date"),
     "symbol_details/block_trade": ("ts_code", "trade_date"),
@@ -106,15 +88,12 @@ TABLE_SYMBOL_DAY_KEYS: dict[str, tuple[str, ...]] = {
     "symbol_details/repurchase": ("ts_code", "ann_date"),
 }
 
-
-# 不属于快照目录内的独立表集合（已裁撤无消费者的 w1_core_freeze 死定义）
+# 不属于快照目录内的独立表集合
 EXTERNAL_SNAPSHOT_TABLES: frozenset[str] = frozenset()
 
-# 按实体生命周期原地演化的窄事件表与基础维表：在 UPSERT_DATES 模式下强制改用业务主键 anti-join，
-# 绝不按日期整日抹除同日其他股票未触及的锚点或历史名录记录。
+# 基础维表：在 UPSERT_DATES 模式下强制改用业务主键 anti-join，绝不按日期整日抹除他股历史名录
 ENTITY_KEY_UPSERT_TABLES: frozenset[str] = frozenset(
     {
-        "d1_structure_anchors",
         "dims/stock_basic",
         "dims/namechange",
         "dims/sw_industry_classify",
@@ -122,16 +101,34 @@ ENTITY_KEY_UPSERT_TABLES: frozenset[str] = frozenset(
     }
 )
 
+# 跨契约升级（v2.7 -> v3.0）发生结构变更的核心派生表（严格禁止硬链复用旧契约历史分区）
+V3_SCHEMA_CHANGED_TABLES: frozenset[str] = frozenset(
+    {
+        "price_features_by_sym",
+        "daily_cross_section",
+        "sector_daily_metrics",
+        "limit_events",
+        "limit_daily_status",
+    }
+)
+
+# 正式退役的基线 5 张旧派生表（门禁核验必须物理不存在）
+V3_RETIRED_BASELINE_TABLES: frozenset[str] = frozenset(
+    {
+        "d1_structure_anchors",
+        "d2_episode_state",
+        "stock_near_miss",
+        "r03_frozen_baskets",
+        "stock_radar_events",
+    }
+)
+
 # 各派生表的显式排序键与 RowGroup 大小契约
 TABLE_SORT_AND_ROWGROUP: dict[str, tuple[tuple[str, ...], int]] = {
     "price_features_by_sym": (("ts_code", "trade_date"), 25_000),
     "daily_cross_section": (("trade_date", "ts_code"), 15_000),
-    "d1_structure_anchors": (("created_date", "ts_code", "anchor_id"), 25_000),
-    "d2_episode_state": (("trade_date", "ts_code", "episode_id"), 25_000),
-    "stock_radar_events": (("trade_date", "entity_type", "entity_id"), 25_000),
-    "stock_near_miss": (("trade_date", "ts_code", "scenario"), 25_000),
-    "r03_frozen_baskets": (("trade_date", "event_id", "ts_code"), 25_000),
     "limit_events": (("trade_date", "ts_code"), 25_000),
+    "limit_daily_status": (("ts_code", "trade_date"), 25_000),
     "sector_daily_metrics": (("trade_date", "sector_level", "sector_code"), 25_000),
     "symbol_details/moneyflow_margin": (("ts_code", "trade_date"), 25_000),
     "symbol_details/top_list_inst": (("ts_code", "trade_date", "seq_no"), 25_000),

@@ -50,6 +50,32 @@ def _validate_optional_pos_price(raw: Any, field_name: str) -> float | None:
     return val
 
 
+def _validate_optional_exit_pct(raw: Any, field_name: str) -> float | None:
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} 必须为 (-1, 0) 区间内小数") from exc
+    if not math.isfinite(val) or not (-1.0 < val < 0.0):
+        raise ValueError(f"{field_name} 必须在 (-1, 0) 区间内，收到：{raw}")
+    return val
+
+
+def _validate_optional_max_hold(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError("max_hold_sessions 必须为正整数")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_hold_sessions 必须为正整数") from exc
+    if val <= 0:
+        raise ValueError(f"max_hold_sessions 必须 > 0，收到：{raw}")
+    return val
+
+
 def _lookup_symbol_price_on_date(
     ctx: Any,
     ts_code: str,
@@ -59,8 +85,9 @@ def _lookup_symbol_price_on_date(
 ) -> tuple[float | None, float | None, str | None, str | None, bool]:
     """从当前活跃快照查询指定股在 target_date 的 (raw_close, hfq_close, d2_state, bar_state, snapshot_ready)。
 
-    若传入 episode_id，仅查该绑定 episode_id 在 d2_episode_state 的精确状态，绝不回退读取同股主 Episode！
+    V3.2 已退役 d2_episode_state，d2_state 统一返回 'NOT_APPLICABLE'。
     """
+    del episode_id
     try:
         with ctx.reader.leased_cursor() as leased:
             pf_src = leased.read_parquet_sql("price_features_by_sym")
@@ -87,36 +114,7 @@ def _lookup_symbol_price_on_date(
                     v_hfq = float(row[2])
                     if math.isfinite(v_hfq) and v_hfq > 0:
                         hfq_c = v_hfq
-
-            d2_st = None
-            if episode_id:
-                if leased.has_table("d2_episode_state"):
-                    d2_src = leased.read_parquet_sql("d2_episode_state")
-                    ep_row = leased.cursor.execute(
-                        f"""
-                        SELECT state
-                        FROM {d2_src}
-                        WHERE ts_code = ? AND trade_date = ? AND episode_id = ?
-                        LIMIT 1
-                        """,
-                        [ts_code, target_date, episode_id],
-                    ).fetchone()
-                    if ep_row and ep_row[0]:
-                        d2_st = str(ep_row[0])
-            elif leased.has_table("daily_cross_section"):
-                cs_src = leased.read_parquet_sql("daily_cross_section")
-                cs_row = leased.cursor.execute(
-                    f"""
-                    SELECT d2_state
-                    FROM {cs_src}
-                    WHERE ts_code = ? AND trade_date = ?
-                    LIMIT 1
-                    """,
-                    [ts_code, target_date],
-                ).fetchone()
-                if cs_row and cs_row[0]:
-                    d2_st = str(cs_row[0])
-            return raw_c, hfq_c, d2_st, bar_state, True
+            return raw_c, hfq_c, "NOT_APPLICABLE", bar_state, True
     except LakeUninitializedError:
         return None, None, None, None, False
 
@@ -219,32 +217,167 @@ def _lookup_symbol_names(ctx: Any, ts_codes: list[str]) -> dict[str, str]:
         return {}
 
 
-def _build_effective_cs_map_for_watch(
-    sym: str,
-    bound_ep: Any,
-    sym_cs_map: dict[date, dict[str, Any]],
-    ep_state_by_key: dict[tuple[str, date, str], str],
-) -> dict[date, dict[str, Any]]:
-    """按绑定 episode_id 构造严格隔离的逐日截面状态映射（P0-28 / CE-11）。
-
-    若记录绑定了具体 episode_id，当日 d2_state 严格仅取该绑定 Episode 在 d2_episode_state 的精确状态；
-    缺行时一律置为 'UNKNOWN'，严禁回退读取 daily_cross_section.d2_state（同股另一主 Episode）致串扰误退。
-    """
-    if not bound_ep:
-        return sym_cs_map
-    ep_str = str(bound_ep)
-    ep_cs_map: dict[date, dict[str, Any]] = {}
-    ep_only_dates = {
-        td_k for (s_k, td_k, e_k) in ep_state_by_key if s_k == sym and e_k == ep_str
-    }
-    for td_k in set(sym_cs_map.keys()) | ep_only_dates:
-        row_v = sym_cs_map.get(td_k) or {}
-        ep_st = ep_state_by_key.get((sym, td_k, ep_str))
-        ep_cs_map[td_k] = {
-            **row_v,
-            "d2_state": ep_st if ep_st is not None else "UNKNOWN",
+def _load_snapshot_inputs_for_watch_sync(
+    *,
+    reader: Any,
+    ts_codes: list[str],
+    min_entry: date,
+    as_of_date: date,
+    large_idx: str,
+) -> tuple[
+    list[date],
+    dict[str, dict[date, dict[str, Any]]],
+    dict[str, dict[date, dict[str, Any]]],
+    dict[date, float],
+    int,
+]:
+    """从当前活跃不可变快照只读加载观察池同步所需的日历、价格、双层风控灯与沪深 300 基准。"""
+    with reader.leased_cursor() as leased:
+        snap_seq = int(leased.snapshot_seq)
+        cal_src = leased.read_parquet_sql("dims/trade_cal")
+        cal_cols = {
+            str(r[0])
+            for r in leased.cursor.execute(
+                f"DESCRIBE SELECT * FROM {cal_src} LIMIT 0"
+            ).fetchall()
         }
-    return ep_cs_map
+        ex_clause = (
+            "AND (exchange IS NULL OR UPPER(CAST(exchange AS VARCHAR)) = 'SSE')"
+            if "exchange" in cal_cols
+            else ""
+        )
+        cal_rows = leased.cursor.execute(
+            f"""
+            SELECT DISTINCT trade_date
+            FROM {cal_src}
+            WHERE is_open = 1 {ex_clause} AND trade_date >= ? AND trade_date <= ?
+            ORDER BY trade_date ASC
+            """,
+            [min_entry, as_of_date],
+        ).fetchall()
+        open_dates = [r[0] for r in cal_rows if isinstance(r[0], date)]
+
+        ph = ", ".join(["?"] * len(ts_codes))
+        pf_src = leased.read_parquet_sql("price_features_by_sym")
+        pf_cols = {
+            str(r[0])
+            for r in leased.cursor.execute(
+                f"DESCRIBE SELECT * FROM {pf_src} LIMIT 0"
+            ).fetchall()
+        }
+        ma20_sel = "hfq_ma20" if "hfq_ma20" in pf_cols else "NULL::DOUBLE AS hfq_ma20"
+        pf_rows = leased.cursor.execute(
+            f"""
+            SELECT ts_code, trade_date, bar_state, hfq_close, {ma20_sel}
+            FROM {pf_src}
+            WHERE ts_code IN ({ph}) AND trade_date >= ? AND trade_date <= ?
+            """,
+            [*ts_codes, min_entry, as_of_date],
+        ).fetchall()
+        pf_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
+        for sym, td, bs, hfq, ma20 in pf_rows:
+            pf_by_sym.setdefault(str(sym), {})[td] = {
+                "bar_state": bs,
+                "hfq_close": hfq,
+                "hfq_ma20": ma20,
+            }
+
+        cs_src = leased.read_parquet_sql("daily_cross_section")
+        cs_cols = {
+            str(r[0])
+            for r in leased.cursor.execute(
+                f"DESCRIBE SELECT * FROM {cs_src} LIMIT 0"
+            ).fetchall()
+        }
+        has_tech_cols = {"tech_risk_flags", "tech_risk_valid_mask"}.issubset(cs_cols)
+        tech_sel = (
+            "tech_risk_flags, tech_risk_valid_mask"
+            if has_tech_cols
+            else "0 AS tech_risk_flags, 0 AS tech_risk_valid_mask"
+        )
+        cs_rows = leased.cursor.execute(
+            f"""
+            SELECT ts_code, trade_date, bar_state,
+                   risk_flags, risk_valid_mask, {tech_sel}, moneyflow_net_yuan
+            FROM {cs_src}
+            WHERE ts_code IN ({ph}) AND trade_date >= ? AND trade_date <= ?
+            """,
+            [*ts_codes, min_entry, as_of_date],
+        ).fetchall()
+        cs_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
+        for sym, td, bs, rf, rvm, trf, trvm, mf in cs_rows:
+            cs_by_sym.setdefault(str(sym), {})[td] = {
+                "bar_state": bs,
+                "risk_flags": rf,
+                "risk_valid_mask": rvm,
+                "tech_risk_flags": trf,
+                "tech_risk_valid_mask": trvm,
+                "moneyflow_net_yuan": mf,
+            }
+
+        hs300_map: dict[date, float] = {}
+        if leased.has_table("dims/index_daily"):
+            idx_src = leased.read_parquet_sql("dims/index_daily")
+            idx_rows = leased.cursor.execute(
+                f"""
+                SELECT trade_date, close
+                FROM {idx_src}
+                WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
+                """,
+                [large_idx, min_entry, as_of_date],
+            ).fetchall()
+            for td, c in idx_rows:
+                if isinstance(td, date) and c is not None:
+                    cf = float(c)
+                    if math.isfinite(cf) and cf > 0:
+                        hs300_map[td] = cf
+        else:
+            raw_idx_dir = reader.config.raw_root / "index_daily"
+            if raw_idx_dir.is_dir():
+                idx_files = sorted(raw_idx_dir.glob("year=*/part.parquet"))
+                if idx_files:
+                    idx_glob = _escape_sql_path(raw_idx_dir / "year=*/part.parquet")
+                    idx_rows = leased.cursor.execute(
+                        f"""
+                        SELECT trade_date, close
+                        FROM read_parquet('{idx_glob}', hive_partitioning=false, union_by_name=true)
+                        WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
+                        """,
+                        [large_idx, min_entry, as_of_date],
+                    ).fetchall()
+                    for td, c in idx_rows:
+                        if isinstance(td, date) and c is not None:
+                            cf = float(c)
+                            if math.isfinite(cf) and cf > 0:
+                                hs300_map[td] = cf
+    return open_dates, pf_by_sym, cs_by_sym, hs300_map, snap_seq
+
+
+_WATCH_TRACK_UPSERT_SQL = """
+    INSERT INTO stock.watch_daily_track (
+        watch_id, trade_date, holding_sessions, hfq_close,
+        cum_return_hfq, max_gain_hfq, current_drawdown_hfq, max_drawdown_hfq,
+        excess_return_hs300, d2_state, alert_flags, alert_valid_mask,
+        track_signal_status, moneyflow_net_yuan, synced_snapshot_seq, updated_at
+    ) VALUES (
+        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
+    )
+    ON CONFLICT (watch_id, trade_date) DO UPDATE SET
+        holding_sessions = EXCLUDED.holding_sessions,
+        hfq_close = EXCLUDED.hfq_close,
+        cum_return_hfq = EXCLUDED.cum_return_hfq,
+        max_gain_hfq = EXCLUDED.max_gain_hfq,
+        current_drawdown_hfq = EXCLUDED.current_drawdown_hfq,
+        max_drawdown_hfq = EXCLUDED.max_drawdown_hfq,
+        excess_return_hs300 = EXCLUDED.excess_return_hs300,
+        d2_state = EXCLUDED.d2_state,
+        alert_flags = EXCLUDED.alert_flags,
+        alert_valid_mask = EXCLUDED.alert_valid_mask,
+        track_signal_status = EXCLUDED.track_signal_status,
+        moneyflow_net_yuan = EXCLUDED.moneyflow_net_yuan,
+        synced_snapshot_seq = EXCLUDED.synced_snapshot_seq,
+        updated_at = NOW()
+"""
 
 
 def sync_watch_pool_daily_tracks(
@@ -255,7 +388,7 @@ def sync_watch_pool_daily_tracks(
     hs300_index_code: str | None = None,
     watch_ids: Sequence[int] | None = None,
 ) -> int:
-    """盘后或入池后自动刷新观察记录的 watch_daily_track，绝不倒改入池价与入池理由。"""
+    """常规盘后/入池后实时批量同步 ACTIVE 观察记录日轨（加 FOR UPDATE 行锁，不静默覆写 EXITED 历史）。"""
     id_filter = [int(w) for w in watch_ids] if watch_ids is not None else None
     if id_filter is not None and not id_filter:
         return 0
@@ -264,16 +397,19 @@ def sync_watch_pool_daily_tracks(
             SELECT watch_id, ts_code, episode_id, strategy_track, entry_source,
                    strategy_id, entry_date, entry_raw_close, entry_hfq_close,
                    entry_reason, watch_status, d2_state, alert_flags,
-                   alert_valid_mask, exit_date, exit_hfq_close, exit_reason, created_at
+                   alert_valid_mask, track_signal_status, exit_date,
+                   exit_hfq_close, exit_reason, exit_triggers_summary,
+                   stop_loss_pct, max_drawdown_exit_pct, exit_on_ma20_break,
+                   max_hold_sessions, last_synced_snapshot_seq, created_at
             FROM stock.watch_pool
-            WHERE watch_status IN ('ACTIVE', 'EXITED')
+            WHERE watch_status = 'ACTIVE'
               AND entry_date <= %s
         """
         params: list[Any] = [as_of_date]
         if id_filter is not None:
             sql += " AND watch_id = ANY(%s)"
             params.append(id_filter)
-        sql += " ORDER BY watch_id ASC"
+        sql += " ORDER BY watch_id ASC FOR UPDATE"
         cur.execute(sql, tuple(params))
         cols = [d.name for d in cur.description]
         records = [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
@@ -286,283 +422,295 @@ def sync_watch_pool_daily_tracks(
     large_idx = hs300_index_code or get_style_scissor_index_codes()[0]
 
     try:
-        with reader.leased_cursor() as leased:
-            cal_src = leased.read_parquet_sql("dims/trade_cal")
-            cal_cols = {
-                str(r[0])
-                for r in leased.cursor.execute(
-                    f"DESCRIBE SELECT * FROM {cal_src} LIMIT 0"
-                ).fetchall()
-            }
-            ex_clause = (
-                "AND (exchange IS NULL OR UPPER(CAST(exchange AS VARCHAR)) = 'SSE')"
-                if "exchange" in cal_cols
-                else ""
+        open_dates, pf_by_sym, cs_by_sym, hs300_map, snap_seq = (
+            _load_snapshot_inputs_for_watch_sync(
+                reader=reader,
+                ts_codes=ts_codes,
+                min_entry=min_entry,
+                as_of_date=as_of_date,
+                large_idx=large_idx,
             )
-            cal_rows = leased.cursor.execute(
-                f"""
-                SELECT DISTINCT trade_date
-                FROM {cal_src}
-                WHERE is_open = 1 {ex_clause} AND trade_date >= ? AND trade_date <= ?
-                ORDER BY trade_date ASC
-                """,
-                [min_entry, as_of_date],
-            ).fetchall()
-            open_dates = [r[0] for r in cal_rows if isinstance(r[0], date)]
-
-            ph = ", ".join(["?"] * len(ts_codes))
-            pf_src = leased.read_parquet_sql("price_features_by_sym")
-            pf_rows = leased.cursor.execute(
-                f"""
-                SELECT ts_code, trade_date, bar_state, hfq_close
-                FROM {pf_src}
-                WHERE ts_code IN ({ph}) AND trade_date >= ? AND trade_date <= ?
-                """,
-                [*ts_codes, min_entry, as_of_date],
-            ).fetchall()
-            pf_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
-            for sym, td, bs, hfq in pf_rows:
-                pf_by_sym.setdefault(str(sym), {})[td] = {
-                    "bar_state": bs,
-                    "hfq_close": hfq,
-                }
-
-            cs_src = leased.read_parquet_sql("daily_cross_section")
-            cs_rows = leased.cursor.execute(
-                f"""
-                SELECT ts_code, trade_date, bar_state, d2_state,
-                       risk_flags, risk_valid_mask, moneyflow_net_yuan
-                FROM {cs_src}
-                WHERE ts_code IN ({ph}) AND trade_date >= ? AND trade_date <= ?
-                """,
-                [*ts_codes, min_entry, as_of_date],
-            ).fetchall()
-            cs_by_sym: dict[str, dict[date, dict[str, Any]]] = {}
-            for sym, td, bs, d2s, rf, rvm, mf in cs_rows:
-                cs_by_sym.setdefault(str(sym), {})[td] = {
-                    "bar_state": bs,
-                    "d2_state": d2s,
-                    "risk_flags": rf,
-                    "risk_valid_mask": rvm,
-                    "moneyflow_net_yuan": mf,
-                }
-
-            # P1-06：读取绑定 episode_id 的精确当日状态（防同股双 Episode 互相串扰误退）
-            ep_state_by_key: dict[tuple[str, date, str], str] = {}
-            bound_ep_ids = sorted(
-                {str(r["episode_id"]) for r in records if r.get("episode_id")}
-            )
-            if bound_ep_ids and leased.has_table("d2_episode_state"):
-                d2_src = leased.read_parquet_sql("d2_episode_state")
-                ep_ph = ",".join("?" for _ in bound_ep_ids)
-                ep_rows = leased.cursor.execute(
-                    f"""
-                    SELECT ts_code, trade_date, episode_id, state
-                    FROM {d2_src}
-                    WHERE ts_code IN ({ph})
-                      AND episode_id IN ({ep_ph})
-                      AND trade_date >= ? AND trade_date <= ?
-                    """,
-                    [*ts_codes, *bound_ep_ids, min_entry, as_of_date],
-                ).fetchall()
-                for sym, td, eid, st_v in ep_rows:
-                    if isinstance(td, date) and eid:
-                        ep_state_by_key[(str(sym), td, str(eid))] = str(
-                            st_v or "NOT_APPLICABLE"
-                        )
-
-            # 读取沪深 300 收盘价：优先从统一不可变快照 dims/index_daily 读取，老快照缺该表时再安全回退 raw/index_daily
-            hs300_map: dict[date, float] = {}
-            if leased.has_table("dims/index_daily"):
-                idx_src = leased.read_parquet_sql("dims/index_daily")
-                idx_rows = leased.cursor.execute(
-                    f"""
-                    SELECT trade_date, close
-                    FROM {idx_src}
-                    WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
-                    """,
-                    [large_idx, min_entry, as_of_date],
-                ).fetchall()
-                for td, c in idx_rows:
-                    if isinstance(td, date) and c is not None:
-                        cf = float(c)
-                        if math.isfinite(cf) and cf > 0:
-                            hs300_map[td] = cf
-            else:
-                raw_idx_dir = reader.config.raw_root / "index_daily"
-                if raw_idx_dir.is_dir():
-                    idx_files = sorted(raw_idx_dir.glob("year=*/part.parquet"))
-                    if idx_files:
-                        idx_glob = _escape_sql_path(raw_idx_dir / "year=*/part.parquet")
-                        idx_rows = leased.cursor.execute(
-                            f"""
-                            SELECT trade_date, close
-                            FROM read_parquet('{idx_glob}', hive_partitioning=false, union_by_name=true)
-                            WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
-                            """,
-                            [large_idx, min_entry, as_of_date],
-                        ).fetchall()
-                        for td, c in idx_rows:
-                            if isinstance(td, date) and c is not None:
-                                cf = float(c)
-                                if math.isfinite(cf) and cf > 0:
-                                    hs300_map[td] = cf
+        )
     except LakeUninitializedError:
         return 0
 
-    upserted = 0
+    batch_track_params: list[tuple[Any, ...]] = []
+    exit_updates: list[tuple[Any, ...]] = []
+    exit_prune_params: list[tuple[Any, ...]] = []
+    active_updates: list[tuple[Any, ...]] = []
+
+    for rec in records:
+        sym = str(rec["ts_code"])
+        tracks = compute_watch_daily_track_series(
+            watch_record=rec,
+            open_trade_dates=open_dates,
+            price_rows_by_date=pf_by_sym.get(sym, {}),
+            cs_rows_by_date=cs_by_sym.get(sym, {}),
+            hs300_close_by_date=hs300_map,
+            as_of_date=as_of_date,
+            snapshot_seq=snap_seq,
+        )
+        if not tracks:
+            continue
+
+        # 逐日判定首个自动退出日（5 类硬边界；MANUAL 永不自动退出，入池当日 holding_sessions=0 跳过）
+        exit_tr: dict[str, Any] | None = None
+        auto_reason: str | None = None
+        triggered_rules: list[str] = []
+        for tr in tracks:
+            should_exit, reason, rules = evaluate_auto_exit_decision(
+                entry_source=str(rec["entry_source"]),
+                strategy_track=str(rec["strategy_track"]),
+                trade_date=tr["trade_date"],
+                holding_sessions=int(tr["holding_sessions"]),
+                bar_state=str(tr["bar_state"]),
+                cur_hfq_close=tr["hfq_close"],
+                hfq_ma20=tr["hfq_ma20"],
+                cum_return_hfq=tr["cum_return_hfq"],
+                current_drawdown_hfq=tr["current_drawdown_hfq"],
+                stop_loss_pct=rec.get("stop_loss_pct"),
+                max_drawdown_exit_pct=rec.get("max_drawdown_exit_pct"),
+                exit_on_ma20_break=bool(rec.get("exit_on_ma20_break")),
+                max_hold_sessions=rec.get("max_hold_sessions"),
+                tech_ma20_broken=tr.get("tech_ma20_broken"),
+                last_actual_trade_date=tr.get("last_actual_trade_date"),
+            )
+            if should_exit and reason:
+                exit_tr = tr
+                auto_reason = reason
+                triggered_rules = rules
+                break
+
+        if exit_tr is not None:
+            tracks = [t for t in tracks if t["trade_date"] <= exit_tr["trade_date"]]
+            # 退出当日终日轨强制标记 STOP_TRIGGERED，次日起停止写入
+            tracks[-1]["track_signal_status"] = "STOP_TRIGGERED"
+
+        for tr in tracks:
+            batch_track_params.append(
+                (
+                    tr["watch_id"],
+                    tr["trade_date"],
+                    tr["holding_sessions"],
+                    tr["hfq_close"],
+                    tr["cum_return_hfq"],
+                    tr["max_gain_hfq"],
+                    tr["current_drawdown_hfq"],
+                    tr["max_drawdown_hfq"],
+                    tr["excess_return_hs300"],
+                    tr["d2_state"],
+                    tr["alert_flags"],
+                    tr["alert_valid_mask"],
+                    tr["track_signal_status"],
+                    tr["moneyflow_net_yuan"],
+                    tr["synced_snapshot_seq"],
+                )
+            )
+
+        latest_tr = tracks[-1]
+        if exit_tr is not None and auto_reason:
+            # TDD §3.3 边界 3：停牌到期退出时 exit_hfq_close = NULL（绝不伪造当日收盘价）
+            eff_exit_hfq = exit_tr["hfq_close"]
+            exit_prune_params.append((rec["watch_id"], exit_tr["trade_date"]))
+            exit_updates.append(
+                (
+                    exit_tr["trade_date"],
+                    eff_exit_hfq,
+                    auto_reason,
+                    ",".join(triggered_rules) if triggered_rules else None,
+                    "NOT_APPLICABLE",
+                    exit_tr["alert_flags"],
+                    exit_tr["alert_valid_mask"],
+                    "STOP_TRIGGERED",
+                    snap_seq,
+                    rec["watch_id"],
+                )
+            )
+        else:
+            active_updates.append(
+                (
+                    "NOT_APPLICABLE",
+                    latest_tr["alert_flags"],
+                    latest_tr["alert_valid_mask"],
+                    latest_tr["track_signal_status"],
+                    snap_seq,
+                    rec["watch_id"],
+                )
+            )
+
     with conn.cursor() as cur:
-        for rec in records:
-            sym = str(rec["ts_code"])
-            bound_ep = rec.get("episode_id")
-            sym_cs_map = cs_by_sym.get(sym, {})
-            effective_cs_map = _build_effective_cs_map_for_watch(
-                sym, bound_ep, sym_cs_map, ep_state_by_key
+        if batch_track_params:
+            cur.executemany(_WATCH_TRACK_UPSERT_SQL, batch_track_params)
+        if exit_prune_params:
+            cur.executemany(
+                "DELETE FROM stock.watch_daily_track WHERE watch_id = %s AND trade_date > %s",
+                exit_prune_params,
             )
-            tracks = compute_watch_daily_track_series(
-                watch_record=rec,
-                open_trade_dates=open_dates,
-                price_rows_by_date=pf_by_sym.get(sym, {}),
-                cs_rows_by_date=effective_cs_map,
-                hs300_close_by_date=hs300_map,
-                as_of_date=as_of_date,
+        if exit_updates:
+            cur.executemany(
+                """
+                UPDATE stock.watch_pool
+                SET watch_status = 'EXITED',
+                    exit_date = %s,
+                    exit_hfq_close = %s,
+                    exit_reason = %s,
+                    exit_triggers_summary = %s,
+                    d2_state = %s,
+                    alert_flags = %s,
+                    alert_valid_mask = %s,
+                    track_signal_status = %s,
+                    last_synced_snapshot_seq = %s,
+                    updated_at = NOW()
+                WHERE watch_id = %s AND watch_status = 'ACTIVE'
+                """,
+                exit_updates,
             )
+        if active_updates:
+            cur.executemany(
+                """
+                UPDATE stock.watch_pool
+                SET d2_state = %s,
+                    alert_flags = %s,
+                    alert_valid_mask = %s,
+                    track_signal_status = %s,
+                    last_synced_snapshot_seq = %s,
+                    updated_at = NOW()
+                WHERE watch_id = %s AND watch_status = 'ACTIVE'
+                """,
+                active_updates,
+            )
+    return len(batch_track_params)
 
-            # 先判定首个自动退出日（MANUAL 永不自动退出），确保退出日之后行情绝不写入 watch_daily_track
-            exit_tr: dict[str, Any] | None = None
-            auto_reason: str | None = None
-            if rec["watch_status"] == "ACTIVE" and tracks:
-                for tr in tracks:
-                    should_exit, reason = evaluate_auto_exit_decision(
-                        entry_source=str(rec["entry_source"]),
-                        strategy_track=str(rec["strategy_track"]),
-                        episode_id=rec.get("episode_id"),
-                        current_d2_state=tr["d2_state"],
-                        trade_date=tr["trade_date"],
-                    )
-                    if should_exit and reason:
-                        exit_tr = tr
-                        auto_reason = reason
-                        break
-            if exit_tr is not None:
-                tracks = [t for t in tracks if t["trade_date"] <= exit_tr["trade_date"]]
 
-            for tr in tracks:
-                cur.execute(
-                    """
-                    INSERT INTO stock.watch_daily_track (
-                        watch_id, trade_date, holding_sessions, hfq_close,
-                        cum_return_hfq, max_gain_hfq, max_drawdown_hfq,
-                        excess_return_hs300, d2_state, alert_flags,
-                        alert_valid_mask, moneyflow_net_yuan, updated_at
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW()
-                    )
-                    ON CONFLICT (watch_id, trade_date) DO UPDATE SET
-                        holding_sessions = EXCLUDED.holding_sessions,
-                        hfq_close = EXCLUDED.hfq_close,
-                        cum_return_hfq = EXCLUDED.cum_return_hfq,
-                        max_gain_hfq = EXCLUDED.max_gain_hfq,
-                        max_drawdown_hfq = EXCLUDED.max_drawdown_hfq,
-                        excess_return_hs300 = EXCLUDED.excess_return_hs300,
-                        d2_state = EXCLUDED.d2_state,
-                        alert_flags = EXCLUDED.alert_flags,
-                        alert_valid_mask = EXCLUDED.alert_valid_mask,
-                        moneyflow_net_yuan = EXCLUDED.moneyflow_net_yuan,
-                        updated_at = NOW()
-                    """,
-                    (
-                        tr["watch_id"],
-                        tr["trade_date"],
-                        tr["holding_sessions"],
-                        tr["hfq_close"],
-                        tr["cum_return_hfq"],
-                        tr["max_gain_hfq"],
-                        tr["max_drawdown_hfq"],
-                        tr["excess_return_hs300"],
-                        tr["d2_state"],
-                        tr["alert_flags"],
-                        tr["alert_valid_mask"],
-                        tr["moneyflow_net_yuan"],
-                    ),
+def repair_watch_pool_history_tracks(
+    conn: psycopg.Connection[Any],
+    *,
+    reader: Any,
+    as_of_date: date,
+    authorized_reason: str,
+    watch_ids: Sequence[int] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    include_exited: bool = True,
+    hs300_index_code: str | None = None,
+) -> dict[str, Any]:
+    """受控内部历史观察池日轨纠错入口（仅限授权 Service/CLI 显式调用，不占 HTTP 端点，与实时日更物理分离）。
+
+    红线：严禁篡改入池冻结价、入池理由或推翻已归档退出事实；仅在授权范围内重算落盘日轨指标与掩码。
+    """
+    reason_clean = str(authorized_reason or "").strip()
+    if not reason_clean:
+        raise ValueError("历史观察池纠错必须提供非空 authorized_reason 审计原因")
+    if start_date is not None and end_date is not None and end_date < start_date:
+        raise ValueError("历史纠错区间 end_date 不能早于 start_date")
+    id_filter = [int(w) for w in watch_ids] if watch_ids is not None else None
+    if id_filter is not None and not id_filter:
+        return {"repaired_watch_count": 0, "upserted_track_rows": 0}
+
+    statuses = ("ACTIVE", "EXITED") if include_exited else ("ACTIVE",)
+    with conn.cursor() as cur:
+        sql = """
+            SELECT watch_id, ts_code, episode_id, strategy_track, entry_source,
+                   strategy_id, entry_date, entry_raw_close, entry_hfq_close,
+                   entry_reason, watch_status, d2_state, alert_flags,
+                   alert_valid_mask, track_signal_status, exit_date,
+                   exit_hfq_close, exit_reason, exit_triggers_summary,
+                   stop_loss_pct, max_drawdown_exit_pct, exit_on_ma20_break,
+                   max_hold_sessions, last_synced_snapshot_seq, created_at
+            FROM stock.watch_pool
+            WHERE watch_status = ANY(%s)
+              AND entry_date <= %s
+        """
+        params: list[Any] = [list(statuses), as_of_date]
+        if id_filter is not None:
+            sql += " AND watch_id = ANY(%s)"
+            params.append(id_filter)
+        sql += " ORDER BY watch_id ASC FOR UPDATE"
+        cur.execute(sql, tuple(params))
+        cols = [d.name for d in cur.description]
+        records = [dict(zip(cols, r, strict=True)) for r in cur.fetchall()]
+
+    if not records:
+        return {
+            "repaired_watch_count": 0,
+            "upserted_track_rows": 0,
+            "authorized_reason": reason_clean,
+        }
+
+    ts_codes = sorted({str(r["ts_code"]) for r in records})
+    min_entry = min(r["entry_date"] for r in records)
+    large_idx = hs300_index_code or get_style_scissor_index_codes()[0]
+    open_dates, pf_by_sym, cs_by_sym, hs300_map, snap_seq = (
+        _load_snapshot_inputs_for_watch_sync(
+            reader=reader,
+            ts_codes=ts_codes,
+            min_entry=min_entry,
+            as_of_date=as_of_date,
+            large_idx=large_idx,
+        )
+    )
+
+    batch_params: list[tuple[Any, ...]] = []
+    repaired_ids: set[int] = set()
+    for rec in records:
+        sym = str(rec["ts_code"])
+        tracks = compute_watch_daily_track_series(
+            watch_record=rec,
+            open_trade_dates=open_dates,
+            price_rows_by_date=pf_by_sym.get(sym, {}),
+            cs_rows_by_date=cs_by_sym.get(sym, {}),
+            hs300_close_by_date=hs300_map,
+            as_of_date=as_of_date,
+            snapshot_seq=snap_seq,
+        )
+        if (
+            rec["watch_status"] == "EXITED"
+            and rec.get("exit_date") is not None
+            and tracks
+        ):
+            if tracks[-1]["trade_date"] == rec["exit_date"] and rec.get(
+                "exit_triggers_summary"
+            ):
+                tracks[-1]["track_signal_status"] = "STOP_TRIGGERED"
+        for tr in tracks:
+            td = tr["trade_date"]
+            if start_date is not None and td < start_date:
+                continue
+            if end_date is not None and td > end_date:
+                continue
+            repaired_ids.add(int(rec["watch_id"]))
+            batch_params.append(
+                (
+                    tr["watch_id"],
+                    tr["trade_date"],
+                    tr["holding_sessions"],
+                    tr["hfq_close"],
+                    tr["cum_return_hfq"],
+                    tr["max_gain_hfq"],
+                    tr["current_drawdown_hfq"],
+                    tr["max_drawdown_hfq"],
+                    tr["excess_return_hs300"],
+                    tr["d2_state"],
+                    tr["alert_flags"],
+                    tr["alert_valid_mask"],
+                    tr["track_signal_status"],
+                    tr["moneyflow_net_yuan"],
+                    tr["synced_snapshot_seq"],
                 )
-                upserted += 1
-
-            # 已 EXITED 的记录幂等清理退出日之后的任何残留轨迹行；ACTIVE 记录更新状态
-            if rec["watch_status"] == "EXITED" and rec.get("exit_date") is not None:
-                cur.execute(
-                    """
-                    DELETE FROM stock.watch_daily_track
-                    WHERE watch_id = %s AND trade_date > %s
-                    """,
-                    (rec["watch_id"], rec["exit_date"]),
-                )
-            elif rec["watch_status"] == "ACTIVE" and tracks:
-                latest_tr = tracks[-1]
-                if exit_tr is not None and auto_reason:
-                    # P1-34a：若系统自动退出恰好落在停牌日（exit_tr["hfq_close"] is None），
-                    # 沿用截至退出日最近一个 ACTUAL 交易日收盘价（无则沿用 entry_hfq_close），避免退出价写空；
-                    # 底层 watch_daily_track 当日明细行仍保持 hfq_close=NULL。
-                    eff_exit_hfq = exit_tr["hfq_close"]
-                    if eff_exit_hfq is None:
-                        for prev_t in reversed(tracks):
-                            if prev_t["hfq_close"] is not None:
-                                eff_exit_hfq = prev_t["hfq_close"]
-                                break
-                        if eff_exit_hfq is None:
-                            eff_exit_hfq = rec.get("entry_hfq_close")
-                    cur.execute(
-                        """
-                        DELETE FROM stock.watch_daily_track
-                        WHERE watch_id = %s AND trade_date > %s
-                        """,
-                        (rec["watch_id"], exit_tr["trade_date"]),
-                    )
-                    cur.execute(
-                        """
-                        UPDATE stock.watch_pool
-                        SET watch_status = 'EXITED',
-                            exit_date = %s,
-                            exit_hfq_close = %s,
-                            exit_reason = %s,
-                            d2_state = %s,
-                            alert_flags = %s,
-                            alert_valid_mask = %s,
-                            updated_at = NOW()
-                        WHERE watch_id = %s AND watch_status = 'ACTIVE'
-                        """,
-                        (
-                            exit_tr["trade_date"],
-                            eff_exit_hfq,
-                            auto_reason,
-                            exit_tr["d2_state"],
-                            exit_tr["alert_flags"],
-                            exit_tr["alert_valid_mask"],
-                            rec["watch_id"],
-                        ),
-                    )
-                else:
-                    cur.execute(
-                        """
-                        UPDATE stock.watch_pool
-                        SET d2_state = %s,
-                            alert_flags = %s,
-                            alert_valid_mask = %s,
-                            updated_at = NOW()
-                        WHERE watch_id = %s AND watch_status = 'ACTIVE'
-                        """,
-                        (
-                            latest_tr["d2_state"],
-                            latest_tr["alert_flags"],
-                            latest_tr["alert_valid_mask"],
-                            rec["watch_id"],
-                        ),
-                    )
-    return upserted
+            )
+    if batch_params:
+        with conn.cursor() as cur:
+            cur.executemany(_WATCH_TRACK_UPSERT_SQL, batch_params)
+    return {
+        "repaired_watch_count": len(repaired_ids),
+        "upserted_track_rows": len(batch_params),
+        "synced_snapshot_seq": snap_seq,
+        "authorized_reason": reason_clean,
+    }
 
 
 def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
-    """GET /api/v2/watch-pool：支持按 trade_date 严格历史截断与按个股合并视图。"""
+    """GET /api/v2/watch-pool：支持按 trade_date 严格纯日轨历史截断与按个股合并视图。"""
     req_date = _parse_date_param(query.get("trade_date"), "trade_date")
     status_filter = (query.get("status") or "").strip().upper()
     code_filter = (query.get("ts_code") or "").strip()
@@ -582,7 +730,10 @@ def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 SELECT watch_id, ts_code, episode_id, strategy_track, entry_source,
                        strategy_id, entry_date, entry_raw_close, entry_hfq_close,
                        entry_reason, watch_status, d2_state, alert_flags,
-                       alert_valid_mask, exit_date, exit_hfq_close, exit_reason, created_at
+                       alert_valid_mask, track_signal_status, exit_date,
+                       exit_hfq_close, exit_reason, exit_triggers_summary,
+                       stop_loss_pct, max_drawdown_exit_pct, exit_on_ma20_break,
+                       max_hold_sessions, last_synced_snapshot_seq, created_at
                 FROM stock.watch_pool
                 WHERE entry_date <= %s
             """
@@ -620,9 +771,10 @@ def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 cur.execute(
                     """
                     SELECT watch_id, trade_date, holding_sessions, hfq_close,
-                           cum_return_hfq, max_gain_hfq, max_drawdown_hfq,
-                           excess_return_hs300, d2_state, alert_flags,
-                           alert_valid_mask, moneyflow_net_yuan
+                           cum_return_hfq, max_gain_hfq, current_drawdown_hfq,
+                           max_drawdown_hfq, excess_return_hs300, d2_state,
+                           alert_flags, alert_valid_mask, track_signal_status,
+                           moneyflow_net_yuan, synced_snapshot_seq
                     FROM stock.watch_daily_track
                     WHERE watch_id = ANY(%s) AND trade_date <= %s
                     ORDER BY trade_date ASC
@@ -654,7 +806,6 @@ def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
     for it in items:
         it["name"] = name_map.get(it["ts_code"], "")
 
-    # 按个股合并展示（每笔入池保持独立收益核算）
     by_sym: dict[str, dict[str, Any]] = {}
     for it in items:
         sym = it["ts_code"]
@@ -678,16 +829,18 @@ def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         {
             "as_of_date": as_of.isoformat(),
             "total": len(items),
+            "total_count": len(items),
             "items": items,
             "grouped_by_symbol": list(by_sym.values()),
         },
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=as_of,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 
 def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
-    """POST /api/v2/watch-pool：新增观察池记录，冻结入池价与入池理由，允许同日同股多策略并行。"""
+    """POST /api/v2/watch-pool：新增观察池记录，冻结入池价与入池理由，支持退出配置与可选幂等键。"""
     raw_code = str(body.get("ts_code") or "").strip()
     if not raw_code:
         raise ValueError("ts_code 不能为空")
@@ -697,7 +850,7 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
     if entry_source not in VALID_ENTRY_SOURCES:
         raise ValueError(f"非法 entry_source: {entry_source}")
 
-    default_track = "MANUAL_TRACK" if entry_source == "MANUAL" else "D2_SHORT_MID"
+    default_track = "MANUAL_TRACK" if entry_source == "MANUAL" else "SWING_TRACK"
     strategy_track = str(body.get("strategy_track") or default_track).strip().upper()
     if strategy_track not in VALID_STRATEGY_TRACKS:
         raise ValueError(f"非法 strategy_track: {strategy_track}")
@@ -714,9 +867,63 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
     episode_id = (
         str(raw_ep).strip() if raw_ep is not None and str(raw_ep).strip() else None
     )
+    raw_idem = body.get("request_idempotency_key")
+    req_idem = (
+        str(raw_idem).strip()
+        if raw_idem is not None and str(raw_idem).strip()
+        else None
+    )
+
+    stop_loss_pct = _validate_optional_exit_pct(
+        body.get("stop_loss_pct"), "stop_loss_pct"
+    )
+    max_drawdown_exit_pct = _validate_optional_exit_pct(
+        body.get("max_drawdown_exit_pct"), "max_drawdown_exit_pct"
+    )
+    exit_on_ma20_break = bool(body.get("exit_on_ma20_break", False))
+    max_hold_sessions = _validate_optional_max_hold(body.get("max_hold_sessions"))
 
     with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=False) as conn:
         active = get_active_snapshot(conn)
+        if req_idem is not None:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT watch_id, ts_code, entry_source, strategy_track, strategy_id,
+                           entry_date, entry_raw_close, entry_hfq_close, entry_reason,
+                           watch_status, track_signal_status, created_at
+                    FROM stock.watch_pool
+                    WHERE request_idempotency_key = %s
+                    """,
+                    (req_idem,),
+                )
+                ex = cur.fetchone()
+                if ex is not None:
+                    return build_v2_envelope(
+                        {
+                            "watch_id": int(ex[0]),
+                            "ts_code": str(ex[1]),
+                            "entry_source": str(ex[2]),
+                            "strategy_track": str(ex[3]),
+                            "strategy_id": str(ex[4]),
+                            "entry_date": ex[5].isoformat(),
+                            "entry_raw_close": ex[6],
+                            "entry_hfq_close": ex[7],
+                            "price_pending": ex[7] is None,
+                            "entry_reason": str(ex[8]),
+                            "watch_status": str(ex[9]),
+                            "d2_state": "NOT_APPLICABLE",
+                            "track_signal_status": str(ex[10]),
+                            "idempotent_replay": True,
+                            "created_at": ex[11].isoformat() if ex[11] else None,
+                        },
+                        snapshot_seq=active.snapshot_seq if active else 0,
+                        trade_date=ex[5],
+                        schema_contract_version=active.schema_contract_version
+                        if active
+                        else None,
+                    )
+
         entry_date = _parse_date_param(body.get("entry_date"), "entry_date") or (
             active.latest_trade_date
             if active and active.latest_trade_date
@@ -724,12 +931,11 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         )
         _validate_official_trade_date(ctx, active, entry_date, "entry_date")
 
-        snap_raw, snap_hfq, snap_d2, _bar_st, snapshot_ready = (
+        snap_raw, snap_hfq, _snap_d2, _bar_st, snapshot_ready = (
             _lookup_symbol_price_on_date(
                 ctx, ts_code, entry_date, episode_id=episode_id
             )
         )
-        # 先校验用户显式传入的价格参数合法性（非正/NaN 一律 400 拒绝）
         req_raw = (
             _validate_optional_pos_price(body["entry_raw_close"], "entry_raw_close")
             if body.get("entry_raw_close") is not None
@@ -740,7 +946,6 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             if body.get("entry_hfq_close") is not None
             else None
         )
-        # P2-17：快照已初始化但当日停牌/无 ACTUAL 价时，严禁客户端传正数伪造入池锚价（必须留空建待定观察）
         if (
             snapshot_ready
             and snap_hfq is None
@@ -753,18 +958,8 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         entry_raw_close = snap_raw if snap_raw is not None else req_raw
         entry_hfq_close = snap_hfq if snap_hfq is not None else req_hfq
 
-        d2_state = (
-            "NOT_APPLICABLE"
-            if (
-                entry_source == "MANUAL"
-                or strategy_track == "MANUAL_TRACK"
-                or not episode_id
-            )
-            else (snap_d2 or "UNKNOWN")
-        )
-
         final_watch_status = "ACTIVE"
-        final_d2_state = d2_state
+        final_signal_status = "UNEVALUATED"
         synced_tracks = 0
         try:
             with conn.cursor() as cur:
@@ -773,9 +968,13 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                     INSERT INTO stock.watch_pool (
                         ts_code, episode_id, strategy_track, entry_source,
                         strategy_id, entry_date, entry_raw_close, entry_hfq_close,
-                        entry_reason, watch_status, d2_state, alert_flags, alert_valid_mask
+                        entry_reason, watch_status, d2_state, alert_flags,
+                        alert_valid_mask, track_signal_status, request_idempotency_key,
+                        stop_loss_pct, max_drawdown_exit_pct, exit_on_ma20_break,
+                        max_hold_sessions
                     ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', %s, 0, 0
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, 'ACTIVE', 'NOT_APPLICABLE',
+                        0, 0, 'UNEVALUATED', %s, %s, %s, %s, %s
                     )
                     RETURNING watch_id, created_at
                     """,
@@ -789,7 +988,11 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                         entry_raw_close,
                         entry_hfq_close,
                         entry_reason,
-                        d2_state,
+                        req_idem,
+                        stop_loss_pct,
+                        max_drawdown_exit_pct,
+                        exit_on_ma20_break,
+                        max_hold_sessions,
                     ),
                 )
                 wid, created_at = cur.fetchone()
@@ -804,7 +1007,6 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                         """,
                         (wid, entry_date, initial_note),
                     )
-            # P0-28：入池后立即在同事务内同步计算该笔记录的 watch_daily_track，消除盘后/历史入池零日轨空态
             if active is not None and active.latest_trade_date is not None:
                 synced_tracks = sync_watch_pool_daily_tracks(
                     conn,
@@ -814,13 +1016,13 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 )
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT watch_status, d2_state FROM stock.watch_pool WHERE watch_id = %s",
+                        "SELECT watch_status, track_signal_status FROM stock.watch_pool WHERE watch_id = %s",
                         (int(wid),),
                     )
                     st_row = cur.fetchone()
                     if st_row is not None:
                         final_watch_status = str(st_row[0])
-                        final_d2_state = str(st_row[1])
+                        final_signal_status = str(st_row[1])
             conn.commit()
         except psycopg.errors.UniqueViolation as exc:
             conn.rollback()
@@ -839,12 +1041,14 @@ def post_watch_pool_entry(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             "price_pending": entry_hfq_close is None,
             "entry_reason": entry_reason,
             "watch_status": final_watch_status,
-            "d2_state": final_d2_state,
+            "d2_state": "NOT_APPLICABLE",
+            "track_signal_status": final_signal_status,
             "track_count": synced_tracks,
             "created_at": created_at.isoformat() if created_at else None,
         },
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=entry_date,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 

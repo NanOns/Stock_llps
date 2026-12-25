@@ -41,21 +41,25 @@ def build_v2_envelope(
     *,
     snapshot_seq: int = 0,
     trade_date: date | str | None = None,
+    schema_contract_version: str | None = None,
 ) -> dict[str, Any]:
-    """为全部 V2 API 响应统一附加 ok、snapshot_seq 与 trade_date 信封字段。"""
+    """为全部 V2 API 响应统一附加 ok、snapshot_seq、schema_contract_version 与 trade_date 信封字段。"""
     td_str = (
         trade_date.isoformat()
         if isinstance(trade_date, date)
         else (str(trade_date) if trade_date is not None else None)
     )
-    return sanitize_json_value(
-        {
-            "ok": True,
-            "snapshot_seq": int(snapshot_seq),
-            "trade_date": td_str,
-            **data,
-        }
-    )
+    envelope: dict[str, Any] = {
+        "ok": True,
+        "snapshot_seq": int(snapshot_seq),
+        "trade_date": td_str,
+    }
+    if schema_contract_version is not None:
+        envelope["schema_contract_version"] = str(schema_contract_version)
+    envelope.update(data)
+    if "schema_contract_version" not in envelope:
+        envelope["schema_contract_version"] = None
+    return sanitize_json_value(envelope)
 
 
 __all__ = [

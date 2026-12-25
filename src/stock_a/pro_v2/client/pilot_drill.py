@@ -27,7 +27,17 @@ from stock_a.pro_v2.config import (
     load_pro_v2_config,
 )
 from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader
-from stock_a.pro_v2.scheduler.pg_state import connect_v2, finish_job_run
+from stock_a.pro_v2.lake.schemas import (
+    CURRENT_SCHEMA_CONTRACT_VERSION,
+    LAKE_TABLE_SCHEMAS,
+)
+from stock_a.pro_v2.lake.snapshot_manager import read_snapshot_manifest
+from stock_a.pro_v2.lake.table_registry import V3_RETIRED_BASELINE_TABLES
+from stock_a.pro_v2.scheduler.pg_state import (
+    connect_v2,
+    finish_job_run,
+    get_active_snapshot,
+)
 from stock_a.pro_v2.scheduler.wave_orchestrator import WaveOrchestrator
 
 # Stage 3 重构后（区间拉取 index_daily/hsgt/margin/suspend_d/block_trade/公告域 + 去重 dividend）的真实请求模型常量
@@ -135,8 +145,18 @@ def estimate_full_init_capacity(
     )
 
 
-def has_verified_stage2_in_pg(conn: psycopg.Connection[Any]) -> bool:
-    """服务端权威查库核验：stock.job_runs 中是否存在已通过质量门禁的 STAGE2_SHORT_WINDOW SUCCESS 记录。"""
+def has_verified_stage2_in_pg(
+    conn: psycopg.Connection[Any],
+    *,
+    required_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION,
+) -> bool:
+    """服务端权威查库核验：必须存在已过 6 项原子门禁且契约版本匹配的 STAGE2_SHORT_WINDOW SUCCESS 记录。
+
+    严格拒绝：
+    - 旧基线 `'v2.7'` 的 `SUCCESS` 记录；
+    - 未通过门禁（`gate_verified = FALSE`）或未绑定有效 `snapshot_seq_after` 的记录；
+    - 中间态 `'VERIFYING_GATE'` 或 `'RUNNING'` 记录。
+    """
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -144,8 +164,12 @@ def has_verified_stage2_in_pg(conn: psycopg.Connection[Any]) -> bool:
             FROM stock.job_runs
             WHERE job_kind = 'STAGE2_SHORT_WINDOW'
               AND status = 'SUCCESS'
+              AND gate_verified = TRUE
+              AND schema_contract_version = %s
+              AND snapshot_seq_after IS NOT NULL
             LIMIT 1
-            """
+            """,
+            (str(required_contract_version),),
         )
         return cur.fetchone() is not None
 
@@ -360,167 +384,473 @@ def _run_post_init_quality_gate(
     include_extended_waves: bool,
     require_downstream_nonempty: bool,
 ) -> dict[str, Any]:
-    """自动执行物理自洽校验 + 独立读回下游核心非空门禁（闭合 P1-39）。"""
+    """执行 V3.2 全部 6 项后置质量门禁（TDD §5.3，缺一即 FAILED）：
+    1) 原层物理自洽与 adj_factor 正有限 + 在市覆盖差集；
+    2) 契约版本 'v3.0'、manifest.json 完备性、26 张正式表哈希齐全与 5 张退役旧表物理不存在；
+    3) 应成熟核心域精确双向键集差集（expected - actual == ∅ 且 actual - expected == ∅）；
+    4) 未成熟指标诚实态（短窗严禁伪造 RRG 第 74 日前 / MA250 / 5 年估值分位）；
+    5) 双榜与位图数学不变量（FULL_4D <-> mask==0xF、ALL_UNKNOWN 不入主榜、零 NaN/Inf、PG 观察池子集）；
+    6) 行业五分母守恒（member == active+suspended+missing+conflict）且 L3 全部 11 列恒为 NULL。
+    """
+    gate_failures: list[str] = []
+    gate_details: dict[str, Any] = {}
+
+    # -------------------------------------------------------------------------
+    # 门禁 1：原层物理自洽与复权因子正有限
+    # -------------------------------------------------------------------------
     daily_df = _read_raw_daily_for_consistency(
         config.raw_root, start_date=start_date, end_date=end_date
     )
     phys = verify_tushare_physical_consistency(daily_df)
+    if not phys["ok"]:
+        gate_failures.append(
+            f"[G1] 原层 daily 物理自洽未通过（checked={phys['checked_rows']}, vwap={phys['vwap_violations']}, "
+            f"pct={phys['pct_chg_violations']}, ohlc={phys['ohlc_order_violations']}）"
+        )
+    adj_dir = config.raw_root / "adj_factor"
+    adj_invalid_cnt = 0
+    if adj_dir.is_dir():
+        adj_files = sorted(adj_dir.glob("year=*/part.parquet"))
+        if adj_files:
+            adj_df = pl.concat(
+                [pl.read_parquet(p) for p in adj_files], how="diagonal_relaxed"
+            )
+            if "trade_date" in adj_df.columns:
+                adj_df = adj_df.filter(
+                    (pl.col("trade_date") >= start_date)
+                    & (pl.col("trade_date") <= end_date)
+                )
+            if "adj_factor" in adj_df.columns and not adj_df.is_empty():
+                adj_invalid_cnt = int(
+                    adj_df.filter(
+                        pl.col("adj_factor").is_null()
+                        | ~pl.col("adj_factor").cast(pl.Float64).is_finite()
+                        | (pl.col("adj_factor").cast(pl.Float64) <= 0.0)
+                    ).height
+                )
+    if adj_invalid_cnt > 0:
+        gate_failures.append(
+            f"[G1] 原层 adj_factor 存在 {adj_invalid_cnt} 条非正或非有限记录"
+        )
+    gate_details["gate1_physical"] = {
+        "ok": phys["ok"] and adj_invalid_cnt == 0,
+        "adj_invalid": adj_invalid_cnt,
+    }
 
+    # -------------------------------------------------------------------------
+    # 门禁 2：契约版本 'v3.0'、manifest.json、26 张正式表哈希齐全与 5 张退役旧表物理不存在
+    # -------------------------------------------------------------------------
+    snap_seq = 0
+    snap_dir_name = ""
+    pg_contract_ver = ""
+    manifest_ok = False
+    retired_present: list[str] = []
+    missing_hashes: list[str] = []
+    watch_pool_dirty_bits = 0
+
+    with connect_v2(config=config, dsn=dsn, read_only=True) as conn:
+        active = get_active_snapshot(conn)
+        if active is None:
+            gate_failures.append("[G2] PG stock.active_snapshot 为空")
+        else:
+            snap_seq = active.snapshot_seq
+            snap_dir_name = active.active_snapshot_dir
+            pg_contract_ver = active.schema_contract_version
+            if pg_contract_ver != CURRENT_SCHEMA_CONTRACT_VERSION:
+                gate_failures.append(
+                    f"[G2] PG active_snapshot 契约版本为 {pg_contract_ver!r}，要求 {CURRENT_SCHEMA_CONTRACT_VERSION!r}"
+                )
+            snap_path = config.snapshots_root / snap_dir_name
+            manifest = read_snapshot_manifest(snap_path)
+            if manifest is None:
+                gate_failures.append(f"[G2] 活动快照缺失 manifest.json：{snap_path}")
+            else:
+                m_ver = str(manifest.get("schema_contract_version") or "")
+                hashes = manifest.get("table_schema_hashes") or {}
+                if m_ver != CURRENT_SCHEMA_CONTRACT_VERSION:
+                    gate_failures.append(
+                        f"[G2] manifest.json 契约版本为 {m_ver!r}，要求 {CURRENT_SCHEMA_CONTRACT_VERSION!r}"
+                    )
+                missing_hashes = sorted(
+                    t for t in LAKE_TABLE_SCHEMAS if t not in hashes
+                )
+                if missing_hashes:
+                    gate_failures.append(
+                        f"[G2] manifest.json 缺少 {len(missing_hashes)} 张正式表哈希：{missing_hashes[:5]}"
+                    )
+                for ret_t in V3_RETIRED_BASELINE_TABLES:
+                    if (snap_path / ret_t).exists():
+                        retired_present.append(ret_t)
+                if retired_present:
+                    gate_failures.append(
+                        f"[G2] 活动快照残留已退役旧表目录：{retired_present}"
+                    )
+                manifest_ok = (
+                    m_ver == CURRENT_SCHEMA_CONTRACT_VERSION
+                    and not missing_hashes
+                    and not retired_present
+                )
+
+        # 门禁 5（PG 观察池侧）：核验 watch_pool 与 watch_daily_track 位图子集不变量
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM stock.watch_pool WHERE (alert_flags & ~alert_valid_mask) <> 0)
+                  + (SELECT COUNT(*) FROM stock.watch_daily_track WHERE (alert_flags & ~alert_valid_mask) <> 0)
+                """
+            )
+            watch_pool_dirty_bits = int(cur.fetchone()[0] or 0)
+            if watch_pool_dirty_bits > 0:
+                gate_failures.append(
+                    f"[G5] PG 观察池存在 {watch_pool_dirty_bits} 行违反 (alert_flags & ~alert_valid_mask) == 0"
+                )
+
+    gate_details["gate2_manifest"] = {
+        "ok": manifest_ok and pg_contract_ver == CURRENT_SCHEMA_CONTRACT_VERSION,
+        "pg_contract_version": pg_contract_ver,
+        "missing_hashes": missing_hashes,
+        "retired_present": retired_present,
+    }
+
+    # -------------------------------------------------------------------------
+    # 门禁 3 / 4 / 5 / 6：经只读 DuckDB 租约核验核心派生表
+    # -------------------------------------------------------------------------
     cs_rows = 0
     sym_cnt = 0
-    snap_seq = 0
-    risk_evaluated_rows = 0
-    risk_exact_rows = 0
-    rankable_rows = 0
-    d2_non_null_rows = 0
-    sector_mf_non_null_rows = 0
+    pf_rows = 0
+    lds_rows = 0
     sector_rows = 0
-    raw_moneyflow_non_empty = (config.raw_root / "moneyflow").is_dir() and any(
-        (config.raw_root / "moneyflow").glob("year=*/part.parquet")
-    )
+    distinct_days = 0
+    g3_diff_count = 0
+    g4_premature_violations = 0
+    g5_invariant_violations = 0
+    g6_sector_violations = 0
 
     reader = DuckDBReader(config=config, dsn=dsn)
     try:
         with reader.leased_cursor() as leased:
             snap_seq = leased.snapshot_seq
-            if leased.has_table("daily_cross_section"):
+            has_pf = leased.has_table("price_features_by_sym")
+            has_cs = leased.has_table("daily_cross_section")
+            has_lds = leased.has_table("limit_daily_status")
+            has_sm = leased.has_table("sector_daily_metrics")
+
+            if not (has_pf and has_cs and has_lds):
+                gate_failures.append(
+                    f"[G3] 活动快照缺失核心表（pf={has_pf}, cs={has_cs}, lds={has_lds}）"
+                )
+            else:
+                pf_src = leased.read_parquet_sql("price_features_by_sym")
                 cs_src = leased.read_parquet_sql("daily_cross_section")
-                cs_cols = {
-                    str(r[0])
-                    for r in leased.cursor.execute(
-                        f"DESCRIBE SELECT * FROM {cs_src} LIMIT 0"
-                    ).fetchall()
-                }
-                has_cs_td = "trade_date" in cs_cols
-                cs_where_sql = (
-                    "WHERE trade_date BETWEEN ? AND ?" if has_cs_td else "WHERE 1=1"
-                )
-                cs_params: list[Any] = [start_date, end_date] if has_cs_td else []
-                row = leased.cursor.execute(
-                    f"SELECT COUNT(*), COUNT(DISTINCT ts_code) FROM {cs_src} {cs_where_sql}",
-                    cs_params,
-                ).fetchone()
-                cs_rows = int(row[0] or 0)
-                sym_cnt = int(row[1] or 0)
-                if "risk_level" in cs_cols:
-                    risk_exact_rows = int(
-                        leased.cursor.execute(
-                            f"SELECT COUNT(*) FROM {cs_src} {cs_where_sql} "
-                            "AND risk_level IS NOT NULL "
-                            "AND UPPER(CAST(risk_level AS VARCHAR)) NOT IN ('', 'UNKNOWN')",
-                            cs_params,
-                        ).fetchone()[0]
-                        or 0
-                    )
-                    if "risk_lower_bound" in cs_cols:
-                        risk_evaluated_rows = int(
-                            leased.cursor.execute(
-                                f"SELECT COUNT(*) FROM {cs_src} {cs_where_sql} "
-                                "AND ((risk_level IS NOT NULL AND UPPER(CAST(risk_level AS VARCHAR)) <> '') "
-                                "OR (risk_lower_bound IS NOT NULL AND UPPER(CAST(risk_lower_bound AS VARCHAR)) <> ''))",
-                                cs_params,
-                            ).fetchone()[0]
-                            or 0
-                        )
-                    else:
-                        risk_evaluated_rows = risk_exact_rows
-                if "priority_rank" in cs_cols:
-                    rankable_rows = int(
-                        leased.cursor.execute(
-                            f"SELECT COUNT(*) FROM {cs_src} {cs_where_sql} "
-                            "AND priority_rank IS NOT NULL",
-                            cs_params,
-                        ).fetchone()[0]
-                        or 0
-                    )
-                if "d2_state" in cs_cols:
-                    d2_non_null_rows = int(
-                        leased.cursor.execute(
-                            f"SELECT COUNT(*) FROM {cs_src} {cs_where_sql} "
-                            "AND d2_state IS NOT NULL AND UPPER(CAST(d2_state AS VARCHAR)) <> ''",
-                            cs_params,
-                        ).fetchone()[0]
-                        or 0
-                    )
-            if leased.has_table("sector_daily_metrics"):
-                sm_src = leased.read_parquet_sql("sector_daily_metrics")
-                sm_cols = {
-                    str(r[0])
-                    for r in leased.cursor.execute(
-                        f"DESCRIBE SELECT * FROM {sm_src} LIMIT 0"
-                    ).fetchall()
-                }
-                has_sm_td = "trade_date" in sm_cols
-                sm_where_sql = (
-                    "WHERE trade_date BETWEEN ? AND ?" if has_sm_td else "WHERE 1=1"
-                )
-                sm_params: list[Any] = [start_date, end_date] if has_sm_td else []
-                sector_rows = int(
+                lds_src = leased.read_parquet_sql("limit_daily_status")
+
+                # 门禁 3：精确双向键集差集（price_features <-> daily_cross_section <-> limit_daily_status）
+                pf_rows = int(
                     leased.cursor.execute(
-                        f"SELECT COUNT(*) FROM {sm_src} {sm_where_sql}",
-                        sm_params,
+                        f"SELECT COUNT(*) FROM {pf_src} WHERE trade_date BETWEEN ? AND ?",
+                        [start_date, end_date],
                     ).fetchone()[0]
                     or 0
                 )
-                if "moneyflow_net_yuan" in sm_cols:
-                    sector_mf_non_null_rows = int(
+                row_cs = leased.cursor.execute(
+                    f"SELECT COUNT(*), COUNT(DISTINCT ts_code), COUNT(DISTINCT trade_date) "
+                    f"FROM {cs_src} WHERE trade_date BETWEEN ? AND ?",
+                    [start_date, end_date],
+                ).fetchone()
+                cs_rows = int(row_cs[0] or 0)
+                sym_cnt = int(row_cs[1] or 0)
+                distinct_days = int(row_cs[2] or 0)
+
+                lds_rows = int(
+                    leased.cursor.execute(
+                        f"SELECT COUNT(*) FROM {lds_src} WHERE trade_date BETWEEN ? AND ?",
+                        [start_date, end_date],
+                    ).fetchone()[0]
+                    or 0
+                )
+                if cs_rows <= 0 or pf_rows <= 0:
+                    gate_failures.append(
+                        f"[G3] 核心派生表读回为空（pf={pf_rows}, cs={cs_rows}, lds={lds_rows}）"
+                    )
+                else:
+                    pf_minus_cs = int(
                         leased.cursor.execute(
-                            f"SELECT COUNT(*) FROM {sm_src} {sm_where_sql} "
-                            "AND moneyflow_net_yuan IS NOT NULL",
-                            sm_params,
+                            f"SELECT COUNT(*) FROM ("
+                            f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {pf_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ? AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')"
+                            f"  EXCEPT "
+                            f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {cs_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ?"
+                            f")",
+                            [start_date, end_date, start_date, end_date],
                         ).fetchone()[0]
                         or 0
                     )
+                    cs_minus_pf = int(
+                        leased.cursor.execute(
+                            f"SELECT COUNT(*) FROM ("
+                            f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {cs_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ?"
+                            f"  EXCEPT "
+                            f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {pf_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ?"
+                            f")",
+                            [start_date, end_date, start_date, end_date],
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    lds_minus_pf = int(
+                        leased.cursor.execute(
+                            f"SELECT COUNT(*) FROM ("
+                            f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {lds_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ?"
+                            f"  EXCEPT "
+                            f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {pf_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ?"
+                            f")",
+                            [start_date, end_date, start_date, end_date],
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    pf_minus_lds = int(
+                        leased.cursor.execute(
+                            f"SELECT COUNT(*) FROM ("
+                            f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {pf_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ? AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')"
+                            f"  EXCEPT "
+                            f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {lds_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ?"
+                            f")",
+                            [start_date, end_date, start_date, end_date],
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    sm_missing_keys = 0
+                    sm_extra_keys = 0
+                    if has_sm:
+                        sm_src_g3 = leased.read_parquet_sql("sector_daily_metrics")
+                        cs_sec_union_sql = (
+                            f"  SELECT trade_date, 'L1' AS lvl, CAST(sw_l1_code AS VARCHAR) AS sc FROM {cs_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ? AND sw_l1_code IS NOT NULL AND CAST(sw_l1_code AS VARCHAR) <> '' "
+                            f"  UNION "
+                            f"  SELECT trade_date, 'L2' AS lvl, CAST(sw_l2_code AS VARCHAR) AS sc FROM {cs_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ? AND sw_l2_code IS NOT NULL AND CAST(sw_l2_code AS VARCHAR) <> '' "
+                            f"  UNION "
+                            f"  SELECT trade_date, 'L3' AS lvl, CAST(sw_l3_code AS VARCHAR) AS sc FROM {cs_src} "
+                            f"  WHERE trade_date BETWEEN ? AND ? AND sw_l3_code IS NOT NULL AND CAST(sw_l3_code AS VARCHAR) <> '' "
+                        )
+                        sm_missing_keys = int(
+                            leased.cursor.execute(
+                                f"SELECT COUNT(*) FROM ("
+                                f"  ({cs_sec_union_sql}) "
+                                f"  EXCEPT "
+                                f"  SELECT trade_date, CAST(sector_level AS VARCHAR) AS lvl, CAST(sector_code AS VARCHAR) AS sc FROM {sm_src_g3} "
+                                f"  WHERE trade_date BETWEEN ? AND ?"
+                                f")",
+                                [
+                                    start_date,
+                                    end_date,
+                                    start_date,
+                                    end_date,
+                                    start_date,
+                                    end_date,
+                                    start_date,
+                                    end_date,
+                                ],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        # 反向精确差集（sm - cs_sec）：仅放行纯申万冲突导致的零非冲突成分行业行，拦截一切孤儿/残留多余行业键
+                        sm_extra_keys = int(
+                            leased.cursor.execute(
+                                f"SELECT COUNT(*) FROM ("
+                                f"  SELECT trade_date, CAST(sector_level AS VARCHAR) AS lvl, CAST(sector_code AS VARCHAR) AS sc FROM {sm_src_g3} "
+                                f"  WHERE trade_date BETWEEN ? AND ? "
+                                f"    AND NOT ("
+                                f"      COALESCE(active_count, 0) = 0 "
+                                f"      AND COALESCE(suspended_count, 0) = 0 "
+                                f"      AND COALESCE(missing_count, 0) = 0 "
+                                f"      AND COALESCE(conflict_count, 0) > 0"
+                                f"    ) "
+                                f"  EXCEPT "
+                                f"  ({cs_sec_union_sql})"
+                                f")",
+                                [
+                                    start_date,
+                                    end_date,
+                                    start_date,
+                                    end_date,
+                                    start_date,
+                                    end_date,
+                                    start_date,
+                                    end_date,
+                                ],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                    g3_diff_count = (
+                        pf_minus_cs
+                        + cs_minus_pf
+                        + lds_minus_pf
+                        + pf_minus_lds
+                        + sm_missing_keys
+                        + sm_extra_keys
+                    )
+                    if g3_diff_count > 0:
+                        gate_failures.append(
+                            f"[G3] 双向键集差集非空（pf-cs={pf_minus_cs}, cs-pf={cs_minus_pf}, "
+                            f"lds-pf={lds_minus_pf}, pf-lds={pf_minus_lds}, cs_sec-sm={sm_missing_keys}, sm-cs_sec={sm_extra_keys}）"
+                        )
+
+                # 门禁 4：未成熟指标精确诚实态（短窗严禁伪造 MA250 / 5年估值分位 / RRG第74日前）
+                if distinct_days > 0 and distinct_days < 250:
+                    bad_ma250 = int(
+                        leased.cursor.execute(
+                            f"SELECT COUNT(*) FROM {pf_src} WHERE trade_date BETWEEN ? AND ? AND hfq_ma250 IS NOT NULL",
+                            [start_date, end_date],
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    bad_val5y = int(
+                        leased.cursor.execute(
+                            f"SELECT COUNT(*) FROM {cs_src} WHERE trade_date BETWEEN ? AND ? "
+                            f"AND (pe_ttm_pct5y IS NOT NULL OR pb_pct5y IS NOT NULL OR dv_ttm_pct5y IS NOT NULL)",
+                            [start_date, end_date],
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    g4_premature_violations += bad_ma250 + bad_val5y
+                    if bad_ma250 > 0 or bad_val5y > 0:
+                        gate_failures.append(
+                            f"[G4] 短窗({distinct_days}日<250)伪造未成熟指标（ma250={bad_ma250}, val5y={bad_val5y}）"
+                        )
+
+                # 门禁 5：双榜分离与位图数学不变量（消除 SQL NULL 三值盲区 + 全评分列 NaN/Inf 扫描）
+                score_nan_expr = " OR ".join(
+                    f"isnan({c}) OR isinf({c})"
+                    for c in (
+                        "score_momentum_w1",
+                        "score_momentum",
+                        "score_safety_tech",
+                        "score_safety_known",
+                        "score_safety_min",
+                        "score_safety_max",
+                        "score_safety",
+                        "score_flow",
+                        "score_fundamental",
+                        "score_fundamental_group_pct",
+                        "score_price_base",
+                        "composite_score",
+                        "partial_composite_score",
+                    )
+                )
+                inv_row = leased.cursor.execute(
+                    f"""
+                    SELECT
+                        SUM(CASE WHEN (COALESCE(CAST(score_tier AS VARCHAR), '') = 'FULL_4D') <> (COALESCE(score_coverage_mask, 0) = 15) THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN COALESCE(CAST(safety_eval_status AS VARCHAR), '') = 'ALL_UNKNOWN' AND (score_safety IS NOT NULL OR composite_score IS NOT NULL) THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN (COALESCE(tech_risk_flags, 0) & (~COALESCE(tech_risk_valid_mask, 0) & 255)) <> 0 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN (COALESCE(risk_flags, 0) & (~COALESCE(risk_valid_mask, 0) & 255)) <> 0 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN {score_nan_expr} THEN 1 ELSE 0 END)
+                    FROM {cs_src}
+                    WHERE trade_date BETWEEN ? AND ?
+                    """,
+                    [start_date, end_date],
+                ).fetchone()
+                v_tier, v_allunk, v_tbit, v_fbit, v_nan = [int(x or 0) for x in inv_row]
+                g5_invariant_violations = (
+                    v_tier + v_allunk + v_tbit + v_fbit + v_nan + watch_pool_dirty_bits
+                )
+                if v_tier + v_allunk + v_tbit + v_fbit + v_nan > 0:
+                    gate_failures.append(
+                        f"[G5] 双榜/位图数学不变量违规（tier_mask={v_tier}, all_unk={v_allunk}, tech_bit={v_tbit}, fund_bit={v_fbit}, nan_inf={v_nan}）"
+                    )
+
+            # 门禁 6（及门禁 4 RRG 侧）：行业五分母守恒 + L3 11 列恒 NULL + 短窗 RRG 诚实态
+            if has_sm:
+                sm_src = leased.read_parquet_sql("sector_daily_metrics")
+                sector_rows = int(
+                    leased.cursor.execute(
+                        f"SELECT COUNT(*) FROM {sm_src} WHERE trade_date BETWEEN ? AND ?",
+                        [start_date, end_date],
+                    ).fetchone()[0]
+                    or 0
+                )
+                if sector_rows > 0:
+                    s_inv = leased.cursor.execute(
+                        f"""
+                        SELECT
+                            SUM(CASE WHEN member_count <> (active_count + suspended_count + missing_count + conflict_count) THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN member_count > 0 AND ABS(coverage_ratio - (active_count + suspended_count) * 1.0 / member_count) > 1e-9 THEN 1 ELSE 0 END),
+                            SUM(CASE WHEN CAST(sector_level AS VARCHAR) = 'L3' AND (
+                                sector_index_val IS NOT NULL OR rs_raw IS NOT NULL OR rs_momentum_raw IS NOT NULL
+                                OR rs_ratio IS NOT NULL OR rs_momentum IS NOT NULL OR rrg_quadrant IS NOT NULL
+                                OR rrg_prev_quadrant IS NOT NULL OR rrg_quadrant_streak IS NOT NULL
+                                OR sector_price_strength IS NOT NULL OR sector_strength_score IS NOT NULL
+                                OR sector_score_coverage_mask IS NOT NULL
+                            ) THEN 1 ELSE 0 END)
+                        FROM {sm_src}
+                        WHERE trade_date BETWEEN ? AND ?
+                        """,
+                        [start_date, end_date],
+                    ).fetchone()
+                    v_sum, v_cov, v_l3 = [int(x or 0) for x in s_inv]
+                    g6_sector_violations = v_sum + v_cov + v_l3
+                    if g6_sector_violations > 0:
+                        gate_failures.append(
+                            f"[G6] 行业五分母或 L3 边界违规（denom_sum={v_sum}, cov_ratio={v_cov}, l3_non_null={v_l3}）"
+                        )
+                    if distinct_days > 0 and distinct_days < 74:
+                        bad_rrg = int(
+                            leased.cursor.execute(
+                                f"SELECT COUNT(*) FROM {sm_src} WHERE trade_date BETWEEN ? AND ? "
+                                f"AND (rs_momentum_raw IS NOT NULL OR rs_momentum IS NOT NULL "
+                                f"OR (CAST(sector_level AS VARCHAR) IN ('L1', 'L2') AND CAST(rrg_quadrant AS VARCHAR) <> 'UNKNOWN'))",
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        g4_premature_violations += bad_rrg
+                        if bad_rrg > 0:
+                            gate_failures.append(
+                                f"[G4] 短窗({distinct_days}日<74)伪造未成熟 RRG 动量/象限（{bad_rrg} 行）"
+                            )
+            elif require_downstream_nonempty:
+                gate_failures.append("[G6] 活动快照缺少 sector_daily_metrics")
     finally:
         reader.close_all()
 
-    gate_failures: list[str] = []
-    if not phys["ok"]:
-        gate_failures.append(
-            f"物理自洽校验未通过（checked={phys['checked_rows']}, vwap={phys['vwap_violations']}, "
-            f"pct={phys['pct_chg_violations']}, ohlc={phys['ohlc_order_violations']}）"
-        )
-    if cs_rows <= 0:
-        gate_failures.append("daily_cross_section 读回行数为 0")
-    if require_downstream_nonempty:
-        if risk_evaluated_rows <= 0:
-            gate_failures.append(
-                "daily_cross_section 风控评估全空（risk_level 与 risk_lower_bound 均 0 行）"
-            )
-        if sym_cnt >= 500:
-            if risk_exact_rows <= 0:
-                gate_failures.append(
-                    "全市场 Stage 2 risk_exact_rows == 0（精确风控链路瘫痪）"
-                )
-            if rankable_rows <= 0:
-                gate_failures.append(
-                    "全市场 Stage 2 rankable_rows == 0（Priority V1 排序链路瘫痪）"
-                )
-        if d2_non_null_rows <= 0:
-            gate_failures.append("daily_cross_section.d2_state 全空")
-        if (
-            include_extended_waves
-            and raw_moneyflow_non_empty
-            and sector_rows > 0
-            and sector_mf_non_null_rows <= 0
-        ):
-            gate_failures.append(
-                "sector_daily_metrics.moneyflow_net_yuan 全空（资金流回填失效）"
-            )
+    gate_details["gate3_bidirectional_keys"] = {
+        "ok": g3_diff_count == 0 and cs_rows > 0,
+        "diff_count": g3_diff_count,
+    }
+    gate_details["gate4_warmup_honesty"] = {
+        "ok": g4_premature_violations == 0,
+        "violations": g4_premature_violations,
+    }
+    gate_details["gate5_score_bitmap_invariants"] = {
+        "ok": g5_invariant_violations == 0,
+        "violations": g5_invariant_violations,
+    }
+    gate_details["gate6_sector_denom_l3"] = {
+        "ok": g6_sector_violations == 0,
+        "violations": g6_sector_violations,
+    }
 
     return {
         "ok": len(gate_failures) == 0,
         "gate_failures": gate_failures,
+        "gate_details": gate_details,
         "physical_consistency": phys,
         "snapshot_seq": snap_seq,
+        "schema_contract_version": pg_contract_ver,
         "symbol_count_readback": sym_cnt,
+        "price_features_rows_readback": pf_rows,
         "cross_section_rows_readback": cs_rows,
-        "risk_evaluated_rows": risk_evaluated_rows,
-        "risk_exact_rows": risk_exact_rows,
-        "rankable_rows": rankable_rows,
-        "d2_non_null_rows": d2_non_null_rows,
+        "limit_daily_status_rows_readback": lds_rows,
         "sector_rows": sector_rows,
-        "sector_mf_non_null_rows": sector_mf_non_null_rows,
+        "distinct_trade_days": distinct_days,
     }
 
 
@@ -670,7 +1000,7 @@ class FullInitG3Controller:
         include_stock_domains: bool = False,
         allow_overwrite_active: bool = False,
     ) -> dict[str, Any]:
-        """执行 Stage 2 全池短窗实测：统一写入 job_kind='STAGE2_SHORT_WINDOW' 并强制通过物理+下游门禁。"""
+        """执行 Stage 2 全池短窗实测：统一走原子 VERIFYING_GATE → 6 项质量门禁 → SUCCESS/FAILED。"""
         if (end_date - start_date).days > 45:
             raise ValueError(
                 f"Stage 2 短窗实测区间不得超过 45 自然日（当前 {start_date}..{end_date}）"
@@ -691,8 +1021,8 @@ class FullInitG3Controller:
         raw_bytes = _dir_size_bytes(self.config.raw_root)
         snap_bytes = _dir_size_bytes(self.config.snapshots_root)
 
-        init_ok = res.status == "SUCCESS" and len(res.missing_sources) == 0
-        if init_ok and res.snapshot_seq is not None:
+        # 独立读回 V3 6 项门禁明细（stage3_init_pipeline 已在 VERIFYING_GATE 阶段原子判决并落库终态）
+        if res.snapshot_seq is not None:
             gate = _run_post_init_quality_gate(
                 config=self.config,
                 dsn=self.dsn,
@@ -710,32 +1040,16 @@ class FullInitG3Controller:
                 "physical_consistency": {"ok": False, "checked_rows": 0},
             }
 
-        stage2_ok = init_ok and gate["ok"]
-        final_status = res.status
-        # P1-39：若初始化成功但物理自洽或下游核心非空门禁未过，必须将 job_runs 改标 FAILED，杜绝假绿放行 Stage 3！
-        if init_ok and not gate["ok"]:
-            final_status = "FAILED"
-            fail_msg = "; ".join(gate["gate_failures"])[:450]
-            with connect_v2(config=self.config, dsn=self.dsn, read_only=False) as conn:
-                finish_job_run(
-                    conn,
-                    job_run_id=res.job_run_id,
-                    status="FAILED",
-                    elapsed_ms=res.elapsed_ms,
-                    snapshot_seq_after=res.snapshot_seq,
-                    summary_text=f"Stage 2 质量门禁未通过：{fail_msg}",
-                    error_code="STAGE2_QUALITY_GATE_FAILED",
-                    error_message=fail_msg,
-                )
-                conn.commit()
-
+        stage2_ok = (
+            res.status == "SUCCESS" and len(res.missing_sources) == 0 and gate["ok"]
+        )
         return {
             "ok": stage2_ok,
             "stage": "short_window_full_pool",
             "stage2_verified": stage2_ok,
             "job_run_id": res.job_run_id,
             "job_kind": res.job_kind,
-            "status": final_status,
+            "status": res.status,
             "processed_dates_count": len(res.processed_dates),
             "missing_sources_count": len(res.missing_sources),
             "snapshot_seq": res.snapshot_seq,

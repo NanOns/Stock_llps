@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import uuid
 from dataclasses import dataclass
@@ -13,6 +14,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from stock_a.pro_v2.config import get_default_regime_calendar
+
+# 物理数据湖与 PG active_snapshot 契约版本常量（文档 V3.2 对应物理 Schema 契约 'v3.0'，旧基线统一 'v2.7'）
+CURRENT_SCHEMA_CONTRACT_VERSION: str = "v3.0"
+LEGACY_SCHEMA_CONTRACT_VERSION: str = "v2.7"
 
 
 def get_open_end_date_sentinel() -> date:
@@ -97,7 +102,62 @@ POSITIVE_BIT_SPEC: tuple[BitFlagSpec, ...] = (
         2,
         "holder_num_decline_2q",
         "股东户数连降2期",
-        "按 ann_date <= T、end_date DESC 连续 2 期股东户数下降",
+        "按 ann_date <= T、不同 end_date DESC 连续 3 期严格递减（2 次下降）",
+    ),
+)
+
+TECH_RISK_BIT_SPEC: tuple[BitFlagSpec, ...] = (
+    BitFlagSpec(
+        0,
+        "overextended",
+        "高位过度延伸",
+        "bias20_atr >= 3.0（高位偏离 MA20 达 3 倍 ATR20）",
+    ),
+    BitFlagSpec(
+        1,
+        "ma20_broken",
+        "跌破MA20趋势线",
+        "hfq_close < hfq_ma20 * 0.97",
+    ),
+    BitFlagSpec(
+        2,
+        "severe_drop",
+        "单日暴跌或跌停",
+        "pct_chg <= -8% 或 is_limit_down == True（严格 Kleene 三态 OR，NO_LIMIT 映为 False）",
+    ),
+    BitFlagSpec(
+        3,
+        "high_vol_stall",
+        "高位放量滞涨",
+        "bias20_atr >= 2.0 且 amount_ratio20 >= 2.0 且 clv < 0.40（严格 Kleene 三态 AND）",
+    ),
+    BitFlagSpec(
+        4,
+        "low_liquidity",
+        "流动性枯竭",
+        "不含今日前 20 日均成交额 amount_ma20 < 2,000 万元",
+    ),
+)
+
+SCORE_COVERAGE_BIT_SPEC: tuple[BitFlagSpec, ...] = (
+    BitFlagSpec(0, "momentum", "全维量价动量", "W2 就绪后的全维 score_momentum"),
+    BitFlagSpec(1, "safety", "全维安全低拥挤", "含基本面适用灯的保守 score_safety"),
+    BitFlagSpec(2, "flow", "全维资金筹码", "次晨 W3 两融就绪后的终态 score_flow"),
+    BitFlagSpec(3, "fundamental", "全维财务估值", "同适用组校准后的 score_fundamental"),
+)
+
+SECTOR_SCORE_COVERAGE_BIT_SPEC: tuple[BitFlagSpec, ...] = (
+    BitFlagSpec(0, "rrg_ready", "RRG满窗就绪", "L1/L2 已满 74 合格观察使用真 RRG"),
+    BitFlagSpec(
+        1,
+        "rrg_fallback_rs20",
+        "RRG预热代位",
+        "L1/L2 基准齐备但预热未满 74 日，暂以 rs20_pct 代位",
+    ),
+    BitFlagSpec(2, "breadth", "宽度齐备", "行业上涨宽度与 MA20 宽度均有效"),
+    BitFlagSpec(3, "limit_up", "涨停聚集齐备", "行业超额涨停聚集指标有效"),
+    BitFlagSpec(
+        4, "moneyflow", "行业资金齐备", "W2 行业资金流覆盖率 >= 80%（同有效成员分母）"
     ),
 )
 
@@ -514,84 +574,55 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "ts_code:cat trade_date:date bar_state:cat is_intraday_suspend:bool missing_cumsum:i32 adj_factor:f64 "
         "raw_open:f64 raw_high:f64 raw_low:f64 raw_close:f64 raw_pre_close:f64 raw_vol:f64 raw_amount:f64 "
         "hfq_open:f64 hfq_high:f64 hfq_low:f64 hfq_close:f64 hfq_ma5:f64 hfq_ma10:f64 hfq_ma20:f64 hfq_ma60:f64 "
-        "hfq_ma120:f64 hfq_ma250:f64 hfq_atr20:f64 hfq_atr20_prev:f64 hfq_prior_high20:f64 ret1:f64 ret3:f64 ret5:f64 ret20:f64 "
-        "d0_ma5:f64 d0_ma10:f64 d0_ma20:f64 d0_phc20:f64 d0_phh20:f64 d0_ols20_slope:f64 d0_ols20_r2:f64 d0_liq20_median:f64 d0_amr20:f64"
+        "hfq_ma120:f64 hfq_ma250:f64 hfq_atr20:f64 hfq_prior_high20:f64 hfq_prior_low20:f64 "
+        "ret1:f64 ret3:f64 ret5:f64 ret20:f64 ret60:f64 "
+        "amount_ma20:f64 amount_ratio20:f64 clv:f64 bias20_atr:f64 ma20_slope_atr:f64 "
+        "pos60:f64 dist_to_high20:f64 volatility20:f64 range_ratio20:f64"
     ),
     "daily_cross_section": _s(
         "trade_date:date ts_code:cat bar_state:cat is_research_universe:bool is_bj:bool is_st:bool "
-        "sw_l1_code:cat sw_l2_code:cat sw_l3_code:cat "
+        "is_delisting_period:bool sw_l1_code:cat sw_l2_code:cat sw_l3_code:cat "
         "raw_close:f64 pct_chg:f64 raw_amount:f64 up_limit:f64 down_limit:f64 "
         "turnover_rate:f64 turnover_rate_f:f64 turnover_pct60:f64 total_mv:f64 circ_mv:f64 "
         "pe_ttm:f64 pb:f64 ps_ttm:f64 dv_ttm:f64 pe_ttm_pct5y:f64 pb_pct5y:f64 dv_ttm_pct5y:f64 "
         "rps5:f64 rps5_chg1:f64 rps5_chg3:f64 rps20:f64 rps20_chg1:f64 rps20_chg3:f64 rps60:f64 rps120:f64 "
-        "ma_bull:bool d0_signal:cat d1_structure:cat d2_state:cat active_d2_episode_count:i32 "
-        "risk_level:cat risk_lower_bound:f64 risk_upper_bound:f64 risk_primary_reason:cat "
-        "risk_contract:cat exposure_flags:str exposure_quality:cat "
-        "improvement_age_status:cat improvement_age_sessions:i32 priority_v1_rank:i32 enhanced_v2_score:f64 "
-        "sw_l2_loo_confirmed_raw:f64 r03_support_sector_code:cat r03_support_level:cat r03_loo_qual_tier:cat "
-        "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 f_score:u8 sue:f64 sloan_accrual:f64 "
-        "moneyflow_net_yuan:f64 moneyflow_net_ratio:f64 exclusion_reason:str"
-    ),
-    "d1_structure_anchors": _s(
-        "anchor_id:str ts_code:cat anchor_type:cat relation:cat source_event_id:str "
-        "created_date:date testable_date:date upper_bound:f64 lower_bound:f64 invalidation_line:f64 "
-        "exact_bounds_json:str obs_state:cat obs_acceptance:cat obs_freshness:cat test_segment_count:i32 "
-        "breach_streak:i32 acceptance_streak:i32 separated_sessions:i32 retest_qualified:bool "
-        "gap_fill_state:cat impulse_ret_1d:f64 impulse_ret_3d:f64 ever_accepted:bool state_history_json:str "
-        "last_obs_date:date accepted_date:date confirmed_date:date invalidated_date:date reason:str"
-    ),
-    "d2_episode_state": _s(
-        "trade_date:date ts_code:cat episode_id:str parent_episode_id:str event_id:str "
-        "episode_class:cat scenario:cat state:cat exact_maturity:cat lower_bound_maturity:cat "
-        "birth_date:date anchor_price:f64 invalidation_line:f64 exact_prices_json:str age_sessions:i32 "
-        "last_valid_state:cat health_bucket:cat qual_lower_bound:cat qual_upper_bound:cat "
-        "linked_anchor_id:str validity:cat freshness:cat tracking:cat "
-        "downgrade_target:cat downgrade_streak:i32 no_improve_streak:i32 "
-        "frozen_improve_baseline:f64 last_improve_date:date last_valid_session:date "
-        "interrupted_kind:cat termination_reason:cat exit_date:date track_until_date:date "
-        "reentry_count:i32 reentry_armed:bool is_left_censored:bool is_active:bool is_primary:bool "
-        "effective_eligibility:cat preserved_episode_ids:str "
-        "transitions:str peak_date:date peak_high:f64 peak_close:f64 peak_seq:i32"
-    ),
-    "stock_radar_events": _s(
-        "trade_date:date entity_type:cat entity_id:cat event_type:cat "
-        "episode_id:str event_id:str scenario:cat is_primary_event:bool "
-        "priority_group:i32 priority_rank:i32 why_now:str waiting_for:str invalid_if:str "
-        "annotations:str risk_level:cat risk_lower_bound:cat risk_upper_bound:cat "
-        "risk_primary_reason:cat exposure_flags:str exposure_quality:cat"
-    ),
-    "stock_near_miss": _s(
-        "trade_date:date ts_code:cat scenario:cat path_id:str "
-        "parent_episode_id:str peak_id:str failed_predicate_id:cat soft_kind:cat "
-        "actual_value:f64 threshold_value:f64 operator:cat distance:f64 tolerance:f64 "
-        "normalized_distance:f64 emergence_rank:i32 rps5_delta3_pp:f64"
-    ),
-    "r03_frozen_baskets": _s(
-        "trade_date:date event_id:str sector_level:cat sector_code:cat ts_code:cat "
-        "birth_date:date birth_price_source:cat suspend_quote_age:i32 "
-        "weight:f64 b_price:f64 p_price:f64 in_s0_seed:bool in_u0_up:bool in_h0_strong:bool "
-        "seed_benchmark_ret:f64 basket_benchmark_ret:f64 is_event_active:bool "
-        "rotation_state:cat last_known_state:cat eval_age:i32 market_age:i32 accepted_once:bool "
-        "out_neg_streak:i32 prev_mature_true:bool rearm_ready:bool last_dq5:f64"
+        "ma_bull:bool bias20_atr:f64 ma20_slope_atr:f64 amount_ratio20:f64 clv:f64 pos60:f64 "
+        "dist_to_high20:f64 volatility20:f64 "
+        "flow_5d_ratio:f64 flow_20d_ratio:f64 margin_net_buy_ratio:f64 "
+        "sw_l2_rs20_pct:f64 sw_l2_price_strength:f64 sw_l2_rrg_quadrant:cat "
+        "sw_l2_rs_ratio:f64 sw_l2_rs_momentum:f64 sw_l2_strength_score:f64 "
+        "tech_risk_flags:u8 tech_risk_valid_mask:u8 "
+        "score_momentum_w1:f64 score_momentum:f64 score_safety_tech:f64 "
+        "score_safety_known:f64 score_safety_min:f64 score_safety_max:f64 score_safety:f64 "
+        "unknown_risk_count:u8 safety_eval_status:cat "
+        "score_flow:f64 is_margin_eligible:bool "
+        "score_fundamental:f64 fundamental_applicable_group:cat score_fundamental_group_pct:f64 "
+        "score_price_base:f64 score_price_base_rank:i32 "
+        "composite_score:f64 partial_composite_score:f64 score_tier:cat score_coverage_mask:u8 composite_rank:i32 "
+        "risk_flags:u8 risk_valid_mask:u8 positive_flags:u8 positive_valid_mask:u8 "
+        "f_score:u8 sue:f64 sloan_accrual:f64 moneyflow_net_yuan:f64 moneyflow_net_ratio:f64 exclusion_reason:str"
     ),
     "limit_events": _s(
         "trade_date:date ts_code:cat board_group:cat is_st:bool limit_regime_status:cat limit_reason:str "
         "up_limit:f64 down_limit:f64 raw_close:f64 is_limit_up:bool is_limit_down:bool "
         "is_broken_limit_up:bool is_one_word_up:bool streak_days:i32 streak_status:cat "
-        "sw_l2_code:cat prior_pattern:cat pre_ret5:f64 pre_pos20:f64 "
-        "fwd_ret_1d:f64 fwd_ret_3d:f64 fwd_ret_5d:f64 fwd_ret_10d:f64 fwd_ret_20d:f64 fwd_ret_30d:f64 "
-        "fwd_maturity_mask:u8 fwd_estimated_mask:u8 fwd_maturity_status:cat fwd_last_matured_date:date "
-        "fwd_mfe_30d:f64 fwd_mae_30d:f64 fwd_mdd_30d:f64 fwd_ever_relimit:bool"
+        "sw_l2_code:cat prior_pattern:cat pre_ret5:f64 pre_pos20:f64"
+    ),
+    "limit_daily_status": _s(
+        "trade_date:date ts_code:cat limit_regime_status:cat "
+        "is_limit_up:bool is_limit_down:bool is_broken_limit_up:bool"
     ),
     "limit_board_coverage_day": _s(
         "trade_date:date board_group:cat n_total:i32 k_limit_up:i32 n_total_ex_st:i32 k_limit_up_ex_st:i32 "
         "st_limit_up_count:i32 excluded_st:i32 touched_not_closed:i32 limit_data_missing:i32 unknown_outside_roster:i32"
     ),
     "sector_daily_metrics": _s(
-        "trade_date:date sector_level:cat sector_code:cat sector_name:str member_count:i32 active_count:i32 "
-        "rs5_pct:f64 rs20_pct:f64 breadth:f64 ma20_width:f64 top1_concentration:f64 "
-        "wilson_lower:f64 qual_tier:cat rotation_state:cat has_suspended_birth_member:bool "
-        "overlap_score:f64 overlap_conflict_count:i32 "
+        "trade_date:date sector_level:cat sector_code:cat sector_name:str "
+        "member_count:i32 active_count:i32 suspended_count:i32 missing_count:i32 conflict_count:i32 coverage_ratio:f64 "
+        "rs5_pct:f64 rs20_pct:f64 breadth:f64 ma20_width:f64 top1_amount_concentration:f64 "
+        "sector_index_val:f64 rs_raw:f64 rs_momentum_raw:f64 rs_ratio:f64 rs_momentum:f64 "
+        "rrg_quadrant:cat rrg_prev_quadrant:cat rrg_quadrant_streak:i32 "
+        "sector_price_strength:f64 sector_strength_score:f64 sector_score_coverage_mask:u8 "
         "limit_up_count:i32 limit_up_count_ex_st:i32 expected_limit_up:f64 excess_limit_up:f64 "
         "expected_limit_up_ex_st:f64 excess_limit_up_ex_st:f64 "
         "commonality_lift:f64 commonality_lift_ex_st:f64 "
@@ -599,7 +630,7 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "evolution_migrated_in:i32 evolution_migrated_out:i32 evolution_streak_days:i32 "
         "evolution_continued_ex_st:i32 evolution_added_ex_st:i32 evolution_left_ex_st:i32 "
         "evolution_migrated_in_ex_st:i32 evolution_migrated_out_ex_st:i32 evolution_streak_days_ex_st:i32 "
-        "moneyflow_net_yuan:f64 median_pe_ttm_pct5y:f64"
+        "moneyflow_net_yuan:f64 moneyflow_covered_amount:f64 moneyflow_net_ratio:f64 median_pe_ttm_pct5y:f64"
     ),
     "tdx_gn_today_only": _s("observed_date:date gn_code:cat gn_name:str ts_code:cat"),
     "market_thermometer": _s(
@@ -661,6 +692,35 @@ def get_table_schema(table_name: str) -> pa.Schema:
     if table_name not in LAKE_TABLE_SCHEMAS:
         raise KeyError(f"未知全湖数据表 Schema：{table_name}")
     return LAKE_TABLE_SCHEMAS[table_name]
+
+
+def _normalize_arrow_type_sig(dtype: pa.DataType) -> str:
+    """将 PyArrow 类型规范为跨版本/读写稳定的逻辑类型签名（字典字符串与普通字符串按实型区分）。"""
+    if pa.types.is_dictionary(dtype):
+        return f"dict<{_normalize_arrow_type_sig(dtype.index_type)},{_normalize_arrow_type_sig(dtype.value_type)}>"
+    if pa.types.is_large_string(dtype) or pa.types.is_string(dtype):
+        return "string"
+    return str(dtype)
+
+
+def compute_arrow_schema_hash(schema: pa.Schema) -> str:
+    """对任意 PyArrow Schema 按（列名, 规范类型）顺序计算确定性 SHA-256 哈希。"""
+    parts = [f"{f.name}:{_normalize_arrow_type_sig(f.type)}" for f in schema]
+    payload = "|".join(parts).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def compute_table_schema_hash(table_name: str) -> str:
+    """计算指定正式全湖表当前契约 Schema 的确定性 SHA-256 哈希。"""
+    return compute_arrow_schema_hash(get_table_schema(table_name))
+
+
+def compute_all_table_schema_hashes() -> dict[str, str]:
+    """返回全部正式全湖表的 Schema 哈希字典（供 snapshot manifest.json 写入与契约切换比对）。"""
+    return {
+        table_name: compute_table_schema_hash(table_name)
+        for table_name in sorted(LAKE_TABLE_SCHEMAS)
+    }
 
 
 def _pa_to_pl_dtype(dtype: pa.DataType) -> pl.DataType:
@@ -818,18 +878,8 @@ TABLE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "dims/sw_industry_members": ("ts_code", "in_date"),
     "price_features_by_sym": ("ts_code", "trade_date"),
     "daily_cross_section": ("trade_date", "ts_code"),
-    "d1_structure_anchors": ("ts_code", "anchor_id"),
-    "d2_episode_state": ("trade_date", "ts_code", "episode_id"),
-    "stock_radar_events": (
-        "trade_date",
-        "entity_type",
-        "entity_id",
-        "event_type",
-        "episode_id",
-    ),
-    "stock_near_miss": ("trade_date", "ts_code", "scenario", "path_id"),
-    "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
     "limit_events": ("trade_date", "ts_code"),
+    "limit_daily_status": ("ts_code", "trade_date"),
     "limit_board_coverage_day": ("trade_date", "board_group"),
     "sector_daily_metrics": ("trade_date", "sector_level", "sector_code"),
     "tdx_gn_today_only": ("observed_date", "gn_code", "ts_code"),
@@ -869,18 +919,8 @@ TABLE_UNIQUE_KEYS: dict[str, tuple[str, ...]] = {
     "dims/sw_industry_members": ("ts_code", "in_date"),
     "price_features_by_sym": ("ts_code", "trade_date"),
     "daily_cross_section": ("trade_date", "ts_code"),
-    "d1_structure_anchors": ("ts_code", "anchor_id"),
-    "d2_episode_state": ("trade_date", "ts_code", "episode_id"),
-    "stock_radar_events": (
-        "trade_date",
-        "entity_type",
-        "entity_id",
-        "event_type",
-        "episode_id",
-    ),
-    "stock_near_miss": ("trade_date", "ts_code", "scenario", "path_id"),
-    "r03_frozen_baskets": ("trade_date", "event_id", "ts_code"),
     "limit_events": ("trade_date", "ts_code"),
+    "limit_daily_status": ("ts_code", "trade_date"),
     "limit_board_coverage_day": ("trade_date", "board_group"),
     "sector_daily_metrics": ("trade_date", "sector_level", "sector_code"),
     "tdx_gn_today_only": ("observed_date", "gn_code", "ts_code"),
@@ -1048,12 +1088,17 @@ def sanitize_df(
                     )
                 int_overflow_checks.append((field.name, non_null_cnt, target))
                 exprs.append(col_expr.cast(target, strict=False).alias(field.name))
+            elif src_dtype == target:
+                # 已是目标精确整数类型，零溢出风险，直接免重扫直通
+                exprs.append(col_expr.alias(field.name))
             else:
                 non_null_cnt = int(df.select(col_expr.is_not_null().sum()).item())
                 int_overflow_checks.append((field.name, non_null_cnt, target))
                 exprs.append(col_expr.cast(target, strict=False).alias(field.name))
         elif isinstance(target, pl.Date):
-            if isinstance(src_dtype, (pl.String, pl.Categorical)):
+            if src_dtype == pl.Date:
+                exprs.append(col_expr.alias(field.name))
+            elif isinstance(src_dtype, (pl.String, pl.Categorical)):
                 cleaned_str = col_expr.cast(pl.String, strict=False).str.strip_chars()
                 non_empty_cnt = int(
                     df.select(
@@ -1071,11 +1116,16 @@ def sanitize_df(
                 date_checks.append((field.name, non_null_cnt))
                 exprs.append(col_expr.cast(pl.Date, strict=False).alias(field.name))
         elif isinstance(target, pl.Categorical):
-            exprs.append(
-                col_expr.cast(pl.String, strict=False)
-                .cast(pl.Categorical)
-                .alias(field.name)
-            )
+            if isinstance(src_dtype, pl.Categorical):
+                exprs.append(col_expr.alias(field.name))
+            else:
+                exprs.append(
+                    col_expr.cast(pl.String, strict=False)
+                    .cast(pl.Categorical)
+                    .alias(field.name)
+                )
+        elif isinstance(target, pl.Boolean) and src_dtype == pl.Boolean:
+            exprs.append(col_expr.alias(field.name))
         else:
             exprs.append(col_expr.cast(target, strict=False).alias(field.name))
 
@@ -1131,10 +1181,40 @@ def sanitize_df(
     if check_unique_keys:
         u_keys = TABLE_UNIQUE_KEYS.get(table_name)
         if u_keys and all(k in result.columns for k in u_keys):
-            dup_mask = result.select(list(u_keys)).is_duplicated()
-            if bool(dup_mask.any()):
-                sample = result.filter(dup_mask).select(list(u_keys)).head(3).to_dicts()
-                raise ValueError(
-                    f"表 {table_name} 存在重复唯一业务键 {u_keys}：{sample}"
+            # 对大型 2 列有序表（如 825 万行 price_features / daily_cross_section）优先走 O(N) 严格单调充分检验，
+            # 只要严格递增即数学保证零重复；否则回退精确哈希 is_duplicated()，零漏检风险
+            fast_checked = False
+            if len(u_keys) == 2 and result.height > 100_000:
+                k0, k1 = u_keys[0], u_keys[1]
+                e0 = (
+                    pl.col(k0).cast(pl.String)
+                    if isinstance(result.schema[k0], pl.Categorical)
+                    else pl.col(k0)
                 )
+                e1 = (
+                    pl.col(k1).cast(pl.String)
+                    if isinstance(result.schema[k1], pl.Categorical)
+                    else pl.col(k1)
+                )
+                is_mono = bool(
+                    result.select(
+                        (
+                            (e0 > e0.shift(1))
+                            | ((e0 == e0.shift(1)) & (e1 > e1.shift(1)))
+                        )
+                        .slice(1)
+                        .all(ignore_nulls=False)
+                    ).item()
+                )
+                if is_mono:
+                    fast_checked = True
+            if not fast_checked:
+                dup_mask = result.select(list(u_keys)).is_duplicated()
+                if bool(dup_mask.any()):
+                    sample = (
+                        result.filter(dup_mask).select(list(u_keys)).head(3).to_dicts()
+                    )
+                    raise ValueError(
+                        f"表 {table_name} 存在重复唯一业务键 {u_keys}：{sample}"
+                    )
     return result

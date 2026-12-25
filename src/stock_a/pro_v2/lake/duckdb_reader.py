@@ -22,7 +22,11 @@ from psycopg.pq import TransactionStatus
 
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
-from stock_a.pro_v2.lake.snapshot_manager import YEAR_PARTITIONED_SNAPSHOT_TABLES
+from stock_a.pro_v2.lake.schemas import LEGACY_SCHEMA_CONTRACT_VERSION
+from stock_a.pro_v2.lake.snapshot_manager import (
+    YEAR_PARTITIONED_SNAPSHOT_TABLES,
+    resolve_snapshot_contract_version,
+)
 from stock_a.pro_v2.scheduler.pg_state import (
     SnapshotLease,
     acquire_publish_lock_shared,
@@ -77,6 +81,7 @@ class LeasedSnapshotCursor:
     latest_trade_date: date | None
     lease: SnapshotLease
     _renew_fn: Any
+    schema_contract_version: str = LEGACY_SCHEMA_CONTRACT_VERSION
 
     def table_glob(self, table_name: str) -> str:
         """返回快照内指定表的安全只读 Parquet 路径表达式（物理绝缘 raw/）。"""
@@ -307,6 +312,9 @@ class DuckDBReader:
 
         cur = main_con.cursor()
         snapshot_root = self.config.snapshots_root / active.active_snapshot_dir
+        contract_ver = resolve_snapshot_contract_version(
+            snapshot_root, pg_version=active.schema_contract_version
+        )
         try:
             yield LeasedSnapshotCursor(
                 cursor=cur,
@@ -316,6 +324,7 @@ class DuckDBReader:
                 latest_trade_date=active.latest_trade_date,
                 lease=lease,
                 _renew_fn=_renew,
+                schema_contract_version=contract_ver,
             )
         finally:
             with suppress(duckdb.Error):
@@ -433,107 +442,18 @@ class DuckDBReader:
                 if (coord_norm == "QFQ" and anchor_adj_factor and anchor_adj_factor > 0)
                 else None
             )
-            # 读取截至 eff_as_of 的 D1 结构锚（历史回看严格零未来泄露；仅表物理不存在时跳过，不吞 SQL/文件异常）
-            d1_anchors: list[dict[str, Any]] = []
-            is_historical_view = (
-                leased.latest_trade_date is not None
-                and eff_as_of < leased.latest_trade_date
+            # V3.2：零落盘按需纯函数 K 线结构注解（仅 QFQ 坐标，固定消费 <= T 最近至多 250 根 ACTUAL，独立于 limit）
+            structure_annotations = self._compute_kline_annotations(
+                leased.cursor,
+                price_src,
+                code=code,
+                as_of_date=eff_as_of,
+                coord=coord_norm,
+                period=period_norm,
+                anchor_adj_factor=anchor_adj_factor,
+                visible_bars=bars,
             )
-            if leased.has_table("d1_structure_anchors"):
-                d1_src = leased.read_parquet_sql("d1_structure_anchors")
-                a_rows = leased.cursor.execute(
-                    f"""
-                    SELECT
-                        anchor_id, anchor_type, relation, source_event_id,
-                        created_date, testable_date, upper_bound, lower_bound, invalidation_line,
-                        obs_state, obs_acceptance, test_segment_count, gap_fill_state,
-                        accepted_date, confirmed_date, invalidated_date
-                    FROM {d1_src}
-                    WHERE ts_code = ? AND created_date <= ?
-                    ORDER BY
-                        CASE WHEN invalidated_date IS NULL OR invalidated_date > ? THEN 0 ELSE 1 END ASC,
-                        created_date DESC,
-                        anchor_id ASC
-                    LIMIT 40
-                    """,
-                    [code, eff_as_of, eff_as_of],
-                ).fetchall()
-                mult = (
-                    scale_factor
-                    if coord_norm == "QFQ"
-                    else (1.0 if coord_norm == "HFQ" else None)
-                )
-                for ar in a_rows:
-                    acc_d = (
-                        ar[13] if (ar[13] is not None and ar[13] <= eff_as_of) else None
-                    )
-                    conf_d = (
-                        ar[14] if (ar[14] is not None and ar[14] <= eff_as_of) else None
-                    )
-                    inv_d = (
-                        ar[15] if (ar[15] is not None and ar[15] <= eff_as_of) else None
-                    )
-                    rel = str(ar[2] or "SUPPORT")
-                    if is_historical_view:
-                        # 历史回看严禁透出快照最新日累积的 obs_state/test_segment_count/gap_fill_state
-                        if rel == "RESISTANCE":
-                            as_of_state = "RESISTANCE_ONLY"
-                        elif inv_d is not None:
-                            as_of_state = "BROKEN"
-                        elif acc_d is not None:
-                            as_of_state = "ACCEPTED"
-                        elif conf_d is not None:
-                            as_of_state = "HELD_CONFIRMED"
-                        elif ar[5] is not None and ar[5] > eff_as_of:
-                            as_of_state = "IDLE"
-                        else:
-                            as_of_state = "ACTIVE_AS_OF"
-                        seg_cnt = None
-                        gap_st = None
-                    else:
-                        as_of_state = str(
-                            ar[9]
-                            or ("RESISTANCE_ONLY" if rel == "RESISTANCE" else "IDLE")
-                        )
-                        seg_cnt = int(ar[11] or 0)
-                        gap_st = ar[12]
-                    ub = (
-                        float(ar[6]) * mult
-                        if (mult is not None and ar[6] is not None)
-                        else None
-                    )
-                    lb = (
-                        float(ar[7]) * mult
-                        if (mult is not None and ar[7] is not None)
-                        else None
-                    )
-                    ivl = (
-                        float(ar[8]) * mult
-                        if (mult is not None and ar[8] is not None)
-                        else None
-                    )
-                    d1_anchors.append(
-                        {
-                            "anchor_id": str(ar[0]),
-                            "anchor_type": str(ar[1]),
-                            "relation": rel,
-                            "created_date": ar[4].isoformat() if ar[4] else None,
-                            "testable_date": ar[5].isoformat() if ar[5] else None,
-                            "upper_bound": round(ub, 4) if ub is not None else None,
-                            "lower_bound": round(lb, 4) if lb is not None else None,
-                            "invalidation_line": round(ivl, 4)
-                            if ivl is not None
-                            else None,
-                            "obs_state": as_of_state,
-                            "test_segment_count": seg_cnt,
-                            "gap_fill_state": gap_st,
-                            "accepted_date": acc_d.isoformat() if acc_d else None,
-                            "confirmed_date": conf_d.isoformat() if conf_d else None,
-                            "invalidated_date": inv_d.isoformat() if inv_d else None,
-                            "as_of_truncated": is_historical_view,
-                            "display_hidden": (coord_norm == "RAW") or (mult is None),
-                        }
-                    )
+            d1_anchors: list[dict[str, Any]] = []
 
             payload: dict[str, Any] = {
                 "ok": True,
@@ -547,7 +467,9 @@ class DuckDBReader:
                 "scale_factor": scale_factor,
                 "snapshot_seq": leased.snapshot_seq,
                 "snapshot_dir": leased.snapshot_dir,
+                "schema_contract_version": leased.schema_contract_version,
                 "bars": bars,
+                "structure_annotations": structure_annotations,
                 "d1_anchors": d1_anchors,
             }
             if period_norm != "daily":
@@ -556,6 +478,153 @@ class DuckDBReader:
                 )
                 payload["calendar_coverage_warning"] = cal_warning
             return payload
+
+    @staticmethod
+    def _compute_kline_annotations(
+        cur: duckdb.DuckDBPyConnection,
+        price_src: str,
+        *,
+        code: str,
+        as_of_date: date,
+        coord: str,
+        period: str,
+        anchor_adj_factor: float | None,
+        visible_bars: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """在 /api/v2/stock/kline (coord=QFQ) 正常路径按需调用 V3.2 结构注解器（独立于前端 limit）。"""
+        import polars as pl
+
+        from stock_a.pro_v2.compute.kline_structure_annotator import (
+            compute_kline_structure_annotations,
+        )
+        from stock_a.pro_v2.compute.thresholds import KLINE_ANNOT_MAX_BARS
+
+        if coord != "QFQ":
+            return {
+                "status": "NOT_APPLICABLE",
+                "coord": coord,
+                "source_period": "daily",
+                "target_period": period,
+                "end_date": as_of_date.isoformat(),
+                "annotations": [],
+                "swing_highs": [],
+                "swing_lows": [],
+                "boxes": [],
+                "gaps": [],
+                "volume_bars": [],
+                "period_projections": {},
+            }
+        if anchor_adj_factor is None or anchor_adj_factor <= 0.0:
+            return compute_kline_structure_annotations(
+                pl.DataFrame(),
+                end_date=as_of_date,
+                anchor_adj_factor=None,
+                period=period,
+                coord="QFQ",
+            )
+
+        # 读取 <= as_of_date 足以涵盖最近 250 根 ACTUAL 及其中间 SUSPENDED/DATA_MISSING 障碍的日 K 序列
+        # 先定位第 250 根 ACTUAL 所在日期作为下界，再取 [lower_date, as_of_date] 全状态行（零遗漏 DATA_MISSING）
+        lb_row = cur.execute(
+            f"""
+            SELECT MIN(trade_date) FROM (
+                SELECT trade_date
+                FROM {price_src}
+                WHERE ts_code = ? AND trade_date <= ? AND CAST(bar_state AS VARCHAR) = 'ACTUAL'
+                ORDER BY trade_date DESC
+                LIMIT ?
+            )
+            """,
+            [code, as_of_date, int(KLINE_ANNOT_MAX_BARS)],
+        ).fetchone()
+        lower_d = lb_row[0] if (lb_row and isinstance(lb_row[0], date)) else None
+        if lower_d is None:
+            return compute_kline_structure_annotations(
+                pl.DataFrame(),
+                end_date=as_of_date,
+                anchor_adj_factor=anchor_adj_factor,
+                period=period,
+                coord="QFQ",
+            )
+
+        avail_cols = {
+            str(r[0])
+            for r in cur.execute(
+                f"DESCRIBE SELECT * FROM {price_src} LIMIT 0"
+            ).fetchall()
+        }
+        want_cols = [
+            "trade_date",
+            "bar_state",
+            "missing_cumsum",
+            "adj_factor",
+            "raw_open",
+            "raw_high",
+            "raw_low",
+            "raw_close",
+            "raw_pre_close",
+            "hfq_open",
+            "hfq_high",
+            "hfq_low",
+            "hfq_close",
+            "hfq_atr20",
+            "pct_chg",
+            "ret1",
+            "amount_ratio20",
+            "clv",
+        ]
+        sel_exprs = [
+            (
+                f"CAST({c} AS VARCHAR) AS {c}"
+                if c == "bar_state"
+                else (c if c in avail_cols else f"NULL AS {c}")
+            )
+            for c in want_cols
+        ]
+        arrow_tbl = cur.execute(
+            f"""
+            SELECT {", ".join(sel_exprs)}
+            FROM {price_src}
+            WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
+            ORDER BY trade_date ASC
+            """,
+            [code, lower_d, as_of_date],
+        ).to_arrow_table()
+        bars_df = pl.from_arrow(arrow_tbl)
+        if not isinstance(bars_df, pl.DataFrame):
+            bars_df = pl.DataFrame()
+
+        vis_start: date | None = None
+        vis_end: date | None = None
+        if visible_bars:
+            vis_dates: list[date] = []
+            for b in visible_bars:
+                for dk in (
+                    "period_start_date",
+                    "period_start",
+                    "trade_date",
+                    "period_end_date",
+                ):
+                    dv = b.get(dk)
+                    if isinstance(dv, str) and len(dv) >= 10:
+                        try:
+                            vis_dates.append(date.fromisoformat(dv[:10]))
+                        except ValueError:
+                            pass
+            if vis_dates:
+                vis_start = min(vis_dates)
+                vis_end = max(vis_dates)
+
+        return compute_kline_structure_annotations(
+            bars_df,
+            end_date=as_of_date,
+            anchor_adj_factor=anchor_adj_factor,
+            visible_start_date=vis_start,
+            visible_end_date=vis_end,
+            period=period,
+            period_bars=visible_bars if period in ("weekly", "monthly") else None,
+            coord="QFQ",
+        )
 
     @staticmethod
     def _resolve_qfq_anchor(

@@ -67,6 +67,7 @@ class ActiveSnapshotRecord:
     latest_trade_date: date | None
     published_at: datetime
     updated_by_job_id: int | None
+    schema_contract_version: str = "v2.7"
 
 
 @dataclass(frozen=True)
@@ -428,7 +429,8 @@ def get_active_snapshot(conn: psycopg.Connection[Any]) -> ActiveSnapshotRecord |
     """读取当前活跃不可变快照单行指针（冷启动空湖返回 None）。"""
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, updated_by_job_id "
+            "SELECT active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, "
+            "updated_by_job_id, schema_contract_version "
             "FROM stock.active_snapshot WHERE singleton_id = 1"
         )
         row = cur.fetchone()
@@ -440,6 +442,7 @@ def get_active_snapshot(conn: psycopg.Connection[Any]) -> ActiveSnapshotRecord |
         row[2],
         row[3],
         int(row[4]) if row[4] is not None else None,
+        str(row[5]) if row[5] is not None else "v2.7",
     )
 
 
@@ -450,19 +453,31 @@ def set_active_snapshot(
     snapshot_seq: int,
     latest_trade_date: date | None,
     updated_by_job_id: int | None = None,
+    schema_contract_version: str = "v3.0",
 ) -> None:
-    """在当前事务内原子更新活跃快照单行指针（须在发布锁保护下调用）。"""
+    """在当前事务内原子更新活跃快照单行指针（须在发布锁保护下调用，显式绑定契约版本）。"""
+    if not str(schema_contract_version or "").strip():
+        raise ValueError("schema_contract_version 不能为空")
     sql = (
         "INSERT INTO stock.active_snapshot "
-        "(singleton_id, active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, updated_by_job_id) "
-        "VALUES (1, %s, %s, %s, NOW(), %s) ON CONFLICT (singleton_id) DO UPDATE SET "
+        "(singleton_id, active_snapshot_dir, snapshot_seq, latest_trade_date, published_at, "
+        "updated_by_job_id, schema_contract_version) "
+        "VALUES (1, %s, %s, %s, NOW(), %s, %s) ON CONFLICT (singleton_id) DO UPDATE SET "
         "active_snapshot_dir = EXCLUDED.active_snapshot_dir, snapshot_seq = EXCLUDED.snapshot_seq, "
-        "latest_trade_date = EXCLUDED.latest_trade_date, published_at = NOW(), updated_by_job_id = EXCLUDED.updated_by_job_id"
+        "latest_trade_date = EXCLUDED.latest_trade_date, published_at = NOW(), "
+        "updated_by_job_id = EXCLUDED.updated_by_job_id, "
+        "schema_contract_version = EXCLUDED.schema_contract_version"
     )
     with conn.cursor() as cur:
         cur.execute(
             sql,
-            (active_snapshot_dir, snapshot_seq, latest_trade_date, updated_by_job_id),
+            (
+                active_snapshot_dir,
+                snapshot_seq,
+                latest_trade_date,
+                updated_by_job_id,
+                str(schema_contract_version),
+            ),
         )
 
 
@@ -662,17 +677,68 @@ def create_job_run(
     wave_code: str | None = None,
     target_trade_date: date | None = None,
     summary_text: str | None = None,
+    schema_contract_version: str = "v3.0",
+    coverage_start_date: date | None = None,
+    coverage_end_date: date | None = None,
 ) -> int:
-    """创建一条 RUNNING 状态的任务运行审计记录并返回 job_run_id。"""
+    """创建一条 RUNNING 状态的任务运行审计记录并返回 job_run_id（显式绑定物理契约版本）。"""
     sql = (
         "INSERT INTO stock.job_runs "
-        "(job_kind, wave_code, target_trade_date, status, summary_text) "
-        "VALUES (%s, %s, %s, 'RUNNING', %s) RETURNING job_run_id"
+        "(job_kind, wave_code, target_trade_date, status, summary_text, "
+        "schema_contract_version, gate_verified, coverage_start_date, coverage_end_date) "
+        "VALUES (%s, %s, %s, 'RUNNING', %s, %s, FALSE, %s, %s) RETURNING job_run_id"
     )
     with conn.cursor() as cur:
-        cur.execute(sql, (job_kind, wave_code, target_trade_date, summary_text))
+        cur.execute(
+            sql,
+            (
+                job_kind,
+                wave_code,
+                target_trade_date,
+                summary_text,
+                str(schema_contract_version),
+                coverage_start_date,
+                coverage_end_date,
+            ),
+        )
         row = cur.fetchone()
     return int(row[0])
+
+
+def mark_job_run_verifying_gate(
+    conn: psycopg.Connection[Any],
+    *,
+    job_run_id: int,
+    snapshot_seq_after: int | None = None,
+    summary_text: str | None = None,
+    coverage_start_date: date | None = None,
+    coverage_end_date: date | None = None,
+) -> None:
+    """将运行中任务推进至 VERIFYING_GATE 中间态（严禁在 6 项门禁全过前提前写 SUCCESS）。"""
+    sql = (
+        "UPDATE stock.job_runs SET "
+        "status = 'VERIFYING_GATE', "
+        "snapshot_seq_after = COALESCE(%s, snapshot_seq_after), "
+        "summary_text = COALESCE(%s, summary_text), "
+        "coverage_start_date = COALESCE(%s, coverage_start_date), "
+        "coverage_end_date = COALESCE(%s, coverage_end_date) "
+        "WHERE job_run_id = %s AND status = 'RUNNING'"
+    )
+    with conn.cursor() as cur:
+        cur.execute(
+            sql,
+            (
+                snapshot_seq_after,
+                summary_text,
+                coverage_start_date,
+                coverage_end_date,
+                int(job_run_id),
+            ),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError(
+                f"INVALID_JOB_STATE_TRANSITION: job_run_id={job_run_id} 非 RUNNING 状态，禁止静默迁移至 VERIFYING_GATE"
+            )
 
 
 def finish_job_run(
@@ -685,12 +751,21 @@ def finish_job_run(
     summary_text: str | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
+    gate_verified: bool | None = None,
+    schema_contract_version: str | None = None,
+    coverage_start_date: date | None = None,
+    coverage_end_date: date | None = None,
 ) -> None:
-    """完结指定任务运行审计记录。"""
+    """完结指定任务运行审计记录（原子写入终态、门禁认证与契约版本）。"""
+    eff_gate = bool(gate_verified) if gate_verified is not None else False
     sql = (
         "UPDATE stock.job_runs SET "
         "status = %s, finished_at = NOW(), elapsed_ms = %s, "
-        "snapshot_seq_after = %s, summary_text = %s, error_code = %s, error_message = %s "
+        "snapshot_seq_after = %s, summary_text = %s, error_code = %s, error_message = %s, "
+        "gate_verified = %s, "
+        "schema_contract_version = COALESCE(%s, schema_contract_version), "
+        "coverage_start_date = COALESCE(%s, coverage_start_date), "
+        "coverage_end_date = COALESCE(%s, coverage_end_date) "
         "WHERE job_run_id = %s"
     )
     with conn.cursor() as cur:
@@ -703,6 +778,10 @@ def finish_job_run(
                 summary_text,
                 error_code,
                 error_message,
+                eff_gate,
+                schema_contract_version,
+                coverage_start_date,
+                coverage_end_date,
                 int(job_run_id),
             ),
         )
@@ -715,7 +794,8 @@ def list_job_runs(
     sql = (
         "SELECT job_run_id, job_kind, wave_code, target_trade_date, status, "
         "started_at, finished_at, elapsed_ms, snapshot_seq_after, summary_text, "
-        "error_code, error_message "
+        "error_code, error_message, schema_contract_version, gate_verified, "
+        "coverage_start_date, coverage_end_date "
         "FROM stock.job_runs ORDER BY started_at DESC, job_run_id DESC LIMIT %s"
     )
     with conn.cursor() as cur:
@@ -734,6 +814,10 @@ def list_job_runs(
                 "summary_text": r[9],
                 "error_code": r[10],
                 "error_message": r[11],
+                "schema_contract_version": str(r[12]) if r[12] is not None else None,
+                "gate_verified": bool(r[13]),
+                "coverage_start_date": r[14].isoformat() if r[14] is not None else None,
+                "coverage_end_date": r[15].isoformat() if r[15] is not None else None,
             }
             for r in cur.fetchall()
         ]
