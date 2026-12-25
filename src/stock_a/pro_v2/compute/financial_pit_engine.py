@@ -494,7 +494,7 @@ def build_dividend_history_projection(
     return out
 
 
-def compute_split_adjustment_factor(
+def compute_split_adjustment_factor_decimal(
     pit_dividends: list[dict[str, Any]],
     *,
     ts_code: str,
@@ -502,17 +502,12 @@ def compute_split_adjustment_factor(
     end_date_incl: date,
     as_of_date: date,
     dividend_data_available: bool = True,
-) -> tuple[float | None, bool, str]:
-    """计算区间 (start_date_excl, end_date_incl] 内已生效送转的连乘还原因子。
-
-    返回 (factor, is_verifiable, note)：
-    - 无送转返回 (1.0, True, "NO_SPLIT")
-    - 若分红数据源不可用或区间内有实施记录缺 stk_div，返回 (None, False, reason)
-    """
+) -> tuple[Decimal | None, bool, str]:
+    """用 Decimal 精确连乘送转还原系数（R2-P2-14，消除 float 连乘 1.0*1.2*1.5*1.005 边界误杀）。"""
     if not dividend_data_available:
         return None, False, "DIVIDEND_SOURCE_UNAVAILABLE"
 
-    factor = 1.0
+    factor = Decimal("1")
     applied_count = 0
     for row in pit_dividends:
         if row.get("ts_code") != ts_code:
@@ -526,13 +521,40 @@ def compute_split_adjustment_factor(
             stk_div = row.get("stk_div")
             if stk_div is None:
                 return None, False, f"MISSING_STK_DIV_ON_{ex_dt.isoformat()}"
-            if stk_div < 0:
+            stk_div_dec = _to_decimal(stk_div)
+            if stk_div_dec is None or stk_div_dec < 0:
                 return None, False, f"INVALID_NEG_STK_DIV_ON_{ex_dt.isoformat()}"
-            if stk_div > 0:
-                factor *= 1.0 + stk_div
+            if stk_div_dec > 0:
+                factor *= Decimal("1") + stk_div_dec
                 applied_count += 1
     note = f"APPLIED_{applied_count}_SPLITS" if applied_count > 0 else "NO_SPLIT"
     return factor, True, note
+
+
+def compute_split_adjustment_factor(
+    pit_dividends: list[dict[str, Any]],
+    *,
+    ts_code: str,
+    start_date_excl: date,
+    end_date_incl: date,
+    as_of_date: date,
+    dividend_data_available: bool = True,
+) -> tuple[float | None, bool, str]:
+    """计算区间 (start_date_excl, end_date_incl] 内已实施且 ex_date <= as_of_date 的送转还原系数。
+
+    - 若分红数据源不可用或区间内有实施记录缺 stk_div，返回 (None, False, reason)
+    """
+    dec_factor, ok, note = compute_split_adjustment_factor_decimal(
+        pit_dividends,
+        ts_code=ts_code,
+        start_date_excl=start_date_excl,
+        end_date_incl=end_date_incl,
+        as_of_date=as_of_date,
+        dividend_data_available=dividend_data_available,
+    )
+    if not ok or dec_factor is None:
+        return None, ok, note
+    return float(dec_factor), True, note
 
 
 def _build_forecast_record(
@@ -879,6 +901,30 @@ def compute_f_score_for_symbol(
             "reason": f"申万一级行业 {sw_l1_code} 属银行/非银金融，不适用工业 F-Score",
         }
 
+    # R2-P1-15：若三表并集中最新标准报告期存在 pit_conflict=True，严禁静默回退到过期上一季
+    all_std_dates = sorted(
+        (
+            d
+            for d in (set(income_periods) | set(bs_periods) | set(cf_periods))
+            if _quarter_num(d) is not None
+        ),
+        reverse=True,
+    )
+    if all_std_dates:
+        latest_std = all_std_dates[0]
+        if any(
+            (latest_std in tbl and tbl[latest_std].pit_conflict)
+            for tbl in (income_periods, bs_periods, cf_periods)
+        ):
+            return {
+                "ts_code": ts_code,
+                "status": "CONFLICT",
+                "f_score": None,
+                "report_end_date": latest_std,
+                "items": [],
+                "reason": f"最新报告期 {latest_std.isoformat()} 存在同日财报数值冲突(pit_conflict=True)，禁止静默回退至过期上季",
+            }
+
     # 寻找最新三表均已可见且无冲突的标准报告期
     common_dates = sorted(
         (
@@ -1095,7 +1141,7 @@ def compute_f_score_for_symbol(
         if bs_prev and not bs_prev.pit_conflict
         else None
     )
-    split_factor, split_ok, split_note = compute_split_adjustment_factor(
+    split_factor_dec, split_ok, split_note = compute_split_adjustment_factor_decimal(
         pit_dividends,
         ts_code=ts_code,
         start_date_excl=t_prev_y,
@@ -1108,17 +1154,32 @@ def compute_f_score_for_symbol(
         and sh_prev is not None
         and sh_prev > 0
         and split_ok
-        and split_factor is not None
+        and split_factor_dec is not None
     ):
-        adj_prev_share = sh_prev * split_factor
+        sh_t_dec = _to_decimal(sh_t)
+        sh_prev_dec = _to_decimal(sh_prev)
+        max_ratio_dec = _to_decimal(F_SCORE_DILUTION_MAX_RATIO)
+        if (
+            sh_t_dec is not None
+            and sh_prev_dec is not None
+            and max_ratio_dec is not None
+        ):
+            adj_prev_dec = sh_prev_dec * split_factor_dec
+            passed_dil = sh_t_dec <= adj_prev_dec * max_ratio_dec
+            adj_prev_share = float(adj_prev_dec)
+            split_factor_f = float(split_factor_dec)
+        else:
+            adj_prev_share = sh_prev * float(split_factor_dec)
+            split_factor_f = float(split_factor_dec)
+            passed_dil = sh_t <= adj_prev_share * F_SCORE_DILUTION_MAX_RATIO
         items.append(
             {
                 "key": "no_equity_dilution",
                 "label": "未显著稀释股本(<=1.005x)",
-                "passed": sh_t <= adj_prev_share * F_SCORE_DILUTION_MAX_RATIO,
+                "passed": passed_dil,
                 "value": sh_t,
                 "prev_value": adj_prev_share,
-                "reason": f"送转还原系数={split_factor:.6f} ({split_note}); 回购抵消增发不解释为未融资",
+                "reason": f"送转还原系数={split_factor_f:.6f} ({split_note}); 回购抵消增发不解释为未融资",
             }
         )
     else:
@@ -1235,6 +1296,26 @@ def compute_sue_for_symbol(
         }
 
     latest_end = candidate_dates[0]
+    # R2-P1-15：最新报告期若存在同日冲突(pit_conflict=True)，严禁静默回退至过期上一季
+    if (latest_end in fi_periods and fi_periods[latest_end].pit_conflict) or (
+        latest_end in income_periods and income_periods[latest_end].pit_conflict
+    ):
+        pit_rec = (
+            income_periods[latest_end]
+            if latest_end in income_periods
+            else fi_periods[latest_end]
+        )
+        return {
+            "ts_code": ts_code,
+            "status": "CONFLICT",
+            "sue_raw": None,
+            "sue": None,
+            "profit_basis": None,
+            "report_end_date": latest_end,
+            "pit_ann_date": pit_rec.pit_ann_date,
+            "stale_days": None,
+            "reason": f"最新报告期 {latest_end.isoformat()} 存在同日财报数值冲突(pit_conflict=True)，禁止静默回退至过期上季",
+        }
 
     # 拆季两套独立口径（严禁混拼！）
     dedt_q = compute_quarterly_series(fi_periods, "profit_dedt")
@@ -1245,16 +1326,26 @@ def compute_sue_for_symbol(
         src_periods: dict[date, PitPeriodRecord],
         basis_name: str,
     ) -> dict[str, Any] | None:
-        # P1-30：按本口径自身最新有效单季报告期评估连续 13 季，避免被另一口径早发单期/空值残期锁死；
-        # 同时绝不在本口径中间断档时倒退偷取过旧报告期。
-        valid_q_dates = [
-            d
-            for d, v in q_map.items()
-            if v is not None and _quarter_index(d) is not None
-        ]
-        if not valid_q_dates:
+        # R2-P1-15 / P1-30：严格锚定本口径自身最新标准报告期，若拆季失败或存在冲突，
+        # 绝不静默倒退偷取过旧报告期！
+        src_std_dates = [d for d in src_periods if _quarter_num(d) is not None]
+        if not src_std_dates:
             return None
-        basis_latest = max(valid_q_dates)
+        basis_latest = max(src_std_dates)
+        if src_periods[basis_latest].pit_conflict:
+            return {
+                "ts_code": ts_code,
+                "status": "CONFLICT",
+                "sue_raw": None,
+                "sue": None,
+                "profit_basis": basis_name,
+                "report_end_date": basis_latest,
+                "pit_ann_date": src_periods[basis_latest].pit_ann_date,
+                "stale_days": None,
+                "reason": f"口径 {basis_name} 最新报告期 {basis_latest.isoformat()} 存在冲突，禁止回退旧季",
+            }
+        if q_map.get(basis_latest) is None:
+            return None
         basis_q_idx = _quarter_index(basis_latest)
         assert basis_q_idx is not None
         needed_dates = [_index_to_end_date(basis_q_idx - k) for k in range(13)]
@@ -1295,17 +1386,73 @@ def compute_sue_for_symbol(
             "reason": "OK",
         }
 
-    # 两套单一口径独立评估：均可用时选报告期更新者，同报告期优先全程扣非归母（绝不混拼）
+    # 两套单一口径独立评估：严格仅接受 report_end_date == latest_end 的结果，同报告期优先全程扣非归母（绝不混拼）；
+    # R2-P1-15：无论因冲突、拆季失败还是缺前 12 季历史导致 latest_end 无法得出 SUE，一律锚定 latest_end 返回，
+    # 彻底禁止任何条件下静默回退至过期上一季！
     dedt_res = _try_basis(dedt_q, fi_periods, "PROFIT_DEDT")
     np_res = _try_basis(np_q, income_periods, "N_INCOME_ATTR_P")
-    if dedt_res is not None and np_res is not None:
-        if np_res["report_end_date"] > dedt_res["report_end_date"]:
-            return np_res
-        return dedt_res
-    if dedt_res is not None:
-        return dedt_res
-    if np_res is not None:
-        return np_res
+    valid_dedt = (
+        dedt_res
+        if (
+            dedt_res is not None
+            and dedt_res.get("status") != "CONFLICT"
+            and dedt_res["report_end_date"] == latest_end
+        )
+        else None
+    )
+    valid_np = (
+        np_res
+        if (
+            np_res is not None
+            and np_res.get("status") != "CONFLICT"
+            and np_res["report_end_date"] == latest_end
+        )
+        else None
+    )
+    if valid_dedt is not None:
+        return valid_dedt
+    if valid_np is not None:
+        return valid_np
+    latest_has_conflict = (
+        dedt_res is not None
+        and dedt_res.get("status") == "CONFLICT"
+        and dedt_res.get("report_end_date") == latest_end
+    ) or (
+        np_res is not None
+        and np_res.get("status") == "CONFLICT"
+        and np_res.get("report_end_date") == latest_end
+    )
+    if latest_has_conflict:
+        c_res = (
+            dedt_res
+            if (
+                dedt_res is not None
+                and dedt_res.get("status") == "CONFLICT"
+                and dedt_res.get("report_end_date") == latest_end
+            )
+            else np_res
+        )
+        assert c_res is not None
+        return c_res
+    latest_has_split_fail = (
+        latest_end in fi_periods and dedt_q.get(latest_end) is None
+    ) or (latest_end in income_periods and np_q.get(latest_end) is None)
+    if latest_has_split_fail:
+        return {
+            "ts_code": ts_code,
+            "status": "INCOMPLETE",
+            "sue_raw": None,
+            "sue": None,
+            "profit_basis": None,
+            "report_end_date": latest_end,
+            "pit_ann_date": (
+                income_periods[latest_end].pit_ann_date
+                if latest_end in income_periods
+                else fi_periods[latest_end].pit_ann_date
+            ),
+            "stale_days": None,
+            "reason": f"最新报告期 {latest_end.isoformat()} 拆季失败或利润项缺失，禁止静默回退至过期上一季",
+        }
 
     return {
         "ts_code": ts_code,
@@ -1398,6 +1545,30 @@ def compute_sloan_accrual_for_symbol(
             "factor_direction": "NEGATIVE",
             "reason": f"金融行业 {sw_l1_code} 不适用 Sloan 应计",
         }
+
+    # R2-P1-15：若三表并集中最新标准报告期存在 pit_conflict=True，严禁静默回退到过期上一季
+    all_std_dates = sorted(
+        (
+            d
+            for d in (set(income_periods) | set(bs_periods) | set(cf_periods))
+            if _quarter_num(d) is not None
+        ),
+        reverse=True,
+    )
+    if all_std_dates:
+        latest_std = all_std_dates[0]
+        if any(
+            (latest_std in tbl and tbl[latest_std].pit_conflict)
+            for tbl in (income_periods, bs_periods, cf_periods)
+        ):
+            return {
+                "ts_code": ts_code,
+                "status": "CONFLICT",
+                "sloan_accrual": None,
+                "factor_direction": "NEGATIVE",
+                "report_end_date": latest_std,
+                "reason": f"最新报告期 {latest_std.isoformat()} 存在同日财报数值冲突(pit_conflict=True)，禁止静默回退至过期上季",
+            }
 
     common_dates = sorted(
         (

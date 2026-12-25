@@ -203,7 +203,10 @@ def compute_kline_structure_annotations(
     if coord_norm not in ("QFQ", "FORWARD_ADJUSTED"):
         return _empty_result("COORD_SCALE_UNAVAILABLE", resolved_end=end_date)
 
+    # R2-P1-06：若空序列且未提供合法锚定复权因子，诚实返 COORD_SCALE_UNAVAILABLE（对齐外层 get_kline）
     if bars_df is None or bars_df.is_empty():
+        if anchor_adj_factor is None or _finite_pos(anchor_adj_factor) is None:
+            return _empty_result("COORD_SCALE_UNAVAILABLE", resolved_end=end_date)
         return _empty_result("LEGALLY_EMPTY", resolved_end=end_date)
 
     df = bars_df.with_columns(pl.col("trade_date").cast(pl.Date)).sort("trade_date")
@@ -511,13 +514,16 @@ def compute_kline_structure_annotations(
         if lows[i] > highs[i - 1] + eps_up:
             g_low = highs[i - 1]
             g_high = lows[i]
+            # R2-P2-05：回补判定加相对浮点容差，防复权缩放产生 1e-16~1e-14 正尾差将精准回补误留为 PARTIAL_FILLED
+            fill_tol_low = max(1e-9 * abs(g_low), 1e-12)
+            fill_tol_high = max(1e-9 * abs(g_high), 1e-12)
             saw_missing = False
             filled = False
             min_low = float("inf")
             for j in range(i + 1, n):
                 if _has_missing_in_span(j - 1, j):
                     saw_missing = True
-                if lows[j] <= g_low:
+                if lows[j] <= g_low + fill_tol_low:
                     filled = True
                     break
                 if lows[j] < min_low:
@@ -528,7 +534,9 @@ def compute_kline_structure_annotations(
                 if saw_missing:
                     # 含 DATA_MISSING 且此前未完全回补 -> FILL_STATE_UNKNOWN 并排除
                     continue
-                fill_state = "PARTIAL_FILLED" if min_low < g_high else "UNFILLED"
+                fill_state = (
+                    "PARTIAL_FILLED" if min_low < g_high - fill_tol_high else "UNFILLED"
+                )
                 d_anchor = dates[i]
                 gaps.append(
                     {
@@ -548,13 +556,16 @@ def compute_kline_structure_annotations(
         elif highs[i] < lows[i - 1] - eps_dn:
             g_low = highs[i]
             g_high = lows[i - 1]
+            # R2-P2-05：回补判定加相对浮点容差，防复权缩放产生 1e-16~1e-14 负尾差将精准回补误留为 PARTIAL_FILLED
+            fill_tol_low = max(1e-9 * abs(g_low), 1e-12)
+            fill_tol_high = max(1e-9 * abs(g_high), 1e-12)
             saw_missing = False
             filled = False
             max_high = float("-inf")
             for j in range(i + 1, n):
                 if _has_missing_in_span(j - 1, j):
                     saw_missing = True
-                if highs[j] >= g_high:
+                if highs[j] >= g_high - fill_tol_high:
                     filled = True
                     break
                 if highs[j] > max_high:
@@ -564,7 +575,9 @@ def compute_kline_structure_annotations(
                     saw_missing = True
                 if saw_missing:
                     continue
-                fill_state = "PARTIAL_FILLED" if max_high > g_low else "UNFILLED"
+                fill_state = (
+                    "PARTIAL_FILLED" if max_high > g_low + fill_tol_low else "UNFILLED"
+                )
                 d_anchor = dates[i]
                 gaps.append(
                     {

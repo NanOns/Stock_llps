@@ -125,7 +125,11 @@ def resolve_board_group(
         return "UNKNOWN"
     if mkt == "科创板" or prefix.startswith(("688", "689")):
         return "STAR_BOARD"
-    if mkt == "创业板" or prefix.startswith(("300", "301")):
+    if (
+        mkt == "创业板"
+        or prefix.startswith(("300", "301", "302"))
+        or (len(prefix) >= 3 and prefix.startswith("30") and prefix[2].isdigit())
+    ):
         return "GEM"
     if mkt in {"主板", "中小板"} or prefix.startswith(
         ("600", "601", "603", "605", "000", "001", "002", "003")
@@ -1695,7 +1699,8 @@ def build_limit_events_and_coverage(
     roster_active = target_rows.filter(
         pl.col("_in_roster")
         & ~pl.col("bar_state").is_in(["PRE_LISTING", "POST_DELISTING"])
-        & (pl.col("is_delisting_period") != True)  # noqa: E712
+        # R2-P1-10：消除 Polars NULL != True 三值吞噬，退市期未知股须保留以计入 limit_data_missing 与行业 PARTIAL
+        & (pl.col("is_delisting_period").is_null() | (~pl.col("is_delisting_period")))
     )
     is_ass = pl.col("limit_regime_status") == "ASSESSABLE"
     is_lu_e = pl.col("is_limit_up") == True  # noqa: E712
@@ -1873,6 +1878,8 @@ def compute_sector_limit_commonality_and_evolution(
     trade_cal_df: pl.DataFrame,
     sector_levels: Sequence[str] = ("L1", "L2", "L3"),
     sw_pit_result: SwPitMembershipResult | None = None,
+    prior_streak_map: dict[tuple[str, str], tuple[date, int | None, int | None]]
+    | None = None,
 ) -> pl.DataFrame:
     """向量化计算申万 PIT（左闭右开）行业×制度涨停共性与相邻官方会话演化。"""
     out_schema = {
@@ -2006,7 +2013,8 @@ def compute_sector_limit_commonality_and_evolution(
         )
 
     dls = dls.filter(
-        (pl.col("is_delisting_period") != True)  # noqa: E712
+        # R2-P1-10：消除 Polars NULL != True 三值吞噬，退市期未知股须保留并传播行业 PARTIAL
+        (pl.col("is_delisting_period").is_null() | (~pl.col("is_delisting_period")))
         & ~pl.col("bar_state").fill_null("").is_in(["PRE_LISTING", "POST_DELISTING"])
     )
     if dls.is_empty():
@@ -2038,6 +2046,7 @@ def compute_sector_limit_commonality_and_evolution(
             on=["trade_date", "ts_code"],
             how="left",
         )
+        pit_conflicts_df = sw_pit_result.conflicts_df
     else:
         pit_res = resolve_sw_pit_membership(
             dls.select(["trade_date", "ts_code"]), sw_members_df
@@ -2049,6 +2058,34 @@ def compute_sector_limit_commonality_and_evolution(
                 pit_res.resolved_df["sw_l3_code"],
             ]
         )
+        pit_conflicts_df = pit_res.conflicts_df
+
+    # R2-P2-09：接入 conflicts_df（仅限本轮正式研究总体在市集合），涉事行业必触发 evolution_status='PARTIAL'
+    dls_st_lookup = dls.select(["trade_date", "ts_code", "is_st"]).unique(
+        subset=["trade_date", "ts_code"], keep="last"
+    )
+    active_conflicts = (
+        pit_conflicts_df.select(
+            [
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("ts_code").cast(pl.String),
+                pl.col("sector_level").cast(pl.String),
+                pl.col("sector_code").cast(pl.String),
+            ]
+        )
+        .unique()
+        .join(dls_st_lookup, on=["trade_date", "ts_code"], how="inner")
+        if not pit_conflicts_df.is_empty()
+        else pl.DataFrame(
+            schema={
+                "trade_date": pl.Date,
+                "ts_code": pl.String,
+                "sector_level": pl.String,
+                "sector_code": pl.String,
+                "is_st": pl.Boolean,
+            }
+        )
+    )
 
     mkt_cov_df = limit_board_coverage_df.select(
         [
@@ -2133,25 +2170,59 @@ def compute_sector_limit_commonality_and_evolution(
             ]
         )
 
-        sec_agg = (
-            by_bg.group_by(["trade_date", "sector_code"])
+        sec_agg = by_bg.group_by(["trade_date", "sector_code"]).agg(
+            [
+                pl.col("_k_gb").sum().cast(pl.Int32).alias("limit_up_count"),
+                pl.col("_k_gb_ex").sum().cast(pl.Int32).alias("limit_up_count_ex_st"),
+                pl.col("_exp_part").sum().alias("_exp_sum"),
+                pl.col("_inv_all").any().alias("_any_inv_all"),
+                pl.col("_exp_part_ex").sum().alias("_exp_sum_ex"),
+                pl.col("_inv_ex").any().alias("_any_inv_ex"),
+                pl.col("_has_unk_all").any().alias("_has_unk_all"),
+                pl.col("_has_unk_ex").any().alias("_has_unk_ex"),
+            ]
+        )
+        lvl_conf = (
+            active_conflicts.filter(pl.col("sector_level") == lvl)
+            .group_by(["trade_date", "sector_code"])
             .agg(
                 [
-                    pl.col("_k_gb").sum().cast(pl.Int32).alias("limit_up_count"),
-                    pl.col("_k_gb_ex")
-                    .sum()
-                    .cast(pl.Int32)
-                    .alias("limit_up_count_ex_st"),
-                    pl.col("_exp_part").sum().alias("_exp_sum"),
-                    pl.col("_inv_all").any().alias("_any_inv_all"),
-                    pl.col("_exp_part_ex").sum().alias("_exp_sum_ex"),
-                    pl.col("_inv_ex").any().alias("_any_inv_ex"),
-                    pl.col("_has_unk_all").any().alias("_has_unk_all"),
-                    pl.col("_has_unk_ex").any().alias("_has_unk_ex"),
+                    pl.lit(True).alias("_conf_all"),
+                    (pl.col("is_st").is_null() | (~pl.col("is_st")))
+                    .any()
+                    .alias("_conf_ex"),
                 ]
             )
-            .sort(["trade_date", "sector_code"])
         )
+        if not lvl_conf.is_empty():
+            sec_agg = (
+                sec_agg.join(
+                    lvl_conf,
+                    on=["trade_date", "sector_code"],
+                    how="full",
+                    coalesce=True,
+                )
+                .with_columns(
+                    [
+                        pl.col("limit_up_count").fill_null(0).cast(pl.Int32),
+                        pl.col("limit_up_count_ex_st").fill_null(0).cast(pl.Int32),
+                        pl.col("_exp_sum").fill_null(0.0),
+                        pl.col("_any_inv_all").fill_null(False),
+                        pl.col("_exp_sum_ex").fill_null(0.0),
+                        pl.col("_any_inv_ex").fill_null(False),
+                        (
+                            pl.col("_has_unk_all").fill_null(False)
+                            | pl.col("_conf_all").fill_null(False)
+                        ).alias("_has_unk_all"),
+                        (
+                            pl.col("_has_unk_ex").fill_null(False)
+                            | pl.col("_conf_ex").fill_null(False)
+                        ).alias("_has_unk_ex"),
+                    ]
+                )
+                .drop(["_conf_all", "_conf_ex"])
+            )
+        sec_agg = sec_agg.sort(["trade_date", "sector_code"])
 
         lu_rows = lvl_df.filter(is_ass_e & is_lu_e).select(
             ["trade_date", "sector_code", "ts_code", "is_st"]
@@ -2225,6 +2296,21 @@ def compute_sector_limit_commonality_and_evolution(
 
             st_all: int | None = 0 if (k_tot == 0 and comp_all) else None
             st_ex: int | None = 0 if (k_ex == 0 and comp_ex) else None
+
+            # R2-P2-10：截窗首日 prev_rec 为 None（无前日涨停集合 p_lu），evolution_status 保持 UNKNOWN；
+            # 若父快照前一日存在非空连续天数 prior_streak_map，独立无缝续算 evolution_streak_days 防退化为 NULL。
+            if (
+                prev_rec is None
+                and prior_streak_map is not None
+                and prev_official is not None
+            ):
+                ext_prev = prior_streak_map.get((lvl, sc_str))
+                if ext_prev is not None and ext_prev[0] == prev_official:
+                    _, ext_st_all, ext_st_ex = ext_prev
+                    if comp_all and k_tot > 0 and ext_st_all is not None:
+                        st_all = int(ext_st_all) + 1
+                    if comp_ex and k_ex > 0 and ext_st_ex is not None:
+                        st_ex = int(ext_st_ex) + 1
 
             if (
                 prev_rec is not None

@@ -63,6 +63,7 @@ COLUMN_COMMENTS_CN: dict[str, str] = {
     "observed_at": "观测/捕获时间戳",
     "start_date": "生效开始日期",
     "end_date": "报告期/生效结束日期（9999-12-31表示至今有效）",
+    "exp_date": "回购计划到期日期（真远期计划截止日，区分于注销完成日 end_date）",
     "ann_date": "公告发布日期",
     "pit_ann_date": "PIT可见公告日期（严格防前视）",
     "imp_ann_date": "分红实施公告日",

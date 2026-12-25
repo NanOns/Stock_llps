@@ -372,21 +372,43 @@ class DailyQuotaLedger:
             return new_by_api[api_name]
 
     def snapshot(self, *, today: date | None = None) -> dict[str, Any]:
-        """返回只读配额账本快照（跨进程加锁并按北京时间跨日自动滚动清零）。"""
+        """返回严格只读配额账本快照（跨进程加锁只读解析磁盘 JSON；跨日仅内存投影归零，绝不改写磁盘或 self 状态 R2-P2-04）。"""
+        cur_day = today or today_shanghai()
         with self._lock, self._file_lock():
-            self._roll_if_needed(today)
+            eff_date = self.ledger_date
+            eff_total = self.total_calls
+            eff_by_api: dict[str, int] = dict(self.by_api)
+            if self.state_path is not None and self.state_path.is_file():
+                try:
+                    raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        disk_date_s = raw.get("ledger_date")
+                        if isinstance(disk_date_s, str):
+                            eff_date = date.fromisoformat(disk_date_s)
+                        raw_by_api = raw.get("by_api")
+                        if isinstance(raw_by_api, dict):
+                            eff_by_api = {str(k): int(v) for k, v in raw_by_api.items()}
+                        eff_total = int(
+                            raw.get("total_calls", sum(eff_by_api.values()))
+                        )
+                except (OSError, ValueError, TypeError):
+                    pass
+            if cur_day != eff_date:
+                eff_date = cur_day
+                eff_total = 0
+                eff_by_api = {}
             remaining_by_api = {
                 api: max(0, self.limit_for_api(api) - used)
-                for api, used in self.by_api.items()
+                for api, used in eff_by_api.items()
             }
             return {
-                "ledger_date": self.ledger_date.isoformat(),
+                "ledger_date": eff_date.isoformat(),
                 "daily_limit": self.daily_limit,
                 "per_api_limit": self.daily_limit,
                 "global_daily_limit": self.global_daily_limit,
-                "total_calls": self.total_calls,
+                "total_calls": eff_total,
                 "remaining_by_api": remaining_by_api,
-                "by_api": dict(self.by_api),
+                "by_api": eff_by_api,
             }
 
 

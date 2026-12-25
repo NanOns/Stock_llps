@@ -34,10 +34,10 @@ from stock_a.pro_v2.compute.rolling_percentiles import (
 from stock_a.pro_v2.compute.thresholds import CORE_REL_MARKET_MAX_MISSING_RATIO
 from stock_a.pro_v2.lake.schemas import sanitize_df
 
-# 正式研究 A 股代码正则（沪深主板/创业板/科创板 + 5/6 位退市整理码 T\d{5,6}，按后缀隔离防指数混入）
+# 正式研究 A 股代码正则（沪深主板/创业板含302xxx等30[0-9]/科创板 + 5/6 位退市整理码 T\d{5,6}，按后缀隔离防指数/B股混入）
 A_SHARE_CODE_REGEX = (
     r"^((600|601|603|605|688|689)\d{3}\.SH|"
-    r"(000|001|002|003|300|301)\d{3}\.SZ|"
+    r"(000|001|002|003|30[0-9])\d{3}\.SZ|"
     r"T\d{5,6}\.(SH|SZ))$"
 )
 
@@ -330,6 +330,43 @@ def build_daily_cross_section(
         df["turnover_rate"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
         dtype=np.float64,
     )
+
+    # R2-P2-07：若提供官方交易日历，强校验输入面板每只股在 [sym_min, sym_max] 内未缺失官方开市日，防 compute_ret120_batch_nb 静默跨缺日
+    if trade_cal_df is not None and not trade_cal_df.is_empty():
+        cal_sse = trade_cal_df
+        if "exchange" in cal_sse.columns:
+            cal_sse = cal_sse.filter(
+                pl.col("exchange").is_null()
+                | (
+                    pl.col("exchange").cast(pl.String, strict=False).str.to_uppercase()
+                    == "SSE"
+                )
+            )
+        open_cal = (
+            cal_sse.filter(pl.col("is_open") == 1)
+            .select(pl.col("trade_date").cast(pl.Date))
+            .unique()
+            .sort("trade_date")
+            .with_row_index("_cal_pos")
+            .with_columns(pl.col("_cal_pos").cast(pl.Int64))
+        )
+        if not open_cal.is_empty():
+            chk = (
+                df.select(["ts_code", "trade_date"])
+                .join(open_cal, on="trade_date", how="inner")
+                .sort(["ts_code", "_cal_pos"])
+                .with_columns(
+                    (
+                        pl.col("_cal_pos") - pl.col("_cal_pos").shift(1).over("ts_code")
+                    ).alias("_cal_step")
+                )
+                .filter(pl.col("_cal_step").is_not_null() & (pl.col("_cal_step") != 1))
+            )
+            if not chk.is_empty():
+                bad_sample = chk.head(3).to_dicts()
+                raise ValueError(
+                    f"compute_ret120_batch_nb 输入面板存在非连续官方交易日缺口（禁按数组下标跨缺日计算）：{bad_sample}"
+                )
 
     ret120_arr = compute_ret120_batch_nb(st_arr, ho, hh, hl, hc, starts, ends)
     turn_pct60_arr = compute_prior60_percentile_batch_nb(

@@ -352,6 +352,9 @@ def evaluate_heavy_reduction(
                 if isinstance(row.get("close_date"), date)
                 else row["ann_date"]
             )
+            # R2-P2-15：钳位参考日 <= as_of_date，严禁脏/远期 close_date 读取未来流通股本
+            if ref_d > as_of_date:
+                ref_d = as_of_date
             fs = _lookup_float_share(ref_d)
             if vol is None or fs is None or fs <= 0:
                 return _light_entry(
@@ -627,13 +630,13 @@ def evaluate_active_repurchase(
             reason="无回购公告记录",
         )
 
-    # P2-13 按方案归组（严格区分 Tushare 统计截止日 end_date <= ann_date 与远期计划到期日 end_date > ann_date）：
+    # R2-P1-13 按方案归组（严格区分真远期计划到期日 exp_date 与注销/进展统计截止日 end_date）：
     # - 有显式 plan_id 按 ("PID", plan_id) 独立分组；
-    # - 无 plan_id 时：若带有远期计划到期日（end_date > ann_date），按 ("NO_PID_EXP", end_date) 独立分组；
-    #   其余无 plan_id 且 end_date is None 或 end_date <= ann_date（Tushare 真实进展统计截止日语义）归入同股演进流
-    #   ("NO_PID_STREAM", "DEFAULT")，确保同方案「实施(end=t1) -> 完成/终止(end=t2)」自然推进而不复活旧进展；
-    # - 仅当终止/撤销公告本身既无 plan_id 又无 end_date（真正无归属孤立终止）时才记入 orphan_terminations，
-    #   带明确 end_date 的终止公告绝不跨方案误杀带有其他明确远期到期日的有效回购方案；
+    # - 无 plan_id 时：仅当带有真远期计划到期日（exp_date > ann_date）才按 ("NO_PID_EXP", exp_date) 独立分组；
+    #   严禁把 end_date > ann_date（实测 22/22 全是 proc='完成' 的注销完成日）误当远期到期日拆分，
+    #   其余全部归入同股演进流 ("NO_PID_STREAM", "DEFAULT")，确保「股东大会通过/预案 -> 完成/终止」自然推进不复活；
+    # - 仅当终止/撤销公告本身既无 plan_id 又无 exp_date 时才记入 orphan_terminations，
+    #   带明确 exp_date 的终止公告绝不跨方案误杀带有其他明确远期 exp_date 的有效回购方案；
     # - 显式区分「已完成（完成/实施完毕/已实施）」与「进行中有效回购」，已完成方案不再混标 HIT。
     plans: dict[tuple[str, Any], list[dict[str, Any]]] = {}
     orphan_terminations: list[date] = []
@@ -643,13 +646,13 @@ def evaluate_active_repurchase(
             plans.setdefault(("PID", pid), []).append(row)
         else:
             proc_s = str(row.get("proc") or "").strip()
-            end_d = row.get("end_date")
+            exp_d = row.get("exp_date")
             ann_d = row["ann_date"]
             is_term_row = any(k in proc_s for k in _REPURCHASE_TERMINATED_KEYWORDS)
-            if is_term_row and end_d is None:
+            if is_term_row and exp_d is None:
                 orphan_terminations.append(ann_d)
-            if isinstance(end_d, date) and end_d > ann_d:
-                plan_key: tuple[str, Any] = ("NO_PID_EXP", end_d)
+            if isinstance(exp_d, date) and exp_d > ann_d:
+                plan_key: tuple[str, Any] = ("NO_PID_EXP", exp_d)
             else:
                 plan_key = ("NO_PID_STREAM", "DEFAULT")
             plans.setdefault(plan_key, []).append(row)
@@ -676,7 +679,7 @@ def evaluate_active_repurchase(
         is_terminated = any(k in proc for k in _REPURCHASE_TERMINATED_KEYWORDS)
         if is_terminated:
             continue
-        # 仅真正无归属（无 plan_id 且无 end_date）的孤立终止行才覆盖同日或更早的无 plan_id 方案
+        # 仅真正无归属（无 plan_id 且无 exp_date）的孤立终止行才覆盖同日或更早的无 plan_id 方案
         if (
             key_kind in ("NO_PID_STREAM", "NO_PID_EXP")
             and latest_orphan_term is not None

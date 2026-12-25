@@ -562,8 +562,9 @@ def build_block_trade_panel(
     daily_df: pl.DataFrame | None,
     *,
     as_of_date: date,
+    stock_basic_df: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """构建 symbol_details/block_trade 投影表（纯 Polars 列式实现：保留合法同值两笔，精确计算折价率）。"""
+    """构建 symbol_details/block_trade 投影表（纯 Polars 列式实现：保留合法同值两笔，精确计算折价率；半连接过滤非 A 股代码 R2-P2-17）。"""
     if block_trade_df is None or block_trade_df.is_empty():
         return create_empty_polars_df("symbol_details/block_trade")
 
@@ -605,6 +606,23 @@ def build_block_trade_panel(
     )
     if bt.is_empty():
         return create_empty_polars_df("symbol_details/block_trade")
+
+    # R2-P2-17：半连接 stock_basic 严格过滤可转债（123xxx/127xxx 等）与非 A 股代码
+    if (
+        stock_basic_df is not None
+        and not stock_basic_df.is_empty()
+        and "ts_code" in stock_basic_df.columns
+    ):
+        sb_codes = (
+            stock_basic_df.select(pl.col("ts_code").cast(pl.String))
+            .filter(pl.col("ts_code").is_not_null() & (pl.col("ts_code") != ""))
+            .unique()
+        )
+        if sb_codes.is_empty():
+            return create_empty_polars_df("symbol_details/block_trade")
+        bt = bt.join(sb_codes, on="ts_code", how="semi")
+        if bt.is_empty():
+            return create_empty_polars_df("symbol_details/block_trade")
 
     if daily_df is not None and not daily_df.is_empty():
         close_col = "raw_close" if "raw_close" in daily_df.columns else "close"

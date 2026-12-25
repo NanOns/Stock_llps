@@ -1399,38 +1399,30 @@ def run_staged_init_pipeline(
 
             # ---------- 阶段 2：无长锁采集（读端全程零阻塞，且绝不提前写 wave_source_status 脏水印） ----------
             cal_end = end_date + timedelta(days=40)
+            # R2-P2-11：短窗/Stage 2 也向前预留 30 自然日交易日历余量（0 额外 API 请求），消除首日左截尾 UNKNOWN
             cal_start = (
                 min(start_date, start_date - timedelta(days=365))
                 if include_stock_domains
-                else start_date
+                else start_date - timedelta(days=30)
             )
             cal_df = fetcher.fetch_trade_cal(cal_start, cal_end)
 
-            # 跨北向停披日拉取港股日历（Batch 3 R2 观察项补牢：失败记告警提示而不阻断 A 股主链）
-            hk_cal_warning: dict[str, Any] | None = None
+            # R2-P1-02：跨北向停披日改调官方独立接口 hk_tradecal（禁止错调 trade_cal(exchange='HKEX') 或吞错锁外裸写）
+            hk_cal_df = pl.DataFrame()
             hsgt_cutoff = (
                 orch.config.regime_calendar.hsgt_net_buy_discontinued_effective
             )
-            if cal_start < hsgt_cutoff and hasattr(fetcher, "fetch_trade_cal"):
-                try:
-                    sig = inspect.signature(fetcher.fetch_trade_cal)
-                    if "exchange" in sig.parameters:
-                        hk_end = min(end_date, hsgt_cutoff)
-                        hk_df = fetcher.fetch_trade_cal(
-                            cal_start, hk_end, exchange="HKEX"
-                        )
-                        if hk_df is not None and not hk_df.is_empty():
-                            atomic_write_parquet(
-                                hk_df,
-                                orch.config.raw_root / "hk_trade_cal.parquet",
-                            )
-                except Exception as hk_exc:
-                    hk_cal_warning = {
-                        "trade_date": end_date.isoformat(),
-                        "wave_code": "W0_PREOPEN",
-                        "source_name": "hk_trade_cal",
-                        "status": f"WARN:{type(hk_exc).__name__}",
-                    }
+            if cal_start < hsgt_cutoff:
+                hk_end = min(end_date, hsgt_cutoff)
+                if not hasattr(fetcher, "fetch_hk_trade_cal"):
+                    raise RuntimeError(
+                        "初始化跨越北向停披日，但 fetcher 缺少官方 hk_tradecal 采集方法 fetch_hk_trade_cal"
+                    )
+                hk_cal_df = fetcher.fetch_hk_trade_cal(cal_start, hk_end)
+                if hk_cal_df is None or hk_cal_df.is_empty():
+                    raise RuntimeError(
+                        f"hk_tradecal 返回空日历：{cal_start.isoformat()}..{hk_end.isoformat()}"
+                    )
 
             stock_basic_df = fetcher.fetch_stock_basic()
             if norm_codes is not None and not stock_basic_df.is_empty():
@@ -1454,6 +1446,13 @@ def run_staged_init_pipeline(
             # 维表短锁原子落 raw/ 后立即释锁
             with publish_lock_guard(conn):
                 orch.snapshot_manager.merge_df_into_raw(conn, "trade_cal", cal_df)
+                if not hk_cal_df.is_empty():
+                    orch.snapshot_manager.merge_df_into_raw(
+                        conn,
+                        "hk_trade_cal",
+                        hk_cal_df,
+                        api_name="hk_tradecal",
+                    )
                 orch.snapshot_manager.merge_df_into_raw(
                     conn,
                     "stock_basic",
@@ -2120,8 +2119,6 @@ def run_staged_init_pipeline(
                     now_dt=now_dt,
                 )
             )
-            if hk_cal_warning is not None:
-                missing_records.append(hk_cal_warning)
             for dom_name, st in stock_stats.items():
                 if st.status != "SUCCESS":
                     missing_records.append(

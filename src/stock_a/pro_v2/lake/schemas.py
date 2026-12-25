@@ -236,6 +236,14 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         ("exchange", "trade_date"),
         note="cal_date->trade_date",
     ),
+    "hk_tradecal": ApiUnitSpec(
+        "hk_tradecal",
+        2000,
+        {},
+        {"cal_date": "trade_date"},
+        ("trade_date",),
+        note="港股交易日历(独立接口,2000积分,上限2000行,cal_date->trade_date)",
+    ),
     "stock_basic": ApiUnitSpec(
         "stock_basic",
         6000,
@@ -682,7 +690,7 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "ts_code:cat end_date:date pledge_count:i32 unrest_pledge:f64 rest_pledge:f64 total_share:f64 pledge_ratio:f64"
     ),
     "symbol_details/repurchase": _s(
-        "ts_code:cat ann_date:date end_date:date proc:str vol:f64 amount:f64 high_limit:f64 low_limit:f64"
+        "ts_code:cat ann_date:date end_date:date exp_date:date proc:str vol:f64 amount:f64 high_limit:f64 low_limit:f64"
     ),
 }
 

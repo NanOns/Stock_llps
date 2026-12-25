@@ -157,6 +157,7 @@ YEAR_PARTITIONED_RAW_DOMAINS: frozenset[str] = frozenset(
 # raw/ 单文件维表与低频全局表
 SINGLE_FILE_RAW_DOMAINS: dict[str, str] = {
     "trade_cal": "trade_cal.parquet",
+    "hk_trade_cal": "hk_trade_cal.parquet",
     "stock_basic": "stock_basic.parquet",
     "namechange": "namechange.parquet",
     "sw_industry_classify": "sw_industry_classify.parquet",

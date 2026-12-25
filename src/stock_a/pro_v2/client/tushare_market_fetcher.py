@@ -456,6 +456,32 @@ class TushareMarketFetcher:
         merged = _dedup_by_spec(merged, "trade_cal")
         return sanitize_df(merged, "dims/trade_cal").sort("trade_date")
 
+    # ---------- #32 hk_tradecal ----------
+    def fetch_hk_trade_cal(self, start_date: date, end_date: date) -> pl.DataFrame:
+        """拉取港股官方交易日历（独立接口 hk_tradecal，单次上限 2,000 行，cal_date -> trade_date）。"""
+        frames: list[pl.DataFrame] = []
+        cursor = start_date
+        while cursor <= end_date:
+            # 单次上限 2,000 行，按不超过 1,500 自然日分段请求确保安全留有余量
+            chunk_end = min(end_date, cursor + timedelta(days=1499))
+            df = self.client.query_date_range_safe(
+                "hk_tradecal",
+                cursor,
+                chunk_end,
+                fields="cal_date,is_open,pretrade_date",
+            )
+            if not df.is_empty():
+                frames.append(df)
+            cursor = chunk_end + timedelta(days=1)
+        merged = _concat_frames(frames)
+        if merged.is_empty():
+            return create_empty_polars_df("dims/trade_cal")
+        merged = apply_unit_standardization(merged, "hk_tradecal")
+        merged = parse_date_columns(merged, ("trade_date", "pretrade_date"))
+        merged = merged.with_columns(pl.lit("HKEX").alias("exchange"))
+        merged = _dedup_by_spec(merged, "hk_tradecal")
+        return sanitize_df(merged, "dims/trade_cal").sort("trade_date")
+
     # ---------- #2 stock_basic & dims/security_alias_map ----------
     def fetch_stock_basic(self) -> pl.DataFrame:
         """按 SSE/SZSE/BSE × L/D/P 分拉合并名录（带 >=90% 触顶自动分页保护），显式传全量 fields，兼容 T 前缀退市码。"""
@@ -1371,7 +1397,7 @@ class TushareMarketFetcher:
 
     @staticmethod
     def clean_sw_industry_members(raw: pl.DataFrame) -> pl.DataFrame:
-        """清洗申万历史成分：强校验空键/坏区间/同日多行业冲突、空 out_date 填哨兵并按闭区间裁剪重叠。"""
+        """清洗申万历史成分：强校验空键/坏区间/同日多行业冲突、按左闭右开 [in_date, out_date) 收敛哨兵并保留真实交叠供下游冲突隔离。"""
         if raw.is_empty():
             return create_empty_polars_df("dims/sw_industry_members")
         df = apply_unit_standardization(raw, "index_member_all")
@@ -1465,11 +1491,13 @@ class TushareMarketFetcher:
             .sort(["ts_code", "in_date"])
         )
         next_in = pl.col("in_date").shift(-1).over("ts_code")
-        prev_day_of_next = next_in.dt.offset_by("-1d")
-        # 严格闭区间 [in_date, out_date]：有下一区间且重叠时裁至 next_in - 1d，防换行业当日双重命中
+        # 严格左闭右开 [in_date, out_date)：
+        # - 空结束日（已填哨兵 open_end_sentinel）在存在下一生效日时收敛为 next_in，确保无缝衔接；
+        # - out_date == next_in 原样保留，消除换行业当日蒸发 1 日的黑洞（R2-P0-01）；
+        # - 跨生效日真实脏交叠（next_in < out_date < open_end_sentinel）原样保留，交由 resolve_sw_pit_membership 精确检出冲突隔离。
         df = df.with_columns(
-            pl.when(next_in.is_not_null() & (pl.col("out_date") >= next_in))
-            .then(prev_day_of_next)
+            pl.when(next_in.is_not_null() & (pl.col("out_date") == open_end_sentinel))
+            .then(next_in)
             .otherwise(pl.col("out_date"))
             .alias("out_date")
         )

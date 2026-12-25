@@ -691,6 +691,8 @@ class DuckDBReader:
             and prev_adj_date is not None
             and div_src is not None
         ):
+            # 注意（R2-P2-04）：此处依赖全市场分红表覆盖水位 >= as_of_date；
+            # 短窗仅按 ann_date 采集的快照存在前期公告漏入湖前置假设，仅供完整历史库回退。
             gap_row = cur.execute(
                 f"""
                 WITH cal_days AS (
@@ -1021,7 +1023,9 @@ class DuckDBReader:
                 GROUP BY bucket_date
             ),
             cal_span AS (
-                SELECT MAX(trade_date) AS cal_max_date
+                SELECT
+                    MIN(trade_date) AS cal_min_date,
+                    MAX(trade_date) AS cal_max_date
                 FROM {cal_src}
                 WHERE (exchange IS NULL OR UPPER(exchange) = 'SSE')
             ),
@@ -1033,10 +1037,43 @@ class DuckDBReader:
                 WHERE is_open = 1 AND (exchange IS NULL OR UPPER(exchange) = 'SSE')
                 GROUP BY 1
             ),
+            eff_left AS (
+                SELECT eff_start FROM eff_span
+            ),
+            left_checked AS (
+                -- R2-P1-04：仅当日历缺口 [bucket_date, cal_min_date - 1d] 含至少 1 个工作日（周一..周五）
+                -- 才判左截尾未覆盖；若月初恰逢周六/周日且 cal_min_date 为紧邻周一（仅差周末 1-2 天）不误杀。
+                SELECT
+                    a.*,
+                    (
+                        cs.cal_min_date IS NULL
+                        OR (
+                            el.eff_start IS NOT NULL
+                            AND el.eff_start < cs.cal_min_date
+                            AND cs.cal_min_date > a.bucket_date
+                            AND (
+                                DATEDIFF('day', a.bucket_date, cs.cal_min_date) >= 3
+                                OR (
+                                    DATEDIFF('day', a.bucket_date, cs.cal_min_date) = 2
+                                    AND EXTRACT(ISODOW FROM a.bucket_date) <> 6
+                                )
+                                OR (
+                                    DATEDIFF('day', a.bucket_date, cs.cal_min_date) = 1
+                                    AND EXTRACT(ISODOW FROM a.bucket_date) NOT IN (6, 7)
+                                )
+                            )
+                        )
+                    ) AS is_left_cal_gap,
+                    cs.cal_max_date
+                FROM agg a
+                CROSS JOIN cal_span cs
+                CROSS JOIN eff_left el
+            ),
             classified AS (
                 SELECT
                     a.*,
                     CASE
+                        WHEN a.is_left_cal_gap THEN 'INCOMPLETE'
                         WHEN a.bad_cnt > 0 THEN 'INCOMPLETE'
                         WHEN a.actual_cnt = 0 AND a.suspend_cnt > 0 THEN 'SUSPENDED'
                         WHEN a.actual_cnt = 0 THEN 'INCOMPLETE'
@@ -1045,23 +1082,25 @@ class DuckDBReader:
                     CASE
                         WHEN a.bad_cnt > 0 OR a.vol_missing_cnt > 0 OR a.amt_missing_cnt > 0
                         THEN 'INCOMPLETE'
+                        WHEN a.is_left_cal_gap THEN 'INCOMPLETE'
                         ELSE 'COMPLETE'
                     END AS volume_amount_integrity,
                     CASE
-                        WHEN cs.cal_max_date IS NULL OR cs.cal_max_date < (
-                            CASE
-                                WHEN '{trunc_unit}' = 'week'
-                                THEN (a.bucket_date + INTERVAL 6 DAY)::DATE
-                                ELSE (a.bucket_date + INTERVAL 1 MONTH - INTERVAL 1 DAY)::DATE
-                            END
-                        ) THEN 'CALENDAR_NOT_COVERED'
+                        WHEN a.is_left_cal_gap
+                             OR a.cal_max_date IS NULL
+                             OR a.cal_max_date < (
+                                CASE
+                                    WHEN '{trunc_unit}' = 'week'
+                                    THEN (a.bucket_date + INTERVAL 6 DAY)::DATE
+                                    ELSE (a.bucket_date + INTERVAL 1 MONTH - INTERVAL 1 DAY)::DATE
+                                END
+                            ) THEN 'CALENDAR_NOT_COVERED'
                         WHEN c.cal_period_last_open IS NOT NULL AND c.cal_period_last_open <= ?
                         THEN 'CLOSED'
                         ELSE 'UNFINISHED'
                     END AS period_status
-                FROM agg a
+                FROM left_checked a
                 LEFT JOIN cal_bounds c ON a.bucket_date = c.bucket_date
-                CROSS JOIN cal_span cs
             ),
             segmented AS (
                 SELECT

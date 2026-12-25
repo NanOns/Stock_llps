@@ -508,27 +508,30 @@ def _compute_tech_lights_and_safety_nb(
         d_fund = 0.0
         u_fund = 0.0
         f_known = 0
+        f_w4_known = 0
         f_unk = 0
 
-        # bit 0: high_pledge
+        # bit 0: high_pledge (W4)
         if (rv & 1) != 0:
             f_known += 1
+            f_w4_known += 1
             if (rf & 1) != 0:
                 d_fund += pen_f_pledge
         else:
             f_unk += 1
             u_fund += pen_f_pledge
 
-        # bit 1: heavy_reduction
+        # bit 1: heavy_reduction (W4)
         if (rv & 2) != 0:
             f_known += 1
+            f_w4_known += 1
             if (rf & 2) != 0:
                 d_fund += pen_f_reduc
         else:
             f_unk += 1
             u_fund += pen_f_reduc
 
-        # bit 2: st_warning
+        # bit 2: st_warning (W1 身份 ST，不计入 W4 财报筹码排雷就绪门禁 R2-P1-12)
         if (rv & 4) != 0:
             f_known += 1
             if (rf & 4) != 0:
@@ -537,19 +540,21 @@ def _compute_tech_lights_and_safety_nb(
             f_unk += 1
             u_fund += pen_f_st
 
-        # bit 3: block_discount
+        # bit 3: block_discount (W4)
         if (rv & 8) != 0:
             f_known += 1
+            f_w4_known += 1
             if (rf & 8) != 0:
                 d_fund += pen_f_block
         else:
             f_unk += 1
             u_fund += pen_f_block
 
-        # bit 4: cashflow_anomaly（非金融与 UNKNOWN 适用）
+        # bit 4: cashflow_anomaly (W4，非金融与 UNKNOWN 适用)
         if n_fund_lights == 5:
             if (rv & 16) != 0:
                 f_known += 1
+                f_w4_known += 1
                 if (rf & 16) != 0:
                     d_fund += pen_f_cash
             else:
@@ -583,8 +588,8 @@ def _compute_tech_lights_and_safety_nb(
             s_min = 100.0
         score_safety_min[i] = s_min
 
-        # 退化红线：ALL_UNKNOWN 或基本面适用灯已核数 == 0 时置 NaN（严禁混入 FULL_4D 主榜）
-        if total_known > 0 and f_known > 0:
+        # 退化红线（R2-P1-12）：ALL_UNKNOWN 或 W4 基本面排雷适用灯已核数 == 0（仅凭 W1 ST 灯绝不绕过门禁）时置 NaN
+        if total_known > 0 and f_w4_known > 0:
             s_cons = 100.0 - d_tech - d_fund - unk_discount * (u_tech + u_fund)
             if s_cons < 0.0:
                 s_cons = 0.0
@@ -995,7 +1000,8 @@ def _prepare_catalyst_scores(
 
     is_hg = fe["is_high_growth"].fill_null(False).to_numpy()
     is_tr = fe["is_turnaround"].fill_null(False).to_numpy()
-    basis_list = fe["basis_status"].fill_null("OK").to_list()
+    # R2-P2-12：空 basis_status 保守按 UNKNOWN 处理，严禁默认判已核未命中赋 50 分
+    basis_list = fe["basis_status"].fill_null("UNKNOWN").to_list()
     fe_scores = np.full(fe.height, np.nan, dtype=np.float64)
     for k in range(fe.height):
         if is_hg[k] or is_tr[k]:

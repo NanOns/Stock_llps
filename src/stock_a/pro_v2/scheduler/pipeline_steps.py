@@ -187,6 +187,78 @@ def run_v3_linear_dag_pipeline(
     )
     limit_daily_status_full = extract_limit_daily_status(daily_states)
 
+    # R2-P2-10：截窗增量时从父快照 sector_daily_metrics 读取截窗首日前一个官方交易日的行业演化连板状态，
+    # 衔接传入 prior_streak_map 以消除大行业 evolution_streak_days 退化为 NULL
+    prior_streak_map: (
+        dict[tuple[str, str], tuple[date, int | None, int | None]] | None
+    ) = None
+    if parent_snapshot_dir is not None and not daily_states.is_empty():
+        ds_min_d = daily_states["trade_date"].min()
+        if isinstance(ds_min_d, date):
+            open_list_p = (
+                trade_cal_df.filter(
+                    (pl.col("is_open") == 1)
+                    & (
+                        pl.col("exchange").is_null()
+                        | (
+                            pl.col("exchange")
+                            .cast(pl.String, strict=False)
+                            .str.to_uppercase()
+                            == "SSE"
+                        )
+                    )
+                )["trade_date"]
+                .drop_nulls()
+                .unique()
+                .sort()
+                .to_list()
+                if (
+                    trade_cal_df is not None
+                    and not trade_cal_df.is_empty()
+                    and "trade_date" in trade_cal_df.columns
+                )
+                else []
+            )
+            prev_ds_dates = [
+                d for d in open_list_p if isinstance(d, date) and d < ds_min_d
+            ]
+            if prev_ds_dates:
+                prev_ds_d = prev_ds_dates[-1]
+                sec_dir = parent_snapshot_dir / "sector_daily_metrics"
+                sec_files: list[Path] = []
+                if sec_dir.is_dir():
+                    sec_files = sorted(
+                        sec_dir.glob(f"year={prev_ds_d.year}/part.parquet")
+                    )
+                    if not sec_files and (sec_dir / "part.parquet").is_file():
+                        sec_files = [sec_dir / "part.parquet"]
+                elif (parent_snapshot_dir / "sector_daily_metrics.parquet").is_file():
+                    sec_files = [parent_snapshot_dir / "sector_daily_metrics.parquet"]
+                if sec_files:
+                    p_sec = (
+                        pl.scan_parquet(sec_files, hive_partitioning=False)
+                        .filter(pl.col("trade_date").cast(pl.Date) == prev_ds_d)
+                        .select(
+                            [
+                                pl.col("sector_level").cast(pl.String),
+                                pl.col("sector_code").cast(pl.String),
+                                pl.col("trade_date").cast(pl.Date),
+                                pl.col("evolution_streak_days").cast(pl.Int32),
+                                pl.col("evolution_streak_days_ex_st").cast(pl.Int32),
+                            ]
+                        )
+                        .collect()
+                    )
+                    if not p_sec.is_empty():
+                        prior_streak_map = {
+                            (str(lvl_v), str(sc_v)): (
+                                td_v,
+                                int(st_v) if st_v is not None else None,
+                                int(st_ex_v) if st_ex_v is not None else None,
+                            )
+                            for lvl_v, sc_v, td_v, st_v, st_ex_v in p_sec.iter_rows()
+                        }
+
     comm_df = compute_sector_limit_commonality_and_evolution(
         daily_limit_states_df=daily_states,
         limit_events_df=limit_events,
@@ -196,6 +268,7 @@ def run_v3_linear_dag_pipeline(
         sw_members_df=sw_members_df,
         trade_cal_df=trade_cal_df,
         sw_pit_result=eff_sw_pit,
+        prior_streak_map=prior_streak_map,
     )
 
     # 将当日涨跌停价写回 daily_cross_section（直接覆盖，不靠 coalesce 留脏旧值）

@@ -950,9 +950,13 @@ def _apply_dual_track_sector_scores(
         RRG_MIN_SECTOR_POOL,
     )
 
-    # 全市场当日合法零涨停特例：同层级所有合格行业 limit_up_count 均有值且总和为 0 -> 中性 50.0
+    # 全市场当日合法零涨停特例（R2-P1-09）：
+    # 须同时满足：(1) 当日全池（含非合格小行业）limit_up_count 均非空且总和为 0；
+    # (2) 同层级全部合格行业 excess_limit_up 均有限且精确为 0.0。
+    # 严禁将 excess_limit_up IS NULL 伪造成 50.0，严禁抹平非合格小行业涨停导致的互异负 excess_limit_up。
     lu_cnt_is_null = work["limit_up_count"].is_null().to_numpy()
     lu_cnt_vals = work["limit_up_count"].fill_null(0).to_numpy().astype(np.int64)
+    ex_lu_zero = np.isfinite(excess_lu_arr) & (excess_lu_arr == 0.0)
     for g_idx in range(g_starts.shape[0]):
         s_i = int(g_starts[g_idx])
         e_i = int(g_ends[g_idx])
@@ -961,11 +965,14 @@ def _apply_dual_track_sector_scores(
         cov_sl = cov_ok[s_i:e_i]
         qual_cnt = int(np.count_nonzero(cov_sl))
         if qual_cnt >= RRG_MIN_SECTOR_POOL:
-            if not np.any(lu_cnt_is_null[s_i:e_i] & cov_sl):
-                if int(np.sum(lu_cnt_vals[s_i:e_i][cov_sl])) == 0:
-                    p_limit[s_i:e_i] = np.where(
-                        cov_sl, SECTOR_ZERO_LIMIT_UP_NEUTRAL_PCT, p_limit[s_i:e_i]
-                    )
+            all_lu_known_zero = (not np.any(lu_cnt_is_null[s_i:e_i])) and (
+                int(np.sum(lu_cnt_vals[s_i:e_i])) == 0
+            )
+            qual_excess_all_zero = bool(np.all(ex_lu_zero[s_i:e_i][cov_sl]))
+            if all_lu_known_zero and qual_excess_all_zero:
+                p_limit[s_i:e_i] = np.where(
+                    cov_sl, SECTOR_ZERO_LIMIT_UP_NEUTRAL_PCT, p_limit[s_i:e_i]
+                )
 
     # 2) W2 资金共振分位（仅当需要结算完整主线分时）
     p_mf = np.full(n, np.nan, dtype=np.float64)
@@ -1112,13 +1119,15 @@ def compute_sector_daily_metrics(
     if not open_dates:
         return create_empty_polars_df("sector_daily_metrics")
 
-    # 1) 过滤在市截面行（排除 PRE_LISTING / POST_DELISTING），补齐 price_features 的 hfq_close / hfq_ma20 / ret5 / ret20
+    # 1) 过滤在市正式研究总体截面行（R2-P0-03：对齐 Step 2/4 严格排除 .BJ、非研究股及 PRE_LISTING/POST_DELISTING）
     cs_cols = [
         c
         for c in (
             "trade_date",
             "ts_code",
             "bar_state",
+            "is_research_universe",
+            "is_bj",
             "pct_chg",
             "raw_amount",
             "ret5",
@@ -1139,7 +1148,12 @@ def compute_sector_daily_metrics(
     )
     cs_base = cs_base.filter(
         ~pl.col("bar_state").is_in(["PRE_LISTING", "POST_DELISTING"])
+        & ~pl.col("ts_code").str.ends_with(".BJ")
     )
+    if "is_bj" in cs_base.columns:
+        cs_base = cs_base.filter(pl.col("is_bj").fill_null(False) == False)  # noqa: E712
+    if "is_research_universe" in cs_base.columns:
+        cs_base = cs_base.filter(pl.col("is_research_universe") == True)  # noqa: E712
     if cs_base.is_empty():
         return create_empty_polars_df("sector_daily_metrics")
 
@@ -1176,7 +1190,17 @@ def compute_sector_daily_metrics(
         )
 
     res_df = sw_pit_result.resolved_df
-    conflicts_df = sw_pit_result.conflicts_df
+    # R2-P0-03：仅保留属于正式研究总体在市集合的冲突行，防 .BJ 或非研究股冲突渗入 conflict_count / member_count
+    conflicts_df = (
+        sw_pit_result.conflicts_df.with_columns(
+            [
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("ts_code").cast(pl.String),
+            ]
+        ).join(pairs_df, on=["trade_date", "ts_code"], how="semi")
+        if not sw_pit_result.conflicts_df.is_empty()
+        else sw_pit_result.conflicts_df
+    )
     if res_df.height == cs_base.height:
         panel = cs_base.join(
             res_df.select(
@@ -1558,9 +1582,9 @@ def compute_sector_daily_metrics(
         out_pq_code[valid_pos] = prev_quad_mat[ri_v, ci_v]
         out_streak[valid_pos] = streak_mat[ri_v, ci_v]
         obs_v = q_obs_mat[ri_v, ci_v]
-        out_warmup_fb[valid_pos] = (
-            bench_ready_day[ci_v] & (obs_v > 0) & (obs_v < RRG_MIN_QUALIFIED_OBS_FULL)
-        )
+        # R2-P1-08：_compute_rrg_series_matrix_nb 已对 seg_k==1 校验 B(t)>0、对 seg_k>1 校验 B(t)>0 & B(t-1)>0；
+        # 凡 obs_v > 0 均已合法过基准校验，无需再要求全局 bench_ready_day[ci_v] 以免错杀分段首日/断段重起首日预热代位。
+        out_warmup_fb[valid_pos] = (obs_v > 0) & (obs_v < RRG_MIN_QUALIFIED_OBS_FULL)
 
         def _quad_expr(arr_q: np.ndarray, name: str) -> pl.Expr:
             qs = pl.Series(f"_{name}", arr_q, dtype=pl.Int8)

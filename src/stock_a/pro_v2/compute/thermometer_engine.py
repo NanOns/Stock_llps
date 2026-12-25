@@ -244,6 +244,7 @@ def _compute_daily_market_aggregates(
     day_basic_agg: dict[date, dict[str, Any]] = {}
     day_active_non_susp: dict[date, int] = {}
     mkt02_delta3_by_day: dict[date, float | None] = {}
+    mkt02_frac_by_day: dict[date, Fraction] = {}
     amr_med_by_day: dict[date, Fraction | None] = {}
     eligible_pairs_df: pl.DataFrame | None = None
     research_pairs_df: pl.DataFrame | None = None
@@ -386,7 +387,9 @@ def _compute_daily_market_aggregates(
                 td = rec["trade_date"]
                 cn = int(rec["common_n"] or 0)
                 if isinstance(td, date) and cn > 0:
-                    mkt02_delta3_by_day[td] = float(rec["pos_diff"]) / cn
+                    pos_diff = int(rec["pos_diff"])
+                    mkt02_delta3_by_day[td] = pos_diff / cn
+                    mkt02_frac_by_day[td] = Fraction(pos_diff, cn)
             del cs_pos, prev_view, m2_df
         del cs_f, cs_ru
 
@@ -437,7 +440,8 @@ def _compute_daily_market_aggregates(
             td = rec["trade_date"]
             mv = _safe_float(rec["med_amr"])
             if isinstance(td, date) and mv is not None:
-                amr_med_by_day[td] = Fraction(str(round(mv, 8)))
+                # R2-P2-16：保留原始精度转 Fraction，消除 round(mv, 8) 破坏 0.80/0.05 临界等号
+                amr_med_by_day[td] = Fraction(Decimal(str(mv)))
         del pf_f, amr_df
     eligible_pairs_df = None
 
@@ -659,6 +663,7 @@ def _compute_daily_market_aggregates(
             "max_streak": max_streak,
             "max_streak_is_lower_bound": max_streak_lb,
             "mkt02_breadth_delta3": mkt02_delta3,
+            "mkt02_breadth_delta3_frac": mkt02_frac_by_day.get(td),
             "participation_median": part_med,
             "pressure_axis": pressure_axis,
             "assessable_count": p_assess_cnt,
@@ -775,9 +780,13 @@ def compute_market_thermometer_series(
     for i, td in enumerate(ordered_dates):
         ag = mkt_agg[td]
         t_axis = alg26_trend_axes[i]
+        b_frac = ag.get("mkt02_breadth_delta3_frac")
         b_val = ag["mkt02_breadth_delta3"]
+        # R2-P2-16：优先使用零误差精确 Fraction(pos_diff, common_n)，消除 round(val, 8) 扭曲边界
         b_axis = classify_market_breadth(
-            Fraction(str(round(b_val, 8))) if b_val is not None else None
+            b_frac
+            if b_frac is not None
+            else (Fraction(Decimal(str(b_val))) if b_val is not None else None)
         )
         p_axis = classify_market_participation(ag["participation_median"])
         pr_axis = ag["pressure_axis"]

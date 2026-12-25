@@ -479,33 +479,35 @@ def _thermometer_pct250_numba(
     window: int,
     min_samples: int,
 ) -> np.ndarray:
-    """市场温度计 250 日分位（含当日、中秩公式 100 * (less + 0.5 * equal) / N，0–100）。"""
+    """市场温度计 250 官方会话窗分位（含当日、中秩 100 * (less + 0.5 * equal) / N，0–100）。
+
+    R2-P1-16：严格限定于当前官方会话窗 [max(0, i - window + 1), i] 内统计有限值，
+    严禁遇中间 NaN 缺口跨窗向前抓取超龄历史凑满 250 样本。
+    """
     n = values.shape[0]
     out = np.full(n, np.nan, dtype=np.float64)
     if n == 0 or window <= 0:
         return out
 
-    valid_buf = np.empty(n, dtype=np.float64)
-    valid_cnt = 0
-
     for i in range(n):
         cur = values[i]
         if not math.isfinite(cur):
             continue
-        valid_buf[valid_cnt] = cur
-        valid_cnt += 1
-        if valid_cnt < min_samples:
-            continue
-        start = valid_cnt - window if valid_cnt > window else 0
-        cnt = valid_cnt - start
+        start = i - window + 1 if i >= window else 0
+        cnt = 0
         less = 0
         equal = 0
-        for k in range(start, valid_cnt):
-            v = valid_buf[k]
+        for k in range(start, i + 1):
+            v = values[k]
+            if not math.isfinite(v):
+                continue
+            cnt += 1
             if v < cur:
                 less += 1
             elif v == cur:
                 equal += 1
+        if cnt < min_samples:
+            continue
         out[i] = 100.0 * (less + 0.5 * equal) / float(cnt)
     return out
 

@@ -362,8 +362,14 @@ def _compute_rolling_flow_df(
     mf_margin_df: pl.DataFrame,
     daily_df: pl.DataFrame,
     open_dates: list[date],
+    *,
+    target_keys_df: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """计算全量 (trade_date, ts_code) 的 5/20 官方会话滚动主力资金比（严格官方会话窗口）。"""
+    """计算全量 (trade_date, ts_code) 的 5/20 官方会话滚动主力资金比（严格官方会话窗口）。
+
+    R2-P1-14：按官方交易日历左连接资金流与成交额（禁止 mf inner join d_amt），
+    确保停牌或单日缺资金流时仍保留合法 4/5 与 16/20 滚动窗口，对齐 fund_flow_engine。
+    """
     empty = pl.DataFrame(
         schema={
             "trade_date": pl.Date,
@@ -372,7 +378,7 @@ def _compute_rolling_flow_df(
             "flow_20d_ratio": pl.Float64,
         }
     )
-    if mf_margin_df.is_empty() or daily_df.is_empty() or not open_dates:
+    if (mf_margin_df.is_empty() and daily_df.is_empty()) or not open_dates:
         return empty
     amt_col = "raw_amount" if "raw_amount" in daily_df.columns else "amount"
     if amt_col not in daily_df.columns:
@@ -410,10 +416,29 @@ def _compute_rolling_flow_df(
         )
         .filter(pl.col("_net").is_not_null() & pl.col("_net").is_finite())
         .unique(subset=["trade_date", "ts_code"], keep="last")
+        if not mf_margin_df.is_empty()
+        else pl.DataFrame(
+            schema={"trade_date": pl.Date, "ts_code": pl.String, "_net": pl.Float64}
+        )
     )
+    key_parts = [
+        d_amt.select(["trade_date", "ts_code"]),
+        mf.select(["trade_date", "ts_code"]),
+    ]
+    if target_keys_df is not None and not target_keys_df.is_empty():
+        key_parts.append(
+            target_keys_df.select(
+                [
+                    pl.col("trade_date").cast(pl.Date),
+                    pl.col("ts_code").cast(pl.String),
+                ]
+            )
+        )
+    all_keys = pl.concat(key_parts, how="vertical").unique()
     joined = (
-        mf.join(d_amt, on=["trade_date", "ts_code"], how="inner")
-        .join(cal_map, on="trade_date", how="inner")
+        all_keys.join(cal_map, on="trade_date", how="inner")
+        .join(mf, on=["trade_date", "ts_code"], how="left")
+        .join(d_amt, on=["trade_date", "ts_code"], how="left")
         .sort(["ts_code", "_sess_idx"])
     )
     if joined.is_empty():
@@ -435,8 +460,12 @@ def _compute_rolling_flow_df(
         np.asarray(starts, dtype=np.int64),
         np.asarray(ends, dtype=np.int64),
         np.ascontiguousarray(joined["_sess_idx"].to_numpy(), dtype=np.int32),
-        np.ascontiguousarray(joined["_net"].to_numpy(), dtype=np.float64),
-        np.ascontiguousarray(joined["_amt"].to_numpy(), dtype=np.float64),
+        np.ascontiguousarray(
+            joined["_net"].fill_null(float("nan")).to_numpy(), dtype=np.float64
+        ),
+        np.ascontiguousarray(
+            joined["_amt"].fill_null(float("nan")).to_numpy(), dtype=np.float64
+        ),
         int(SCORE_FLOW_5D_WINDOW),
         int(SCORE_FLOW_5D_MIN_VALID_DAYS),
         int(SCORE_FLOW_20D_WINDOW),
@@ -926,9 +955,12 @@ def materialize_m4_domain(
             top_inst_out, "symbol_details/top_list_inst"
         )
 
-    # 4. 大宗交易明细
+    # 4. 大宗交易明细（R2-P2-17：半连接 stock_basic 剔除可转债等非 A 股代码）
     block_full_df = build_block_trade_panel(
-        block_trade_df, daily_df, as_of_date=as_of_date
+        block_trade_df,
+        daily_df,
+        as_of_date=as_of_date,
+        stock_basic_df=stock_basic_df,
     )
     block_out = (
         block_full_df.filter(pl.col("trade_date").is_in(target_dates))
@@ -1214,6 +1246,7 @@ def _backfill_cross_section_m4_columns(
         mf_margin_df,
         daily_df,
         full_sse_open_dates if full_sse_open_dates else open_dates,
+        target_keys_df=cs.select(["trade_date", "ts_code"]).unique(),
     )
 
     if not mf_margin_df.is_empty():
@@ -1766,10 +1799,27 @@ def _backfill_cross_section_m4_columns(
             else:
                 sym_close_pit = {}
 
+            # R2-P2-15：解除 float_share 100 日硬卡，按近 90 日可见减持行最早 close_date 扩展下界并向前补足最近 1 条前值
+            sym_ht_rows = ht_by_sym.get(sym, [])
+            fs_lo = win_lo
+            ht_win_start = td - timedelta(days=89)
+            for hrow in sym_ht_rows:
+                h_ann = hrow.get("ann_date")
+                h_close = hrow.get("close_date")
+                if (
+                    isinstance(h_ann, date)
+                    and ht_win_start <= h_ann <= td
+                    and isinstance(h_close, date)
+                    and h_close < fs_lo
+                ):
+                    fs_lo = h_close
             f_pair = fs_sorted_by_sym.get(sym)
             if f_pair is not None:
                 f_ds, f_vs = f_pair
-                j_lo = bisect_left(f_ds, win_lo)
+                j_lo = bisect_left(f_ds, fs_lo)
+                if j_lo > 0:
+                    # 保留 fs_lo 之前紧邻的 1 条流通股本，防长停牌股精确当日缺行
+                    j_lo -= 1
                 j_hi = bisect_right(f_ds, td)
                 sym_fs_pit = {f_ds[k]: f_vs[k] for k in range(j_lo, j_hi)}
             else:
