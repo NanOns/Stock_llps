@@ -37,6 +37,7 @@ from stock_a.pro_v2.compute.thresholds import (
     INST_NET_BUY_LOOKBACK_SESSIONS,
     PLEDGE_MAX_AGE_DAYS,
     PLEDGE_RISK_RATIO_THRESHOLD,
+    REPURCHASE_COMPLETED_KEYWORDS as _REPURCHASE_COMPLETED_KEYWORDS,
     REPURCHASE_TERMINATED_KEYWORDS as _REPURCHASE_TERMINATED_KEYWORDS,
     REPURCHASE_WINDOW_DAYS,
 )
@@ -204,9 +205,11 @@ def evaluate_heavy_reduction(
             extra={"event_count": 0},
         )
 
-    # 防区间累计进展公告重复叠加，同时保留同日同区间多笔独立交易：
-    # 同一 (holder_name, in_de, begin_date)（若 begin_date 缺失则按 close_date）仅取最新 ann_date 的记录；
-    # 同一最新 ann_date 下不同 (close_date, change_vol, avg_price) 视为独立多笔并累加，仅对完全同键去重。
+    # P0-22 防区间累计进展公告与同日汇总+子区间明细重复叠加，同时保留同日同区间多笔独立交易：
+    # 1) 同一 (holder_name, in_de, begin_date)（若 begin_date 缺失则按 close_date）仅取最新 ann_date 的记录；
+    # 2) 同一最新 ann_date 下不同 (close_date, change_vol, avg_price) 视为独立多笔并累加，仅对完全同键去重；
+    # 3) 对同一 (holder_name, in_de) 执行区间包含去重：若存在宽区间汇总行 [b_a, c_a]（ann_date_a >= ann_date_b），
+    #    剔除被其严格包含的子区间明细行 [b_b, c_b] 或落入其中的单 close_date 明细行，防如 1.00% + 0.15% + 0.14% 重复累加。
     interval_groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     standalone_rows: list[dict[str, Any]] = []
     for row in in_win:
@@ -225,7 +228,7 @@ def evaluate_heavy_reduction(
         else:
             standalone_rows.append(row)
 
-    effective_rows: list[dict[str, Any]] = []
+    stage1_rows: list[dict[str, Any]] = []
     for g_rows in interval_groups.values():
         max_ann = max(r["ann_date"] for r in g_rows)
         seen_exact: set[tuple[Any, ...]] = set()
@@ -240,7 +243,77 @@ def evaluate_heavy_reduction(
             if exact_k in seen_exact:
                 continue
             seen_exact.add(exact_k)
-            effective_rows.append(r)
+            stage1_rows.append(r)
+
+    # 阶段 2：同 (holder_name, in_de) 宽区间汇总包含去重（P1-A：须校验宽区间量级 >= 子区间，防小汇总误吞大独立交易）
+    def _row_mag(r: dict[str, Any]) -> tuple[float | None, float | None]:
+        v = _safe_float(r.get("change_vol"))
+        rt = _safe_float(r.get("change_ratio"))
+        return (
+            abs(v) if v is not None else None,
+            abs(rt) if rt is not None else None,
+        )
+
+    def _span_covers_magnitude(
+        span_vol: float | None,
+        span_ratio: float | None,
+        sub_vol: float | None,
+        sub_ratio: float | None,
+    ) -> bool:
+        if span_vol is not None and sub_vol is not None:
+            return span_vol + 1e-9 >= sub_vol
+        if span_ratio is not None and sub_ratio is not None:
+            return span_ratio + 1e-12 >= sub_ratio
+        # 缺乏可比量级时保守不吞并，避免小额/未知量级汇总误删大额独立交易
+        return False
+
+    by_holder_dir: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in stage1_rows:
+        h_name = str(r.get("holder_name") or "").strip()
+        in_de = str(r.get("in_de") or "").strip().upper()
+        by_holder_dir.setdefault((h_name, in_de), []).append(r)
+
+    effective_rows: list[dict[str, Any]] = []
+    for grp in by_holder_dir.values():
+        # 收集所有具备有效闭区间 [b, c] (b <= c) 的宽区间候选及其量级
+        spans: list[tuple[date, date, date, float | None, float | None]] = []
+        for r in grp:
+            b_d = r.get("begin_date") if isinstance(r.get("begin_date"), date) else None
+            c_d = r.get("close_date") if isinstance(r.get("close_date"), date) else None
+            if b_d is not None and c_d is not None and b_d <= c_d:
+                sv, sr = _row_mag(r)
+                spans.append((b_d, c_d, r["ann_date"], sv, sr))
+
+        for r in grp:
+            b_d = r.get("begin_date") if isinstance(r.get("begin_date"), date) else None
+            c_d = r.get("close_date") if isinstance(r.get("close_date"), date) else None
+            r_ann: date = r["ann_date"]
+            rv, rr = _row_mag(r)
+            dominated = False
+            if b_d is not None and c_d is not None and b_d <= c_d:
+                for sb, sc, s_ann, sv, sr in spans:
+                    if (
+                        s_ann >= r_ann
+                        and sb <= b_d
+                        and c_d <= sc
+                        and (sb, sc) != (b_d, c_d)
+                        and _span_covers_magnitude(sv, sr, rv, rr)
+                    ):
+                        dominated = True
+                        break
+            elif b_d is None and c_d is not None:
+                for sb, sc, s_ann, sv, sr in spans:
+                    if (
+                        s_ann >= r_ann
+                        and sb <= c_d <= sc
+                        and sb < sc
+                        and _span_covers_magnitude(sv, sr, rv, rr)
+                    ):
+                        dominated = True
+                        break
+            if not dominated:
+                effective_rows.append(r)
+
     effective_rows.extend(standalone_rows)
     fs_map = float_share_by_date or {}
 
@@ -549,9 +622,14 @@ def evaluate_active_repurchase(
             reason="无回购公告记录",
         )
 
-    # 按方案归组：有显式 plan_id 的记录按 ("PID", plan_id) 独立分组；
-    # 无 plan_id 的记录按 ("NO_PID", end_date or "DEFAULT_PLAN") 分组，且同股无 plan_id 的终止/撤销公告
-    # 按时间序覆盖早于它的所有无 plan_id 未结方案，绝不受同股其他有 plan_id 方案的干扰而复活旧阶段。
+    # P2-13 按方案归组（严格区分 Tushare 统计截止日 end_date <= ann_date 与远期计划到期日 end_date > ann_date）：
+    # - 有显式 plan_id 按 ("PID", plan_id) 独立分组；
+    # - 无 plan_id 时：若带有远期计划到期日（end_date > ann_date），按 ("NO_PID_EXP", end_date) 独立分组；
+    #   其余无 plan_id 且 end_date is None 或 end_date <= ann_date（Tushare 真实进展统计截止日语义）归入同股演进流
+    #   ("NO_PID_STREAM", "DEFAULT")，确保同方案「实施(end=t1) -> 完成/终止(end=t2)」自然推进而不复活旧进展；
+    # - 仅当终止/撤销公告本身既无 plan_id 又无 end_date（真正无归属孤立终止）时才记入 orphan_terminations，
+    #   带明确 end_date 的终止公告绝不跨方案误杀带有其他明确远期到期日的有效回购方案；
+    # - 显式区分「已完成（完成/实施完毕/已实施）」与「进行中有效回购」，已完成方案不再混标 HIT。
     plans: dict[tuple[str, Any], list[dict[str, Any]]] = {}
     orphan_terminations: list[date] = []
     for row in visible:
@@ -560,43 +638,52 @@ def evaluate_active_repurchase(
             plans.setdefault(("PID", pid), []).append(row)
         else:
             proc_s = str(row.get("proc") or "").strip()
+            end_d = row.get("end_date")
+            ann_d = row["ann_date"]
             is_term_row = any(k in proc_s for k in _REPURCHASE_TERMINATED_KEYWORDS)
-            if is_term_row:
-                orphan_terminations.append(row["ann_date"])
-            plan_key = ("NO_PID", row.get("end_date") or "DEFAULT_PLAN")
+            if is_term_row and end_d is None:
+                orphan_terminations.append(ann_d)
+            if isinstance(end_d, date) and end_d > ann_d:
+                plan_key: tuple[str, Any] = ("NO_PID_EXP", end_d)
+            else:
+                plan_key = ("NO_PID_STREAM", "DEFAULT")
             plans.setdefault(plan_key, []).append(row)
 
     latest_orphan_term = max(orphan_terminations) if orphan_terminations else None
     window_start = as_of_date - timedelta(days=REPURCHASE_WINDOW_DAYS - 1)
     active_plans: list[dict[str, Any]] = []
+    completed_plans: list[dict[str, Any]] = []
     for (key_kind, _), p_rows in plans.items():
-        # 按 ann_date 升序演进，同日若有终止关键词则终止优先防复活
-        p_rows_sorted = sorted(
-            p_rows,
-            key=lambda x: (
-                x["ann_date"],
-                1
-                if any(
-                    k in str(x.get("proc") or "")
-                    for k in _REPURCHASE_TERMINATED_KEYWORDS
-                )
-                else 0,
-            ),
-        )
+        # 按 ann_date 升序演进，同日若有终止关键词优先(2)，其次已完成(1)，再其余阶段(0)
+        def _stage_rank(r: dict[str, Any]) -> tuple[date, int]:
+            ps = str(r.get("proc") or "").strip()
+            if any(k in ps for k in _REPURCHASE_TERMINATED_KEYWORDS):
+                pr = 2
+            elif any(k in ps for k in _REPURCHASE_COMPLETED_KEYWORDS):
+                pr = 1
+            else:
+                pr = 0
+            return (r["ann_date"], pr)
+
+        p_rows_sorted = sorted(p_rows, key=_stage_rank)
         latest_stage = p_rows_sorted[-1]
         proc = str(latest_stage.get("proc") or "").strip()
         is_terminated = any(k in proc for k in _REPURCHASE_TERMINATED_KEYWORDS)
         if is_terminated:
             continue
-        # 无显式 plan_id 的方案组：若同日或更晚披露了无 plan_id 的终止/停止实施公告，视为该前置方案已被终止，绝不复活
+        # 仅真正无归属（无 plan_id 且无 end_date）的孤立终止行才覆盖同日或更早的无 plan_id 方案
         if (
-            key_kind == "NO_PID"
+            key_kind in ("NO_PID_STREAM", "NO_PID_EXP")
             and latest_orphan_term is not None
             and latest_orphan_term >= latest_stage["ann_date"]
         ):
             continue
+        is_completed = any(k in proc for k in _REPURCHASE_COMPLETED_KEYWORDS)
         if window_start <= latest_stage["ann_date"] <= as_of_date:
-            active_plans.append(latest_stage)
+            if is_completed:
+                completed_plans.append(latest_stage)
+            else:
+                active_plans.append(latest_stage)
 
     if active_plans:
         latest_act = max(active_plans, key=lambda x: x["ann_date"])
@@ -613,6 +700,23 @@ def evaluate_active_repurchase(
                 "high_limit_price": _safe_float(latest_act.get("high_limit")),
                 "low_limit_price": _safe_float(latest_act.get("low_limit")),
                 "active_plan_count": len(active_plans),
+                "completed_plan_count": len(completed_plans),
+            },
+        )
+    if completed_plans:
+        latest_done = max(completed_plans, key=lambda x: x["ann_date"])
+        return _light_entry(
+            key="active_repurchase",
+            label="近90日有效回购",
+            status="CLEAR",
+            value=_safe_float(latest_done.get("amount")),
+            evidence_date=latest_done["ann_date"],
+            reason=f"近90自然日回购方案已处于「{latest_done.get('proc') or '完成'}」完结态（非进行中）",
+            extra={
+                "proc": latest_done.get("proc"),
+                "actual_amount_yuan": _safe_float(latest_done.get("amount")),
+                "active_plan_count": 0,
+                "completed_plan_count": len(completed_plans),
             },
         )
     return _light_entry(
@@ -620,7 +724,7 @@ def evaluate_active_repurchase(
         label="近90日有效回购",
         status="CLEAR",
         evidence_date=as_of_date,
-        reason="近90自然日无处于有效阶段的回购方案",
+        reason="近90自然日无处于进行中有效阶段的回购方案",
     )
 
 

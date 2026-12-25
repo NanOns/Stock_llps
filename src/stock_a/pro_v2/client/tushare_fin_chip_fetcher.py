@@ -27,6 +27,14 @@ from stock_a.pro_v2.lake.schemas import (
 
 NUM_HASH_BUCKETS = 16
 
+# P0-22：Tushare stk_holdertrade 默认仅返回 11 列（不含 begin_date/close_date），
+# 必须显式传 fields 才能拉回交易起止日期以支撑区间进展公告去重。
+STK_HOLDERTRADE_FIELDS: str = (
+    "ts_code,ann_date,holder_name,holder_type,in_de,change_vol,"
+    "change_ratio,after_share,after_ratio,avg_price,total_share,"
+    "begin_date,close_date"
+)
+
 FUNDAMENTAL_RAW_DOMAINS: dict[str, str] = {
     "income": "fundamentals/income",
     "balancesheet": "fundamentals/balancesheet",
@@ -392,12 +400,16 @@ class TushareFinChipFetcher:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> pl.DataFrame:
-        """拉取重要股东增减持（change_ratio/after_ratio->小数，缺失列强转 Float64）。"""
+        """拉取重要股东增减持（显式请求 begin_date/close_date，change_ratio/after_ratio->小数，缺失列强转 Float64）。"""
         s_dt = start_date or self.config.regime_calendar.market_daily_start
         e_dt = end_date or today_shanghai()
         extra = {"ts_code": normalize_ts_code(ts_code)} if ts_code is not None else None
         df = self.client.query_date_range_safe(
-            "stk_holdertrade", s_dt, e_dt, extra_params=extra
+            "stk_holdertrade",
+            s_dt,
+            e_dt,
+            fields=STK_HOLDERTRADE_FIELDS,
+            extra_params=extra,
         )
         if df.is_empty():
             return df
@@ -532,6 +544,7 @@ __all__ = [
     "CHIP_RAW_DOMAINS",
     "FUNDAMENTAL_RAW_DOMAINS",
     "NUM_HASH_BUCKETS",
+    "STK_HOLDERTRADE_FIELDS",
     "TushareFinChipFetcher",
     "bucket_dir_name",
     "bucket_for_ts_code",

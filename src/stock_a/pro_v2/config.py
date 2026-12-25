@@ -497,6 +497,23 @@ def get_default_regime_calendar() -> RegimeCalendarContract:
 
 
 @lru_cache(maxsize=1)
+def get_primary_market_index_code() -> str:
+    """从官方市场参考指数合同读取唯一 PRIMARY_MARKET 趋势主轴基准代码（零硬编码代码）。"""
+    runtime_cfg = _load_runtime_defaults_json()
+    config_root = Path(runtime_cfg["paths"]["configuration_root"]).resolve(strict=True)
+    idx_contract = _load_market_reference_indices_json(config_root)
+    for item in idx_contract.get("indices", []):
+        if item.get("enabled", True) and item.get("role") == "PRIMARY_MARKET":
+            code = str(item.get("ts_code") or "").strip()
+            if code:
+                return code
+    raise ProV2ConfigError(
+        "PRO_V2_PRIMARY_INDEX_CONTRACT_MISSING",
+        "market-reference-indices.json 缺少启用的 PRIMARY_MARKET 指数定义",
+    )
+
+
+@lru_cache(maxsize=1)
 def get_style_scissor_index_codes() -> tuple[str, str]:
     """从官方市场参考指数合同读取大盘/小盘风格剪刀差指数对 (HS300, CSI1000)。"""
     runtime_cfg = _load_runtime_defaults_json()

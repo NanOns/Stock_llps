@@ -36,13 +36,21 @@ REPURCHASE_TERMINATED_KEYWORDS: tuple[str, ...] = (
     "撤回",
     "失败",
 )
+REPURCHASE_COMPLETED_KEYWORDS: tuple[str, ...] = (
+    "完成",
+    "实施完毕",
+    "已实施",
+)
 
-# ---------- 市场温度计与四轴环境阈值 ----------
-THERMOMETER_TREND_STRONG: float = 0.02
-THERMOMETER_TREND_WEAK: float = -0.02
+# ---------- 市场温度计与 ALG-26 四轴环境冻结阈值 ----------
+THERMOMETER_PRESSURE_HIGH_NUM: int = 5
+THERMOMETER_PRESSURE_HIGH_DEN: int = 100  # >= 0.05
+THERMOMETER_PRESSURE_ELEVATED_NUM: int = 1
+THERMOMETER_PRESSURE_ELEVATED_DEN: int = 100  # >= 0.01
+THERMOMETER_PRESSURE_MIN_COVERAGE_NUM: int = 4
+THERMOMETER_PRESSURE_MIN_COVERAGE_DEN: int = 5  # >= 0.80
 THERMOMETER_PRESSURE_HIGH: float = 0.05
 THERMOMETER_PRESSURE_ELEVATED: float = 0.01
-THERMOMETER_HEAVY_DROP_PCT: float = -0.07
 
 # ---------- Core / Profile 基础初筛与价格损伤阈值 ----------
 CORE_PRICE_DAMAGE_ATR_MULT: float = 0.5

@@ -38,15 +38,27 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             raise LakeUninitializedError("当前快照暂无交易日数据")
 
         if tab_name == "fund":
-            # P1-08：加载截至 eff_date 的官方交易日历，用于资金滚动窗口按会话对齐与两融严格相邻差分
+            # P1-08：加载截至 eff_date 的 SSE 官方交易日历，用于资金滚动窗口按会话对齐与两融严格相邻差分
             official_sessions: list[date] = []
             if leased.has_table("dims/trade_cal"):
                 cal_src = leased.read_parquet_sql("dims/trade_cal")
+                cal_cols = {
+                    str(c[0])
+                    for c in leased.cursor.execute(
+                        f"DESCRIBE SELECT * FROM {cal_src}"
+                    ).fetchall()
+                }
+                exch_filter = (
+                    "AND UPPER(COALESCE(CAST(exchange AS VARCHAR), 'SSE')) = 'SSE'"
+                    if "exchange" in cal_cols
+                    else ""
+                )
                 cal_rows = leased.cursor.execute(
                     f"""
                     SELECT DISTINCT CAST(trade_date AS DATE) AS td
                     FROM {cal_src}
-                    WHERE is_open = 1 AND CAST(trade_date AS DATE) <= ?
+                    WHERE is_open = 1 {exch_filter}
+                      AND CAST(trade_date AS DATE) <= ?
                     ORDER BY td ASC
                     """,
                     [eff_date],
@@ -57,12 +69,26 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             mf_rows: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/moneyflow_margin"):
                 mf_src = leased.read_parquet_sql("symbol_details/moneyflow_margin")
-                cs_join = ""
-                amt_sel = "NULL::DOUBLE"
+                joins: list[str] = []
+                amt_parts: list[str] = []
                 if leased.has_table("daily_cross_section"):
                     cs_src = leased.read_parquet_sql("daily_cross_section")
-                    cs_join = f"LEFT JOIN {cs_src} cs ON cs.ts_code = m.ts_code AND cs.trade_date = m.trade_date"
-                    amt_sel = "cs.raw_amount"
+                    joins.append(
+                        f"LEFT JOIN {cs_src} cs ON cs.ts_code = m.ts_code AND cs.trade_date = m.trade_date"
+                    )
+                    amt_parts.append("cs.raw_amount")
+                if leased.has_table("price_features_by_sym"):
+                    pf_src = leased.read_parquet_sql("price_features_by_sym")
+                    joins.append(
+                        f"LEFT JOIN {pf_src} pf ON pf.ts_code = m.ts_code AND pf.trade_date = m.trade_date"
+                    )
+                    amt_parts.append("pf.raw_amount")
+                amt_sel = (
+                    f"COALESCE({', '.join(amt_parts)})"
+                    if len(amt_parts) > 1
+                    else (amt_parts[0] if amt_parts else "NULL::DOUBLE")
+                )
+                cs_join = "\n                    ".join(joins)
                 # 预热行数至少取 max(limit, 25)，确保 limit=1 时 5/10/20 日滚动汇总仍基于完整官方窗
                 query_limit = max(limit, 25)
                 raw_rows = leased.cursor.execute(
@@ -347,24 +373,42 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             fc_rows: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/forecast_express"):
                 fe_src = leased.read_parquet_sql("symbol_details/forecast_express")
-                for er in leased.cursor.execute(
+                # P0-20：按请求日 eff_date 动态裁决每个 (source_kind, end_date) 的最新修订版，
+                # 并按 eff_date 可见的快报动态计算 is_preferred_for_summary（严禁直接读落盘静态值导致未来快报泄露）
+                fe_raw_rows = leased.cursor.execute(
                     f"""
                     SELECT source_kind, end_date, pit_ann_date, forecast_type,
                            p_change_min, p_change_max, revenue, n_income,
                            prior_net_profit, recomputed_yoy, is_turnaround,
-                           is_high_growth, basis_status, is_preferred_for_summary,
-                           dedu_status
+                           is_high_growth, basis_status, dedu_status
                     FROM {fe_src}
                     WHERE ts_code = ? AND pit_ann_date <= ?
-                    ORDER BY pit_ann_date DESC, end_date DESC
-                    LIMIT 20
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY source_kind, end_date
+                        ORDER BY pit_ann_date DESC
+                    ) = 1
+                    ORDER BY pit_ann_date DESC,
+                             CASE WHEN source_kind = 'EXPRESS' THEN 0 ELSE 1 END ASC,
+                             end_date DESC
+                    LIMIT 40
                     """,
                     [ts_code, eff_date],
-                ).fetchall():
+                ).fetchall()
+                visible_express_ends = {
+                    er[1] for er in fe_raw_rows if str(er[0] or "") == "EXPRESS"
+                }
+                for er in fe_raw_rows[:20]:
+                    src_kind = str(er[0] or "")
+                    end_d = er[1]
+                    is_pref = (
+                        True
+                        if src_kind == "EXPRESS"
+                        else (end_d not in visible_express_ends)
+                    )
                     fc_rows.append(
                         {
-                            "source_kind": er[0],
-                            "end_date": er[1].isoformat() if er[1] else None,
+                            "source_kind": src_kind,
+                            "end_date": end_d.isoformat() if end_d else None,
                             "pit_ann_date": er[2].isoformat() if er[2] else None,
                             "forecast_type": er[3],
                             "p_change_min": _clean_num(er[4]),
@@ -378,27 +422,29 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                             if er[11] is not None
                             else False,
                             "basis_status": er[12],
-                            "is_preferred_for_summary": bool(er[13])
-                            if er[13] is not None
-                            else False,
-                            "dedu_status": er[14],
+                            "is_preferred_for_summary": is_pref,
+                            "dedu_status": er[13],
                         }
                     )
 
             div_rows: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/dividend"):
                 dv_src = leased.read_parquet_sql("symbol_details/dividend")
+                # P0-20 + P2-14：实施行严禁缺 imp_ann_date 时回退 ann_date；全历史读出后交 filter_pit_dividends 按 eff_date 动态裁决与脱敏
                 raw_div = leased.cursor.execute(
                     f"""
                     SELECT ts_code, end_date, ann_date, imp_ann_date, ex_date, div_proc, stk_div, cash_div_tax
                     FROM {dv_src}
                     WHERE ts_code = ?
                       AND (
-                          (COALESCE(div_proc, '') = '实施' AND COALESCE(imp_ann_date, ann_date) <= ?)
+                          (COALESCE(div_proc, '') = '实施' AND (
+                              (imp_ann_date IS NOT NULL AND imp_ann_date <= ?)
+                              OR (imp_ann_date IS NULL AND ex_date IS NOT NULL AND ex_date <= ?)
+                          ))
                           OR (COALESCE(div_proc, '') <> '实施' AND ann_date <= ?)
                       )
                     """,
-                    [ts_code, eff_date, eff_date],
+                    [ts_code, eff_date, eff_date, eff_date],
                 ).fetchall()
                 if raw_div:
                     import polars as pl
@@ -510,9 +556,19 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         ht_rows: list[dict[str, Any]] = []
         if leased.has_table("symbol_details/holdertrade"):
             ht_src = leased.read_parquet_sql("symbol_details/holdertrade")
+            ht_cols = {
+                str(c[0])
+                for c in leased.cursor.execute(
+                    f"DESCRIBE SELECT * FROM {ht_src}"
+                ).fetchall()
+            }
+            b_expr = "begin_date" if "begin_date" in ht_cols else "NULL::DATE"
+            c_expr = "close_date" if "close_date" in ht_cols else "NULL::DATE"
+            p_expr = "avg_price" if "avg_price" in ht_cols else "NULL::DOUBLE"
             for r in leased.cursor.execute(
                 f"""
-                SELECT ann_date, holder_name, holder_type, in_de, change_vol, change_ratio, total_share
+                SELECT ann_date, holder_name, holder_type, in_de, change_vol, change_ratio, total_share,
+                       {b_expr} AS begin_date, {c_expr} AS close_date, {p_expr} AS avg_price
                 FROM {ht_src}
                 WHERE ts_code = ? AND ann_date <= ?
                 ORDER BY ann_date DESC
@@ -529,6 +585,9 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         "change_vol": _clean_num(r[4]),
                         "change_ratio": _clean_num(r[5]),
                         "total_share": _clean_num(r[6]),
+                        "begin_date": r[7].isoformat() if r[7] else None,
+                        "close_date": r[8].isoformat() if r[8] else None,
+                        "avg_price": _clean_num(r[9]),
                     }
                 )
 

@@ -25,9 +25,9 @@ from stock_a.pro_v2.compute.chips_lights_engine import (
     evaluate_symbol_five_lights_and_three_positives,
 )
 from stock_a.pro_v2.compute.financial_pit_engine import (
-    build_forecast_express_panel,
+    build_dividend_history_projection,
+    build_forecast_express_history_panel,
     build_fundamentals_pit_table,
-    filter_pit_dividends,
     select_pit_statement_periods,
 )
 from stock_a.pro_v2.compute.fund_flow_engine import (
@@ -36,7 +36,27 @@ from stock_a.pro_v2.compute.fund_flow_engine import (
     compute_moneyflow_and_margin_panel,
 )
 from stock_a.pro_v2.compute.thermometer_engine import compute_market_thermometer_series
+from stock_a.pro_v2.compute.thresholds import (
+    BLOCK_DISCOUNT_WINDOW_DAYS,
+    HEAVY_REDUCTION_WINDOW_DAYS,
+    PLEDGE_MAX_AGE_DAYS,
+    REPURCHASE_WINDOW_DAYS,
+)
 from stock_a.pro_v2.lake.schemas import create_empty_polars_df, sanitize_df
+
+# 全历史物化 M4 详情表清单（全市场日更下允许受控整表替换，彻底消除上游撤回幽灵）
+M4_FULL_HISTORY_DETAIL_TABLES: tuple[str, ...] = (
+    "symbol_details/fundamentals_pit",
+    "symbol_details/dividend",
+    "symbol_details/forecast_express",
+    "symbol_details/holdernumber",
+    "symbol_details/holdertrade",
+    "symbol_details/pledge",
+    "symbol_details/repurchase",
+    "symbol_details/top10",
+)
+
+_HK_EXCHANGE_CODES: frozenset[str] = frozenset({"HKEX", "XHKG", "HK"})
 
 
 def read_raw_domain(
@@ -123,31 +143,226 @@ def _group_rows_by_ts_code(df: pl.DataFrame | None) -> dict[str, list[dict[str, 
 def _build_dividend_projection(
     dividend_df: pl.DataFrame | None, *, as_of_date: date
 ) -> pl.DataFrame:
-    pit_rows = filter_pit_dividends(dividend_df, as_of_date=as_of_date)
-    if not pit_rows:
-        return create_empty_polars_df("symbol_details/dividend")
-    norm: list[dict[str, Any]] = []
-    for r in pit_rows:
-        eff_ann = r.get("ann_date") or r.get("imp_ann_date")
-        if eff_ann is None or r.get("end_date") is None or not r.get("ts_code"):
-            continue
-        norm.append(
-            {
-                "ts_code": r.get("ts_code"),
-                "end_date": r.get("end_date"),
-                "ann_date": eff_ann,
-                "imp_ann_date": r.get("imp_ann_date"),
-                "ex_date": r.get("ex_date"),
-                "div_proc": r.get("div_proc"),
-                "stk_div": r.get("stk_div"),
-                "cash_div_tax": r.get("cash_div_tax"),
-            }
-        )
-    if not norm:
+    """保留全历史分阶段分红事件投影（P0-20 严禁在物化期按最终日压平删旧预案）。"""
+    hist_rows = build_dividend_history_projection(dividend_df, as_of_date=as_of_date)
+    if not hist_rows:
         return create_empty_polars_df("symbol_details/dividend")
     return sanitize_df(
-        pl.DataFrame(norm, infer_schema_length=None), "symbol_details/dividend"
+        pl.DataFrame(hist_rows, infer_schema_length=None), "symbol_details/dividend"
     )
+
+
+def _resolve_hk_closed_dates(
+    raw_root: Path,
+    trade_cal_df: pl.DataFrame | None,
+    explicit_hk_closed_dates: set[date] | None = None,
+) -> set[date]:
+    """合并显式传入、trade_cal 港交所记录与可选 raw/hk_trade_cal.parquet 提取港股休市日（P0-23）。"""
+    closed: set[date] = set(explicit_hk_closed_dates or ())
+
+    def _collect_from_cal(df: pl.DataFrame | None, *, require_hk_exch: bool) -> None:
+        if df is None or df.is_empty() or "trade_date" not in df.columns:
+            return
+        if "is_open" not in df.columns:
+            return
+        sub = df
+        if require_hk_exch:
+            if "exchange" not in sub.columns:
+                return
+            sub = sub.filter(
+                pl.col("exchange")
+                .cast(pl.String, strict=False)
+                .str.to_uppercase()
+                .is_in(list(_HK_EXCHANGE_CODES))
+            )
+        if sub.is_empty():
+            return
+        sub = sub.filter(pl.col("is_open") == 0)
+        for d in sub["trade_date"].drop_nulls().to_list():
+            if isinstance(d, date):
+                closed.add(d)
+
+    _collect_from_cal(trade_cal_df, require_hk_exch=True)
+    hk_cal_path = raw_root / "hk_trade_cal.parquet"
+    if hk_cal_path.is_file():
+        try:
+            hk_df = pl.read_parquet(hk_cal_path)
+            _collect_from_cal(hk_df, require_hk_exch=False)
+        except Exception:
+            pass
+    return closed
+
+
+def _extract_sse_calendar(
+    trade_cal_df: pl.DataFrame | None,
+    *,
+    as_of_date: date,
+) -> tuple[list[date], date | None]:
+    """提取未经 warmup_start 截断的完整 SSE 官方开市日与日历最早覆盖日（P0-21）。"""
+    if (
+        trade_cal_df is None
+        or trade_cal_df.is_empty()
+        or "trade_date" not in trade_cal_df.columns
+    ):
+        return [], None
+    cal_sse = trade_cal_df
+    if "exchange" in cal_sse.columns:
+        cal_sse = cal_sse.filter(
+            pl.col("exchange").is_null()
+            | (
+                pl.col("exchange").cast(pl.String, strict=False).str.to_uppercase()
+                == "SSE"
+            )
+        )
+    if cal_sse.is_empty():
+        return [], None
+    min_d = cal_sse["trade_date"].min()
+    cal_min_date = min_d if isinstance(min_d, date) else None
+    open_list = (
+        cal_sse.filter((pl.col("is_open") == 1) & (pl.col("trade_date") <= as_of_date))
+        .select("trade_date")
+        .unique()
+        .sort("trade_date")["trade_date"]
+        .to_list()
+    )
+    return [d for d in open_list if isinstance(d, date)], cal_min_date
+
+
+def _is_calendar_window_fully_ready(
+    td: date,
+    window_days: int,
+    full_sse_open_dates: list[date],
+    sse_cal_min_date: date | None,
+    ready_dates: set[date],
+    *,
+    check_leading_weekend: bool = False,
+) -> bool:
+    """按真实自然日窗口 [td-(window_days-1), td] 核验全窗官方交易日是否 100% 就绪（P0-21）。
+
+    - 若官方日历本身截断在窗口起点之后（sse_cal_min_date > win_start），无法证明前置无交易日，一律返回 False；
+    - 对于 W4 公告类源（check_leading_weekend=True），若窗口首日落在周末/节假日，须同时核验紧邻其前的
+      上一个官方交易日已就绪（或已有落在 [win_start, win_open[0]) 的就绪记录），防初始化首日漏扫前置周末。
+    """
+    win_start = td - timedelta(days=window_days - 1)
+    if sse_cal_min_date is None or sse_cal_min_date > win_start:
+        return False
+    i_lo = bisect_left(full_sse_open_dates, win_start)
+    i_hi = bisect_right(full_sse_open_dates, td)
+    win_open = full_sse_open_dates[i_lo:i_hi]
+    if not win_open:
+        return False
+    if not all(d in ready_dates for d in win_open):
+        return False
+    if check_leading_weekend and win_open[0] > win_start:
+        has_in_gap = any(win_start <= d < win_open[0] for d in ready_dates)
+        if not has_in_gap:
+            if i_lo <= 0:
+                return False
+            prev_open = full_sse_open_dates[i_lo - 1]
+            if prev_open not in ready_dates:
+                return False
+    return True
+
+
+def backfill_sector_daily_metrics_m4(
+    sector_metrics_df: pl.DataFrame,
+    cross_section_df: pl.DataFrame,
+) -> pl.DataFrame:
+    """用回填完 M4 资金流与估值分位的正式研究池日截面，纯 Polars 列式回填 sector_daily_metrics（P0-29）。
+
+    - moneyflow_net_yuan：按 (trade_date, sector_level, sector_code) 汇总当日正式研究池有效成员的主力净流入额，
+      若该板块当日全成员均无资金流数据则诚实保持 None（严禁无证补 0）；
+    - median_pe_ttm_pct5y：若上游已有非空值则保留，若为空且当日成员存在非空 pe_ttm_pct5y 则按中位数回填。
+    """
+    if sector_metrics_df.is_empty() or cross_section_df.is_empty():
+        return sector_metrics_df
+
+    cs = cross_section_df.with_columns(pl.col("ts_code").cast(pl.String))
+    if "is_research_universe" in cs.columns:
+        cs = cs.filter(pl.col("is_research_universe") == True)  # noqa: E712
+    else:
+        cs = cs.filter(~pl.col("ts_code").str.ends_with(".BJ"))
+    if "is_bj" in cs.columns:
+        cs = cs.filter(pl.col("is_bj").fill_null(False) == False)  # noqa: E712
+    if cs.is_empty():
+        return sector_metrics_df
+
+    has_mf = "moneyflow_net_yuan" in cs.columns
+    has_pe = "pe_ttm_pct5y" in cs.columns
+    if not has_mf and not has_pe:
+        return sector_metrics_df
+
+    level_frames: list[pl.DataFrame] = []
+    for lvl, col_name in (
+        ("L1", "sw_l1_code"),
+        ("L2", "sw_l2_code"),
+        ("L3", "sw_l3_code"),
+    ):
+        if col_name not in cs.columns:
+            continue
+        sub = cs.filter(
+            pl.col(col_name).is_not_null()
+            & (pl.col(col_name).cast(pl.String).str.strip_chars() != "")
+        )
+        if sub.is_empty():
+            continue
+        aggs: list[pl.Expr] = []
+        if has_mf:
+            mf_expr = pl.col("moneyflow_net_yuan").cast(pl.Float64, strict=False)
+            aggs.append(
+                pl.when(mf_expr.is_finite().sum() > 0)
+                .then(pl.when(mf_expr.is_finite()).then(mf_expr).otherwise(None).sum())
+                .otherwise(None)
+                .alias("_bf_mf_net")
+            )
+        else:
+            aggs.append(pl.lit(None, dtype=pl.Float64).alias("_bf_mf_net"))
+        if has_pe:
+            pe_expr = pl.col("pe_ttm_pct5y").cast(pl.Float64, strict=False)
+            aggs.append(
+                pl.when(pe_expr.is_finite().sum() > 0)
+                .then(
+                    pl.when(pe_expr.is_finite()).then(pe_expr).otherwise(None).median()
+                )
+                .otherwise(None)
+                .alias("_bf_med_pe")
+            )
+        else:
+            aggs.append(pl.lit(None, dtype=pl.Float64).alias("_bf_med_pe"))
+
+        grp = (
+            sub.with_columns(
+                pl.col(col_name).cast(pl.String).str.strip_chars().alias("_sec_code")
+            )
+            .group_by(["trade_date", "_sec_code"])
+            .agg(aggs)
+            .with_columns(pl.lit(lvl, dtype=pl.String).alias("_sec_lvl"))
+        )
+        level_frames.append(grp)
+
+    if not level_frames:
+        return sector_metrics_df
+
+    agg_all = pl.concat(level_frames, how="vertical")
+    out = (
+        sector_metrics_df.with_columns(
+            pl.col("sector_level").cast(pl.String).alias("_sec_lvl"),
+            pl.col("sector_code").cast(pl.String).alias("_sec_code"),
+        )
+        .join(agg_all, on=["trade_date", "_sec_lvl", "_sec_code"], how="left")
+        .with_columns(
+            [
+                pl.coalesce(["_bf_mf_net", "moneyflow_net_yuan"]).alias(
+                    "moneyflow_net_yuan"
+                ),
+                pl.coalesce(["median_pe_ttm_pct5y", "_bf_med_pe"]).alias(
+                    "median_pe_ttm_pct5y"
+                ),
+            ]
+        )
+        .drop(["_sec_lvl", "_sec_code", "_bf_mf_net", "_bf_med_pe"])
+    )
+    return sanitize_df(out, "sector_daily_metrics")
 
 
 def _build_simple_detail_projection(
@@ -164,6 +379,9 @@ def _build_simple_detail_projection(
         df = df.filter(
             pl.col(date_col).is_not_null() & (pl.col(date_col) <= as_of_date)
         )
+    if table_name == "symbol_details/top10" and "end_date" in df.columns:
+        # P0-29：symbol_details/top10 按 end_date 年分区，显式剔除空 end_date 防落入非法 year=0000
+        df = df.filter(pl.col("end_date").is_not_null())
     if df.is_empty():
         return create_empty_polars_df(table_name)
     return sanitize_df(df, table_name)
@@ -176,6 +394,8 @@ def materialize_m4_domain(
     full_cross_section_df: pl.DataFrame,
     target_cross_section_df: pl.DataFrame,
     full_limit_events_df: pl.DataFrame,
+    full_limit_states_df: pl.DataFrame | None = None,
+    full_limit_coverage_df: pl.DataFrame | None = None,
     extended_cs_df: pl.DataFrame | None = None,
     stock_basic_df: pl.DataFrame,
     trade_cal_df: pl.DataFrame,
@@ -185,10 +405,12 @@ def materialize_m4_domain(
     warmup_start: date,
     target_dates: list[date] | None = None,
     include_empty_tables: bool = False,
+    include_empty_full_history_details: bool = False,
     top_inst_tier_status: str = "READY",
     source_ready_flags: dict[str, bool] | None = None,
     top_inst_missing_dates: set[date] | None = None,
     ready_dates_by_source: dict[str, set[date]] | None = None,
+    hk_closed_dates: set[date] | None = None,
 ) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
     """统一物化工作项 20–24 全域表，并逐日严格 PIT 回填 target_cross_section_df。
 
@@ -316,23 +538,16 @@ def materialize_m4_domain(
             block_out, "symbol_details/block_trade"
         )
 
-    # 5. 双轨市场温度计（先用完整预热窗口计算 250 日分位，再按 target_dates 截断落盘）
-    open_dates: list[date] = []
-    if not trade_cal_df.is_empty() and "trade_date" in trade_cal_df.columns:
-        cal_open = (
-            trade_cal_df.filter(
-                (pl.col("is_open") == 1)
-                & (pl.col("trade_date") >= warmup_start)
-                & (pl.col("trade_date") <= as_of_date)
-            )
-            .select("trade_date")
-            .unique()
-            .sort("trade_date")["trade_date"]
-            .to_list()
-        )
-        open_dates = cal_open
+    # 5. 双轨市场温度计（先用完整预热窗口计算 250 日分位 + ALG-26 四轴 + hk_closed_dates，再按 target_dates 截断落盘）
+    full_sse_open_dates, sse_cal_min_date = _extract_sse_calendar(
+        trade_cal_df, as_of_date=as_of_date
+    )
+    open_dates: list[date] = [
+        d for d in full_sse_open_dates if warmup_start <= d <= as_of_date
+    ]
     if not open_dates and not full_cross_section_df.is_empty():
         open_dates = sorted(full_cross_section_df["trade_date"].unique().to_list())
+    eff_hk_closed = _resolve_hk_closed_dates(raw_root, trade_cal_df, hk_closed_dates)
 
     thermo_full = compute_market_thermometer_series(
         open_trade_dates=open_dates,
@@ -343,11 +558,20 @@ def materialize_m4_domain(
         limit_events_df=full_limit_events_df
         if not full_limit_events_df.is_empty()
         else None,
+        daily_limit_states_df=full_limit_states_df
+        if (full_limit_states_df is not None and not full_limit_states_df.is_empty())
+        else None,
+        limit_board_coverage_df=full_limit_coverage_df
+        if (
+            full_limit_coverage_df is not None and not full_limit_coverage_df.is_empty()
+        )
+        else None,
         price_features_df=price_features_df
         if not price_features_df.is_empty()
         else None,
         hsgt_df=hsgt_df if not hsgt_df.is_empty() else None,
         margin_df=margin_df if not margin_df.is_empty() else None,
+        hk_closed_dates=eff_hk_closed if eff_hk_closed else None,
     )
     thermo_out = (
         thermo_full.filter(pl.col("trade_date").is_in(target_dates))
@@ -382,6 +606,7 @@ def materialize_m4_domain(
                     str(rec["sw_l1_code"]) if rec.get("sw_l1_code") else None
                 )
 
+    emit_empty_hist = include_empty_tables or include_empty_full_history_details
     has_fin_raw = any(
         not df.is_empty()
         for df in (income_df, balancesheet_df, cashflow_df, fina_indicator_df)
@@ -399,20 +624,21 @@ def materialize_m4_domain(
             cashflow_df=cashflow_df,
             fina_indicator_df=fina_indicator_df,
         )
-        if not fund_pit_df.is_empty() or include_empty_tables:
+        if not fund_pit_df.is_empty() or emit_empty_hist:
             payloads["symbol_details/fundamentals_pit"] = sanitize_df(
                 fund_pit_df, "symbol_details/fundamentals_pit"
             )
-    elif include_empty_tables:
+    elif emit_empty_hist:
         payloads["symbol_details/fundamentals_pit"] = create_empty_polars_df(
             "symbol_details/fundamentals_pit"
         )
 
     div_proj = _build_dividend_projection(dividend_df, as_of_date=as_of_date)
-    if not div_proj.is_empty() or include_empty_tables:
+    if not div_proj.is_empty() or emit_empty_hist:
         payloads["symbol_details/dividend"] = div_proj
 
-    fe_rows = build_forecast_express_panel(
+    # P0-20：保留全历史预告/快报修订版本，不在物化期按最终日压平或写死 is_preferred_for_summary
+    fe_rows = build_forecast_express_history_panel(
         forecast_df, express_df, as_of_date=as_of_date
     )
     fe_proj = (
@@ -423,7 +649,7 @@ def materialize_m4_domain(
         if fe_rows
         else create_empty_polars_df("symbol_details/forecast_express")
     )
-    if not fe_proj.is_empty() or include_empty_tables:
+    if not fe_proj.is_empty() or emit_empty_hist:
         payloads["symbol_details/forecast_express"] = fe_proj
 
     for tbl, raw_df, dcol in (
@@ -436,7 +662,7 @@ def materialize_m4_domain(
         proj = _build_simple_detail_projection(
             raw_df, table_name=tbl, date_col=dcol, as_of_date=as_of_date
         )
-        if not proj.is_empty() or include_empty_tables:
+        if not proj.is_empty() or emit_empty_hist:
             payloads[tbl] = proj
 
     # 7. 回填 target_cross_section_df（严格按每个 trade_date 当日 PIT 评估，零未来泄露）
@@ -445,6 +671,8 @@ def materialize_m4_domain(
         extended_cs_df=extended_cs_df,
         mf_margin_df=mf_margin_full,
         open_dates=open_dates,
+        full_sse_open_dates=full_sse_open_dates,
+        sse_cal_min_date=sse_cal_min_date,
         daily_df=daily_df,
         daily_basic_df=daily_basic_df,
         income_df=income_df,
@@ -473,6 +701,8 @@ def _backfill_cross_section_m4_columns(
     extended_cs_df: pl.DataFrame | None,
     mf_margin_df: pl.DataFrame,
     open_dates: list[date],
+    full_sse_open_dates: list[date],
+    sse_cal_min_date: date | None,
     daily_df: pl.DataFrame,
     daily_basic_df: pl.DataFrame | None,
     income_df: pl.DataFrame,
@@ -539,7 +769,14 @@ def _backfill_cross_section_m4_columns(
         )
     ) or bool(inst_1d_agg)
 
-    if not has_fin and not has_chip_or_flow:
+    has_st_evidence = "is_st" in cs.columns and cs["is_st"].drop_nulls().len() > 0
+    if (
+        not has_fin
+        and not has_chip_or_flow
+        and ready_dates_by_source is None
+        and not ready_map
+        and not has_st_evidence
+    ):
         return sanitize_df(cs, "daily_cross_section")
 
     pledge_by_sym = _group_rows_by_ts_code(pledge_df)
@@ -663,6 +900,7 @@ def _backfill_cross_section_m4_columns(
     by_sym_cf: dict[str, dict[date, Any]] = {}
     last_fin_eval_td: date | None = None
     last_sw_l1_map: dict[str, str | None] = {}
+    last_research_syms: set[str] | None = None
 
     def _slice_fin_df(fdf: pl.DataFrame, syms: set[str]) -> pl.DataFrame:
         if fdf is None or fdf.is_empty() or "ts_code" not in fdf.columns:
@@ -680,14 +918,42 @@ def _backfill_cross_section_m4_columns(
     )
     div_scoped = _slice_fin_df(dividend_df, cs_symbols) if has_fin else dividend_df
 
+    # 预构建质押周覆盖索引（每个非空 end_date -> 非北交股票集合），供计算 pledge_week_coverage_ratio
+    pledge_syms_by_end: dict[date, set[str]] = {}
+    if pledge_df is not None and not pledge_df.is_empty():
+        for p_sym, p_ed in zip(
+            pledge_df["ts_code"].cast(pl.String).to_list(),
+            pledge_df["end_date"].to_list(),
+        ):
+            if p_sym and not p_sym.endswith(".BJ") and isinstance(p_ed, date):
+                pledge_syms_by_end.setdefault(p_ed, set()).add(p_sym)
+
     for td in cs_dates:
         day_cs = cs.filter(pl.col("trade_date") == td)
-        day_rows = day_cs.select(
-            ["ts_code", "is_bj", "is_st", "sw_l1_code", "_is_delisting_period"]
-        ).to_dicts()
+        sel_day_cols = [
+            "ts_code",
+            "is_bj",
+            "is_st",
+            "sw_l1_code",
+            "_is_delisting_period",
+        ]
+        if "is_research_universe" in day_cs.columns:
+            sel_day_cols.append("is_research_universe")
+        day_rows = day_cs.select(sel_day_cols).to_dicts()
         sw_l1_map = {
             str(r["ts_code"]): (str(r["sw_l1_code"]) if r.get("sw_l1_code") else None)
             for r in day_rows
+        }
+        # P1-30：当日正式研究总体集合（排除 .BJ 与非研究股），专供 SUE 1%/99% 缩尾与质押周覆盖分母
+        research_syms = {
+            str(r["ts_code"])
+            for r in day_rows
+            if not (bool(r.get("is_bj")) or str(r["ts_code"]).endswith(".BJ"))
+            and (
+                r.get("is_research_universe") is True
+                if "is_research_universe" in r
+                else True
+            )
         }
 
         # 按股增量刷新财报 PIT：严格对齐当日 sw_l1_map.keys()（防止未入池股提前混入或离池股残留污染 SUE 缩尾），
@@ -728,6 +994,7 @@ def _backfill_cross_section_m4_columns(
                         dividend_data_available=ready_map.get(
                             "dividend", not dividend_df.is_empty()
                         ),
+                        research_universe_symbols=research_syms,
                     )
                     fin_details = new_details
                     by_sym_inc = {
@@ -751,6 +1018,7 @@ def _backfill_cross_section_m4_columns(
                         dividend_data_available=ready_map.get(
                             "dividend", not dividend_df.is_empty()
                         ),
+                        research_universe_symbols=research_syms,
                     )
                     for s in dirty_fin_syms:
                         if s in partial_details:
@@ -765,7 +1033,14 @@ def _backfill_cross_section_m4_columns(
                             by_sym_bs.pop(s, None)
                             by_sym_cf.pop(s, None)
 
-            if (dirty_fin_syms or dropped_syms) and not is_full_fin and fin_details:
+            research_changed = (
+                last_research_syms is not None and research_syms != last_research_syms
+            )
+            if (
+                (dirty_fin_syms or dropped_syms or research_changed)
+                and not is_full_fin
+                and fin_details
+            ):
                 from stock_a.pro_v2.compute.financial_pit_engine import (
                     winsorize_sue_cross_section,
                 )
@@ -775,10 +1050,12 @@ def _backfill_cross_section_m4_columns(
                         fin_details[s]["sue_detail"]
                         for s in sw_l1_map
                         if s in fin_details
-                    ]
+                    ],
+                    eligible_symbols=research_syms,
                 )
             last_fin_eval_td = td
             last_sw_l1_map = sw_l1_map
+            last_research_syms = set(research_syms)
 
         idx = open_idx.get(td)
         if idx is not None:
@@ -786,29 +1063,60 @@ def _backfill_cross_section_m4_columns(
         else:
             recent_5 = [d for d in ordered_open if d <= td][-5:] or [td]
 
-        # P0-08：按当前历史日 td 的真实历史窗口源覆盖计算 source_status 与 top_inst_missing，
-        # 绝不拿最终日水印或全表非空兜底套用于历史日（无法证明否定时一律 False -> UNKNOWN）
+        # P0-21：按完整未经 warmup_start 截断的官方日历核验真实 90/30 自然日全窗覆盖，
+        # 绝不拿短窗或单日就绪冒充 90/30 日无地雷（假安全 CLEAR）；质押按周频 10 自然日有效期判定！
+        eff_full_open = full_sse_open_dates if full_sse_open_dates else ordered_open
         if ready_dates_by_source is not None:
-            win30_start = td - timedelta(days=30)
-            win30_open = [d for d in ordered_open if win30_start <= d <= td]
             bt_ready_dates = ready_dates_by_source.get("block_trade", set())
-            bt_day_ready = bool(win30_open) and all(
-                d in bt_ready_dates for d in win30_open
+            bt_day_ready = _is_calendar_window_fully_ready(
+                td,
+                BLOCK_DISCOUNT_WINDOW_DAYS,
+                eff_full_open,
+                sse_cal_min_date,
+                bt_ready_dates,
+                check_leading_weekend=False,
             )
             ti_ready_dates = ready_dates_by_source.get("top_inst", set())
             # 仅按当前历史日 td 自己的 recent_5 判定缺口，绝不混入末日全局 top_inst_missing_dates
             td_top_inst_missing = {d for d in recent_5 if d not in ti_ready_dates}
             ht_ready_dates = ready_dates_by_source.get("stk_holdertrade", set())
+            ht_day_ready = _is_calendar_window_fully_ready(
+                td,
+                HEAVY_REDUCTION_WINDOW_DAYS,
+                eff_full_open,
+                sse_cal_min_date,
+                ht_ready_dates,
+                check_leading_weekend=True,
+            )
             rep_ready_dates = ready_dates_by_source.get("repurchase", set())
+            rep_day_ready = _is_calendar_window_fully_ready(
+                td,
+                REPURCHASE_WINDOW_DAYS,
+                eff_full_open,
+                sse_cal_min_date,
+                rep_ready_dates,
+                check_leading_weekend=True,
+            )
             hn_ready_dates = ready_dates_by_source.get("stk_holdernumber", set())
+            hn_day_ready = _is_calendar_window_fully_ready(
+                td,
+                HEAVY_REDUCTION_WINDOW_DAYS,
+                eff_full_open,
+                sse_cal_min_date,
+                hn_ready_dates,
+                check_leading_weekend=True,
+            )
             plg_ready_dates = ready_dates_by_source.get("pledge_stat", set())
-            # pledge_stat 严格按历史日 td 就绪证据判定，绝不用末日 ready_map 覆盖历史未采日（P0-08）
+            # 质押为周频源，只要 [td - 10d, td] 内存在合法就绪登记即视为本周源就绪（单股自身仍按 10 日有效期把关）
+            plg_day_ready = any(
+                0 <= (td - d).days <= PLEDGE_MAX_AGE_DAYS for d in plg_ready_dates
+            )
             day_source_status = {
-                "pledge_stat": td in plg_ready_dates,
-                "stk_holdertrade": td in ht_ready_dates,
+                "pledge_stat": plg_day_ready,
+                "stk_holdertrade": ht_day_ready,
                 "block_trade": bt_day_ready,
-                "repurchase": td in rep_ready_dates,
-                "stk_holdernumber": td in hn_ready_dates,
+                "repurchase": rep_day_ready,
+                "stk_holdernumber": hn_day_ready,
             }
         else:
             td_top_inst_missing = top_inst_missing_dates
@@ -819,6 +1127,16 @@ def _backfill_cross_section_m4_columns(
                 "repurchase": ready_map.get("repurchase", False),
                 "stk_holdernumber": ready_map.get("stk_holdernumber", False),
             }
+
+        # 计算当日质押 10 日窗口内全市场研究池覆盖率，透传给 evaluate_high_pledge
+        pledge_week_cov_ratio: float | None = None
+        if research_syms:
+            plg_win_start = td - timedelta(days=PLEDGE_MAX_AGE_DAYS)
+            covered_plg_syms: set[str] = set()
+            for p_ed, p_syms in pledge_syms_by_end.items():
+                if plg_win_start <= p_ed <= td:
+                    covered_plg_syms.update(p_syms & research_syms)
+            pledge_week_cov_ratio = len(covered_plg_syms) / len(research_syms)
 
         for r in day_rows:
             sym = str(r["ts_code"])
@@ -879,6 +1197,7 @@ def _backfill_cross_section_m4_columns(
                 source_status=day_source_status,
                 top_inst_tier_status=top_inst_tier_status,
                 top_inst_missing_dates=td_top_inst_missing,
+                pledge_week_coverage_ratio=pledge_week_cov_ratio,
             )
             backfill_rows.append(
                 {
@@ -947,6 +1266,8 @@ def _backfill_cross_section_m4_columns(
 
 
 __all__ = [
+    "M4_FULL_HISTORY_DETAIL_TABLES",
+    "backfill_sector_daily_metrics_m4",
     "materialize_m4_domain",
     "read_raw_domain",
 ]

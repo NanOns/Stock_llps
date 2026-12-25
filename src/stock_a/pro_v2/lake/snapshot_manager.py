@@ -419,6 +419,10 @@ class SnapshotManager:
         entity_clear_scopes: dict[str, tuple[Sequence[date], Sequence[str] | None]]
         | None = None,
         full_replace_tables: Sequence[str] | frozenset[str] | set[str] | None = None,
+        full_replace_allow_empty_tables: Sequence[str]
+        | frozenset[str]
+        | set[str]
+        | None = None,
         latest_trade_date: date | None = None,
         job_run_id: int | None = None,
         now: datetime | None = None,
@@ -488,7 +492,16 @@ class SnapshotManager:
             raise ValueError(
                 f"entity_clear_scopes 包含未登记或非实体演进表：{unknown_ec}"
             )
-        full_replace_set = frozenset(full_replace_tables or ())
+        full_replace_strict_set = frozenset(full_replace_tables or ())
+        full_replace_allow_empty_set = frozenset(full_replace_allow_empty_tables or ())
+        illegal_empty_dims = sorted(
+            t for t in full_replace_allow_empty_set if t.startswith("dims/")
+        )
+        if illegal_empty_dims:
+            raise ValueError(
+                f"核心维表禁止加入 full_replace_allow_empty_tables：{illegal_empty_dims}"
+            )
+        full_replace_set = full_replace_strict_set | full_replace_allow_empty_set
         unknown_fr = sorted(
             t
             for t in full_replace_set
@@ -557,8 +570,13 @@ class SnapshotManager:
                         else None
                     )
                     if isinstance(payload, pl.DataFrame) or clear_dates or ec_dates:
-                        if table_name in full_replace_set and (
-                            not isinstance(payload, pl.DataFrame) or payload.is_empty()
+                        if (
+                            table_name in full_replace_set
+                            and table_name not in full_replace_allow_empty_set
+                            and (
+                                not isinstance(payload, pl.DataFrame)
+                                or payload.is_empty()
+                            )
                         ):
                             raise ValueError(
                                 f"整表替换表 {table_name} 拒绝在 full_replace_tables 下传入空表静默清空历史"

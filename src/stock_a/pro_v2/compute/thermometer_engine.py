@@ -1,21 +1,28 @@
-"""工作项 24：MKT-02 宽度、四轴环境、风格剪刀差、双轨市场温度计（6 维冻结）与日级输入摘要引擎。
+"""工作项 24：MKT-02 宽度、ALG-26 四轴环境、风格剪刀差、双轨市场温度计（6 维冻结）与日级输入摘要引擎。
 
 严格遵守：
-1. 沪深三板口径（物理排除 .BJ）。
+1. 沪深三板正式研究总体口径（严格过滤 is_research_universe，物理排除 .BJ/退市整理期/非研究股）。
 2. 双轨温度计 6 维冻结 + 严格等权禁重权：
    - 制度切换前（北向停披前）：thermometer_eod 为 5 维等权、thermometer_full 为 6 维等权；
    - 制度切换后（北向停披起）：thermometer_eod 为 4 维等权、thermometer_full 为 5 维等权；
    - 同一制度期内任一必要维度缺数，总分置 None (UNKNOWN)，绝不对剩余可用维做任意重权平均。
-3. 250 日分位统一复用 rolling_percentiles.compute_thermometer_pct250_series（含当日、中秩 0..100）。
+3. 250 日分位统一复用 rolling_percentiles.compute_thermometer_pct250_series（含当日、中秩 0..100），
+   预热状态计入 hs300_trend（60 日均线滞后）与 style_scissor（20 日收益滞后）。
 4. 成交额先算沪深三板 20 日均额再取 250 日分位；北向仅展示净流入不展示占比；
    两融为 SSE+SZSE 汇总后差分 Δrzye，仅入 thermometer_full。
-5. 四轴环境与 2 日滞后显示直接复用 stock_a.domain.market_presentation 纯数学核。
+5. 四轴环境严格恢复 ALG-26 冻结公式（与现役旧核 100% Parity）：
+   - 趋势轴：读取配置合同定义的 PRIMARY_MARKET 主市场基准指数，精确 Fraction 计算 C > MA20 AND MA20 > MA20[t-5]
+     （与温度计子维 HS300/MA60 - 1 物理分离）；
+   - 压力轴：严格使用正式研究池 跌停数 / 可判定数（ASSESSABLE），覆盖率 assessable / active_non_suspended >= 4/5 (0.8)，
+     精确 Fraction 阈值 >= 5/100 (HIGH) / >= 1/100 (ELEVATED) / 其余 LOW；
+   - 宽度/参与/2 日滞后显示直接复用 stock_a.domain.market_presentation 纯数学核。
 """
 
 from __future__ import annotations
 
 import math
 from datetime import date
+from decimal import Decimal
 from fractions import Fraction
 from typing import Any
 
@@ -25,18 +32,10 @@ import polars as pl
 from stock_a.domain.market_presentation import (
     classify_market_breadth,
     classify_market_participation,
-    exact_median,
     market_environment_label,
     reduce_market_environment_display_series,
 )
 from stock_a.pro_v2.compute._common import safe_float as _safe_float
-from stock_a.pro_v2.compute.thresholds import (
-    THERMOMETER_HEAVY_DROP_PCT,
-    THERMOMETER_PRESSURE_ELEVATED,
-    THERMOMETER_PRESSURE_HIGH,
-    THERMOMETER_TREND_STRONG,
-    THERMOMETER_TREND_WEAK,
-)
 from stock_a.pro_v2.compute.fund_flow_engine import (
     compute_market_margin_delta,
     evaluate_hsgt_series,
@@ -45,13 +44,39 @@ from stock_a.pro_v2.compute.fund_flow_engine import (
 from stock_a.pro_v2.compute.rolling_percentiles import (
     compute_thermometer_pct250_series,
 )
-from stock_a.pro_v2.config import get_style_scissor_index_codes
+from stock_a.pro_v2.compute.thresholds import (
+    THERMOMETER_PRESSURE_ELEVATED_DEN,
+    THERMOMETER_PRESSURE_ELEVATED_NUM,
+    THERMOMETER_PRESSURE_HIGH_DEN,
+    THERMOMETER_PRESSURE_HIGH_NUM,
+    THERMOMETER_PRESSURE_MIN_COVERAGE_DEN,
+    THERMOMETER_PRESSURE_MIN_COVERAGE_NUM,
+)
+from stock_a.pro_v2.config import (
+    get_primary_market_index_code,
+    get_style_scissor_index_codes,
+)
 from stock_a.pro_v2.lake.schemas import create_empty_polars_df
+
+_PRESSURE_HIGH_FRAC = Fraction(
+    THERMOMETER_PRESSURE_HIGH_NUM, THERMOMETER_PRESSURE_HIGH_DEN
+)
+_PRESSURE_ELEVATED_FRAC = Fraction(
+    THERMOMETER_PRESSURE_ELEVATED_NUM, THERMOMETER_PRESSURE_ELEVATED_DEN
+)
+_PRESSURE_MIN_COVERAGE_FRAC = Fraction(
+    THERMOMETER_PRESSURE_MIN_COVERAGE_NUM, THERMOMETER_PRESSURE_MIN_COVERAGE_DEN
+)
 
 
 def _resolve_style_index_codes() -> tuple[str, str]:
     """从正式指数目录合同 market-reference-indices.json 读取大盘/小盘风格基准代码（零硬编码代码）。"""
     return get_style_scissor_index_codes()
+
+
+def _resolve_primary_index_code() -> str:
+    """从正式指数目录合同 market-reference-indices.json 读取 PRIMARY_MARKET 趋势主轴代码（零硬编码代码）。"""
+    return get_primary_market_index_code()
 
 
 def _to_nan_array(values: list[float | None]) -> np.ndarray:
@@ -65,22 +90,82 @@ def _arr_val(arr: np.ndarray, idx: int) -> float | None:
     return None if (math.isnan(v) or math.isinf(v)) else v
 
 
-def _classify_trend_axis(hs300_trend: float | None) -> str:
-    if hs300_trend is None:
-        return "UNKNOWN"
-    if hs300_trend >= THERMOMETER_TREND_STRONG:
-        return "STRONG"
-    if hs300_trend <= THERMOMETER_TREND_WEAK:
-        return "WEAK"
-    return "NEUTRAL"
+def _to_pos_fraction(val: float | None) -> Fraction | None:
+    if val is None or not math.isfinite(val) or val <= 0.0:
+        return None
+    return Fraction(Decimal(str(val)))
 
 
-def _classify_pressure_axis(pressure_ratio: float | None) -> str:
-    if pressure_ratio is None:
+def _compute_alg26_trend_axis_series(
+    index_daily_df: pl.DataFrame | None,
+    open_trade_dates: list[date],
+    *,
+    primary_index_code: str,
+) -> list[str]:
+    """按 ALG-26 冻结公式与现役旧核 market_indices.py 计算主参考指数趋势轴序列（25 会话精确 Fraction）。
+
+    - C > MA20 且 MA20 > MA20[t-5] -> STRONG
+    - C < MA20 且 MA20 < MA20[t-5] -> WEAK
+    - 其余已齐 25 会话 -> NEUTRAL
+    - 任一收盘点位缺失或历史不足 25 会话 -> UNKNOWN（严禁拿其他指数替代）
+    """
+    n = len(open_trade_dates)
+    if n == 0:
+        return []
+
+    close_by_date: dict[date, Fraction] = {}
+    if index_daily_df is not None and not index_daily_df.is_empty():
+        sub = index_daily_df.filter(
+            pl.col("ts_code").cast(pl.String) == primary_index_code
+        )
+        for row in sub.select(["trade_date", "close"]).iter_rows():
+            td, c_raw = row[0], _safe_float(row[1])
+            if isinstance(td, date):
+                c_frac = _to_pos_fraction(c_raw)
+                if c_frac is not None:
+                    close_by_date[td] = c_frac
+
+    closes: list[Fraction | None] = [close_by_date.get(d) for d in open_trade_dates]
+    ma20: list[Fraction | None] = [None] * n
+    for i in range(19, n):
+        win20 = closes[i - 19 : i + 1]
+        if all(v is not None for v in win20):
+            ma20[i] = sum((v for v in win20 if v is not None), Fraction(0)) / Fraction(
+                20
+            )
+
+    out: list[str] = ["UNKNOWN"] * n
+    for i in range(n):
+        c_t = closes[i]
+        m_t = ma20[i]
+        m_t5 = ma20[i - 5] if i >= 5 else None
+        if c_t is None or m_t is None or m_t5 is None:
+            out[i] = "UNKNOWN"
+        elif c_t > m_t and m_t > m_t5:
+            out[i] = "STRONG"
+        elif c_t < m_t and m_t < m_t5:
+            out[i] = "WEAK"
+        else:
+            out[i] = "NEUTRAL"
+    return out
+
+
+def _classify_alg26_pressure_axis(
+    *,
+    limit_down_count: int,
+    assessable_count: int,
+    active_non_suspended_count: int,
+) -> str:
+    """按 ALG-26 冻结公式与旧核 storage/postgres/price_limits.py 计算压力轴（精确 Fraction + 0.8 覆盖门）。"""
+    if active_non_suspended_count <= 0 or assessable_count <= 0:
         return "UNKNOWN"
-    if pressure_ratio >= THERMOMETER_PRESSURE_HIGH:
+    coverage = Fraction(assessable_count, active_non_suspended_count)
+    if coverage < _PRESSURE_MIN_COVERAGE_FRAC:
+        return "UNKNOWN"
+    ratio = Fraction(limit_down_count, assessable_count)
+    if ratio >= _PRESSURE_HIGH_FRAC:
         return "HIGH"
-    if pressure_ratio >= THERMOMETER_PRESSURE_ELEVATED:
+    if ratio >= _PRESSURE_ELEVATED_FRAC:
         return "ELEVATED"
     return "LOW"
 
@@ -149,15 +234,18 @@ def _compute_daily_market_aggregates(
     *,
     daily_cross_section_df: pl.DataFrame | None,
     limit_events_df: pl.DataFrame | None,
+    daily_limit_states_df: pl.DataFrame | None = None,
+    limit_board_coverage_df: pl.DataFrame | None = None,
     price_features_df: pl.DataFrame | None,
     open_trade_dates: list[date],
 ) -> dict[date, dict[str, Any]]:
-    """聚合每日沪深三板市场级原始指标：成交额、涨跌家数、封板率、连板高度、MKT-02 共同池与参与/压力轴。"""
-    # P0-11 & P1-05：纯 Polars 列式聚合每日沪深三板指标（彻底消除 825 万行 Python 宽字典 OOM）
+    """聚合每日沪深三板正式研究总体市场级原始指标：成交额、涨跌家数、封板率、连板高度、MKT-02 与 ALG-26 参与/压力轴。"""
     day_basic_agg: dict[date, dict[str, Any]] = {}
+    day_active_non_susp: dict[date, int] = {}
     mkt02_delta3_by_day: dict[date, float | None] = {}
     amr_med_by_day: dict[date, Fraction | None] = {}
     eligible_pairs_df: pl.DataFrame | None = None
+    research_pairs_df: pl.DataFrame | None = None
 
     if daily_cross_section_df is not None and not daily_cross_section_df.is_empty():
         has_ru_col = "is_research_universe" in daily_cross_section_df.columns
@@ -176,35 +264,61 @@ def _compute_daily_market_aggregates(
             )
             if c in daily_cross_section_df.columns
         ]
-        cs_f = daily_cross_section_df.select(sel_cols).with_columns(
+        cs_ru = daily_cross_section_df.select(sel_cols).with_columns(
             pl.col("ts_code").cast(pl.String)
         )
         if has_ru_col:
-            cs_f = cs_f.filter(pl.col("is_research_universe") == True)  # noqa: E712
+            cs_ru = cs_ru.filter(pl.col("is_research_universe") == True)  # noqa: E712
         else:
-            cs_f = cs_f.filter(
+            cs_ru = cs_ru.filter(
                 ~pl.col("ts_code").str.ends_with(".BJ")
                 & (
                     (pl.col("is_bj") == False)  # noqa: E712
-                    if "is_bj" in cs_f.columns
+                    if "is_bj" in cs_ru.columns
                     else pl.lit(True)
                 )
             )
             if has_delist_col:
-                cs_f = cs_f.filter(
+                cs_ru = cs_ru.filter(
                     pl.col("is_delisting_period").is_null()
                     | (pl.col("is_delisting_period") == False)  # noqa: E712
                 )
-        if "bar_state" in cs_f.columns:
-            cs_f = cs_f.filter(
+
+        # 正式研究总体（全状态，用于过滤 limit_events 与 daily_limit_states）
+        research_pairs_df = cs_ru.select(["trade_date", "ts_code"]).unique()
+
+        # ALG-26 压力轴覆盖率分母：正式研究池非停牌在市总数（含 ACTUAL + DATA_MISSING + UNKNOWN，仅扣除 SUSPENDED/PRE_LISTING/POST_DELISTING）
+        if "bar_state" in cs_ru.columns:
+            non_susp_df = cs_ru.filter(
+                pl.col("bar_state").is_null()
+                | ~pl.col("bar_state")
+                .cast(pl.String)
+                .is_in(["SUSPENDED", "PRE_LISTING", "POST_DELISTING"])
+            )
+        else:
+            non_susp_df = cs_ru
+        for rec in (
+            non_susp_df.group_by("trade_date")
+            .agg(pl.len().alias("non_susp_n"))
+            .iter_rows(named=True)
+        ):
+            td = rec["trade_date"]
+            if isinstance(td, date):
+                day_active_non_susp[td] = int(rec["non_susp_n"] or 0)
+
+        # ACTUAL 交易日截面用于涨跌家数、三板成交额与 MKT-02
+        if "bar_state" in cs_ru.columns:
+            cs_f = cs_ru.filter(
                 pl.col("bar_state").is_null()
                 | (pl.col("bar_state").cast(pl.String) == "")
                 | (pl.col("bar_state").cast(pl.String) == "ACTUAL")
             )
+        else:
+            cs_f = cs_ru
 
         eligible_pairs_df = cs_f.select(["trade_date", "ts_code"]).unique()
 
-        # 1) 单次 Polars group_by 聚合每日上涨/下跌/重挫家数与三板成交额
+        # 1) 单次 Polars group_by 聚合每日上涨/下跌家数与三板成交额
         agg_df = cs_f.group_by("trade_date").agg(
             [
                 pl.len().alias("active_count"),
@@ -215,12 +329,6 @@ def _compute_daily_market_aggregates(
                 .sum()
                 .alias("down_cnt"),
                 pl.col("pct_chg").is_not_null().sum().alias("pct_valid_cnt"),
-                (
-                    pl.col("pct_chg").is_not_null()
-                    & (pl.col("pct_chg") <= THERMOMETER_HEAVY_DROP_PCT)
-                )
-                .sum()
-                .alias("heavy_drop_cnt"),
                 pl.when(
                     pl.col("raw_amount").is_not_null() & (pl.col("raw_amount") >= 0)
                 )
@@ -316,13 +424,19 @@ def _compute_daily_market_aggregates(
             if isinstance(td, date) and mv is not None:
                 amr_med_by_day[td] = Fraction(str(round(mv, 8)))
 
-    # 聚合涨跌停与封板率/连板高度（排除 .BJ，仅可限价触板为分母）
+    # 4) 聚合涨跌停与封板率/连板高度（P1-31：严格按当日正式研究总体过滤，排除 .BJ/退市整理期/非研究股）
     limit_by_day: dict[date, dict[str, Any]] = {}
     if limit_events_df is not None and not limit_events_df.is_empty():
-        for row in limit_events_df.to_dicts():
+        le_df = limit_events_df.with_columns(pl.col("ts_code").cast(pl.String)).filter(
+            ~pl.col("ts_code").str.ends_with(".BJ")
+        )
+        if research_pairs_df is not None:
+            le_df = le_df.join(
+                research_pairs_df, on=["trade_date", "ts_code"], how="semi"
+            )
+        for row in le_df.to_dicts():
             td = row.get("trade_date")
-            code = str(row.get("ts_code") or "")
-            if not isinstance(td, date) or not code or code.endswith(".BJ"):
+            if not isinstance(td, date):
                 continue
             regime = str(row.get("limit_regime_status") or "")
             st = limit_by_day.setdefault(
@@ -355,16 +469,62 @@ def _compute_daily_market_aggregates(
                 if is_dn:
                     st["limit_down_count"] += 1
 
+    # 5) ALG-26 压力轴权威分母 assessable_count 与 limit_down_count（优先全量 daily_limit_states_df -> limit_board_coverage_df -> limit_events_df）
+    pressure_counts_by_day: dict[date, tuple[int, int]] = {}
+    if daily_limit_states_df is not None and not daily_limit_states_df.is_empty():
+        dls = daily_limit_states_df.with_columns(
+            pl.col("ts_code").cast(pl.String)
+        ).filter(~pl.col("ts_code").str.ends_with(".BJ"))
+        if research_pairs_df is not None:
+            dls = dls.join(research_pairs_df, on=["trade_date", "ts_code"], how="semi")
+        dls_agg = dls.group_by("trade_date").agg(
+            [
+                (pl.col("limit_regime_status").cast(pl.String) == "ASSESSABLE")
+                .sum()
+                .alias("assessable_n"),
+                (
+                    (pl.col("limit_regime_status").cast(pl.String) == "ASSESSABLE")
+                    & (pl.col("is_limit_down") == True)  # noqa: E712
+                )
+                .sum()
+                .alias("limit_down_n"),
+            ]
+        )
+        for rec in dls_agg.iter_rows(named=True):
+            td = rec["trade_date"]
+            if isinstance(td, date):
+                pressure_counts_by_day[td] = (
+                    int(rec["limit_down_n"] or 0),
+                    int(rec["assessable_n"] or 0),
+                )
+    elif limit_board_coverage_df is not None and not limit_board_coverage_df.is_empty():
+        cov_df = limit_board_coverage_df
+        if "board_group" in cov_df.columns:
+            cov_df = cov_df.filter(
+                pl.col("board_group")
+                .cast(pl.String, strict=False)
+                .is_in(["MAIN", "GEM", "STAR"])
+            )
+        cov_agg = cov_df.group_by("trade_date").agg(
+            pl.col("n_total").fill_null(0).sum().alias("assessable_n")
+        )
+        for rec in cov_agg.iter_rows(named=True):
+            td = rec["trade_date"]
+            if isinstance(td, date):
+                lim_rec = limit_by_day.get(td)
+                dn_n = int(lim_rec["limit_down_count"]) if lim_rec is not None else 0
+                pressure_counts_by_day[td] = (dn_n, int(rec["assessable_n"] or 0))
+
     # 按官方交易日组装聚合结果
     result: dict[date, dict[str, Any]] = {}
     for td in open_trade_dates:
         rec = day_basic_agg.get(td)
         active_count = int(rec["active_count"]) if rec is not None else 0
+        active_non_susp = day_active_non_susp.get(td, active_count)
         up_cnt = int(rec["up_cnt"]) if rec is not None else 0
         down_cnt = int(rec["down_cnt"]) if rec is not None else 0
         pct_valid_cnt = int(rec["pct_valid_cnt"]) if rec is not None else 0
         flat_cnt = max(0, pct_valid_cnt - up_cnt - down_cnt)
-        heavy_drop_cnt = int(rec["heavy_drop_cnt"]) if rec is not None else 0
         amt_valid_cnt = int(rec["amt_valid_cnt"]) if rec is not None else 0
         amt_sum = (
             float(rec["amt_sum"])
@@ -384,27 +544,29 @@ def _compute_daily_market_aggregates(
             seal_rate = (lim["limit_up_count"] / touched) if touched > 0 else None
             max_streak = float(lim["max_streak"])
             max_streak_lb = bool(lim["max_streak_is_lower_bound"])
-            limit_down_cnt = lim["limit_down_count"]
         else:
             seal_rate = None
             max_streak = None
             max_streak_lb = False
-            limit_down_cnt = 0
 
-        # 压力轴：跌停或单日大跌 (>=7%) 占比；若涨跌幅与涨跌停数据均缺失则诚实置 None（UNKNOWN）
-        has_limit_valid = lim is not None and lim["valid_regime_count"] > 0
-        if active_count <= 0 or (pct_valid_cnt == 0 and not has_limit_valid):
-            pressure_ratio: float | None = None
+        # ALG-26 压力轴：跌停数 / 可判定数（ASSESSABLE），覆盖率 assessable / active_non_suspended >= 0.8
+        if td in pressure_counts_by_day:
+            p_down_cnt, p_assess_cnt = pressure_counts_by_day[td]
+        elif lim is not None:
+            p_down_cnt = int(lim["limit_down_count"])
+            p_assess_cnt = int(lim["valid_regime_count"])
         else:
-            candidates: list[float] = []
-            if has_limit_valid:
-                candidates.append(limit_down_cnt / active_count)
-            if pct_valid_cnt > 0:
-                candidates.append(heavy_drop_cnt / pct_valid_cnt)
-            pressure_ratio = max(candidates) if candidates else None
+            p_down_cnt, p_assess_cnt = 0, 0
+
+        pressure_axis = _classify_alg26_pressure_axis(
+            limit_down_count=p_down_cnt,
+            assessable_count=p_assess_cnt,
+            active_non_suspended_count=active_non_susp,
+        )
 
         result[td] = {
             "active_count": active_count,
+            "active_non_suspended_count": active_non_susp,
             "up_count": up_cnt,
             "down_count": down_cnt,
             "flat_count": flat_cnt,
@@ -415,7 +577,9 @@ def _compute_daily_market_aggregates(
             "max_streak_is_lower_bound": max_streak_lb,
             "mkt02_breadth_delta3": mkt02_delta3,
             "participation_median": part_med,
-            "pressure_ratio": pressure_ratio,
+            "pressure_axis": pressure_axis,
+            "assessable_count": p_assess_cnt,
+            "limit_down_count": p_down_cnt,
         }
     return result
 
@@ -426,23 +590,27 @@ def compute_market_thermometer_series(
     index_daily_df: pl.DataFrame | None,
     daily_cross_section_df: pl.DataFrame | None,
     limit_events_df: pl.DataFrame | None,
+    daily_limit_states_df: pl.DataFrame | None = None,
+    limit_board_coverage_df: pl.DataFrame | None = None,
     price_features_df: pl.DataFrame | None = None,
     hsgt_df: pl.DataFrame | None = None,
     margin_df: pl.DataFrame | None = None,
     hk_closed_dates: set[date] | None = None,
     hsgt_cutoff: date | None = None,
+    primary_index_code: str | None = None,
     large_index_code: str | None = None,
     small_index_code: str | None = None,
     window: int = 250,
     min_periods: int = 20,
 ) -> pl.DataFrame:
-    """计算全量双轨市场温度计、6 维原值/分位、四轴环境与昨日变化原因摘要。"""
+    """计算全量双轨市场温度计、6 维原值/分位、ALG-26 四轴环境与昨日变化原因摘要。"""
     ordered_dates = sorted(open_trade_dates)
     n = len(ordered_dates)
     if n == 0:
         return create_empty_polars_df("market_thermometer")
 
     cutoff = hsgt_cutoff or get_hsgt_disclosure_cutoff()
+    prim_code = primary_index_code or _resolve_primary_index_code()
     if large_index_code and small_index_code:
         lg_code, sm_code = large_index_code, small_index_code
     else:
@@ -456,9 +624,16 @@ def compute_market_thermometer_series(
         large_index_code=lg_code,
         small_index_code=sm_code,
     )
+    alg26_trend_axes = _compute_alg26_trend_axis_series(
+        index_daily_df,
+        ordered_dates,
+        primary_index_code=prim_code,
+    )
     mkt_agg = _compute_daily_market_aggregates(
         daily_cross_section_df=daily_cross_section_df,
         limit_events_df=limit_events_df,
+        daily_limit_states_df=daily_limit_states_df,
+        limit_board_coverage_df=limit_board_coverage_df,
         price_features_df=price_features_df,
         open_trade_dates=ordered_dates,
     )
@@ -511,18 +686,18 @@ def compute_market_thermometer_series(
         _to_nan_array(margin_raw), window=window, min_samples=min_periods
     )
 
-    # 先算四轴 raw 标签，再统一经 reduce_market_environment_display_series 跑 2 日滞后显示序列
+    # 先算 ALG-26 四轴 raw 标签，再统一经 reduce_market_environment_display_series 跑 2 日滞后显示序列
     env_observations: list[dict[str, Any]] = []
     axes_records: list[dict[str, str]] = []
     for i, td in enumerate(ordered_dates):
         ag = mkt_agg[td]
-        t_axis = _classify_trend_axis(hs300_trend[i])
+        t_axis = alg26_trend_axes[i]
         b_val = ag["mkt02_breadth_delta3"]
         b_axis = classify_market_breadth(
             Fraction(str(round(b_val, 8))) if b_val is not None else None
         )
         p_axis = classify_market_participation(ag["participation_median"])
-        pr_axis = _classify_pressure_axis(ag["pressure_ratio"])
+        pr_axis = ag["pressure_axis"]
         raw_env = market_environment_label(t_axis, b_axis, p_axis, pr_axis)
         axes_records.append(
             {
@@ -598,12 +773,18 @@ def compute_market_thermometer_series(
         displayed_env = disp.get("displayed_label") or "UNKNOWN"
         disp_status = str(disp.get("display_status") or "UNKNOWN")
 
-        # P1-04：按 250 日窗口内实际非空样本数（以关键序列 adv_raw 与 amt_ma20 实有非空数较小值为准）判定，
-        # 绝不用日期下标 min(i + 1, window) 冒充有效样本数，且 amt_ma20 全空时严禁回退成 FULL_WINDOW！
+        # P1-31：250 日滚动窗内有效样本数计入连续核心序列的最小有效数（含 hs300_trend 60 日均线滞后与 style_scissor 20 日滞后），
+        # 绝不忽略 60 日均线滞后而提前虚报 FULL_WINDOW！
         win_start_i = max(0, i - window + 1)
         adv_valid_n = sum(1 for v in adv_raw[win_start_i : i + 1] if v is not None)
         amt_valid_n = sum(1 for v in amt_ma20[win_start_i : i + 1] if v is not None)
-        sample_n = min(adv_valid_n, amt_valid_n)
+        trend_valid_n = sum(
+            1 for v in hs300_trend[win_start_i : i + 1] if v is not None
+        )
+        scissor_valid_n = sum(
+            1 for v in style_scissor[win_start_i : i + 1] if v is not None
+        )
+        sample_n = min(adv_valid_n, amt_valid_n, trend_valid_n, scissor_valid_n)
         warmup_st = (
             "FULL_WINDOW"
             if sample_n >= window

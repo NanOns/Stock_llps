@@ -1089,7 +1089,7 @@ class TushareMarketFetcher:
         trade_date: date | None = None,
         ts_code: str | None = None,
     ) -> pl.DataFrame:
-        """100% Tushare 原生拉取龙虎榜机构明细，标 board_span (1D/3D/UNKNOWN) 并附 seq_no 完整保留多条机构专用。"""
+        """100% Tushare 原生拉取龙虎榜机构明细，标 board_span (1D/3D/MULTI_DAY/UNKNOWN) 并附 seq_no 完整保留多条机构专用。"""
         params: dict[str, Any] = {}
         if trade_date is not None:
             params["trade_date"] = format_ts_date(trade_date)
@@ -1178,7 +1178,7 @@ class TushareMarketFetcher:
 
     @staticmethod
     def aggregate_top_inst_net_buy_1d(cleaned_df: pl.DataFrame) -> pl.DataFrame:
-        """按 TDD §2.2 #16 汇总 1D 机构净买：仅取 board_span='1D' 且 exalter=='机构专用'，按 6 键常规去重后求和。"""
+        """按 TDD §2.2 #16 合同汇总 1D 机构净买：仅取 board_span='1D' 且 exalter=='机构专用'，按 5 键（剔 side）去重后求和。"""
         empty_schema = {
             "ts_code": pl.String,
             "trade_date": pl.Date,
@@ -1200,35 +1200,55 @@ class TushareMarketFetcher:
         )
         if only_1d_inst.is_empty():
             return pl.DataFrame(schema=empty_schema)
+        buy_clean = (
+            pl.when(pl.col("buy").cast(pl.Float64, strict=False).is_finite())
+            .then(pl.col("buy").cast(pl.Float64, strict=False))
+            .otherwise(0.0)
+        )
+        sell_clean = (
+            pl.when(pl.col("sell").cast(pl.Float64, strict=False).is_finite())
+            .then(pl.col("sell").cast(pl.Float64, strict=False))
+            .otherwise(0.0)
+        )
+        only_1d_inst = only_1d_inst.with_columns(
+            [
+                pl.col("exalter")
+                .cast(pl.String, strict=False)
+                .str.strip_chars()
+                .alias("_exalter_k"),
+                buy_clean.alias("_buy_val"),
+                sell_clean.alias("_sell_val"),
+                buy_clean.round(4).alias("_buy_k"),
+                sell_clean.round(4).alias("_sell_k"),
+            ]
+        )
         sort_cols = [
             c
             for c in (
                 "ts_code",
                 "trade_date",
+                "_exalter_k",
+                "_buy_k",
+                "_sell_k",
                 "side",
-                "exalter",
-                "buy",
-                "sell",
-                "net_buy",
             )
             if c in only_1d_inst.columns
         ]
         only_1d_inst = only_1d_inst.sort(sort_cols, nulls_last=True)
-        dedup_cols = [
-            c
-            for c in ("ts_code", "trade_date", "side", "exalter", "buy", "sell")
-            if c in only_1d_inst.columns
-        ]
         deduped = only_1d_inst.unique(
-            subset=dedup_cols, keep="first", maintain_order=True
+            subset=["ts_code", "trade_date", "_exalter_k", "_buy_k", "_sell_k"],
+            keep="first",
+            maintain_order=True,
         )
         return (
             deduped.group_by(["ts_code", "trade_date"])
             .agg(
                 [
-                    pl.col("buy").fill_null(0.0).sum().alias("inst_buy_1d"),
-                    pl.col("sell").fill_null(0.0).sum().alias("inst_sell_1d"),
-                    pl.col("net_buy").fill_null(0.0).sum().alias("inst_net_buy_1d"),
+                    pl.col("_buy_val").sum().alias("inst_buy_1d"),
+                    pl.col("_sell_val").sum().alias("inst_sell_1d"),
+                    (pl.col("_buy_val") - pl.col("_sell_val"))
+                    .sum()
+                    .alias("inst_net_buy_1d"),
                     pl.len().cast(pl.Int32).alias("inst_seat_count_1d"),
                 ]
             )

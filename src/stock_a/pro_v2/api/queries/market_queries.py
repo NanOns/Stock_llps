@@ -193,6 +193,18 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         thermometer: dict[str, Any] | None = None
         if leased.has_table("market_thermometer"):
             th_src = leased.read_parquet_sql("market_thermometer")
+            th_cols = {
+                str(c[0])
+                for c in leased.cursor.execute(
+                    f"DESCRIBE SELECT * FROM {th_src}"
+                ).fetchall()
+            }
+            pct_cnt_expr = (
+                "pct_sample_count" if "pct_sample_count" in th_cols else "NULL::INTEGER"
+            )
+            warmup_expr = (
+                "warmup_status" if "warmup_status" in th_cols else "NULL::VARCHAR"
+            )
             th_row = leased.cursor.execute(
                 f"""
                 SELECT regime_period, thermometer_eod, thermometer_full,
@@ -204,7 +216,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                        raw_advance_ratio, raw_seal_rate, raw_max_streak,
                        max_streak_is_lower_bound, raw_hsgt_net_m, raw_margin_delta_rzye,
                        pct_trend_scissor, pct_amount_ma20, pct_advance_ratio,
-                       pct_limit_heat, pct_hsgt_net, pct_margin_delta, change_summary
+                       pct_limit_heat, pct_hsgt_net, pct_margin_delta, change_summary,
+                       {pct_cnt_expr} AS pct_sample_count,
+                       {warmup_expr} AS warmup_status
                 FROM {th_src}
                 WHERE trade_date = ?
                 LIMIT 1
@@ -232,6 +246,12 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     "hsgt_status": th_row[14],
                     "eod_ready": bool(th_row[15]),
                     "full_ready": bool(th_row[16]),
+                    "pct_sample_count": int(th_row[33])
+                    if th_row[33] is not None
+                    else None,
+                    "warmup_status": str(th_row[34])
+                    if th_row[34] is not None
+                    else None,
                     "dimensions": {
                         "trend_scissor": {
                             "pct250": _clean_num(th_row[26]),
@@ -273,11 +293,14 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             for ir in leased.cursor.execute(
                 f"""
                 WITH dedup_1d AS (
-                    SELECT DISTINCT ts_code, trade_date, side, exalter,
+                    SELECT DISTINCT ts_code, trade_date,
+                           TRIM(CAST(exalter AS VARCHAR)) AS exalter_norm,
                            ROUND(COALESCE(buy, 0), 4) AS buy_r,
                            ROUND(COALESCE(sell, 0), 4) AS sell_r
                     FROM {ti_src}
-                    WHERE trade_date = ? AND board_span = '1D' AND exalter = '机构专用'
+                    WHERE trade_date = ?
+                      AND board_span = '1D'
+                      AND TRIM(CAST(exalter AS VARCHAR)) = '机构专用'
                 )
                 SELECT d.ts_code, sb.name,
                        SUM(d.buy_r) AS inst_buy_1d,
@@ -311,28 +334,90 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         ):
             fe_src = leased.read_parquet_sql("symbol_details/forecast_express")
             sb_src = leased.read_parquet_sql("dims/stock_basic")
+            # P0-20：首页高增长/扭亏清单覆盖 (prev_open_date, eff_date]，完整涵盖周末与节假日休市公告
+            prev_open_date: date | None = None
+            if leased.has_table("dims/trade_cal"):
+                cal_src = leased.read_parquet_sql("dims/trade_cal")
+                cal_cols = {
+                    str(c[0])
+                    for c in leased.cursor.execute(
+                        f"DESCRIBE SELECT * FROM {cal_src}"
+                    ).fetchall()
+                }
+                exch_filter = (
+                    "AND UPPER(COALESCE(CAST(exchange AS VARCHAR), 'SSE')) = 'SSE'"
+                    if "exchange" in cal_cols
+                    else ""
+                )
+                prev_row = leased.cursor.execute(
+                    f"""
+                    SELECT MAX(CAST(trade_date AS DATE))
+                    FROM {cal_src}
+                    WHERE is_open = 1 {exch_filter}
+                      AND CAST(trade_date AS DATE) < ?
+                    """,
+                    [eff_date],
+                ).fetchone()
+                if prev_row and isinstance(prev_row[0], date):
+                    prev_open_date = prev_row[0]
+
+            if prev_open_date is not None:
+                ann_window_sql = "p.pit_ann_date > ? AND p.pit_ann_date <= ?"
+                ann_window_params: list[Any] = [prev_open_date, eff_date]
+            else:
+                ann_window_sql = "p.pit_ann_date = ?"
+                ann_window_params = [eff_date]
+
+            fe_cols = {
+                str(c[0])
+                for c in leased.cursor.execute(
+                    f"DESCRIBE SELECT * FROM {fe_src}"
+                ).fetchall()
+            }
+            ihg_expr = (
+                "is_high_growth" if "is_high_growth" in fe_cols else "NULL::BOOLEAN"
+            )
+            bs_expr = "basis_status" if "basis_status" in fe_cols else "NULL::VARCHAR"
+
             for gr in leased.cursor.execute(
                 f"""
-                WITH pref AS (
+                WITH latest_by_kind AS (
                     SELECT ts_code, source_kind, end_date, pit_ann_date,
                            forecast_type, recomputed_yoy, is_turnaround,
-                           n_income, prior_net_profit,
+                           {ihg_expr} AS is_high_growth,
+                           {bs_expr} AS basis_status,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY ts_code, source_kind, end_date
+                               ORDER BY pit_ann_date DESC
+                           ) AS kind_rn
+                    FROM {fe_src}
+                    WHERE pit_ann_date <= ?
+                ),
+                pref AS (
+                    SELECT ts_code, source_kind, end_date, pit_ann_date,
+                           forecast_type, recomputed_yoy, is_turnaround,
+                           is_high_growth, basis_status,
                            ROW_NUMBER() OVER (
                                PARTITION BY ts_code, end_date
                                ORDER BY CASE WHEN source_kind = 'EXPRESS' THEN 0 ELSE 1 END ASC,
                                         pit_ann_date DESC
                            ) AS rn
-                    FROM {fe_src}
-                    WHERE pit_ann_date <= ?
+                    FROM latest_by_kind
+                    WHERE kind_rn = 1
                 )
                 SELECT p.ts_code, sb.name, p.source_kind, p.end_date, p.pit_ann_date,
                        p.forecast_type, p.recomputed_yoy, p.is_turnaround
                 FROM pref p
                 JOIN {sb_src} sb ON sb.ts_code = p.ts_code
                 WHERE p.rn = 1
-                  AND p.pit_ann_date = ?
+                  AND {ann_window_sql}
                   AND COALESCE(sb.is_bj, FALSE) = FALSE
-                  AND (COALESCE(p.is_turnaround, FALSE) = TRUE OR COALESCE(p.recomputed_yoy, -999) >= ?)
+                  AND COALESCE(CAST(p.basis_status AS VARCHAR), '') <> 'SAME_DAY_CONFLICT'
+                  AND (
+                      COALESCE(p.is_turnaround, FALSE) = TRUE
+                      OR COALESCE(p.is_high_growth, FALSE) = TRUE
+                      OR (p.is_high_growth IS NULL AND COALESCE(p.recomputed_yoy, -999) >= ?)
+                  )
                 ORDER BY COALESCE(p.is_turnaround, FALSE) DESC,
                          COALESCE(p.recomputed_yoy, -999) DESC,
                          p.ts_code ASC
@@ -340,7 +425,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 """,
                 [
                     eff_date,
-                    eff_date,
+                    *ann_window_params,
                     HIGH_GROWTH_YOY_THRESHOLD,
                     OVERVIEW_MAX_HIGH_GROWTH,
                 ],
@@ -854,6 +939,15 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             sec_where.append("CAST(sector_code AS VARCHAR) = ?")
             sec_params.append(sector_code)
 
+        sec_cols = {
+            str(c[0])
+            for c in leased.cursor.execute(
+                f"DESCRIBE SELECT * FROM {sec_src}"
+            ).fetchall()
+        }
+        mf_col_expr = (
+            "moneyflow_net_yuan" if "moneyflow_net_yuan" in sec_cols else "NULL::DOUBLE"
+        )
         sec_rows = leased.cursor.execute(
             f"""
             SELECT sector_code, sector_name, member_count, active_count,
@@ -864,7 +958,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                    expected_limit_up, excess_limit_up, commonality_lift, commonality_lift_ex_st,
                    evolution_continued, evolution_added, evolution_left,
                    evolution_migrated_in, evolution_migrated_out, evolution_streak_days,
-                   median_pe_ttm_pct5y
+                   median_pe_ttm_pct5y, {mf_col_expr} AS moneyflow_net_yuan
             FROM {sec_src}
             WHERE {" AND ".join(sec_where)}
             ORDER BY
@@ -913,6 +1007,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 "evolution_migrated_out": int(r[25]) if r[25] is not None else None,
                 "evolution_streak_days": int(r[26]) if r[26] is not None else None,
                 "median_pe_ttm_pct5y": _clean_num(r[27]),
+                "moneyflow_net_yuan": _clean_num(r[28]),
             }
             for r in sec_rows
         ]

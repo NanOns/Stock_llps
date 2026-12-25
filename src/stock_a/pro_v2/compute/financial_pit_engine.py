@@ -317,11 +317,16 @@ def filter_pit_dividends(
         div_proc = str(row.get("div_proc") or "").strip()
 
         is_cancelled = any(k in div_proc for k in _DIV_CANCELLED_KEYWORDS)
-        # 判断当前行在 as_of_date 是否已披露
+        # 判断当前行在 as_of_date 是否已披露（P2-14：实施行严禁缺 imp_ann_date 时回退 ann_date 导致未来泄露）
         if div_proc == "实施":
-            # 实施行必须由 imp_ann_date（缺时由 ann_date）证明在 as_of_date 已公开
-            effective_ann = imp_dt if isinstance(imp_dt, date) else ann_dt
-            if not isinstance(effective_ann, date) or effective_ann > as_of_date:
+            if isinstance(imp_dt, date):
+                if imp_dt > as_of_date:
+                    continue
+            elif isinstance(ex_dt, date):
+                # 缺 imp_ann_date 时仅当客观已除权生效（ex_date <= as_of_date）才滞后可见
+                if ex_dt > as_of_date:
+                    continue
+            else:
                 continue
         else:
             if not isinstance(ann_dt, date) or ann_dt > as_of_date:
@@ -396,6 +401,99 @@ def filter_pit_dividends(
     return deduped
 
 
+def build_dividend_history_projection(
+    dividend_df: pl.DataFrame | None,
+    *,
+    as_of_date: date,
+) -> list[dict[str, Any]]:
+    """构建 symbol_details/dividend 全历史分阶段事件投影（P0-20 + P2-14）。
+
+    与 filter_pit_dividends 的核心区别：
+    - 保留截至 as_of_date 已披露的**全部阶段历史事件**（预案 / 股东大会通过 / 实施 / 取消等），
+      严禁在物化期用后发实施行压平删掉早期预案或股东大会通过行；
+    - 实施行严禁在缺 imp_ann_date 时回退 ann_date；
+    - 已披露实施行保留原始 ex_date 供到达除权日后动态生效，查询端再按请求日 T 经 filter_pit_dividends
+      动态压平与脱敏未来 ex_date。
+    """
+    if dividend_df is None or dividend_df.is_empty():
+        return []
+
+    by_pk: dict[tuple[str, date, date, str, date | None], dict[str, Any]] = {}
+    for row in dividend_df.to_dicts():
+        ts_code = str(row.get("ts_code") or "").strip()
+        end_dt = row.get("end_date")
+        ann_dt = row.get("ann_date")
+        imp_dt = row.get("imp_ann_date")
+        ex_dt = row.get("ex_date")
+        div_proc = str(row.get("div_proc") or "").strip()
+        if not ts_code or not isinstance(end_dt, date):
+            continue
+
+        if div_proc == "实施":
+            if isinstance(imp_dt, date):
+                if imp_dt > as_of_date:
+                    continue
+            elif isinstance(ex_dt, date):
+                if ex_dt > as_of_date:
+                    continue
+            else:
+                continue
+            eff_ann = (
+                ann_dt
+                if isinstance(ann_dt, date)
+                else (imp_dt if isinstance(imp_dt, date) else ex_dt)
+            )
+            store_imp = imp_dt if isinstance(imp_dt, date) else None
+            store_ex = ex_dt if isinstance(ex_dt, date) else None
+        else:
+            if not isinstance(ann_dt, date) or ann_dt > as_of_date:
+                continue
+            eff_ann = ann_dt
+            # 非实施行（如预案/股东大会通过）严禁偷带未来实施公告日或未来除权日
+            store_imp = (
+                imp_dt if isinstance(imp_dt, date) and imp_dt <= as_of_date else None
+            )
+            store_ex = (
+                ex_dt if isinstance(ex_dt, date) and ex_dt <= as_of_date else None
+            )
+
+        if not isinstance(eff_ann, date):
+            continue
+        # P1-B：主键纳入 ex_date，完整保留同报告期同公告日不同除权日的多次独立实施
+        pk = (ts_code, end_dt, eff_ann, div_proc, store_ex)
+        cand = {
+            "ts_code": ts_code,
+            "end_date": end_dt,
+            "ann_date": eff_ann,
+            "imp_ann_date": store_imp,
+            "ex_date": store_ex,
+            "div_proc": div_proc,
+            "stk_div": _safe_float(row.get("stk_div")),
+            "cash_div_tax": _safe_float(row.get("cash_div_tax")),
+        }
+        prev = by_pk.get(pk)
+        if prev is None:
+            by_pk[pk] = cand
+        else:
+            prev_rank = prev["imp_ann_date"] or date(1900, 1, 1)
+            cand_rank = cand["imp_ann_date"] or date(1900, 1, 1)
+            if cand_rank >= prev_rank:
+                by_pk[pk] = cand
+
+    out = list(by_pk.values())
+    out.sort(
+        key=lambda x: (
+            x["ts_code"],
+            x["end_date"],
+            x["ann_date"],
+            x["div_proc"],
+            x["ex_date"] or date(1900, 1, 1),
+        ),
+        reverse=True,
+    )
+    return out
+
+
 def compute_split_adjustment_factor(
     pit_dividends: list[dict[str, Any]],
     *,
@@ -437,6 +535,220 @@ def compute_split_adjustment_factor(
     return factor, True, note
 
 
+def _build_forecast_record(
+    ts_code: str,
+    end_dt: date,
+    pit_dt: date,
+    day_rows: list[dict[str, Any]],
+    *,
+    high_growth_threshold: float,
+) -> dict[str, Any]:
+    """将单股单报告期单公告日的预告候选行归约为一条标准化记录。"""
+    chosen, conflict, _ = _resolve_same_day_candidates(
+        day_rows,
+        ("p_change_min", "p_change_max", "net_profit_min", "last_parent_net"),
+    )
+    fc_type = str(chosen.get("type") or chosen.get("forecast_type") or "").strip()
+    p_min = _safe_float(chosen.get("p_change_min"))
+    p_max = _safe_float(chosen.get("p_change_max"))
+    np_min = _safe_float(chosen.get("net_profit_min"))
+    last_np = _safe_float(chosen.get("last_parent_net"))
+
+    is_uncertain = any(k in fc_type for k in _FORECAST_UNCERTAIN_KEYWORDS)
+    is_turnaround = False
+    recomputed_yoy: float | None = None
+    is_high_growth = False
+    basis_status = "OK"
+
+    if conflict:
+        basis_status = "SAME_DAY_CONFLICT"
+    elif is_uncertain:
+        basis_status = "UNCERTAIN_OR_WITHDRAWN"
+    elif last_np is not None and last_np < 0:
+        basis_status = "NEGATIVE_BASE"
+        if fc_type == "扭亏" or (np_min is not None and np_min > 0):
+            is_turnaround = True
+    elif last_np is not None and last_np == 0:
+        # P1-03：零基数正利润不属于负→正的扭亏，同比不可定义
+        basis_status = "ZERO_BASE"
+        is_turnaround = False
+        is_high_growth = False
+    elif last_np is None:
+        # P1-03：未知基数绝不进入正基数高增长分支
+        if fc_type == "扭亏":
+            is_turnaround = True
+            basis_status = "TURNAROUND_DECLARED"
+        else:
+            basis_status = "UNKNOWN_BASE"
+            is_high_growth = False
+    else:
+        # 严格已证实正基数（last_np > 0）才允许判定 >= high_growth_threshold
+        if fc_type == "扭亏":
+            is_turnaround = True
+            basis_status = "TURNAROUND_DECLARED"
+        else:
+            if p_min is not None:
+                recomputed_yoy = p_min
+            elif np_min is not None:
+                recomputed_yoy = np_min / last_np - 1.0
+            if recomputed_yoy is not None:
+                is_high_growth = recomputed_yoy >= high_growth_threshold
+            else:
+                basis_status = "MISSING_GROWTH_LOWER_BOUND"
+
+    return {
+        "ts_code": ts_code,
+        "source_kind": "FORECAST",
+        "end_date": end_dt,
+        "pit_ann_date": pit_dt,
+        "forecast_type": fc_type,
+        "p_change_min": p_min,
+        "p_change_max": p_max,
+        "revenue": None,
+        "n_income": np_min,
+        "prior_net_profit": last_np,
+        "recomputed_yoy": recomputed_yoy,
+        "is_turnaround": is_turnaround,
+        "is_high_growth": is_high_growth,
+        "basis_status": basis_status,
+        "dedu_status": "NOT_APPLICABLE",
+    }
+
+
+def _build_express_record(
+    ts_code: str,
+    end_dt: date,
+    pit_dt: date,
+    day_rows: list[dict[str, Any]],
+    *,
+    high_growth_threshold: float,
+) -> dict[str, Any]:
+    """将单股单报告期单公告日的快报候选行归约为一条标准化记录。"""
+    chosen, conflict, _ = _resolve_same_day_candidates(
+        day_rows, ("revenue", "n_income", "yoy_net_profit")
+    )
+    rev = _safe_float(chosen.get("revenue"))
+    n_inc = _safe_float(chosen.get("n_income"))
+    # Tushare express.yoy_net_profit 为上年同期净利润金额（元）
+    prior_np = _safe_float(chosen.get("yoy_net_profit"))
+    dedu_val = _safe_float(chosen.get("yoy_dedu_np"))
+
+    is_turnaround = False
+    recomputed_yoy = None
+    is_high_growth = False
+    basis_status = "OK"
+
+    if conflict:
+        basis_status = "SAME_DAY_CONFLICT"
+    elif prior_np is None or n_inc is None:
+        basis_status = "MISSING_PROFIT_OR_BASE"
+    elif prior_np == 0:
+        basis_status = "ZERO_BASE"
+        is_turnaround = False
+        is_high_growth = False
+    elif prior_np < 0:
+        basis_status = "NEGATIVE_BASE"
+        if n_inc > 0:
+            is_turnaround = True
+    else:
+        recomputed_yoy = n_inc / prior_np - 1.0
+        is_high_growth = recomputed_yoy >= high_growth_threshold
+
+    return {
+        "ts_code": ts_code,
+        "source_kind": "EXPRESS",
+        "end_date": end_dt,
+        "pit_ann_date": pit_dt,
+        "forecast_type": "业绩快报",
+        "p_change_min": recomputed_yoy,
+        "p_change_max": recomputed_yoy,
+        "revenue": rev,
+        "n_income": n_inc,
+        "prior_net_profit": prior_np,
+        "recomputed_yoy": recomputed_yoy,
+        "is_turnaround": is_turnaround,
+        "is_high_growth": is_high_growth,
+        "basis_status": basis_status,
+        "dedu_status": "AVAILABLE" if dedu_val is not None else "NOT_PROVIDED",
+    }
+
+
+def build_forecast_express_history_panel(
+    forecast_df: pl.DataFrame | None,
+    express_df: pl.DataFrame | None,
+    *,
+    as_of_date: date,
+    high_growth_threshold: float = HIGH_GROWTH_YOY_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """构建 symbol_details/forecast_express 全历史修订事件表（P0-20 零压平、零未来快报泄露）。
+
+    - 保留截至 as_of_date 的全部 (ts_code, source_kind, end_date, pit_ann_date) 历史版本；
+    - 不在物化期写死 is_preferred_for_summary（统一置 None），交由查询端按请求日 T 动态裁决。
+    """
+    records: list[dict[str, Any]] = []
+
+    if forecast_df is not None and not forecast_df.is_empty():
+        by_fc_day: dict[tuple[str, date, date], list[dict[str, Any]]] = {}
+        for row in forecast_df.to_dicts():
+            ts_code = row.get("ts_code")
+            end_dt = row.get("end_date")
+            pit_dt = _resolve_pit_ann_date(row)
+            if (
+                not ts_code
+                or not isinstance(end_dt, date)
+                or pit_dt is None
+                or pit_dt > as_of_date
+            ):
+                continue
+            by_fc_day.setdefault((str(ts_code), end_dt, pit_dt), []).append(row)
+        for (ts_code, end_dt, pit_dt), day_rows in by_fc_day.items():
+            rec = _build_forecast_record(
+                ts_code,
+                end_dt,
+                pit_dt,
+                day_rows,
+                high_growth_threshold=high_growth_threshold,
+            )
+            rec["is_preferred_for_summary"] = None
+            records.append(rec)
+
+    if express_df is not None and not express_df.is_empty():
+        by_ex_day: dict[tuple[str, date, date], list[dict[str, Any]]] = {}
+        for row in express_df.to_dicts():
+            ts_code = row.get("ts_code")
+            end_dt = row.get("end_date")
+            pit_dt = _resolve_pit_ann_date(row)
+            if (
+                not ts_code
+                or not isinstance(end_dt, date)
+                or pit_dt is None
+                or pit_dt > as_of_date
+            ):
+                continue
+            by_ex_day.setdefault((str(ts_code), end_dt, pit_dt), []).append(row)
+        for (ts_code, end_dt, pit_dt), day_rows in by_ex_day.items():
+            rec = _build_express_record(
+                ts_code,
+                end_dt,
+                pit_dt,
+                day_rows,
+                high_growth_threshold=high_growth_threshold,
+            )
+            rec["is_preferred_for_summary"] = None
+            records.append(rec)
+
+    records.sort(
+        key=lambda x: (
+            x["pit_ann_date"],
+            1 if x["source_kind"] == "EXPRESS" else 0,
+            x["ts_code"],
+            x["end_date"],
+        ),
+        reverse=True,
+    )
+    return records
+
+
 def build_forecast_express_panel(
     forecast_df: pl.DataFrame | None,
     express_df: pl.DataFrame | None,
@@ -444,7 +756,7 @@ def build_forecast_express_panel(
     as_of_date: date,
     high_growth_threshold: float = HIGH_GROWTH_YOY_THRESHOLD,
 ) -> list[dict[str, Any]]:
-    """构建严格 PIT 预告与快报统一视图（同公司同报告期快报优先，移除 yoy_dedu_np 依赖）。
+    """构建严格 PIT 预告与快报单日切片视图（同公司同报告期快报优先，移除 yoy_dedu_np 依赖）。
 
     规则：
     - 正基数预告：区间下限 p_change_min >= 0.30 命中高增长（0.29..0.50 不命中，0.30..0.50 恰命中）；
@@ -473,78 +785,14 @@ def build_forecast_express_panel(
         for (ts_code, end_dt), cands in by_fc.items():
             latest_pit = max(c["_pit"] for c in cands)
             latest_rows = [c for c in cands if c["_pit"] == latest_pit]
-            chosen, conflict, _ = _resolve_same_day_candidates(
-                latest_rows,
-                ("p_change_min", "p_change_max", "net_profit_min", "last_parent_net"),
-            )
-            fc_type = str(
-                chosen.get("type") or chosen.get("forecast_type") or ""
-            ).strip()
-            p_min = _safe_float(chosen.get("p_change_min"))
-            p_max = _safe_float(chosen.get("p_change_max"))
-            np_min = _safe_float(chosen.get("net_profit_min"))
-            last_np = _safe_float(chosen.get("last_parent_net"))
-
-            is_uncertain = any(k in fc_type for k in _FORECAST_UNCERTAIN_KEYWORDS)
-            is_turnaround = False
-            recomputed_yoy: float | None = None
-            is_high_growth = False
-            basis_status = "OK"
-
-            if conflict:
-                basis_status = "SAME_DAY_CONFLICT"
-            elif is_uncertain:
-                basis_status = "UNCERTAIN_OR_WITHDRAWN"
-            elif last_np is not None and last_np < 0:
-                basis_status = "NEGATIVE_BASE"
-                if fc_type == "扭亏" or (np_min is not None and np_min > 0):
-                    is_turnaround = True
-            elif last_np is not None and last_np == 0:
-                # P1-03：零基数正利润不属于负→正的扭亏，同比不可定义
-                basis_status = "ZERO_BASE"
-                is_turnaround = False
-                is_high_growth = False
-            elif last_np is None:
-                # P1-03：未知基数绝不进入正基数高增长分支
-                if fc_type == "扭亏":
-                    is_turnaround = True
-                    basis_status = "TURNAROUND_DECLARED"
-                else:
-                    basis_status = "UNKNOWN_BASE"
-                    is_high_growth = False
-            else:
-                # 严格已证实正基数（last_np > 0）才允许判定 >= high_growth_threshold
-                if fc_type == "扭亏":
-                    is_turnaround = True
-                    basis_status = "TURNAROUND_DECLARED"
-                else:
-                    if p_min is not None:
-                        recomputed_yoy = p_min
-                    elif np_min is not None:
-                        recomputed_yoy = np_min / last_np - 1.0
-                    if recomputed_yoy is not None:
-                        is_high_growth = recomputed_yoy >= high_growth_threshold
-                    else:
-                        basis_status = "MISSING_GROWTH_LOWER_BOUND"
-
             records.append(
-                {
-                    "ts_code": ts_code,
-                    "source_kind": "FORECAST",
-                    "end_date": end_dt,
-                    "pit_ann_date": latest_pit,
-                    "forecast_type": fc_type,
-                    "p_change_min": p_min,
-                    "p_change_max": p_max,
-                    "revenue": None,
-                    "n_income": np_min,
-                    "prior_net_profit": last_np,
-                    "recomputed_yoy": recomputed_yoy,
-                    "is_turnaround": is_turnaround,
-                    "is_high_growth": is_high_growth,
-                    "basis_status": basis_status,
-                    "dedu_status": "NOT_APPLICABLE",
-                }
+                _build_forecast_record(
+                    ts_code,
+                    end_dt,
+                    latest_pit,
+                    latest_rows,
+                    high_growth_threshold=high_growth_threshold,
+                )
             )
 
     if express_df is not None and not express_df.is_empty():
@@ -565,56 +813,14 @@ def build_forecast_express_panel(
         for (ts_code, end_dt), cands in by_ex.items():
             latest_pit = max(c["_pit"] for c in cands)
             latest_rows = [c for c in cands if c["_pit"] == latest_pit]
-            chosen, conflict, _ = _resolve_same_day_candidates(
-                latest_rows, ("revenue", "n_income", "yoy_net_profit")
-            )
-            rev = _safe_float(chosen.get("revenue"))
-            n_inc = _safe_float(chosen.get("n_income"))
-            # Tushare express.yoy_net_profit 为上年同期净利润金额（元）
-            prior_np = _safe_float(chosen.get("yoy_net_profit"))
-            dedu_val = _safe_float(chosen.get("yoy_dedu_np"))
-
-            is_turnaround = False
-            recomputed_yoy = None
-            is_high_growth = False
-            basis_status = "OK"
-
-            if conflict:
-                basis_status = "SAME_DAY_CONFLICT"
-            elif prior_np is None or n_inc is None:
-                basis_status = "MISSING_PROFIT_OR_BASE"
-            elif prior_np == 0:
-                basis_status = "ZERO_BASE"
-                is_turnaround = False
-                is_high_growth = False
-            elif prior_np < 0:
-                basis_status = "NEGATIVE_BASE"
-                if n_inc > 0:
-                    is_turnaround = True
-            else:
-                recomputed_yoy = n_inc / prior_np - 1.0
-                is_high_growth = recomputed_yoy >= high_growth_threshold
-
             records.append(
-                {
-                    "ts_code": ts_code,
-                    "source_kind": "EXPRESS",
-                    "end_date": end_dt,
-                    "pit_ann_date": latest_pit,
-                    "forecast_type": "业绩快报",
-                    "p_change_min": recomputed_yoy,
-                    "p_change_max": recomputed_yoy,
-                    "revenue": rev,
-                    "n_income": n_inc,
-                    "prior_net_profit": prior_np,
-                    "recomputed_yoy": recomputed_yoy,
-                    "is_turnaround": is_turnaround,
-                    "is_high_growth": is_high_growth,
-                    "basis_status": basis_status,
-                    "dedu_status": "AVAILABLE"
-                    if dedu_val is not None
-                    else "NOT_PROVIDED",
-                }
+                _build_express_record(
+                    ts_code,
+                    end_dt,
+                    latest_pit,
+                    latest_rows,
+                    high_growth_threshold=high_growth_threshold,
+                )
             )
 
     # 标记同公司同报告期「快报优先」标志，防止首页清单重复计股
@@ -1029,8 +1235,6 @@ def compute_sue_for_symbol(
         }
 
     latest_end = candidate_dates[0]
-    latest_q_idx = _quarter_index(latest_end)
-    assert latest_q_idx is not None
 
     # 拆季两套独立口径（严禁混拼！）
     dedt_q = compute_quarterly_series(fi_periods, "profit_dedt")
@@ -1041,7 +1245,19 @@ def compute_sue_for_symbol(
         src_periods: dict[date, PitPeriodRecord],
         basis_name: str,
     ) -> dict[str, Any] | None:
-        needed_dates = [_index_to_end_date(latest_q_idx - k) for k in range(13)]
+        # P1-30：按本口径自身最新有效单季报告期评估连续 13 季，避免被另一口径早发单期/空值残期锁死；
+        # 同时绝不在本口径中间断档时倒退偷取过旧报告期。
+        valid_q_dates = [
+            d
+            for d, v in q_map.items()
+            if v is not None and _quarter_index(d) is not None
+        ]
+        if not valid_q_dates:
+            return None
+        basis_latest = max(valid_q_dates)
+        basis_q_idx = _quarter_index(basis_latest)
+        assert basis_q_idx is not None
+        needed_dates = [_index_to_end_date(basis_q_idx - k) for k in range(13)]
         q_vals = [q_map.get(d) for d in needed_dates]
         if any(v is None for v in q_vals):
             return None
@@ -1052,7 +1268,7 @@ def compute_sue_for_symbol(
         std_hist = statistics.stdev(hist_8)  # ddof=1
         med_abs = statistics.median(abs(x) for x in hist_8)
         denom = max(std_hist, SUE_MEDIAN_FLOOR_RATIO * med_abs)
-        pit_dt = src_periods[latest_end].pit_ann_date
+        pit_dt = src_periods[basis_latest].pit_ann_date
         stale_days = (as_of_date - pit_dt).days
         if denom <= 1e-18:
             return {
@@ -1061,7 +1277,7 @@ def compute_sue_for_symbol(
                 "sue_raw": None,
                 "sue": None,
                 "profit_basis": basis_name,
-                "report_end_date": latest_end,
+                "report_end_date": basis_latest,
                 "pit_ann_date": pit_dt,
                 "stale_days": stale_days,
                 "reason": "历史8个季度同比差全零，分母为0不可定义",
@@ -1073,19 +1289,23 @@ def compute_sue_for_symbol(
             "sue_raw": sue_raw,
             "sue": sue_raw,
             "profit_basis": basis_name,
-            "report_end_date": latest_end,
+            "report_end_date": basis_latest,
             "pit_ann_date": pit_dt,
             "stale_days": stale_days,
             "reason": "OK",
         }
 
-    # 优先全程扣非归母，其次全程归母净利（绝不混拼）
-    res = _try_basis(dedt_q, fi_periods, "PROFIT_DEDT")
-    if res is not None:
-        return res
-    res = _try_basis(np_q, income_periods, "N_INCOME_ATTR_P")
-    if res is not None:
-        return res
+    # 两套单一口径独立评估：均可用时选报告期更新者，同报告期优先全程扣非归母（绝不混拼）
+    dedt_res = _try_basis(dedt_q, fi_periods, "PROFIT_DEDT")
+    np_res = _try_basis(np_q, income_periods, "N_INCOME_ATTR_P")
+    if dedt_res is not None and np_res is not None:
+        if np_res["report_end_date"] > dedt_res["report_end_date"]:
+            return np_res
+        return dedt_res
+    if dedt_res is not None:
+        return dedt_res
+    if np_res is not None:
+        return np_res
 
     return {
         "ts_code": ts_code,
@@ -1109,10 +1329,22 @@ def winsorize_sue_cross_section(
     *,
     lower_q: float = 0.01,
     upper_q: float = 0.99,
+    eligible_symbols: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """仅在同一可见截面内对 SUE 原值做 1%/99% 截尾，保留 sue_raw 与 sue。"""
+    """仅在同一可见正式研究截面内对 SUE 原值做 1%/99% 截尾，保留 sue_raw 与 sue（P1-30 排除北交/非研究股）。"""
+
+    def _is_eligible(rec: dict[str, Any]) -> bool:
+        code = str(rec.get("ts_code") or "")
+        if code.endswith(".BJ"):
+            return False
+        if eligible_symbols is not None:
+            return code in eligible_symbols
+        return True
+
     valid_vals = sorted(
-        r["sue_raw"] for r in sue_records if r.get("sue_raw") is not None
+        r["sue_raw"]
+        for r in sue_records
+        if r.get("sue_raw") is not None and _is_eligible(r)
     )
     if len(valid_vals) < 5:
         for r in sue_records:
@@ -1133,8 +1365,11 @@ def winsorize_sue_cross_section(
         raw = r.get("sue_raw")
         if raw is None:
             r["sue"] = None
-        else:
+        elif _is_eligible(r):
             r["sue"] = min(max(raw, lo_bound), hi_bound)
+        else:
+            # 非研究总体（如北交所/退市整理期）绝不污染研究池截尾边界，保留其自身原始值
+            r["sue"] = raw
     return sue_records
 
 
@@ -1432,6 +1667,7 @@ def build_fundamentals_pit_table(
     dividend_df: pl.DataFrame | None,
     sw_l1_by_symbol: dict[str, str | None],
     dividend_data_available: bool = True,
+    research_universe_symbols: set[str] | None = None,
 ) -> tuple[pl.DataFrame, dict[str, dict[str, Any]]]:
     """批量构建 symbol_details/fundamentals_pit 投影表及单股 F-Score/SUE/Sloan/FUND_CHANGE 明细。"""
     inc_all = select_pit_statement_periods(
@@ -1540,7 +1776,7 @@ def build_fundamentals_pit_table(
             "_cf_periods": cf_p,
         }
 
-    winsorize_sue_cross_section(sue_list)
+    winsorize_sue_cross_section(sue_list, eligible_symbols=research_universe_symbols)
 
     # 组装 symbol_details/fundamentals_pit 行
     out_rows: list[dict[str, Any]] = []

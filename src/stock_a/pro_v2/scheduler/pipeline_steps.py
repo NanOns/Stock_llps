@@ -17,7 +17,10 @@ from stock_a.pro_v2.compute.risk_priority_engine import (
 )
 from stock_a.pro_v2.compute.sector_r03_engine import build_sector_r03_and_loo
 from stock_a.pro_v2.lake.schemas import sanitize_df
-from stock_a.pro_v2.scheduler.m4_materializer import materialize_m4_domain
+from stock_a.pro_v2.scheduler.m4_materializer import (
+    backfill_sector_daily_metrics_m4,
+    materialize_m4_domain,
+)
 
 
 def run_limit_and_sector_pipeline(
@@ -42,10 +45,12 @@ def run_limit_and_sector_pipeline(
     daily_basic_df: pl.DataFrame | None = None,
     warmup_start: date | None = None,
     include_empty_m4: bool = False,
+    include_empty_full_history_details: bool = False,
     top_inst_tier_status: str = "READY",
     source_ready_flags: dict[str, bool] | None = None,
     top_inst_missing_dates: set[date] | None = None,
     ready_dates_by_source: dict[str, set[date]] | None = None,
+    hk_closed_dates: set[date] | None = None,
 ) -> tuple[
     pl.DataFrame,
     pl.DataFrame,
@@ -167,6 +172,7 @@ def run_limit_and_sector_pipeline(
 
     full_cs_enriched = cs
     full_limit_events = limit_events
+    full_limit_cov = limit_cov
 
     if target_dates is not None:
         t_list = list(target_dates)
@@ -250,6 +256,8 @@ def run_limit_and_sector_pipeline(
         full_cross_section_df=full_cs_enriched,
         target_cross_section_df=cs,
         full_limit_events_df=full_limit_events,
+        full_limit_states_df=daily_states,
+        full_limit_coverage_df=full_limit_cov,
         extended_cs_df=extended_cs_df,
         stock_basic_df=stock_basic_df,
         trade_cal_df=trade_cal_df,
@@ -259,11 +267,16 @@ def run_limit_and_sector_pipeline(
         warmup_start=eff_warmup,
         target_dates=target_dates,
         include_empty_tables=include_empty_m4,
+        include_empty_full_history_details=include_empty_full_history_details,
         top_inst_tier_status=top_inst_tier_status,
         source_ready_flags=source_ready_flags,
         top_inst_missing_dates=top_inst_missing_dates,
         ready_dates_by_source=ready_dates_by_source,
+        hk_closed_dates=hk_closed_dates,
     )
+
+    # P0-29：用已回填 M4 资金流与估值分位的正式研究池日截面回填 sector_daily_metrics
+    sector_metrics = backfill_sector_daily_metrics_m4(sector_metrics, cs)
 
     return (
         cs,

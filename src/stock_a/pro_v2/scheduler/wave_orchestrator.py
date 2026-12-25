@@ -50,6 +50,7 @@ from stock_a.pro_v2.scheduler.pg_state import (
     list_job_runs,
     list_missing_wave_sources,
     publish_lock_guard,
+    upsert_wave_source_status,
 )
 
 W1_CORE_SOURCES: tuple[str, ...] = ("daily", "adj_factor", "daily_basic")
@@ -637,9 +638,42 @@ class WaveOrchestrator:
                         summary_text=f"初始化 {start_date.isoformat()}..{end_date.isoformat()}",
                     )
                     conn.commit()
-                    # 1. 拉取基础维表：trade_cal 超前 40 天以覆盖周/月闭合性校验
+                    # 1. 拉取基础维表：trade_cal 超前 40 天以覆盖周/月闭合性校验；
+                    # P1-D2-01：开启按股域回补时同步向前覆盖 chips_start（start_date - 365d），确保 90 日窗口登记与校验对齐
                     cal_end = end_date + timedelta(days=40)
-                    cal_df = fetcher.fetch_trade_cal(start_date, cal_end)
+                    cal_start = (
+                        min(start_date, start_date - timedelta(days=365))
+                        if include_stock_domains
+                        else start_date
+                    )
+                    cal_df = fetcher.fetch_trade_cal(cal_start, cal_end)
+                    # P2-D2-01：若覆盖区间跨越合同配置的北向停披日前且 fetcher 支持 exchange 参数，
+                    # 独立拉取港股日历落盘 raw/hk_trade_cal.parquet 供 m4_materializer 自动解析 hk_closed_dates（不混入 A 股 dims/trade_cal）
+                    hsgt_cutoff = (
+                        self.config.regime_calendar.hsgt_net_buy_discontinued_effective
+                    )
+                    if cal_start < hsgt_cutoff and hasattr(fetcher, "fetch_trade_cal"):
+                        import inspect as _inspect
+
+                        try:
+                            sig = _inspect.signature(fetcher.fetch_trade_cal)
+                            if "exchange" in sig.parameters:
+                                hk_end = min(end_date, hsgt_cutoff)
+                                hk_df = fetcher.fetch_trade_cal(
+                                    cal_start, hk_end, exchange="HKEX"
+                                )
+                                if hk_df is not None and not hk_df.is_empty():
+                                    from stock_a.pro_v2.lake.snapshot_manager import (
+                                        atomic_write_parquet,
+                                    )
+
+                                    atomic_write_parquet(
+                                        hk_df,
+                                        self.config.raw_root / "hk_trade_cal.parquet",
+                                    )
+                        except Exception:
+                            # 港股日历不可用或测试桩未实现时优雅降级，不阻断 A 股主初始化
+                            pass
                     stock_basic_df = fetcher.fetch_stock_basic()
                     if norm_codes is not None and not stock_basic_df.is_empty():
                         stock_basic_df = stock_basic_df.filter(
@@ -822,6 +856,95 @@ class WaveOrchestrator:
                                             "status": st.status,
                                         }
                                     )
+                                elif dom_name == "pledge_stat":
+                                    # P0-21 + P2-D2-02：按股全量回补 pledge_stat 成功后，在 [chips_start, end_date] 内
+                                    # 按非北交口径登记实采周截止日 wave_source_status，消除周频质押 0 登记双链死锁
+                                    from stock_a.pro_v2.scheduler.m4_materializer import (
+                                        read_raw_domain,
+                                    )
+
+                                    non_bj_expected = sum(
+                                        1
+                                        for c in target_codes
+                                        if not str(c).endswith(".BJ")
+                                    )
+                                    plg_raw = read_raw_domain(
+                                        self.config.raw_root, "pledge_stat"
+                                    )
+                                    plg_dates: set[date] = set()
+                                    if (
+                                        not plg_raw.is_empty()
+                                        and "end_date" in plg_raw.columns
+                                    ):
+                                        plg_non_bj = plg_raw.filter(
+                                            ~pl.col("ts_code")
+                                            .cast(pl.String)
+                                            .str.ends_with(".BJ")
+                                        )
+                                        for d_val in (
+                                            plg_non_bj["end_date"]
+                                            .drop_nulls()
+                                            .unique()
+                                            .to_list()
+                                        ):
+                                            if (
+                                                isinstance(d_val, date)
+                                                and chips_start <= d_val <= end_date
+                                            ):
+                                                plg_dates.add(d_val)
+                                    else:
+                                        plg_non_bj = pl.DataFrame()
+                                    if plg_dates:
+                                        for p_dt in sorted(plg_dates):
+                                            upsert_wave_source_status(
+                                                conn,
+                                                trade_date=p_dt,
+                                                wave_code="W4",
+                                                source_name="pledge_stat",
+                                                status="READY",
+                                                expected_count=non_bj_expected,
+                                                actual_count=int(
+                                                    plg_non_bj.filter(
+                                                        pl.col("end_date") == p_dt
+                                                    ).height
+                                                ),
+                                            )
+                                    else:
+                                        upsert_wave_source_status(
+                                            conn,
+                                            trade_date=end_date,
+                                            wave_code="W4",
+                                            source_name="pledge_stat",
+                                            status="LEGALLY_EMPTY",
+                                            expected_count=non_bj_expected,
+                                            actual_count=0,
+                                        )
+                                elif dom_name in {
+                                    "stk_holdertrade",
+                                    "repurchase",
+                                    "stk_holdernumber",
+                                    "dividend",
+                                }:
+                                    # P1-D2-01：基于已扩展覆盖 chips_start 的 cal_df 登记覆盖区间全部交易日
+                                    cov_lo = max(
+                                        cal_start,
+                                        fin_start
+                                        if dom_name == "dividend"
+                                        else chips_start,
+                                    )
+                                    cov_open = self._extract_open_dates(
+                                        cal_df, cov_lo, end_date
+                                    )
+                                    for c_dt in cov_open:
+                                        upsert_wave_source_status(
+                                            conn,
+                                            trade_date=c_dt,
+                                            wave_code="W4",
+                                            source_name=dom_name,
+                                            status="READY",
+                                            expected_count=len(target_codes),
+                                            actual_count=len(target_codes),
+                                        )
                             if hasattr(fetcher, "fetch_disclosure_date"):
                                 try:
                                     runner.run_disclosure_date_backfill(
@@ -1710,12 +1833,28 @@ class WaveOrchestrator:
                         daily_basic_df=basic_win,
                         warmup_start=warmup_start,
                         include_empty_m4=False,
+                        include_empty_full_history_details=(norm_codes is None),
                         top_inst_tier_status=m4_top_inst_tier,
                         source_ready_flags=m4_ready_flags or None,
                         top_inst_missing_dates=m4_top_inst_missing or None,
                         ready_dates_by_source=m4_ready_dates_by_src,
                     )
 
+                    from stock_a.pro_v2.scheduler.m4_materializer import (
+                        M4_FULL_HISTORY_DETAIL_TABLES,
+                    )
+
+                    # P1-D2-03：子集日更（norm_codes is not None）严禁将全历史 M4 详情表走 UPSERT_DATES
+                    # 按公告/报告日整日覆盖而误删同日他股明细，保留父快照完整全市场详情表
+                    effective_m4_payloads = (
+                        {
+                            k: v
+                            for k, v in dirty_m4_payloads.items()
+                            if k not in M4_FULL_HISTORY_DETAIL_TABLES
+                        }
+                        if norm_codes is not None
+                        else dirty_m4_payloads
+                    )
                     catchup_payloads: dict[str, pl.DataFrame] = {
                         "dims/trade_cal": cal_df,
                         "price_features_by_sym": dirty_feats,
@@ -1728,7 +1867,7 @@ class WaveOrchestrator:
                         "d2_episode_state": dirty_d2_states,
                         "stock_radar_events": dirty_radar_events,
                         "stock_near_miss": dirty_near_miss,
-                        **dirty_m4_payloads,
+                        **effective_m4_payloads,
                     }
                     full_replace_dims: list[str] = []
                     if norm_codes is None and not stock_basic_df.is_empty():
@@ -1765,6 +1904,16 @@ class WaveOrchestrator:
                             list(norm_codes) if norm_codes is not None else None,
                         )
                     }
+                    # P0-29：全市场日更下将 8 张全历史物化 M4 详情表走受控允许空整表替换，彻底消除撤回幽灵
+                    full_replace_m4_details: list[str] = (
+                        [
+                            t
+                            for t in M4_FULL_HISTORY_DETAIL_TABLES
+                            if t in catchup_payloads
+                        ]
+                        if norm_codes is None
+                        else []
+                    )
                     pub = self.snapshot_manager.publish_snapshot(
                         conn,
                         table_payloads=catchup_payloads,
@@ -1772,6 +1921,7 @@ class WaveOrchestrator:
                         clear_ranges=sparse_clear_ranges,
                         entity_clear_scopes=entity_clear_scopes,
                         full_replace_tables=full_replace_dims,
+                        full_replace_allow_empty_tables=full_replace_m4_details,
                         latest_trade_date=latest_td,
                         job_run_id=job_id,
                         probe_dsn=self.dsn,
@@ -1905,8 +2055,17 @@ class WaveOrchestrator:
     ) -> list[date]:
         if cal_df.is_empty() or start_date > end_date:
             return []
+        df = cal_df
+        if "exchange" in df.columns:
+            df = df.filter(
+                pl.col("exchange").is_null()
+                | (
+                    pl.col("exchange").cast(pl.String, strict=False).str.to_uppercase()
+                    == "SSE"
+                )
+            )
         return (
-            cal_df.filter(
+            df.filter(
                 (pl.col("is_open") == 1)
                 & (pl.col("trade_date") >= start_date)
                 & (pl.col("trade_date") <= end_date)

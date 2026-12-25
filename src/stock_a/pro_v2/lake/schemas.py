@@ -377,7 +377,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         2000,
         {},
         {},
-        ("ts_code", "end_date", "ann_date", "div_proc"),
+        ("ts_code", "end_date", "ann_date", "div_proc", "ex_date"),
         force_float_cols=(
             "stk_div",
             "stk_bo_rate",
@@ -385,7 +385,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "cash_div",
             "cash_div_tax",
         ),
-        note="每股送转/分红",
+        note="每股送转/分红（主键纳入ex_date保留同公告日多次独立实施）",
     ),
     "forecast": ApiUnitSpec(
         "forecast",
@@ -643,7 +643,9 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "ts_code:cat end_date:date ann_date:date holder_num:i64"
     ),
     "symbol_details/holdertrade": _s(
-        "ts_code:cat ann_date:date holder_name:str holder_type:str in_de:cat change_vol:f64 change_ratio:f64 total_share:f64"
+        "ts_code:cat ann_date:date holder_name:str holder_type:str in_de:cat "
+        "change_vol:f64 change_ratio:f64 after_share:f64 after_ratio:f64 "
+        "avg_price:f64 total_share:f64 begin_date:date close_date:date"
     ),
     "symbol_details/pledge": _s(
         "ts_code:cat end_date:date pledge_count:i32 unrest_pledge:f64 rest_pledge:f64 total_share:f64 pledge_ratio:f64"
@@ -900,8 +902,30 @@ TABLE_UNIQUE_KEYS: dict[str, tuple[str, ...]] = {
         "pit_ann_date",
         "update_flag",
     ),
-    "symbol_details/dividend": ("ts_code", "end_date", "ann_date", "div_proc"),
+    "symbol_details/dividend": (
+        "ts_code",
+        "end_date",
+        "ann_date",
+        "div_proc",
+        "ex_date",
+    ),
+    "symbol_details/forecast_express": (
+        "ts_code",
+        "source_kind",
+        "end_date",
+        "pit_ann_date",
+    ),
     "symbol_details/holdernumber": ("ts_code", "end_date", "ann_date"),
+    "symbol_details/holdertrade": (
+        "ts_code",
+        "ann_date",
+        "holder_name",
+        "in_de",
+        "change_vol",
+        "begin_date",
+        "close_date",
+        "avg_price",
+    ),
     "symbol_details/pledge": ("ts_code", "end_date"),
     "symbol_details/repurchase": ("ts_code", "ann_date", "proc", "end_date"),
 }

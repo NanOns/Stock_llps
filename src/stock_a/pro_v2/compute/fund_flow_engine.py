@@ -6,9 +6,9 @@
 2. 北向双轨：区分政策停披切换日、港股休市停通、真实零与数据缺失四态；仅展示净流入不展示占比。
 3. 两融：市场总表强过滤 SSE+SZSE 两所齐备后汇总再差分 Δrzye；个股明细半连接 stock_basic 剔 ETF/.BJ，
    净买 = rzmre - rzche，余额差仅作交叉核验。
-4. 龙虎榜：原始层保留全部重复匿名席位 (ts_code, trade_date, reason, side, seq_no)；
-   1D 汇总层仅取 board_span='1D' 且 exalter=='机构专用' 按 6 键 (ts_code, trade_date, side, exalter, buy, sell)
-   常规去重汇总；支持单项失权降级；首页 Top 10 与单股 60 日明细同源精确对账。
+4. 龙虎榜：原始层保留全部重复匿名席位 (ts_code, trade_date, reason, side, seq_no) 与完整 board_span (1D/3D/MULTI_DAY/UNKNOWN)；
+   1D 汇总层仅取 board_span='1D' 且 exalter=='机构专用' 按 5 键 (ts_code, trade_date, exalter, buy, sell)
+   （剔除 side，消除同席位同时上榜买五与卖五的双倍计数）去重汇总；支持单项失权降级；首页 Top 10 与单股 60 日明细同源精确对账。
 5. 大宗交易：保留合法同值两笔；整数分精确比较 10 * price_cents <= 9 * close_cents 判 >=10% 深折价。
 """
 
@@ -435,12 +435,13 @@ def build_top_inst_raw_and_1d_summary(
     stock_basic_df: pl.DataFrame | None = None,
     tier_status: str = "READY",
 ) -> tuple[pl.DataFrame, dict[tuple[str, date], dict[str, Any]]]:
-    """构建龙虎榜席位明细投影表（保留重复匿名席位）与 1D 机构净买入汇总字典。
+    """构建龙虎榜席位明细投影表（保留重复匿名席位与 MULTI_DAY 语义）与 1D 机构净买入汇总字典。
 
-    - 原始明细层：保留全部记录（主键 (ts_code, trade_date, reason, side, seq_no)），不合并同额匿名席位；
-    - 1D 汇总层：仅取 board_span == '1D' 且 exalter == '机构专用'，按 6 键
-      (ts_code, trade_date, side, exalter, buy, sell) 常规去重后再汇总净买额；
-      未知 board_span 绝不混入当日机构净买；
+    - 原始明细层：保留全部记录（主键 (ts_code, trade_date, reason, side, seq_no)），不合并同额匿名席位，
+      完整保留 board_span 枚举 (1D / 3D / MULTI_DAY / UNKNOWN)；
+    - 1D 汇总层：仅取 board_span == '1D' 且 exalter == '机构专用'，按 5 键
+      (ts_code, trade_date, exalter, buy, sell)（剔除 side，消除同席位同时出现在买五/卖五的双计）去重后再汇总净买额；
+      非 1D（3D/MULTI_DAY/UNKNOWN）绝不混入当日机构净买；
     - 若 tier_status == 'UNSUPPORTED_TIER'，优雅降级返回空表与失权标记。
     """
     if (
@@ -461,8 +462,8 @@ def build_top_inst_raw_and_1d_summary(
         }
 
     detail_rows: list[dict[str, Any]] = []
-    # 1D 机构专用 6 键常规去重集合
-    seen_6key: set[tuple[str, date, str, str, float, float]] = set()
+    # 1D 机构专用 5 键（剔除 side）去重集合：消除同席位同时上榜买五与卖五的重复累加（P0-19）
+    seen_5key: set[tuple[str, date, str, float, float]] = set()
     inst_1d_agg: dict[tuple[str, date], dict[str, Any]] = {}
 
     for row in top_inst_df.to_dicts():
@@ -476,7 +477,7 @@ def build_top_inst_raw_and_1d_summary(
             continue
 
         board_span = str(row.get("board_span") or "UNKNOWN").strip().upper()
-        if board_span not in ("1D", "3D"):
+        if board_span not in ("1D", "3D", "MULTI_DAY"):
             board_span = "UNKNOWN"
         exalter = str(row.get("exalter") or "").strip()
         side = str(row.get("side") or "").strip()
@@ -503,12 +504,12 @@ def build_top_inst_raw_and_1d_summary(
             }
         )
 
-        # 仅 1D 榜单且 exalter == '机构专用' 纳入当日机构净买汇总（6 键去重）
+        # 仅 1D 榜单且 exalter == '机构专用' 纳入当日机构净买汇总（5 键去重，剔除 side）
         if board_span == "1D" and exalter == "机构专用":
-            dedup_key = (code, td, side, exalter, round(buy_v, 4), round(sell_v, 4))
-            if dedup_key in seen_6key:
+            dedup_key = (code, td, exalter, round(buy_v, 4), round(sell_v, 4))
+            if dedup_key in seen_5key:
                 continue
-            seen_6key.add(dedup_key)
+            seen_5key.add(dedup_key)
             agg = inst_1d_agg.setdefault(
                 (code, td),
                 {
