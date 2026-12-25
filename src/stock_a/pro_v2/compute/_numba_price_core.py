@@ -44,7 +44,7 @@ STATE_SUSPENDED: int = 2
 STATE_OUTSIDE_LISTING: int = 3
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _is_valid_ohlc_nb(o: float, h: float, low: float, c: float) -> bool:
     if not (
         math.isfinite(o)
@@ -60,7 +60,7 @@ def _is_valid_ohlc_nb(o: float, h: float, low: float, c: float) -> bool:
     return True
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _compute_clv_raw_fen_nb(
     raw_h: float, raw_l: float, raw_c: float, pct_chg: float
 ) -> float:
@@ -94,7 +94,7 @@ def _compute_clv_raw_fen_nb(
     return 0.5
 
 
-@njit(cache=True)
+@njit
 def _compute_symbol_dual_pipeline_slice_nb(
     states: np.ndarray,
     raw_high: np.ndarray,
@@ -540,6 +540,460 @@ def compute_dual_pipeline_batch_nb(
     )
 
 
+@njit
+def _compute_symbol_dual_pipeline_sparse_slice_nb(
+    states: np.ndarray,
+    raw_high: np.ndarray,
+    raw_low: np.ndarray,
+    raw_close: np.ndarray,
+    raw_pre_close: np.ndarray,
+    raw_amount: np.ndarray,
+    raw_pct_chg: np.ndarray,
+    hfq_open: np.ndarray,
+    hfq_high: np.ndarray,
+    hfq_low: np.ndarray,
+    hfq_close: np.ndarray,
+    out_pos: np.ndarray,
+    s: int,
+    e: int,
+    out_ma5: np.ndarray,
+    out_ma10: np.ndarray,
+    out_ma20: np.ndarray,
+    out_ma60: np.ndarray,
+    out_ma120: np.ndarray,
+    out_ma250: np.ndarray,
+    out_atr20: np.ndarray,
+    out_prior_high20: np.ndarray,
+    out_prior_low20: np.ndarray,
+    out_ret1: np.ndarray,
+    out_ret3: np.ndarray,
+    out_ret5: np.ndarray,
+    out_ret20: np.ndarray,
+    out_ret60: np.ndarray,
+    out_ret120: np.ndarray,
+    out_amount_ma20: np.ndarray,
+    out_amount_ratio20: np.ndarray,
+    out_clv: np.ndarray,
+    out_bias20_atr: np.ndarray,
+    out_ma20_slope_atr: np.ndarray,
+    out_pos60: np.ndarray,
+    out_dist_to_high20: np.ndarray,
+    out_volatility20: np.ndarray,
+    out_range_ratio20: np.ndarray,
+    out_ma_bull: np.ndarray,
+    bias_min_ratio: float,
+    pos60_min_ratio: float,
+) -> None:
+    """单股稀疏尾段双管道核：预热行仅推进 O(1) 状态，仅对 out_pos[idx]>=0 执行全量指标输出（0-ULP 等价）。"""
+    m = e - s
+    if m <= 0:
+        return
+    # 若该股切片内无任何输出行，整股直接跳过
+    has_any_out = False
+    for loc in range(m):
+        if out_pos[s + loc] >= 0:
+            has_any_out = True
+            break
+    if not has_any_out:
+        return
+
+    barrier = np.empty(m + 1, dtype=np.int32)
+    barrier[0] = 0
+    valid_actual = np.zeros(m, dtype=np.bool_)
+    for loc in range(m):
+        idx = s + loc
+        st = states[idx]
+        if st == STATE_ACTUAL:
+            ok = _is_valid_ohlc_nb(
+                hfq_open[idx], hfq_high[idx], hfq_low[idx], hfq_close[idx]
+            )
+            valid_actual[loc] = ok
+            is_bar = 0 if ok else 1
+        elif st == STATE_SUSPENDED:
+            is_bar = 0
+        else:
+            is_bar = 1
+        barrier[loc + 1] = barrier[loc] + is_bar
+
+    for loc in range(m):
+        idx = s + loc
+        p = out_pos[idx]
+        if p < 0 or not valid_actual[loc]:
+            continue
+        c_cur = hfq_close[idx]
+        if loc >= 1 and valid_actual[loc - 1] and barrier[loc + 1] == barrier[loc - 1]:
+            out_ret1[p] = c_cur / hfq_close[idx - 1] - 1.0
+        if loc >= 3 and valid_actual[loc - 3] and barrier[loc + 1] == barrier[loc - 3]:
+            out_ret3[p] = c_cur / hfq_close[idx - 3] - 1.0
+        if loc >= 5 and valid_actual[loc - 5] and barrier[loc + 1] == barrier[loc - 5]:
+            out_ret5[p] = c_cur / hfq_close[idx - 5] - 1.0
+        if (
+            loc >= 20
+            and valid_actual[loc - 20]
+            and barrier[loc + 1] == barrier[loc - 20]
+        ):
+            out_ret20[p] = c_cur / hfq_close[idx - 20] - 1.0
+        if (
+            loc >= 60
+            and valid_actual[loc - 60]
+            and barrier[loc + 1] == barrier[loc - 60]
+        ):
+            out_ret60[p] = c_cur / hfq_close[idx - 60] - 1.0
+        if (
+            loc >= 120
+            and valid_actual[loc - 120]
+            and barrier[loc + 1] == barrier[loc - 120]
+        ):
+            out_ret120[p] = c_cur / hfq_close[idx - 120] - 1.0
+
+    act_c = np.empty(m, dtype=np.float64)
+    act_h = np.empty(m, dtype=np.float64)
+    act_l = np.empty(m, dtype=np.float64)
+    act_tr = np.empty(m, dtype=np.float64)
+    act_logr = np.empty(m, dtype=np.float64)
+    act_amt = np.empty(m, dtype=np.float64)
+    act_ma20_hist = np.empty(m, dtype=np.float64)
+    act_c_pref = np.empty(m + 1, dtype=np.float64)
+    act_c_pref[0] = 0.0
+    act_len = 0
+
+    for loc in range(m):
+        idx = s + loc
+        st = states[idx]
+        if st == STATE_SUSPENDED:
+            continue
+        if st != STATE_ACTUAL or not valid_actual[loc]:
+            act_len = 0
+            continue
+
+        h_i = hfq_high[idx]
+        l_i = hfq_low[idx]
+        c_i = hfq_close[idx]
+        a_i = raw_amount[idx]
+
+        if act_len >= 1:
+            prev_c = act_c[act_len - 1]
+            d1 = h_i - l_i
+            d2 = abs(h_i - prev_c)
+            d3 = abs(l_i - prev_c)
+            tr_i = d1 if d1 >= d2 else d2
+            if d3 > tr_i:
+                tr_i = d3
+            logr_i = math.log(c_i / prev_c)
+        else:
+            tr_i = np.nan
+            logr_i = np.nan
+
+        act_c[act_len] = c_i
+        act_h[act_len] = h_i
+        act_l[act_len] = l_i
+        act_tr[act_len] = tr_i
+        act_logr[act_len] = logr_i
+        act_amt[act_len] = a_i if (math.isfinite(a_i) and a_i >= 0.0) else np.nan
+        act_c_pref[act_len + 1] = act_c_pref[act_len] + c_i
+        act_len += 1
+
+        ma20_v = (
+            (act_c_pref[act_len] - act_c_pref[act_len - 20]) * 0.05
+            if act_len >= 20
+            else np.nan
+        )
+        act_ma20_hist[act_len - 1] = ma20_v
+
+        p = out_pos[idx]
+        if p < 0:
+            continue
+
+        eff_pct = out_ret1[p]
+        if not math.isfinite(eff_pct):
+            rc = raw_close[idx]
+            rpc = raw_pre_close[idx]
+            if math.isfinite(rc) and math.isfinite(rpc) and rc > 0.0 and rpc > 0.0:
+                eff_pct = rc / rpc - 1.0
+            elif math.isfinite(raw_pct_chg[idx]):
+                eff_pct = raw_pct_chg[idx]
+        out_clv[p] = _compute_clv_raw_fen_nb(
+            raw_high[idx], raw_low[idx], raw_close[idx], eff_pct
+        )
+
+        ma5_v = np.nan
+        ma10_v = np.nan
+        if act_len >= 5:
+            ma5_v = (act_c_pref[act_len] - act_c_pref[act_len - 5]) * 0.2
+            out_ma5[p] = ma5_v
+        if act_len >= 10:
+            ma10_v = (act_c_pref[act_len] - act_c_pref[act_len - 10]) * 0.1
+            out_ma10[p] = ma10_v
+        if act_len >= 20:
+            out_ma20[p] = ma20_v
+        if act_len >= 60:
+            out_ma60[p] = (act_c_pref[act_len] - act_c_pref[act_len - 60]) / 60.0
+        if act_len >= 120:
+            out_ma120[p] = (act_c_pref[act_len] - act_c_pref[act_len - 120]) / 120.0
+        if act_len >= 250:
+            out_ma250[p] = (act_c_pref[act_len] - act_c_pref[act_len - 250]) / 250.0
+
+        if math.isfinite(ma5_v) and math.isfinite(ma10_v) and math.isfinite(ma20_v):
+            out_ma_bull[p] = (
+                1 if (c_i > ma20_v and ma5_v > ma10_v and ma10_v > ma20_v) else 0
+            )
+
+        if act_len >= 20:
+            hh5 = act_h[act_len - 1]
+            ll5 = act_l[act_len - 1]
+            for k in range(act_len - 5, act_len - 1):
+                hk = act_h[k]
+                lk = act_l[k]
+                if hk > hh5:
+                    hh5 = hk
+                if lk < ll5:
+                    ll5 = lk
+            hh20 = hh5
+            ll20 = ll5
+            for k in range(act_len - 20, act_len - 5):
+                hk = act_h[k]
+                lk = act_l[k]
+                if hk > hh20:
+                    hh20 = hk
+                if lk < ll20:
+                    ll20 = lk
+            denom20 = hh20 - ll20
+            if denom20 > 1e-12 * c_i:
+                out_range_ratio20[p] = (hh5 - ll5) / denom20
+
+        if act_len >= 21:
+            p_start = act_len - 21
+            p_end = act_len - 1
+            ph20 = act_h[p_start]
+            pl20 = act_l[p_start]
+            amt_sum = 0.0
+            amt_ok = True
+            for k in range(p_start, p_end):
+                hk = act_h[k]
+                lk = act_l[k]
+                if hk > ph20:
+                    ph20 = hk
+                if lk < pl20:
+                    pl20 = lk
+                ak = act_amt[k]
+                if not math.isfinite(ak):
+                    amt_ok = False
+                else:
+                    amt_sum += ak
+
+            out_prior_high20[p] = ph20
+            out_prior_low20[p] = pl20
+            if ph20 > 0.0:
+                out_dist_to_high20[p] = c_i / ph20 - 1.0
+
+            if amt_ok:
+                amt_mean = amt_sum * 0.05
+                out_amount_ma20[p] = amt_mean
+                if amt_mean > 0.0 and math.isfinite(a_i) and a_i >= 0.0:
+                    out_amount_ratio20[p] = a_i / amt_mean
+
+            tr_sum = 0.0
+            tr_ok = True
+            for k in range(act_len - 20, act_len):
+                tk = act_tr[k]
+                if not math.isfinite(tk):
+                    tr_ok = False
+                    break
+                tr_sum += tk
+            atr20_v = tr_sum * 0.05 if tr_ok else np.nan
+            out_atr20[p] = atr20_v
+
+            if math.isfinite(atr20_v) and atr20_v > bias_min_ratio * c_i:
+                if math.isfinite(ma20_v):
+                    out_bias20_atr[p] = (c_i - ma20_v) / atr20_v
+                if act_len >= 25:
+                    prev_ma20 = act_ma20_hist[act_len - 6]
+                    if math.isfinite(prev_ma20) and math.isfinite(ma20_v):
+                        out_ma20_slope_atr[p] = (ma20_v - prev_ma20) / atr20_v
+
+            lr_sum = 0.0
+            lr_ok = True
+            for k in range(act_len - 20, act_len):
+                rk = act_logr[k]
+                if not math.isfinite(rk):
+                    lr_ok = False
+                    break
+                lr_sum += rk
+            if lr_ok:
+                lr_mean = lr_sum * 0.05
+                sq_sum = 0.0
+                for k in range(act_len - 20, act_len):
+                    diff = act_logr[k] - lr_mean
+                    sq_sum += diff * diff
+                out_volatility20[p] = math.sqrt(sq_sum / 19.0)
+
+        if act_len >= 60:
+            hh60 = act_h[act_len - 60]
+            ll60 = act_l[act_len - 60]
+            for k in range(act_len - 59, act_len):
+                hk = act_h[k]
+                lk = act_l[k]
+                if hk > hh60:
+                    hh60 = hk
+                if lk < ll60:
+                    ll60 = lk
+            span60 = hh60 - ll60
+            if span60 > pos60_min_ratio * c_i:
+                p60 = (c_i - ll60) / span60
+                if p60 < 0.0:
+                    p60 = 0.0
+                elif p60 > 1.0:
+                    p60 = 1.0
+                out_pos60[p] = p60
+
+
+@njit(parallel=True, cache=True)
+def compute_dual_pipeline_sparse_nb(
+    states: np.ndarray,
+    raw_high: np.ndarray,
+    raw_low: np.ndarray,
+    raw_close: np.ndarray,
+    raw_pre_close: np.ndarray,
+    raw_amount: np.ndarray,
+    raw_pct_chg: np.ndarray,
+    hfq_open: np.ndarray,
+    hfq_high: np.ndarray,
+    hfq_low: np.ndarray,
+    hfq_close: np.ndarray,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    out_pos: np.ndarray,
+    n_out: int,
+    bias_min_ratio: float = PRICE_BIAS20_ATR_MIN_RATIO,
+    pos60_min_ratio: float = PRICE_POS60_MIN_RANGE_RATIO,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """20 核并行稀疏尾段双管道核：仅分配 n_out 长度输出缓冲（日更 1.1 MB 替代 312 MB）。"""
+    out_ma5 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ma10 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ma20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ma60 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ma120 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ma250 = np.full(n_out, np.nan, dtype=np.float64)
+    out_atr20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_prior_high20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_prior_low20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ret1 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ret3 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ret5 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ret20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ret60 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ret120 = np.full(n_out, np.nan, dtype=np.float64)
+    out_amount_ma20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_amount_ratio20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_clv = np.full(n_out, np.nan, dtype=np.float64)
+    out_bias20_atr = np.full(n_out, np.nan, dtype=np.float64)
+    out_ma20_slope_atr = np.full(n_out, np.nan, dtype=np.float64)
+    out_pos60 = np.full(n_out, np.nan, dtype=np.float64)
+    out_dist_to_high20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_volatility20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_range_ratio20 = np.full(n_out, np.nan, dtype=np.float64)
+    out_ma_bull = np.full(n_out, -1, dtype=np.int8)
+
+    n_syms = starts.shape[0]
+    for g in prange(n_syms):
+        _compute_symbol_dual_pipeline_sparse_slice_nb(
+            states,
+            raw_high,
+            raw_low,
+            raw_close,
+            raw_pre_close,
+            raw_amount,
+            raw_pct_chg,
+            hfq_open,
+            hfq_high,
+            hfq_low,
+            hfq_close,
+            out_pos,
+            starts[g],
+            ends[g],
+            out_ma5,
+            out_ma10,
+            out_ma20,
+            out_ma60,
+            out_ma120,
+            out_ma250,
+            out_atr20,
+            out_prior_high20,
+            out_prior_low20,
+            out_ret1,
+            out_ret3,
+            out_ret5,
+            out_ret20,
+            out_ret60,
+            out_ret120,
+            out_amount_ma20,
+            out_amount_ratio20,
+            out_clv,
+            out_bias20_atr,
+            out_ma20_slope_atr,
+            out_pos60,
+            out_dist_to_high20,
+            out_volatility20,
+            out_range_ratio20,
+            out_ma_bull,
+            bias_min_ratio,
+            pos60_min_ratio,
+        )
+    return (
+        out_ma5,
+        out_ma10,
+        out_ma20,
+        out_ma60,
+        out_ma120,
+        out_ma250,
+        out_atr20,
+        out_prior_high20,
+        out_prior_low20,
+        out_ret1,
+        out_ret3,
+        out_ret5,
+        out_ret20,
+        out_ret60,
+        out_ret120,
+        out_amount_ma20,
+        out_amount_ratio20,
+        out_clv,
+        out_bias20_atr,
+        out_ma20_slope_atr,
+        out_pos60,
+        out_dist_to_high20,
+        out_volatility20,
+        out_range_ratio20,
+        out_ma_bull,
+    )
+
+
 @njit(parallel=True, cache=True)
 def compute_ret120_batch_nb(
     states: np.ndarray,
@@ -636,6 +1090,7 @@ __all__ = [
     "STATE_OUTSIDE_LISTING",
     "STATE_SUSPENDED",
     "compute_dual_pipeline_batch_nb",
+    "compute_dual_pipeline_sparse_nb",
     "compute_relative_market_batch_nb",
     "compute_ret120_batch_nb",
 ]

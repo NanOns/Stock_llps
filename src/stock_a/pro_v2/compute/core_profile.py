@@ -199,80 +199,69 @@ def _attach_namechange_pit(
     )
 
 
-def build_daily_cross_section(
+def compute_symbol_longitudinal_cs_cols(
     *,
     price_features_df: pl.DataFrame,
-    stock_basic_df: pl.DataFrame,
     daily_basic_df: pl.DataFrame | None = None,
-    namechange_df: pl.DataFrame | None = None,
-    sw_members_df: pl.DataFrame | None = None,
     trade_cal_df: pl.DataFrame | None = None,
+    include_valuation_pct5y: bool = True,
     target_dates: list[date] | None = None,
-    sw_pit_result: SwPitMembershipResult | None = None,
-    skip_valuation_pct5y: bool = False,
-) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """构建 Step 1 全池日截面骨架（daily_cross_section）与扩展内存视图（含 rel_market 与冲突表）。
+    daily_basic_deduped: bool = False,
+) -> pl.DataFrame:
+    """按股纵向全历史一次性预计算跨年依赖列（ret120 / turnover_pct60 / 5 年 BIT 估值分位）。
 
-    性能与增量等价保证：
-    - 传入 target_dates 时，仅对 target_dates 执行 5 年 BIT 估值与申万 PIT，对 target_dates 及前 1/3 会话
-      执行 RPS，保证与全量重算 100% 逐列一致；
-    - 申万 PIT 统一走 _common.resolve_sw_pit_membership（左闭右开 in_date <= T < out_date，冲突置 NULL）。
+    专供 Stage 3 按股分批流式管线复用：与 build_daily_cross_section 共用同一套 Numba 内核，
+    保证跨年 0-ULP 严格等价且消除按年切分导致的年初窗口断裂。
     """
+    out_schema: dict[str, pl.DataType] = {
+        "ts_code": pl.String,
+        "trade_date": pl.Date,
+        "ret120": pl.Float64,
+        "turnover_pct60": pl.Float64,
+        "pe_ttm_pct5y": pl.Float64,
+        "pb_pct5y": pl.Float64,
+        "dv_ttm_pct5y": pl.Float64,
+    }
     if price_features_df.is_empty():
-        empty_cs = sanitize_df(pl.DataFrame(), "daily_cross_section")
-        return empty_cs, empty_cs
+        return pl.DataFrame(schema=out_schema)
 
-    df = price_features_df.sort(["ts_code", "trade_date"]).with_columns(
-        pl.col("ts_code").cast(pl.String)
-    )
+    df = price_features_df.select(
+        [
+            pl.col("ts_code").cast(pl.String),
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("bar_state").cast(pl.String),
+            pl.col("hfq_open").cast(pl.Float64),
+            pl.col("hfq_high").cast(pl.Float64),
+            pl.col("hfq_low").cast(pl.Float64),
+            pl.col("hfq_close").cast(pl.Float64),
+        ]
+    ).sort(["ts_code", "trade_date"])
 
-    # 1) 关联 stock_basic 判定北交所
-    if not stock_basic_df.is_empty():
-        sb = stock_basic_df.select(
-            [
-                pl.col("ts_code").cast(pl.String),
-                pl.col("is_bj").cast(pl.Boolean)
-                if "is_bj" in stock_basic_df.columns
-                else pl.col("ts_code")
-                .cast(pl.String)
-                .str.ends_with(".BJ")
-                .alias("is_bj"),
-            ]
-        ).unique(subset=["ts_code"], keep="last")
-        df = df.join(sb, on="ts_code", how="left")
-    else:
-        df = df.with_columns(pl.col("ts_code").str.ends_with(".BJ").alias("is_bj"))
-    df = df.with_columns(pl.col("is_bj").fill_null(False))
-
-    # 2) 关联 daily_basic（估值、市值、换手）
-    basic_cols = (
-        "turnover_rate",
-        "turnover_rate_f",
-        "total_mv",
-        "circ_mv",
-        "pe_ttm",
-        "pb",
-        "ps_ttm",
-        "dv_ttm",
-    )
     if daily_basic_df is not None and not daily_basic_df.is_empty():
-        sel = [pl.col("ts_code").cast(pl.String), pl.col("trade_date").cast(pl.Date)]
-        for c in basic_cols:
+        need_db = ["turnover_rate", "pe_ttm", "pb", "dv_ttm"]
+        db_sel = [pl.col("ts_code").cast(pl.String), pl.col("trade_date").cast(pl.Date)]
+        for c in need_db:
             if c in daily_basic_df.columns:
-                sel.append(pl.col(c).cast(pl.Float64))
+                db_sel.append(pl.col(c).cast(pl.Float64))
             else:
-                sel.append(pl.lit(None).cast(pl.Float64).alias(c))
-        db_sub = daily_basic_df.select(sel).unique(
-            subset=["ts_code", "trade_date"], keep="last"
+                db_sel.append(pl.lit(None, dtype=pl.Float64).alias(c))
+        db_sub = daily_basic_df.select(db_sel)
+        if not daily_basic_deduped:
+            db_sub = db_sub.unique(subset=["ts_code", "trade_date"], keep="last")
+        df = df.join(
+            db_sub, on=["ts_code", "trade_date"], how="left", maintain_order="left"
         )
-        df = df.join(db_sub, on=["ts_code", "trade_date"], how="left")
     else:
         df = df.with_columns(
-            [pl.lit(None).cast(pl.Float64).alias(c) for c in basic_cols]
+            [
+                pl.lit(None, dtype=pl.Float64).alias(c)
+                for c in ("turnover_rate", "pe_ttm", "pb", "dv_ttm")
+            ]
         )
 
-    # 3) 5 年滚动估值中秩分位（仅 pe_ttm / pb / dv_ttm，增量仅算 target_dates；允许上游按股预计算后跳过）
-    if skip_valuation_pct5y:
+    if include_valuation_pct5y:
+        df = compute_valuation_pct5y_df(df, target_dates=target_dates)
+    else:
         df = df.with_columns(
             [
                 pl.lit(None, dtype=pl.Float64).alias("pe_ttm_pct5y"),
@@ -280,29 +269,7 @@ def build_daily_cross_section(
                 pl.lit(None, dtype=pl.Float64).alias("dv_ttm_pct5y"),
             ]
         )
-    else:
-        df = compute_valuation_pct5y_df(df, target_dates=target_dates)
 
-    # 4) 严格 PIT 关联 namechange -> is_st 与 is_delisting_period（缺证据 fail-closed）
-    df = _attach_namechange_pit(df, namechange_df)
-
-    is_a_share_code = pl.col("ts_code").str.contains(A_SHARE_CODE_REGEX)
-    is_listed_now = ~pl.col("bar_state").cast(pl.String).is_in(
-        ["PRE_LISTING", "POST_DELISTING"]
-    )
-    is_confirmed_not_delisting = (
-        pl.col("is_delisting_period").eq(False).fill_null(False)
-    )
-    df = df.with_columns(
-        (
-            ~pl.col("is_bj")
-            & is_a_share_code
-            & is_confirmed_not_delisting
-            & is_listed_now
-        ).alias("is_research_universe")
-    )
-
-    # 5) 20 核并行补算 ret120 与 turnover_pct60，以及向量化 ma_bull / pct_chg
     df = df.sort(["ts_code", "trade_date"])
     n = df.height
     ts_str = df["ts_code"].cast(pl.String)
@@ -312,6 +279,59 @@ def build_daily_cross_section(
     ends = np.empty_like(starts)
     ends[:-1] = starts[1:]
     ends[-1] = n
+
+    if trade_cal_df is not None and not trade_cal_df.is_empty():
+        cal_sse = trade_cal_df
+        if "exchange" in cal_sse.columns:
+            cal_sse = cal_sse.filter(
+                pl.col("exchange").is_null()
+                | (
+                    pl.col("exchange").cast(pl.String, strict=False).str.to_uppercase()
+                    == "SSE"
+                )
+            )
+        open_cal_i32 = (
+            cal_sse.filter(pl.col("is_open") == 1)
+            .select(pl.col("trade_date").cast(pl.Date))
+            .unique()
+            .sort("trade_date")["trade_date"]
+            .cast(pl.Int32)
+            .to_numpy()
+        )
+        if open_cal_i32.size > 0:
+            td_i32 = df["trade_date"].cast(pl.Int32).to_numpy()
+            pos = np.searchsorted(open_cal_i32, td_i32)
+            pos_safe = np.minimum(pos, open_cal_i32.size - 1)
+            in_cal = (pos < open_cal_i32.size) & (open_cal_i32[pos_safe] == td_i32)
+            # 向量化校验同股相邻官方开市日步长必须为 1（等价于原 Polars join+sort，耗时降 30x）
+            same_sym = np.ones(n, dtype=np.bool_)
+            same_sym[starts] = False
+            if bool(np.all(in_cal)):
+                bad_mask = same_sym & ((pos - np.roll(pos, 1)) != 1)
+            else:
+                # 含非官方日历行时：回退对 in_cal 子集检查相邻步长
+                cal_idx = np.flatnonzero(in_cal)
+                if cal_idx.size > 1:
+                    sym_id = np.empty(n, dtype=np.int64)
+                    for g in range(starts.size):
+                        sym_id[starts[g] : ends[g]] = g
+                    c_sym = sym_id[cal_idx]
+                    c_pos = pos[cal_idx]
+                    bad_sub = (c_sym[1:] == c_sym[:-1]) & (
+                        (c_pos[1:] - c_pos[:-1]) != 1
+                    )
+                    bad_mask = np.zeros(n, dtype=np.bool_)
+                    bad_mask[cal_idx[1:]] = bad_sub
+                else:
+                    bad_mask = np.zeros(n, dtype=np.bool_)
+            if bool(np.any(bad_mask)):
+                bad_idx = np.flatnonzero(bad_mask)[:3].tolist()
+                bad_sample = (
+                    df.select(["ts_code", "trade_date"]).gather(bad_idx).to_dicts()
+                )
+                raise ValueError(
+                    f"compute_ret120_batch_nb 输入面板存在非连续官方交易日缺口（禁按数组下标跨缺日计算）：{bad_sample}"
+                )
 
     st_arr = encode_bar_states(df["bar_state"])
     ho = np.ascontiguousarray(
@@ -331,47 +351,248 @@ def build_daily_cross_section(
         dtype=np.float64,
     )
 
-    # R2-P2-07：若提供官方交易日历，强校验输入面板每只股在 [sym_min, sym_max] 内未缺失官方开市日，防 compute_ret120_batch_nb 静默跨缺日
-    if trade_cal_df is not None and not trade_cal_df.is_empty():
-        cal_sse = trade_cal_df
-        if "exchange" in cal_sse.columns:
-            cal_sse = cal_sse.filter(
-                pl.col("exchange").is_null()
-                | (
-                    pl.col("exchange").cast(pl.String, strict=False).str.to_uppercase()
-                    == "SSE"
-                )
-            )
-        open_cal = (
-            cal_sse.filter(pl.col("is_open") == 1)
-            .select(pl.col("trade_date").cast(pl.Date))
-            .unique()
-            .sort("trade_date")
-            .with_row_index("_cal_pos")
-            .with_columns(pl.col("_cal_pos").cast(pl.Int64))
-        )
-        if not open_cal.is_empty():
-            chk = (
-                df.select(["ts_code", "trade_date"])
-                .join(open_cal, on="trade_date", how="inner")
-                .sort(["ts_code", "_cal_pos"])
-                .with_columns(
-                    (
-                        pl.col("_cal_pos") - pl.col("_cal_pos").shift(1).over("ts_code")
-                    ).alias("_cal_step")
-                )
-                .filter(pl.col("_cal_step").is_not_null() & (pl.col("_cal_step") != 1))
-            )
-            if not chk.is_empty():
-                bad_sample = chk.head(3).to_dicts()
-                raise ValueError(
-                    f"compute_ret120_batch_nb 输入面板存在非连续官方交易日缺口（禁按数组下标跨缺日计算）：{bad_sample}"
-                )
-
     ret120_arr = compute_ret120_batch_nb(st_arr, ho, hh, hl, hc, starts, ends)
     turn_pct60_arr = compute_prior60_percentile_batch_nb(
         turn_r, st_arr, starts, ends, 60, True
     )
+
+    return df.select(
+        [
+            "ts_code",
+            "trade_date",
+            pl.Series("ret120", ret120_arr, dtype=pl.Float64).fill_nan(None),
+            pl.Series("turnover_pct60", turn_pct60_arr, dtype=pl.Float64).fill_nan(
+                None
+            ),
+            pl.col("pe_ttm_pct5y").cast(pl.Float64),
+            pl.col("pb_pct5y").cast(pl.Float64),
+            pl.col("dv_ttm_pct5y").cast(pl.Float64),
+        ]
+    )
+
+
+def build_daily_cross_section(
+    *,
+    price_features_df: pl.DataFrame,
+    stock_basic_df: pl.DataFrame,
+    daily_basic_df: pl.DataFrame | None = None,
+    namechange_df: pl.DataFrame | None = None,
+    sw_members_df: pl.DataFrame | None = None,
+    trade_cal_df: pl.DataFrame | None = None,
+    target_dates: list[date] | None = None,
+    sw_pit_result: SwPitMembershipResult | None = None,
+    skip_valuation_pct5y: bool = False,
+    return_extended: bool = True,
+    skip_ret120_and_turnover_pct60: bool = False,
+    prior_rps_lookup: pl.DataFrame | None = None,
+    prior_listed_lookup: pl.DataFrame | None = None,
+    skip_namechange_pit: bool = False,
+    skip_daily_basic_join: bool = False,
+    skip_sw_pit_join: bool = False,
+    check_unique_keys: bool = True,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """构建 Step 1 全池日截面骨架（daily_cross_section）与扩展内存视图（含 rel_market 与冲突表）。
+
+    性能与增量等价保证：
+    - 传入 target_dates 时，仅对 target_dates 执行 5 年 BIT 估值与申万 PIT，对 target_dates 及前 1/3 会话
+      执行 RPS，保证与全量重算 100% 逐列一致；
+    - 申万 PIT 统一走 _common.resolve_sw_pit_membership（左闭右开 in_date <= T < out_date，冲突置 NULL）。
+    """
+    if price_features_df.is_empty():
+        empty_cs = sanitize_df(pl.DataFrame(), "daily_cross_section")
+        return empty_cs, empty_cs
+
+    # 若上游已完成全部按股纵向预计算（估值5年/更名PIT/ret120/turn60且列齐备），免掉按 (ts_code, trade_date) 的冗余宽表排序
+    _has_precomputed_longitudinal = (
+        skip_ret120_and_turnover_pct60
+        and "ret120" in price_features_df.columns
+        and "turnover_pct60" in price_features_df.columns
+    )
+    _pre_sorted_by_sym = not (
+        skip_valuation_pct5y and skip_namechange_pit and _has_precomputed_longitudinal
+    )
+    if not _pre_sorted_by_sym:
+        df = price_features_df.with_columns(pl.col("ts_code").cast(pl.String))
+    else:
+        df = price_features_df.with_columns(pl.col("ts_code").cast(pl.String))
+        _syms_sorted = sorted(set(df["ts_code"].unique().drop_nulls().to_list()))
+        if _syms_sorted:
+            df = (
+                df.with_columns(
+                    pl.col("ts_code").cast(pl.Enum(_syms_sorted)).alias("_ts_ord")
+                )
+                .sort(["_ts_ord", "trade_date"])
+                .drop("_ts_ord")
+            )
+        else:
+            df = df.sort(["ts_code", "trade_date"])
+
+    # 1) 关联 stock_basic 判定北交所
+    if not stock_basic_df.is_empty():
+        sb = stock_basic_df.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("is_bj").cast(pl.Boolean)
+                if "is_bj" in stock_basic_df.columns
+                else pl.col("ts_code")
+                .cast(pl.String)
+                .str.ends_with(".BJ")
+                .alias("is_bj"),
+            ]
+        ).unique(subset=["ts_code"], keep="last")
+        df = df.join(sb, on="ts_code", how="left", maintain_order="left")
+    else:
+        df = df.with_columns(pl.col("ts_code").str.ends_with(".BJ").alias("is_bj"))
+    df = df.with_columns(pl.col("is_bj").fill_null(False))
+
+    # 2) 关联 daily_basic（估值、市值、换手；上游已挂载时允许直接跳过重复宽表 join）
+    basic_cols = (
+        "turnover_rate",
+        "turnover_rate_f",
+        "total_mv",
+        "circ_mv",
+        "pe_ttm",
+        "pb",
+        "ps_ttm",
+        "dv_ttm",
+    )
+    if skip_daily_basic_join:
+        # 域1 P2-04：对已挂载列补零拷贝 Float64 契约对齐，缺失列显式补 NULL
+        bc_exprs = [
+            pl.col(c).cast(pl.Float64)
+            if c in df.columns
+            else pl.lit(None, dtype=pl.Float64).alias(c)
+            for c in basic_cols
+        ]
+        df = df.with_columns(bc_exprs)
+    elif daily_basic_df is not None and not daily_basic_df.is_empty():
+        sel = [pl.col("ts_code").cast(pl.String), pl.col("trade_date").cast(pl.Date)]
+        for c in basic_cols:
+            if c in daily_basic_df.columns:
+                sel.append(pl.col(c).cast(pl.Float64))
+            else:
+                sel.append(pl.lit(None).cast(pl.Float64).alias(c))
+        db_sub = daily_basic_df.select(sel).unique(
+            subset=["ts_code", "trade_date"], keep="last"
+        )
+        df = df.join(
+            db_sub, on=["ts_code", "trade_date"], how="left", maintain_order="left"
+        )
+    else:
+        df = df.with_columns(
+            [pl.lit(None).cast(pl.Float64).alias(c) for c in basic_cols]
+        )
+
+    # 3) 5 年滚动估值中秩分位（仅 pe_ttm / pb / dv_ttm，增量仅算 target_dates；允许上游按股预计算后跳过）
+    if skip_valuation_pct5y:
+        add_val_cols = [
+            pl.lit(None, dtype=pl.Float64).alias(c)
+            for c in ("pe_ttm_pct5y", "pb_pct5y", "dv_ttm_pct5y")
+            if c not in df.columns
+        ]
+        if add_val_cols:
+            df = df.with_columns(add_val_cols)
+    else:
+        df = compute_valuation_pct5y_df(df, target_dates=target_dates)
+
+    # 4) 20 核并行补算 ret120 与 turnover_pct60（上游已全历史按股预计算时可跳过），以及向量化 ma_bull / pct_chg
+    use_precomputed_longitudinal = (
+        skip_ret120_and_turnover_pct60
+        and "ret120" in df.columns
+        and "turnover_pct60" in df.columns
+    )
+    n = df.height
+    if not use_precomputed_longitudinal:
+        if not _pre_sorted_by_sym or not skip_valuation_pct5y:
+            df = df.sort(["ts_code", "trade_date"])
+        ts_str = df["ts_code"].cast(pl.String)
+        starts = np.flatnonzero(
+            (ts_str != ts_str.shift(1)).fill_null(True).to_numpy()
+        ).astype(np.int64, copy=False)
+        ends = np.empty_like(starts)
+        ends[:-1] = starts[1:]
+        ends[-1] = n
+
+        st_arr = encode_bar_states(df["bar_state"])
+        ho = np.ascontiguousarray(
+            df["hfq_open"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+        hh = np.ascontiguousarray(
+            df["hfq_high"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+        hl = np.ascontiguousarray(
+            df["hfq_low"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+        hc = np.ascontiguousarray(
+            df["hfq_close"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+        turn_r = np.ascontiguousarray(
+            df["turnover_rate"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+
+        # R2-P2-07：若提供官方交易日历，强校验输入面板每只股在 [sym_min, sym_max] 内未缺失官方开市日（np.searchsorted O(N) 4ms）
+        if trade_cal_df is not None and not trade_cal_df.is_empty():
+            cal_sse = trade_cal_df
+            if "exchange" in cal_sse.columns:
+                cal_sse = cal_sse.filter(
+                    pl.col("exchange").is_null()
+                    | (
+                        pl.col("exchange")
+                        .cast(pl.String, strict=False)
+                        .str.to_uppercase()
+                        == "SSE"
+                    )
+                )
+            open_cal_i32 = (
+                cal_sse.filter(pl.col("is_open") == 1)
+                .select(pl.col("trade_date").cast(pl.Date))
+                .unique()
+                .sort("trade_date")["trade_date"]
+                .cast(pl.Int32)
+                .to_numpy()
+            )
+            if open_cal_i32.size > 0:
+                td_i32 = df["trade_date"].cast(pl.Int32).to_numpy()
+                pos = np.searchsorted(open_cal_i32, td_i32)
+                pos_safe = np.minimum(pos, open_cal_i32.size - 1)
+                in_cal = (pos < open_cal_i32.size) & (open_cal_i32[pos_safe] == td_i32)
+                same_sym = np.ones(n, dtype=np.bool_)
+                same_sym[starts] = False
+                if bool(np.all(in_cal)):
+                    bad_mask = same_sym & ((pos - np.roll(pos, 1)) != 1)
+                else:
+                    cal_idx = np.flatnonzero(in_cal)
+                    if cal_idx.size > 1:
+                        sym_id = np.empty(n, dtype=np.int64)
+                        for g in range(starts.size):
+                            sym_id[starts[g] : ends[g]] = g
+                        c_sym = sym_id[cal_idx]
+                        c_pos = pos[cal_idx]
+                        bad_sub = (c_sym[1:] == c_sym[:-1]) & (
+                            (c_pos[1:] - c_pos[:-1]) != 1
+                        )
+                        bad_mask = np.zeros(n, dtype=np.bool_)
+                        bad_mask[cal_idx[1:]] = bad_sub
+                    else:
+                        bad_mask = np.zeros(n, dtype=np.bool_)
+                if bool(np.any(bad_mask)):
+                    bad_idx = np.flatnonzero(bad_mask)[:3].tolist()
+                    bad_sample = (
+                        df.select(["ts_code", "trade_date"]).gather(bad_idx).to_dicts()
+                    )
+                    raise ValueError(
+                        f"compute_ret120_batch_nb 输入面板存在非连续官方交易日缺口（禁按数组下标跨缺日计算）：{bad_sample}"
+                    )
+
+        ret120_arr = compute_ret120_batch_nb(st_arr, ho, hh, hl, hc, starts, ends)
+        turn_pct60_arr = compute_prior60_percentile_batch_nb(
+            turn_r, st_arr, starts, ends, 60, True
+        )
 
     raw_pct_fallback = (
         pl.when(
@@ -407,18 +628,28 @@ def build_daily_cross_section(
         .alias("ma_bull")
     )
 
-    df = df.with_columns(
-        [
-            pl.Series("ret120", ret120_arr, dtype=pl.Float64).fill_nan(None),
-            pl.Series("turnover_pct60", turn_pct60_arr, dtype=pl.Float64).fill_nan(
-                None
-            ),
-            pct_chg_expr,
-            ma_bull_expr,
-        ]
-    )
+    if use_precomputed_longitudinal:
+        df = df.with_columns(
+            [
+                pl.col("ret120").cast(pl.Float64),
+                pl.col("turnover_pct60").cast(pl.Float64),
+                pct_chg_expr,
+                ma_bull_expr,
+            ]
+        )
+    else:
+        df = df.with_columns(
+            [
+                pl.Series("ret120", ret120_arr, dtype=pl.Float64).fill_nan(None),
+                pl.Series("turnover_pct60", turn_pct60_arr, dtype=pl.Float64).fill_nan(
+                    None
+                ),
+                pct_chg_expr,
+                ma_bull_expr,
+            ]
+        )
 
-    # 6) 官方交易日历滞后映射（供 RPS5/20 1/3 日变化与相对市场终点/起点对齐）
+    # 5) 官方交易日历滞后映射（供 RPS5/20 1/3 日变化与相对市场终点/起点对齐）
     if trade_cal_df is not None and not trade_cal_df.is_empty():
         cal_src = trade_cal_df
         if "exchange" in cal_src.columns:
@@ -476,39 +707,49 @@ def build_daily_cross_section(
                     eval_rps_date_set.add(cal_dates[pos - 1])
                 if pos >= 3:
                     eval_rps_date_set.add(cal_dates[pos - 3])
+        # return_extended=False 时无需前 20 日上市状态，提前裁剪至 eval_rps_date_set（如 4 天），
+        # 将后续 namechange PIT 与按日排序从 93.5 万行直接缩小至 2.2 万行（快 40x）
+        if not return_extended:
+            df = df.filter(pl.col("trade_date").is_in(list(eval_rps_date_set)))
 
-    df = df.sort(["ts_code", "trade_date"]).with_columns(
-        (
-            ~pl.col("bar_state")
-            .cast(pl.String)
-            .is_in(["PRE_LISTING", "POST_DELISTING"])
-        ).alias("_is_listed_cur")
-    )
-    listed_lookup = df.select(["ts_code", "trade_date", "_is_listed_cur"])
-    df = df.join(lag_map, on="trade_date", how="left")
-    for p in (1, 3, 5, 20):
-        prev_col = f"_prev{p}_date"
-        flag_col = f"_listed_p{p}"
-        df = (
-            df.join(
-                listed_lookup.rename(
-                    {"trade_date": prev_col, "_is_listed_cur": flag_col}
-                ),
-                on=["ts_code", prev_col],
-                how="left",
-            )
-            .with_columns(
-                (
-                    pl.col("is_research_universe")
-                    & pl.col("_is_listed_cur")
-                    & pl.col(flag_col).fill_null(False)
-                ).alias(f"_rel_elig_{p}")
-            )
-            .drop(flag_col)
+    # 6) 严格 PIT 关联 namechange -> is_st 与 is_delisting_period（缺证据 fail-closed；允许上游已预计算跳过）
+    if (
+        skip_namechange_pit
+        and "is_st" in df.columns
+        and "is_delisting_period" in df.columns
+    ):
+        df = df.with_columns(
+            [
+                pl.col("is_st").cast(pl.Boolean),
+                pl.col("is_delisting_period").cast(pl.Boolean),
+            ]
         )
+    else:
+        df = _attach_namechange_pit(df, namechange_df)
 
-    # 7) 20 核按日并行 RPS5/20/60/120 与相对市场超额收益
+    is_a_share_code = pl.col("ts_code").str.contains(A_SHARE_CODE_REGEX)
+    is_listed_now = ~pl.col("bar_state").cast(pl.String).is_in(
+        ["PRE_LISTING", "POST_DELISTING"]
+    )
+    is_confirmed_not_delisting = (
+        pl.col("is_delisting_period").eq(False).fill_null(False)
+    )
+    df = df.with_columns(
+        (
+            ~pl.col("is_bj")
+            & is_a_share_code
+            & is_confirmed_not_delisting
+            & is_listed_now
+        ).alias("is_research_universe")
+    )
+
+    if df.is_empty():
+        empty_cs = sanitize_df(pl.DataFrame(), "daily_cross_section")
+        return empty_cs, empty_cs
+
+    # 7) 20 核按日并行 RPS5/20/60/120（以及 return_extended=True 时的相对市场超额收益；窄表 join 彻底避免宽表多份拷贝）
     df = df.sort(["trade_date", "ts_code"])
+    n = df.height
     td_col = df["trade_date"]
     d_starts = np.flatnonzero(
         (td_col != td_col.shift(1)).fill_null(True).to_numpy()
@@ -530,10 +771,17 @@ def build_daily_cross_section(
         eval_rps_mask = np.ones(len(day_vals), dtype=np.bool_)
         eval_rel_mask = np.ones(len(day_vals), dtype=np.bool_)
 
-    elig_arr = np.ascontiguousarray(
-        (df["is_research_universe"] & df["_is_listed_cur"]).to_numpy(),
+    is_listed_cur_arr = np.ascontiguousarray(
+        (
+            ~df["bar_state"].cast(pl.String).is_in(["PRE_LISTING", "POST_DELISTING"])
+        ).to_numpy(),
         dtype=np.bool_,
     )
+    is_ru_arr = np.ascontiguousarray(
+        df["is_research_universe"].fill_null(False).to_numpy(), dtype=np.bool_
+    )
+    elig_arr = np.ascontiguousarray(is_ru_arr & is_listed_cur_arr, dtype=np.bool_)
+
     new_cs_cols: list[pl.Series] = []
     for p in (5, 20, 60, 120):
         r_arr = np.ascontiguousarray(
@@ -547,38 +795,89 @@ def build_daily_cross_section(
             pl.Series(f"rps{p}", rps_arr, dtype=pl.Float64).fill_nan(None)
         )
 
-    for p in (1, 3, 5, 20):
-        r_arr = np.ascontiguousarray(
-            df[f"ret{p}"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
-            dtype=np.float64,
+    if return_extended:
+        # 仅对 3 列窄表计算 _rel_elig_{1,3,5,20}，避免把 75 列宽表连续拷贝 4 次
+        narrow_listed = df.select(["ts_code", "trade_date"]).with_columns(
+            [
+                pl.Series("_is_listed_cur", is_listed_cur_arr, dtype=pl.Boolean),
+                pl.Series("_is_ru_cur", is_ru_arr, dtype=pl.Boolean),
+            ]
         )
-        rel_elig = np.ascontiguousarray(df[f"_rel_elig_{p}"].to_numpy(), dtype=np.bool_)
-        rel_arr = compute_relative_market_batch_nb(
-            r_arr, rel_elig, d_starts, d_ends, eval_rel_mask
+        listed_lookup = narrow_listed.select(
+            ["ts_code", "trade_date", "_is_listed_cur"]
         )
-        new_cs_cols.append(
-            pl.Series(f"rel_market_{p}", rel_arr, dtype=pl.Float64).fill_nan(None)
-        )
+        if prior_listed_lookup is not None and not prior_listed_lookup.is_empty():
+            pl_norm = prior_listed_lookup.select(
+                [
+                    pl.col("ts_code").cast(pl.String),
+                    pl.col("trade_date").cast(pl.Date),
+                    pl.col("_is_listed_cur").cast(pl.Boolean),
+                ]
+            )
+            listed_lookup = pl.concat([pl_norm, listed_lookup], how="vertical").unique(
+                subset=["ts_code", "trade_date"], keep="last"
+            )
+        narrow_rel = narrow_listed.join(lag_map, on="trade_date", how="left")
+        for p in (1, 3, 5, 20):
+            prev_col = f"_prev{p}_date"
+            flag_col = f"_listed_p{p}"
+            rel_flag_s = (
+                narrow_rel.select(["ts_code", prev_col, "_is_ru_cur", "_is_listed_cur"])
+                .join(
+                    listed_lookup.rename(
+                        {"trade_date": prev_col, "_is_listed_cur": flag_col}
+                    ),
+                    on=["ts_code", prev_col],
+                    how="left",
+                )
+                .select(
+                    (
+                        pl.col("_is_ru_cur")
+                        & pl.col("_is_listed_cur")
+                        & pl.col(flag_col).fill_null(False)
+                    ).alias("_e")
+                )["_e"]
+            )
+            r_arr = np.ascontiguousarray(
+                df[f"ret{p}"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+                dtype=np.float64,
+            )
+            rel_elig = np.ascontiguousarray(rel_flag_s.to_numpy(), dtype=np.bool_)
+            rel_arr = compute_relative_market_batch_nb(
+                r_arr, rel_elig, d_starts, d_ends, eval_rel_mask
+            )
+            new_cs_cols.append(
+                pl.Series(f"rel_market_{p}", rel_arr, dtype=pl.Float64).fill_nan(None)
+            )
+        del narrow_listed, listed_lookup, narrow_rel
 
-    df = df.with_columns(new_cs_cols).drop(
-        [
-            "_is_listed_cur",
-            "_rel_elig_1",
-            "_rel_elig_3",
-            "_rel_elig_5",
-            "_rel_elig_20",
-            "_prev5_date",
-            "_prev20_date",
-        ]
-    )
+    df = df.with_columns(new_cs_cols)
 
-    # 8) 严格按官方交易日历精确匹配前 1 / 前 3 会话计算 RPS5/20 变化
+    # 8) 严格按官方交易日历精确匹配前 1 / 前 3 会话计算 RPS5/20 变化（在 4 列窄表上完成，零宽表重排拷贝）
     rps_lookup = df.select(["ts_code", "trade_date", "rps5", "rps20"])
+    if prior_rps_lookup is not None and not prior_rps_lookup.is_empty():
+        pr_norm = prior_rps_lookup.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("rps5").cast(pl.Float64),
+                pl.col("rps20").cast(pl.Float64),
+            ]
+        )
+        rps_lookup = pl.concat([pr_norm, rps_lookup], how="vertical").unique(
+            subset=["ts_code", "trade_date"], keep="last"
+        )
+
     if target_dates is not None:
         df = df.filter(pl.col("trade_date").is_in(list(target_dates)))
 
-    df = (
-        df.sort(["ts_code", "trade_date"])
+    rps_chg_narrow = (
+        df.select(["ts_code", "trade_date", "rps5", "rps20"])
+        .join(
+            lag_map.select(["trade_date", "_prev1_date", "_prev3_date"]),
+            on="trade_date",
+            how="left",
+        )
         .join(
             rps_lookup.rename(
                 {"trade_date": "_prev1_date", "rps5": "_rps5_p1", "rps20": "_rps20_p1"}
@@ -593,7 +892,7 @@ def build_daily_cross_section(
             on=["ts_code", "_prev3_date"],
             how="left",
         )
-        .with_columns(
+        .select(
             [
                 (pl.col("rps5") - pl.col("_rps5_p1")).alias("rps5_chg1"),
                 (pl.col("rps5") - pl.col("_rps5_p3")).alias("rps5_chg3"),
@@ -601,20 +900,29 @@ def build_daily_cross_section(
                 (pl.col("rps20") - pl.col("_rps20_p3")).alias("rps20_chg3"),
             ]
         )
-        .drop(
+    )
+    df = df.with_columns(
+        [
+            rps_chg_narrow["rps5_chg1"],
+            rps_chg_narrow["rps5_chg3"],
+            rps_chg_narrow["rps20_chg1"],
+            rps_chg_narrow["rps20_chg3"],
+        ]
+    )
+    del rps_lookup, rps_chg_narrow
+
+    # 9) 全链唯一左闭右开申万 PIT 映射（冲突层级置 NULL 绝不炸全池；上游已挂载时跳过二次宽表 join）
+    if skip_sw_pit_join and {"sw_l1_code", "sw_l2_code", "sw_l3_code"}.issubset(
+        set(df.columns)
+    ):
+        df = df.with_columns(
             [
-                "_prev1_date",
-                "_prev3_date",
-                "_rps5_p1",
-                "_rps20_p1",
-                "_rps5_p3",
-                "_rps20_p3",
+                pl.col("sw_l1_code").cast(pl.String),
+                pl.col("sw_l2_code").cast(pl.String),
+                pl.col("sw_l3_code").cast(pl.String),
             ]
         )
-    )
-
-    # 9) 全链唯一左闭右开申万 PIT 映射（冲突层级置 NULL 绝不炸全池）
-    if sw_pit_result is not None and not sw_pit_result.resolved_df.is_empty():
+    elif sw_pit_result is not None and not sw_pit_result.resolved_df.is_empty():
         sw_res_df = sw_pit_result.resolved_df.select(
             ["trade_date", "ts_code", "sw_l1_code", "sw_l2_code", "sw_l3_code"]
         )
@@ -631,9 +939,7 @@ def build_daily_cross_section(
             ]
         )
 
-    # 10) 纯 Polars 向量化落选原因与落盘 Schema 对齐
-    extended_df = df.with_columns(_build_exclusion_reason_expr())
-
+    # 10) 纯 Polars 向量化落选原因与落盘 Schema 对齐（return_extended=False 消除 75 列巨宽表双驻内存）
     cs_cols = [
         "trade_date",
         "ts_code",
@@ -678,8 +984,22 @@ def build_daily_cross_section(
         "volatility20",
         "exclusion_reason",
     ]
-    cs_raw = extended_df.select(cs_cols).sort(["trade_date", "ts_code"])
-    cross_section_df = sanitize_df(cs_raw, "daily_cross_section")
+    for opt_lim in ("up_limit", "down_limit"):
+        if opt_lim in df.columns:
+            cs_cols.append(opt_lim)
+    if not return_extended:
+        cs_raw = df.with_columns(_build_exclusion_reason_expr()).select(cs_cols)
+        del df
+        cross_section_df = sanitize_df(
+            cs_raw, "daily_cross_section", check_unique_keys=check_unique_keys
+        )
+        return cross_section_df, cross_section_df
+
+    extended_df = df.with_columns(_build_exclusion_reason_expr())
+    cs_raw = extended_df.select(cs_cols)
+    cross_section_df = sanitize_df(
+        cs_raw, "daily_cross_section", check_unique_keys=check_unique_keys
+    )
     return cross_section_df, extended_df
 
 
@@ -687,4 +1007,5 @@ __all__ = [
     "A_SHARE_CODE_REGEX",
     "build_daily_cross_section",
     "compute_relative_market_returns",
+    "compute_symbol_longitudinal_cs_cols",
 ]

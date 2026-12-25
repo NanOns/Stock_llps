@@ -137,7 +137,7 @@ _UNCERTAIN_BASIS_STATUSES: frozenset[str] = frozenset(
 # =============================================================================
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _midrank_group_slice_nb(
     values: np.ndarray,
     eligible: np.ndarray,
@@ -1039,6 +1039,211 @@ def _prepare_catalyst_scores(
     )
 
 
+@njit(inline="always")
+def _cmp_desc_nulls_last_nb(a: float, b: float) -> int:
+    """降序比较（主排序键：仅有限值有效，NaN 与 +-inf 排末）。"""
+    fa = math.isfinite(a)
+    fb = math.isfinite(b)
+    if fa and fb:
+        if a > b:
+            return -1
+        if a < b:
+            return 1
+        return 0
+    if fa:
+        return -1
+    if fb:
+        return 1
+    return 0
+
+
+@njit(inline="always")
+def _cmp_desc_nan_last_nb(a: float, b: float) -> int:
+    """降序比较（tie-breaker 键：与 Polars descending/nulls_last=True 逐位对齐，仅 NaN 排末）。"""
+    na = math.isnan(a)
+    nb = math.isnan(b)
+    if not na and not nb:
+        if a > b:
+            return -1
+        if a < b:
+            return 1
+        return 0
+    if not na:
+        return -1
+    if not nb:
+        return 1
+    return 0
+
+
+@njit(inline="always")
+def _before_2key_nb(a: int, b: int, k1: np.ndarray, k2: np.ndarray) -> bool:
+    c1 = _cmp_desc_nulls_last_nb(k1[a], k1[b])
+    if c1 != 0:
+        return c1 < 0
+    c2 = _cmp_desc_nan_last_nb(k2[a], k2[b])
+    if c2 != 0:
+        return c2 < 0
+    return a < b
+
+
+@njit(inline="always")
+def _before_3key_nb(
+    a: int, b: int, k1: np.ndarray, k2: np.ndarray, k3: np.ndarray
+) -> bool:
+    c1 = _cmp_desc_nulls_last_nb(k1[a], k1[b])
+    if c1 != 0:
+        return c1 < 0
+    c2 = _cmp_desc_nan_last_nb(k2[a], k2[b])
+    if c2 != 0:
+        return c2 < 0
+    c3 = _cmp_desc_nan_last_nb(k3[a], k3[b])
+    if c3 != 0:
+        return c3 < 0
+    return a < b
+
+
+@njit(parallel=True, cache=True)
+def _rank_daily_2key_nb(
+    day_starts: np.ndarray,
+    day_ends: np.ndarray,
+    k1: np.ndarray,
+    k2: np.ndarray,
+) -> np.ndarray:
+    """20 核按日切片原地稳定排秩（k1 DESC, k2 DESC, 行序/ts_code ASC；k1 非有限值不参排置 0）。"""
+    n = k1.shape[0]
+    n_days = day_starts.shape[0]
+    out = np.zeros(n, dtype=np.int32)
+    for d in prange(n_days):
+        s = day_starts[d]
+        e = day_ends[d]
+        m = e - s
+        if m <= 0:
+            continue
+        src = np.empty(m, dtype=np.int64)
+        cnt = 0
+        for idx in range(s, e):
+            if math.isfinite(k1[idx]):
+                src[cnt] = idx
+                cnt += 1
+        if cnt == 0:
+            continue
+        if cnt == 1:
+            out[src[0]] = 1
+            continue
+        dst = np.empty(cnt, dtype=np.int64)
+        width = 1
+        use_src = True
+        while width < cnt:
+            cur_in = src if use_src else dst
+            cur_out = dst if use_src else src
+            left = 0
+            while left < cnt:
+                mid = left + width
+                if mid > cnt:
+                    mid = cnt
+                right = mid + width
+                if right > cnt:
+                    right = cnt
+                i = left
+                j = mid
+                p = left
+                while i < mid and j < right:
+                    if _before_2key_nb(cur_in[i], cur_in[j], k1, k2):
+                        cur_out[p] = cur_in[i]
+                        i += 1
+                    else:
+                        cur_out[p] = cur_in[j]
+                        j += 1
+                    p += 1
+                while i < mid:
+                    cur_out[p] = cur_in[i]
+                    i += 1
+                    p += 1
+                while j < right:
+                    cur_out[p] = cur_in[j]
+                    j += 1
+                    p += 1
+                left = right
+            use_src = not use_src
+            width *= 2
+        final_arr = src if use_src else dst
+        for r_i in range(cnt):
+            out[final_arr[r_i]] = r_i + 1
+    return out
+
+
+@njit(parallel=True, cache=True)
+def _rank_daily_3key_nb(
+    day_starts: np.ndarray,
+    day_ends: np.ndarray,
+    elig: np.ndarray,
+    k1: np.ndarray,
+    k2: np.ndarray,
+    k3: np.ndarray,
+) -> np.ndarray:
+    """20 核按日切片原地稳定排秩（elig & finite(k1)，按 k1 DESC, k2 DESC, k3 DESC, ts_code ASC）。"""
+    n = k1.shape[0]
+    n_days = day_starts.shape[0]
+    out = np.zeros(n, dtype=np.int32)
+    for d in prange(n_days):
+        s = day_starts[d]
+        e = day_ends[d]
+        m = e - s
+        if m <= 0:
+            continue
+        src = np.empty(m, dtype=np.int64)
+        cnt = 0
+        for idx in range(s, e):
+            if elig[idx] and math.isfinite(k1[idx]):
+                src[cnt] = idx
+                cnt += 1
+        if cnt == 0:
+            continue
+        if cnt == 1:
+            out[src[0]] = 1
+            continue
+        dst = np.empty(cnt, dtype=np.int64)
+        width = 1
+        use_src = True
+        while width < cnt:
+            cur_in = src if use_src else dst
+            cur_out = dst if use_src else src
+            left = 0
+            while left < cnt:
+                mid = left + width
+                if mid > cnt:
+                    mid = cnt
+                right = mid + width
+                if right > cnt:
+                    right = cnt
+                i = left
+                j = mid
+                p = left
+                while i < mid and j < right:
+                    if _before_3key_nb(cur_in[i], cur_in[j], k1, k2, k3):
+                        cur_out[p] = cur_in[i]
+                        i += 1
+                    else:
+                        cur_out[p] = cur_in[j]
+                        j += 1
+                    p += 1
+                while i < mid:
+                    cur_out[p] = cur_in[i]
+                    i += 1
+                    p += 1
+                while j < right:
+                    cur_out[p] = cur_in[j]
+                    j += 1
+                    p += 1
+                left = right
+            use_src = not use_src
+            width *= 2
+        final_arr = src if use_src else dst
+        for r_i in range(cnt):
+            out[final_arr[r_i]] = r_i + 1
+    return out
+
+
 def _assign_stable_daily_ranks(
     df: pl.DataFrame,
     *,
@@ -1625,23 +1830,36 @@ def compute_cross_section_scores(
         ]
     )
 
-    # 11) 分配稳定双榜排名
-    work = _assign_stable_daily_ranks(
-        work,
-        score_col="score_price_base",
-        rank_col="score_price_base_rank",
-        tie_breakers=[("rps20", True), ("ts_code", False)],
+    # 11) 20 核按日切片 Numba 原地稳定双榜排秩（R2-P0-04：work 已按 (trade_date, ts_code) 严格升序，零全表 sort+join）
+    rps20_for_rank = np.ascontiguousarray(_f64("rps20"), dtype=np.float64)
+    base_rank_u = _rank_daily_2key_nb(
+        day_starts,
+        day_ends,
+        np.ascontiguousarray(s_base, dtype=np.float64),
+        rps20_for_rank,
     )
-    work = _assign_stable_daily_ranks(
-        work,
-        score_col="composite_score",
-        rank_col="composite_rank",
-        tie_breakers=[
-            ("score_price_base", True),
-            ("rps20", True),
-            ("ts_code", False),
-        ],
-        eligible_expr=pl.col("score_coverage_mask") == 0x0F,
+    comp_elig = np.ascontiguousarray(cov_mask_u8 == 0x0F, dtype=np.bool_)
+    comp_rank_u = _rank_daily_3key_nb(
+        day_starts,
+        day_ends,
+        comp_elig,
+        np.ascontiguousarray(comp_score, dtype=np.float64),
+        np.ascontiguousarray(s_base, dtype=np.float64),
+        rps20_for_rank,
+    )
+    base_rank_s = pl.Series("_base_rk", base_rank_u, dtype=pl.Int32)
+    comp_rank_s = pl.Series("_comp_rk", comp_rank_u, dtype=pl.Int32)
+    work = work.with_columns(
+        [
+            pl.when(base_rank_s > 0)
+            .then(base_rank_s)
+            .otherwise(None)
+            .alias("score_price_base_rank"),
+            pl.when(comp_rank_s > 0)
+            .then(comp_rank_s)
+            .otherwise(None)
+            .alias("composite_rank"),
+        ]
     )
 
     drop_tmp = [

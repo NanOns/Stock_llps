@@ -53,6 +53,7 @@ from stock_a.pro_v2.compute._numba_limit_core import (
     STREAK_LOWER_BOUND,
     STREAK_NA_RESET,
     STREAK_UNKNOWN,
+    _compute_sector_evolution_streak_nb,
     evaluate_limit_and_streak_batch_nb,
 )
 from stock_a.pro_v2.compute.thresholds import (
@@ -1917,9 +1918,23 @@ def compute_sector_limit_commonality_and_evolution(
         return pl.DataFrame(schema=out_schema)
 
     sessions = _extract_open_sessions(trade_cal_df)
-    prev_session_map: dict[date, date | None] = {
-        sessions[i]: (sessions[i - 1] if i > 0 else None) for i in range(len(sessions))
-    }
+    session_map_df = pl.DataFrame(
+        {
+            "trade_date": sessions,
+            "_prev_official": [
+                sessions[i - 1] if i > 0 else None for i in range(len(sessions))
+            ],
+            "_next_official": [
+                sessions[i + 1] if i + 1 < len(sessions) else None
+                for i in range(len(sessions))
+            ],
+        },
+        schema={
+            "trade_date": pl.Date,
+            "_prev_official": pl.Date,
+            "_next_official": pl.Date,
+        },
+    )
 
     sb_rows = stock_basic_df.select(
         [
@@ -2222,198 +2237,247 @@ def compute_sector_limit_commonality_and_evolution(
                 )
                 .drop(["_conf_all", "_conf_ex"])
             )
-        sec_agg = sec_agg.sort(["trade_date", "sector_code"])
+        sec_agg = sec_agg.join(
+            session_map_df.select(["trade_date", "_prev_official"]),
+            on="trade_date",
+            how="left",
+            maintain_order="left",
+        ).sort(["sector_code", "trade_date"])
 
-        lu_rows = lvl_df.filter(is_ass_e & is_lu_e).select(
-            ["trade_date", "sector_code", "ts_code", "is_st"]
+        # R2-P0-04：彻底消灭 2,475 万行 sym_sec_on_day Python dict 与 74.7 万行 iter_rows 循环：
+        # 1) 仅提取涉事涨停记录（~5 万行）做纯 Polars 向量化集合演化 + 精确涉事键 semi-join 查询迁移；
+        # 2) 用 Numba 单趟线性递推全/剔 ST 连续涨停天数与完整态码。
+        lu_rows = (
+            lvl_df.filter(is_ass_e & is_lu_e)
+            .select(["trade_date", "sector_code", "ts_code", "is_st"])
+            .unique(subset=["trade_date", "sector_code", "ts_code"], keep="last")
         )
-        lu_all_by_key: dict[tuple[date, str], frozenset[str]] = {}
-        lu_ex_by_key: dict[tuple[date, str], frozenset[str]] = {}
-        lu_syms_set: set[str] = set()
+
+        evo_schema_empty = {
+            "trade_date": pl.Date,
+            "sector_code": pl.String,
+            "_c": pl.Int32,
+            "_a": pl.Int32,
+            "_l": pl.Int32,
+            "_mi": pl.Int32,
+            "_mo": pl.Int32,
+        }
         if not lu_rows.is_empty():
-            tmp_all: dict[tuple[date, str], set[str]] = defaultdict(set)
-            tmp_ex: dict[tuple[date, str], set[str]] = defaultdict(set)
-            for td_v, sc_v, sym_v, is_st_v in lu_rows.iter_rows():
-                k = (td_v, str(sc_v))
-                s_str = str(sym_v)
-                tmp_all[k].add(s_str)
-                lu_syms_set.add(s_str)
-                if is_st_v is False:
-                    tmp_ex[k].add(s_str)
-            lu_all_by_key = {k: frozenset(v) for k, v in tmp_all.items()}
-            lu_ex_by_key = {k: frozenset(v) for k, v in tmp_ex.items()}
-
-        sym_sec_on_day: dict[tuple[date, str], str] = {}
-        if lu_syms_set:
-            lu_sym_hist = lvl_df.filter(
-                pl.col("ts_code").is_in(list(lu_syms_set))
-            ).select(["trade_date", "ts_code", "sector_code"])
-            for td_v, sym_v, sc_v in lu_sym_hist.iter_rows():
-                sym_sec_on_day[(td_v, str(sym_v))] = str(sc_v)
-
-        n_sec = sec_agg.height
-        evo_status_l: list[str] = ["UNKNOWN"] * n_sec
-        evo_cont_l: list[int | None] = [None] * n_sec
-        evo_add_l: list[int | None] = [None] * n_sec
-        evo_left_l: list[int | None] = [None] * n_sec
-        evo_mig_in_l: list[int | None] = [None] * n_sec
-        evo_mig_out_l: list[int | None] = [None] * n_sec
-        streak_l: list[int | None] = [None] * n_sec
-        evo_cont_ex_l: list[int | None] = [None] * n_sec
-        evo_add_ex_l: list[int | None] = [None] * n_sec
-        evo_left_ex_l: list[int | None] = [None] * n_sec
-        evo_mig_in_ex_l: list[int | None] = [None] * n_sec
-        evo_mig_out_ex_l: list[int | None] = [None] * n_sec
-        streak_ex_l: list[int | None] = [None] * n_sec
-
-        prev_state: dict[
-            str,
-            tuple[
-                date, frozenset[str], frozenset[str], bool, bool, int | None, int | None
-            ],
-        ] = {}
-        empty_fs: frozenset[str] = frozenset()
-
-        for row_i, (
-            td_v,
-            sc_v,
-            k_tot,
-            k_ex,
-            _es,
-            _ia,
-            _ese,
-            _ie,
-            has_unk_all,
-            has_unk_ex,
-        ) in enumerate(sec_agg.iter_rows()):
-            sc_str = str(sc_v)
-            comp_all = not bool(has_unk_all)
-            comp_ex = not bool(has_unk_ex)
-            curr_lu = lu_all_by_key.get((td_v, sc_str), empty_fs)
-            curr_lu_ex = lu_ex_by_key.get((td_v, sc_str), empty_fs)
-            prev_official = prev_session_map.get(td_v)
-            prev_rec = prev_state.get(sc_str)
-
-            st_all: int | None = 0 if (k_tot == 0 and comp_all) else None
-            st_ex: int | None = 0 if (k_ex == 0 and comp_ex) else None
-
-            # R2-P2-10：截窗首日 prev_rec 为 None（无前日涨停集合 p_lu），evolution_status 保持 UNKNOWN；
-            # 若父快照前一日存在非空连续天数 prior_streak_map，独立无缝续算 evolution_streak_days 防退化为 NULL。
-            if (
-                prev_rec is None
-                and prior_streak_map is not None
-                and prev_official is not None
-            ):
-                ext_prev = prior_streak_map.get((lvl, sc_str))
-                if ext_prev is not None and ext_prev[0] == prev_official:
-                    _, ext_st_all, ext_st_ex = ext_prev
-                    if comp_all and k_tot > 0 and ext_st_all is not None:
-                        st_all = int(ext_st_all) + 1
-                    if comp_ex and k_ex > 0 and ext_st_ex is not None:
-                        st_ex = int(ext_st_ex) + 1
-
-            if (
-                prev_rec is not None
-                and prev_official is not None
-                and prev_rec[0] == prev_official
-            ):
-                (
-                    _,
-                    p_lu,
-                    p_lu_ex,
-                    p_comp_all,
-                    p_comp_ex,
-                    p_st_all,
-                    p_st_ex,
-                ) = prev_rec
-
-                if comp_all and p_comp_all:
-                    evo_status_l[row_i] = "COMPLETE"
-                    if not curr_lu and not p_lu:
-                        evo_cont_l[row_i] = 0
-                        evo_add_l[row_i] = 0
-                        evo_left_l[row_i] = 0
-                        evo_mig_in_l[row_i] = 0
-                        evo_mig_out_l[row_i] = 0
-                        st_all = 0
-                    else:
-                        cont = curr_lu & p_lu
-                        added = curr_lu - p_lu
-                        left = p_lu - curr_lu
-                        mig_in = sum(
-                            1
-                            for s in added
-                            if sym_sec_on_day.get((prev_official, s))
-                            not in (None, sc_str)
-                        )
-                        mig_out = sum(
-                            1
-                            for s in left
-                            if sym_sec_on_day.get((td_v, s)) not in (None, sc_str)
-                        )
-                        evo_cont_l[row_i] = len(cont)
-                        evo_add_l[row_i] = len(added)
-                        evo_left_l[row_i] = len(left)
-                        evo_mig_in_l[row_i] = mig_in
-                        evo_mig_out_l[row_i] = mig_out
-                        st_all = (
-                            0
-                            if k_tot == 0
-                            else ((p_st_all + 1) if p_st_all is not None else None)
-                        )
-                else:
-                    evo_status_l[row_i] = "PARTIAL"
-                    st_all = 0 if (k_tot == 0 and comp_all) else None
-
-                if comp_ex and p_comp_ex:
-                    if not curr_lu_ex and not p_lu_ex:
-                        evo_cont_ex_l[row_i] = 0
-                        evo_add_ex_l[row_i] = 0
-                        evo_left_ex_l[row_i] = 0
-                        evo_mig_in_ex_l[row_i] = 0
-                        evo_mig_out_ex_l[row_i] = 0
-                        st_ex = 0
-                    else:
-                        cont_ex = curr_lu_ex & p_lu_ex
-                        added_ex = curr_lu_ex - p_lu_ex
-                        left_ex = p_lu_ex - curr_lu_ex
-                        mig_in_ex = sum(
-                            1
-                            for s in added_ex
-                            if sym_sec_on_day.get((prev_official, s))
-                            not in (None, sc_str)
-                        )
-                        mig_out_ex = sum(
-                            1
-                            for s in left_ex
-                            if sym_sec_on_day.get((td_v, s)) not in (None, sc_str)
-                        )
-                        evo_cont_ex_l[row_i] = len(cont_ex)
-                        evo_add_ex_l[row_i] = len(added_ex)
-                        evo_left_ex_l[row_i] = len(left_ex)
-                        evo_mig_in_ex_l[row_i] = mig_in_ex
-                        evo_mig_out_ex_l[row_i] = mig_out_ex
-                        st_ex = (
-                            0
-                            if k_ex == 0
-                            else ((p_st_ex + 1) if p_st_ex is not None else None)
-                        )
-                else:
-                    st_ex = 0 if (k_ex == 0 and comp_ex) else None
-
-            streak_l[row_i] = st_all
-            streak_ex_l[row_i] = st_ex
-            prev_state[sc_str] = (
-                td_v,
-                curr_lu,
-                curr_lu_ex,
-                comp_all,
-                comp_ex,
-                st_all,
-                st_ex,
+            lu_with_sess = lu_rows.join(session_map_df, on="trade_date", how="left")
+            needed_prev = lu_with_sess.filter(
+                pl.col("_prev_official").is_not_null()
+            ).select(
+                [
+                    pl.col("_prev_official").alias("trade_date"),
+                    pl.col("ts_code"),
+                ]
+            )
+            needed_next = lu_with_sess.filter(
+                pl.col("_next_official").is_not_null()
+            ).select(
+                [
+                    pl.col("_next_official").alias("trade_date"),
+                    pl.col("ts_code"),
+                ]
+            )
+            needed_keys = pl.concat([needed_prev, needed_next], how="vertical").unique()
+            # 仅抽取 <= 10 万涉事 (日, 股) 行业归属，替代原先 825 万行×3 层 Python dict
+            sym_sec_lookup = (
+                lvl_df.select(["trade_date", "ts_code", "sector_code"])
+                .join(needed_keys, on=["trade_date", "ts_code"], how="semi")
+                .unique(subset=["trade_date", "ts_code"], keep="last")
             )
 
-        lvl_out = sec_agg.select(
+            curr_lu_enriched = (
+                lu_with_sess.select(
+                    [
+                        "trade_date",
+                        "sector_code",
+                        "ts_code",
+                        "is_st",
+                        "_prev_official",
+                    ]
+                )
+                .join(
+                    sym_sec_lookup.rename(
+                        {"trade_date": "_prev_official", "sector_code": "_prev_sym_sec"}
+                    ),
+                    on=["_prev_official", "ts_code"],
+                    how="left",
+                )
+                .drop("_prev_official")
+                .with_columns(pl.lit(True).alias("_in_curr"))
+            )
+            prev_lu_enriched = (
+                lu_with_sess.filter(pl.col("_next_official").is_not_null())
+                .select(
+                    [
+                        pl.col("_next_official").alias("trade_date"),
+                        pl.col("sector_code"),
+                        pl.col("ts_code"),
+                        pl.col("is_st"),
+                    ]
+                )
+                .join(
+                    sym_sec_lookup.rename({"sector_code": "_curr_sym_sec"}),
+                    on=["trade_date", "ts_code"],
+                    how="left",
+                )
+                .with_columns(pl.lit(True).alias("_in_prev"))
+            )
+
+            def _agg_evo_sets(c_df: pl.DataFrame, p_df: pl.DataFrame) -> pl.DataFrame:
+                if c_df.is_empty() and p_df.is_empty():
+                    return pl.DataFrame(schema=evo_schema_empty)
+                joined = c_df.select(
+                    [
+                        "trade_date",
+                        "sector_code",
+                        "ts_code",
+                        "_prev_sym_sec",
+                        "_in_curr",
+                    ]
+                ).join(
+                    p_df.select(
+                        [
+                            "trade_date",
+                            "sector_code",
+                            "ts_code",
+                            "_curr_sym_sec",
+                            "_in_prev",
+                        ]
+                    ),
+                    on=["trade_date", "sector_code", "ts_code"],
+                    how="full",
+                    coalesce=True,
+                )
+                in_c = pl.col("_in_curr").fill_null(False)
+                in_p = pl.col("_in_prev").fill_null(False)
+                is_add = in_c & ~in_p
+                is_left = ~in_c & in_p
+                return joined.group_by(["trade_date", "sector_code"]).agg(
+                    [
+                        (in_c & in_p).sum().cast(pl.Int32).alias("_c"),
+                        is_add.sum().cast(pl.Int32).alias("_a"),
+                        is_left.sum().cast(pl.Int32).alias("_l"),
+                        (
+                            is_add
+                            & pl.col("_prev_sym_sec").is_not_null()
+                            & (pl.col("_prev_sym_sec") != pl.col("sector_code"))
+                        )
+                        .sum()
+                        .cast(pl.Int32)
+                        .alias("_mi"),
+                        (
+                            is_left
+                            & pl.col("_curr_sym_sec").is_not_null()
+                            & (pl.col("_curr_sym_sec") != pl.col("sector_code"))
+                        )
+                        .sum()
+                        .cast(pl.Int32)
+                        .alias("_mo"),
+                    ]
+                )
+
+            evo_all_agg = _agg_evo_sets(curr_lu_enriched, prev_lu_enriched)
+            evo_ex_agg = _agg_evo_sets(
+                curr_lu_enriched.filter(pl.col("is_st") == False),  # noqa: E712
+                prev_lu_enriched.filter(pl.col("is_st") == False),  # noqa: E712
+            )
+        else:
+            evo_all_agg = pl.DataFrame(schema=evo_schema_empty)
+            evo_ex_agg = pl.DataFrame(schema=evo_schema_empty)
+
+        # Numba 单趟线性递推全口径与剔 ST 连续涨停天数（O(n_sec) < 2ms）
+        n_sec = sec_agg.height
+        sc_col_s = sec_agg["sector_code"].cast(pl.String)
+        sec_starts = np.flatnonzero(
+            (sc_col_s != sc_col_s.shift(1)).fill_null(True).to_numpy()
+        ).astype(np.int64, copy=False)
+        sec_ends = np.empty_like(sec_starts)
+        sec_ends[:-1] = sec_starts[1:]
+        sec_ends[-1] = n_sec
+
+        td_ords_arr = (
+            sec_agg["trade_date"].to_physical().cast(pl.Int64).to_numpy() + 719163
+        ).astype(np.int32, copy=False)
+        po_phys = sec_agg["_prev_official"].to_physical().cast(pl.Int64)
+        po_null = sec_agg["_prev_official"].is_null().to_numpy()
+        prev_off_ords_arr = np.where(
+            po_null, -1, po_phys.fill_null(0).to_numpy() + 719163
+        ).astype(np.int32, copy=False)
+        k_tot_arr = np.ascontiguousarray(
+            sec_agg["limit_up_count"].cast(pl.Int32).fill_null(0).to_numpy(),
+            dtype=np.int32,
+        )
+        k_ex_arr = np.ascontiguousarray(
+            sec_agg["limit_up_count_ex_st"].cast(pl.Int32).fill_null(0).to_numpy(),
+            dtype=np.int32,
+        )
+        comp_all_arr = np.ascontiguousarray(
+            (~sec_agg["_has_unk_all"].fill_null(False)).to_numpy(), dtype=np.bool_
+        )
+        comp_ex_arr = np.ascontiguousarray(
+            (~sec_agg["_has_unk_ex"].fill_null(False)).to_numpy(), dtype=np.bool_
+        )
+
+        n_groups = sec_starts.shape[0]
+        ext_prev_ord_arr = np.full(n_groups, -1, dtype=np.int32)
+        ext_st_all_arr = np.full(n_groups, -1, dtype=np.int32)
+        ext_st_ex_arr = np.full(n_groups, -1, dtype=np.int32)
+        if prior_streak_map is not None and n_groups > 0:
+            first_codes = sc_col_s.gather(sec_starts.tolist()).to_list()
+            for g_i, sc_name in enumerate(first_codes):
+                ext_prev = prior_streak_map.get((lvl, str(sc_name)))
+                if ext_prev is not None and isinstance(ext_prev[0], date):
+                    ext_prev_ord_arr[g_i] = ext_prev[0].toordinal()
+                    if ext_prev[1] is not None:
+                        ext_st_all_arr[g_i] = int(ext_prev[1])
+                    if ext_prev[2] is not None:
+                        ext_st_ex_arr[g_i] = int(ext_prev[2])
+
+        evo_code_arr, evo_ex_ok_arr, st_all_arr, st_ex_arr = (
+            _compute_sector_evolution_streak_nb(
+                sec_starts,
+                sec_ends,
+                td_ords_arr,
+                prev_off_ords_arr,
+                k_tot_arr,
+                k_ex_arr,
+                comp_all_arr,
+                comp_ex_arr,
+                ext_prev_ord_arr,
+                ext_st_all_arr,
+                ext_st_ex_arr,
+            )
+        )
+
+        evo_code_s = pl.Series("_evo_code", evo_code_arr, dtype=pl.Int8)
+        evo_ex_ok_s = pl.Series("_evo_ex_ok", evo_ex_ok_arr, dtype=pl.Boolean)
+        st_all_s = pl.Series("_st_all", st_all_arr, dtype=pl.Int32)
+        st_ex_s = pl.Series("_st_ex", st_ex_arr, dtype=pl.Int32)
+
+        sec_with_evo = (
+            sec_agg.with_columns([evo_code_s, evo_ex_ok_s, st_all_s, st_ex_s])
+            .join(evo_all_agg, on=["trade_date", "sector_code"], how="left")
+            .join(
+                evo_ex_agg.rename(
+                    {
+                        "_c": "_c_ex",
+                        "_a": "_a_ex",
+                        "_l": "_l_ex",
+                        "_mi": "_mi_ex",
+                        "_mo": "_mo_ex",
+                    }
+                ),
+                on=["trade_date", "sector_code"],
+                how="left",
+            )
+        )
+
+        is_comp_evo = pl.col("_evo_code") == 1
+        is_comp_ex = pl.col("_evo_ex_ok")
+        lvl_out = sec_with_evo.select(
             [
                 pl.col("trade_date"),
                 pl.lit(lvl).alias("sector_level"),
@@ -2450,26 +2514,72 @@ def compute_sector_limit_commonality_and_evolution(
                 )
                 .otherwise(None)
                 .alias("commonality_lift_ex_st"),
-            ]
-        ).with_columns(
-            [
-                pl.Series("evolution_status", evo_status_l, dtype=pl.String),
-                pl.Series("evolution_continued", evo_cont_l, dtype=pl.Int32),
-                pl.Series("evolution_added", evo_add_l, dtype=pl.Int32),
-                pl.Series("evolution_left", evo_left_l, dtype=pl.Int32),
-                pl.Series("evolution_migrated_in", evo_mig_in_l, dtype=pl.Int32),
-                pl.Series("evolution_migrated_out", evo_mig_out_l, dtype=pl.Int32),
-                pl.Series("evolution_streak_days", streak_l, dtype=pl.Int32),
-                pl.Series("evolution_continued_ex_st", evo_cont_ex_l, dtype=pl.Int32),
-                pl.Series("evolution_added_ex_st", evo_add_ex_l, dtype=pl.Int32),
-                pl.Series("evolution_left_ex_st", evo_left_ex_l, dtype=pl.Int32),
-                pl.Series(
-                    "evolution_migrated_in_ex_st", evo_mig_in_ex_l, dtype=pl.Int32
-                ),
-                pl.Series(
-                    "evolution_migrated_out_ex_st", evo_mig_out_ex_l, dtype=pl.Int32
-                ),
-                pl.Series("evolution_streak_days_ex_st", streak_ex_l, dtype=pl.Int32),
+                pl.when(pl.col("_evo_code") == 1)
+                .then(pl.lit("COMPLETE"))
+                .when(pl.col("_evo_code") == 2)
+                .then(pl.lit("PARTIAL"))
+                .otherwise(pl.lit("UNKNOWN"))
+                .alias("evolution_status"),
+                pl.when(is_comp_evo)
+                .then(pl.col("_c").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_continued"),
+                pl.when(is_comp_evo)
+                .then(pl.col("_a").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_added"),
+                pl.when(is_comp_evo)
+                .then(pl.col("_l").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_left"),
+                pl.when(is_comp_evo)
+                .then(pl.col("_mi").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_migrated_in"),
+                pl.when(is_comp_evo)
+                .then(pl.col("_mo").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_migrated_out"),
+                pl.when(pl.col("_st_all") >= 0)
+                .then(pl.col("_st_all"))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_streak_days"),
+                pl.when(is_comp_ex)
+                .then(pl.col("_c_ex").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_continued_ex_st"),
+                pl.when(is_comp_ex)
+                .then(pl.col("_a_ex").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_added_ex_st"),
+                pl.when(is_comp_ex)
+                .then(pl.col("_l_ex").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_left_ex_st"),
+                pl.when(is_comp_ex)
+                .then(pl.col("_mi_ex").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_migrated_in_ex_st"),
+                pl.when(is_comp_ex)
+                .then(pl.col("_mo_ex").fill_null(0))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_migrated_out_ex_st"),
+                pl.when(pl.col("_st_ex") >= 0)
+                .then(pl.col("_st_ex"))
+                .otherwise(None)
+                .cast(pl.Int32)
+                .alias("evolution_streak_days_ex_st"),
             ]
         )
         all_level_parts.append(lvl_out)

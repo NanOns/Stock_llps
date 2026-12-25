@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from datetime import date
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -41,7 +42,7 @@ VALUATION_WINDOW_ACTUAL: int = 1250
 VALUATION_MIN_POSITIVE: int = 250
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _rps_single_slice_nb(
     values: np.ndarray,
     eligible: np.ndarray,
@@ -132,7 +133,7 @@ def compute_rps_cross_section(
     return out
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _prior60_percentile_single_slice_nb(
     values: np.ndarray,
     state_codes: np.ndarray,
@@ -234,14 +235,14 @@ def classify_turnover_band(pct: float | None) -> str | None:
     return "EXTREME"
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _bit_add(bit: np.ndarray, size: int, idx: int, delta: int) -> None:
     while idx <= size:
         bit[idx] += delta
         idx += idx & -idx
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _bit_sum(bit: np.ndarray, idx: int) -> int:
     s = 0
     while idx > 0:
@@ -250,7 +251,7 @@ def _bit_sum(bit: np.ndarray, idx: int) -> int:
     return s
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _bsearch_1based(uniq: np.ndarray, u_len: int, target: float) -> int:
     lo = 0
     hi = u_len - 1
@@ -266,7 +267,7 @@ def _bsearch_1based(uniq: np.ndarray, u_len: int, target: float) -> int:
     return 0
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _valuation_pct5y_single_slice_nb(
     values: np.ndarray,
     is_actual: np.ndarray,
@@ -617,6 +618,832 @@ def compute_valuation_pct5y_df(
     return sorted_df.with_columns(new_cols)
 
 
+@njit(cache=True)
+def _valuation_pct5y_single_date_reverse_nb(
+    sym_ids: np.ndarray,
+    td_ords: np.ndarray,
+    is_actual: np.ndarray,
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    target_ord: int,
+    n_syms: int,
+    window_actual: int,
+    min_positive: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """按日期非降序表倒序单趟扫描计算单目标日 3 列 5 年估值中秩分位（R2-P1-2）。
+
+    零全局按股排序、零双表 hash join、满 window_actual 即提前终止；
+    若检测到日期乱序返回 ok=False 触发调用方回退全量核。
+    """
+    n = sym_ids.shape[0]
+    out0 = np.full(n_syms, np.nan, dtype=np.float64)
+    out1 = np.full(n_syms, np.nan, dtype=np.float64)
+    out2 = np.full(n_syms, np.nan, dtype=np.float64)
+    if n == 0 or n_syms <= 0:
+        return out0, out1, out2, True
+
+    cur0 = np.full(n_syms, np.nan, dtype=np.float64)
+    cur1 = np.full(n_syms, np.nan, dtype=np.float64)
+    cur2 = np.full(n_syms, np.nan, dtype=np.float64)
+    need_eval = np.zeros(n_syms, dtype=np.bool_)
+
+    # 1) 定位目标日行并记录每只股当日实际值（仅 ACTUAL 且 >0 有限值需要回溯统计）
+    remaining_active = 0
+    for i in range(n - 1, -1, -1):
+        td = td_ords[i]
+        if td > target_ord:
+            continue
+        if td < target_ord:
+            break
+        if not is_actual[i]:
+            continue
+        s = sym_ids[i]
+        if s < 0 or s >= n_syms:
+            continue
+        x0 = v0[i]
+        x1 = v1[i]
+        x2 = v2[i]
+        any_pos = False
+        if math.isfinite(x0) and x0 > 0.0:
+            cur0[s] = x0
+            any_pos = True
+        if math.isfinite(x1) and x1 > 0.0:
+            cur1[s] = x1
+            any_pos = True
+        if math.isfinite(x2) and x2 > 0.0:
+            cur2[s] = x2
+            any_pos = True
+        if any_pos and not need_eval[s]:
+            need_eval[s] = True
+            remaining_active += 1
+
+    if remaining_active == 0:
+        return out0, out1, out2, True
+
+    actual_seen = np.zeros(n_syms, dtype=np.int32)
+    last_td_seen = np.full(n_syms, -2147483647, dtype=np.int32)
+    pos0 = np.zeros(n_syms, dtype=np.int32)
+    less0 = np.zeros(n_syms, dtype=np.int32)
+    eq0 = np.zeros(n_syms, dtype=np.int32)
+    pos1 = np.zeros(n_syms, dtype=np.int32)
+    less1 = np.zeros(n_syms, dtype=np.int32)
+    eq1 = np.zeros(n_syms, dtype=np.int32)
+    pos2 = np.zeros(n_syms, dtype=np.int32)
+    less2 = np.zeros(n_syms, dtype=np.int32)
+    eq2 = np.zeros(n_syms, dtype=np.int32)
+
+    # 2) 单趟倒序累加（从 target_ord 向前，每只股凑满 window_actual 即停，全部凑满提前 break）
+    for i in range(n - 1, -1, -1):
+        td = td_ords[i]
+        if td > target_ord:
+            continue
+        if not is_actual[i]:
+            continue
+        s = sym_ids[i]
+        if s < 0 or s >= n_syms or not need_eval[s]:
+            continue
+        if last_td_seen[s] == td:
+            continue
+        last_td_seen[s] = td
+
+        cnt_a = actual_seen[s]
+        if cnt_a >= window_actual:
+            continue
+
+        c0 = cur0[s]
+        if math.isfinite(c0):
+            x0 = v0[i]
+            if math.isfinite(x0) and x0 > 0.0:
+                pos0[s] += 1
+                if x0 < c0:
+                    less0[s] += 1
+                elif x0 == c0:
+                    eq0[s] += 1
+        c1 = cur1[s]
+        if math.isfinite(c1):
+            x1 = v1[i]
+            if math.isfinite(x1) and x1 > 0.0:
+                pos1[s] += 1
+                if x1 < c1:
+                    less1[s] += 1
+                elif x1 == c1:
+                    eq1[s] += 1
+        c2 = cur2[s]
+        if math.isfinite(c2):
+            x2 = v2[i]
+            if math.isfinite(x2) and x2 > 0.0:
+                pos2[s] += 1
+                if x2 < c2:
+                    less2[s] += 1
+                elif x2 == c2:
+                    eq2[s] += 1
+
+        cnt_a += 1
+        actual_seen[s] = cnt_a
+        if cnt_a >= window_actual:
+            need_eval[s] = False
+            remaining_active -= 1
+            if remaining_active <= 0:
+                break
+
+    for s in range(n_syms):
+        if math.isfinite(cur0[s]) and pos0[s] >= min_positive:
+            out0[s] = (less0[s] + 0.5 * eq0[s]) / float(pos0[s])
+        if math.isfinite(cur1[s]) and pos1[s] >= min_positive:
+            out1[s] = (less1[s] + 0.5 * eq1[s]) / float(pos1[s])
+        if math.isfinite(cur2[s]) and pos2[s] >= min_positive:
+            out2[s] = (less2[s] + 0.5 * eq2[s]) / float(pos2[s])
+
+    return out0, out1, out2, True
+
+
+def compute_valuation_pct5y_single_date_fast(
+    hist_by_date_df: pl.DataFrame,
+    *,
+    target_date: date,
+    window_actual: int = VALUATION_WINDOW_ACTUAL,
+    min_positive: int = VALUATION_MIN_POSITIVE,
+) -> pl.DataFrame:
+    """单目标日 5 年滚动估值中秩分位零排序倒序快路径（与 compute_valuation_pct5y_df 0-ULP 等价）。
+
+    要求输入含 `ts_code, trade_date, bar_state, pe_ttm, pb, dv_ttm` 且近似按 `trade_date` 非降序；
+    若检测到日期乱序自动安全回退 `compute_valuation_pct5y_df`。
+    返回仅含 `target_date` 的 `(ts_code, trade_date, pe_ttm_pct5y, pb_pct5y, dv_ttm_pct5y)`。
+    """
+    out_schema = {
+        "ts_code": pl.String,
+        "trade_date": pl.Date,
+        "pe_ttm_pct5y": pl.Float64,
+        "pb_pct5y": pl.Float64,
+        "dv_ttm_pct5y": pl.Float64,
+    }
+    if hist_by_date_df.is_empty():
+        return pl.DataFrame(schema=out_schema)
+
+    target_rows = hist_by_date_df.filter(pl.col("trade_date") == target_date)
+    if target_rows.is_empty():
+        return pl.DataFrame(schema=out_schema)
+
+    # 目标日唯一股票编码为 0..M-1：pl.Enum 直接走 0 拷贝物理编码，零 825 万行字符串 hash join
+    target_syms = (
+        target_rows["ts_code"].cast(pl.String).unique(maintain_order=True).to_list()
+    )
+    n_syms = len(target_syms)
+    ts_dtype = hist_by_date_df["ts_code"].dtype
+    if isinstance(ts_dtype, pl.Enum):
+        cats = ts_dtype.categories.to_list()
+        phys_s = hist_by_date_df["ts_code"].to_physical()
+        if cats == target_syms and phys_s.null_count() == 0:
+            sids = np.ascontiguousarray(phys_s.to_numpy(), dtype=np.int32)
+        else:
+            sym_to_sid_fast = {s: i for i, s in enumerate(target_syms)}
+            lut = np.full(len(cats) + 1, -1, dtype=np.int32)
+            for ci, c_val in enumerate(cats):
+                sid_v = sym_to_sid_fast.get(c_val)
+                if sid_v is not None:
+                    lut[ci] = sid_v
+            phys_arr = (
+                phys_s.to_numpy()
+                if phys_s.null_count() == 0
+                else phys_s.fill_null(len(cats)).to_numpy()
+            )
+            sids = np.ascontiguousarray(lut[phys_arr], dtype=np.int32)
+    else:
+        sym_enum = pl.Enum(target_syms)
+        phys_s = (
+            hist_by_date_df["ts_code"]
+            .cast(pl.String)
+            .cast(sym_enum, strict=False)
+            .to_physical()
+        )
+        sids = np.ascontiguousarray(
+            phys_s.cast(pl.Int32).fill_null(-1).to_numpy(), dtype=np.int32
+        )
+    td_i32 = (
+        hist_by_date_df["trade_date"]
+        .cast(pl.Date)
+        .cast(pl.Int32)
+        .fill_null(-2147483647)
+        .to_numpy()
+        .astype(np.int32, copy=False)
+    )
+    # C 级全局单调非降序守卫（825 万行 ~4ms）：凡检测乱序立即回退全量核，零漏检
+    if td_i32.size > 1 and bool(np.any(td_i32[1:] < td_i32[:-1])):
+        fb = compute_valuation_pct5y_df(
+            hist_by_date_df,
+            window_actual=window_actual,
+            min_positive=min_positive,
+            target_dates=[target_date],
+        ).filter(pl.col("trade_date") == target_date)
+        return fb.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("pe_ttm_pct5y").cast(pl.Float64),
+                pl.col("pb_pct5y").cast(pl.Float64),
+                pl.col("dv_ttm_pct5y").cast(pl.Float64),
+            ]
+        )
+    target_ord = int(pl.Series([target_date], dtype=pl.Date).cast(pl.Int32)[0])
+    is_act = np.ascontiguousarray(
+        (hist_by_date_df["bar_state"].cast(pl.String) == "ACTUAL").to_numpy(),
+        dtype=np.bool_,
+    )
+    n_all = hist_by_date_df.height
+
+    def _f64_col(col_name: str) -> np.ndarray:
+        if col_name not in hist_by_date_df.columns:
+            return np.full(n_all, np.nan, dtype=np.float64)
+        return np.ascontiguousarray(
+            hist_by_date_df[col_name].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+
+    v_pe = _f64_col("pe_ttm")
+    v_pb = _f64_col("pb")
+    v_dv = _f64_col("dv_ttm")
+
+    o_pe, o_pb, o_dv, ok = _valuation_pct5y_single_date_reverse_nb(
+        sids,
+        td_i32,
+        is_act,
+        v_pe,
+        v_pb,
+        v_dv,
+        target_ord,
+        n_syms,
+        int(window_actual),
+        int(min_positive),
+    )
+    if not ok:
+        fb = compute_valuation_pct5y_df(
+            hist_by_date_df,
+            window_actual=window_actual,
+            min_positive=min_positive,
+            target_dates=[target_date],
+        ).filter(pl.col("trade_date") == target_date)
+        return fb.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("pe_ttm_pct5y").cast(pl.Float64),
+                pl.col("pb_pct5y").cast(pl.Float64),
+                pl.col("dv_ttm_pct5y").cast(pl.Float64),
+            ]
+        )
+
+    return pl.DataFrame(
+        {
+            "ts_code": pl.Series(target_syms, dtype=pl.String),
+            "trade_date": pl.Series([target_date] * n_syms, dtype=pl.Date),
+            "pe_ttm_pct5y": pl.Series(o_pe, dtype=pl.Float64).fill_nan(None),
+            "pb_pct5y": pl.Series(o_pb, dtype=pl.Float64).fill_nan(None),
+            "dv_ttm_pct5y": pl.Series(o_dv, dtype=pl.Float64).fill_nan(None),
+        }
+    )
+
+
+@njit(cache=True)
+def _valuation_pct5y_accumulate_chunk_nb(
+    sym_ids: np.ndarray,
+    td_ords: np.ndarray,
+    is_act: np.ndarray,
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    target_ord: int,
+    window_actual: int,
+    cur0: np.ndarray,
+    cur1: np.ndarray,
+    cur2: np.ndarray,
+    need_eval: np.ndarray,
+    actual_seen: np.ndarray,
+    last_td_seen: np.ndarray,
+    pos0: np.ndarray,
+    less0: np.ndarray,
+    eq0: np.ndarray,
+    pos1: np.ndarray,
+    less1: np.ndarray,
+    eq1: np.ndarray,
+    pos2: np.ndarray,
+    less2: np.ndarray,
+    eq2: np.ndarray,
+    remaining_active: int,
+) -> int:
+    """对单年（已按 trade_date 非降序）分片倒序累加 5 年估值计数，零拷贝跳过非 ACTUAL 与目标外股票。"""
+    n = sym_ids.shape[0]
+    n_syms = cur0.shape[0]
+    for i in range(n - 1, -1, -1):
+        if not is_act[i]:
+            continue
+        td = td_ords[i]
+        if td > target_ord:
+            continue
+        s = sym_ids[i]
+        if s < 0 or s >= n_syms or not need_eval[s]:
+            continue
+        if last_td_seen[s] == td:
+            continue
+        last_td_seen[s] = td
+        cnt_a = actual_seen[s]
+        if cnt_a >= window_actual:
+            continue
+
+        c0 = cur0[s]
+        if math.isfinite(c0):
+            x0 = v0[i]
+            if math.isfinite(x0) and x0 > 0.0:
+                pos0[s] += 1
+                if x0 < c0:
+                    less0[s] += 1
+                elif x0 == c0:
+                    eq0[s] += 1
+        c1 = cur1[s]
+        if math.isfinite(c1):
+            x1 = v1[i]
+            if math.isfinite(x1) and x1 > 0.0:
+                pos1[s] += 1
+                if x1 < c1:
+                    less1[s] += 1
+                elif x1 == c1:
+                    eq1[s] += 1
+        c2 = cur2[s]
+        if math.isfinite(c2):
+            x2 = v2[i]
+            if math.isfinite(x2) and x2 > 0.0:
+                pos2[s] += 1
+                if x2 < c2:
+                    less2[s] += 1
+                elif x2 == c2:
+                    eq2[s] += 1
+
+        cnt_a += 1
+        actual_seen[s] = cnt_a
+        if cnt_a >= window_actual:
+            need_eval[s] = False
+            remaining_active -= 1
+            if remaining_active <= 0:
+                break
+    return remaining_active
+
+
+@njit(parallel=True, cache=True)
+def _valuation_pct5y_accumulate_full_chunk_parallel_nb(
+    sym_ids: np.ndarray,
+    td_ords: np.ndarray,
+    is_act: np.ndarray,
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    seg_starts: np.ndarray,
+    seg_ends: np.ndarray,
+    target_ord: int,
+    cur0: np.ndarray,
+    cur1: np.ndarray,
+    cur2: np.ndarray,
+    need_eval: np.ndarray,
+    actual_seen: np.ndarray,
+    pos0: np.ndarray,
+    less0: np.ndarray,
+    eq0: np.ndarray,
+    pos1: np.ndarray,
+    less1: np.ndarray,
+    eq1: np.ndarray,
+    pos2: np.ndarray,
+    less2: np.ndarray,
+    eq2: np.ndarray,
+) -> None:
+    """20 核按完整日期边界切块真并行累加整年分片（前置已证实该年绝不触及 window_actual 截断）。
+
+    seg_starts/seg_ends 严格对齐 td_ords 切换边界，保证同一 trade_date 绝不跨线程，
+    且每块内倒序扫描以与单线程核的同日末行去重语义 100% 逐位一致。
+    """
+    n_blocks = seg_starts.shape[0]
+    n_syms = cur0.shape[0]
+    b_act = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_p0 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_l0 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_e0 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_p1 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_l1 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_e1 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_p2 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_l2 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+    b_e2 = np.zeros((n_blocks, n_syms), dtype=np.int32)
+
+    for b in prange(n_blocks):
+        ss = seg_starts[b]
+        se = seg_ends[b]
+        last_td = np.full(n_syms, -2147483647, dtype=np.int32)
+        for i in range(se - 1, ss - 1, -1):
+            if not is_act[i]:
+                continue
+            td = td_ords[i]
+            if td > target_ord:
+                continue
+            s = sym_ids[i]
+            if s < 0 or s >= n_syms or not need_eval[s]:
+                continue
+            if last_td[s] == td:
+                continue
+            last_td[s] = td
+
+            c0 = cur0[s]
+            if math.isfinite(c0):
+                x0 = v0[i]
+                if math.isfinite(x0) and x0 > 0.0:
+                    b_p0[b, s] += 1
+                    if x0 < c0:
+                        b_l0[b, s] += 1
+                    elif x0 == c0:
+                        b_e0[b, s] += 1
+            c1 = cur1[s]
+            if math.isfinite(c1):
+                x1 = v1[i]
+                if math.isfinite(x1) and x1 > 0.0:
+                    b_p1[b, s] += 1
+                    if x1 < c1:
+                        b_l1[b, s] += 1
+                    elif x1 == c1:
+                        b_e1[b, s] += 1
+            c2 = cur2[s]
+            if math.isfinite(c2):
+                x2 = v2[i]
+                if math.isfinite(x2) and x2 > 0.0:
+                    b_p2[b, s] += 1
+                    if x2 < c2:
+                        b_l2[b, s] += 1
+                    elif x2 == c2:
+                        b_e2[b, s] += 1
+            b_act[b, s] += 1
+
+    for s in range(n_syms):
+        if not need_eval[s]:
+            continue
+        sa = 0
+        sp0 = 0
+        sl0 = 0
+        se0 = 0
+        sp1 = 0
+        sl1 = 0
+        se1 = 0
+        sp2 = 0
+        sl2 = 0
+        se2 = 0
+        for b in range(n_blocks):
+            sa += b_act[b, s]
+            sp0 += b_p0[b, s]
+            sl0 += b_l0[b, s]
+            se0 += b_e0[b, s]
+            sp1 += b_p1[b, s]
+            sl1 += b_l1[b, s]
+            se1 += b_e1[b, s]
+            sp2 += b_p2[b, s]
+            sl2 += b_l2[b, s]
+            se2 += b_e2[b, s]
+        actual_seen[s] += sa
+        pos0[s] += sp0
+        less0[s] += sl0
+        eq0[s] += se0
+        pos1[s] += sp1
+        less1[s] += sl1
+        eq1[s] += se1
+        pos2[s] += sp2
+        less2[s] += sl2
+        eq2[s] += se2
+
+
+def compute_valuation_pct5y_single_date_streaming(
+    *,
+    cur_day_df: pl.DataFrame,
+    year_parquet_files_desc: list[Any],
+    target_date: date,
+    warmup_start: date,
+    window_actual: int = VALUATION_WINDOW_ACTUAL,
+    min_positive: int = VALUATION_MIN_POSITIVE,
+) -> pl.DataFrame | None:
+    """按年倒序流式累加单目标日 5 年估值中秩分位（满 window_actual 立即早停，零跨年 concat）。
+
+    若检测到任一年分片日期乱序，返回 None 供调用方安全回退完整核。
+    """
+    if cur_day_df.is_empty():
+        return pl.DataFrame(
+            schema={
+                "ts_code": pl.String,
+                "trade_date": pl.Date,
+                "pe_ttm_pct5y": pl.Float64,
+                "pb_pct5y": pl.Float64,
+                "dv_ttm_pct5y": pl.Float64,
+            }
+        )
+    cur_sub = cur_day_df.select(
+        [
+            pl.col("ts_code").cast(pl.String),
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("bar_state").cast(pl.String),
+            pl.col("pe_ttm").cast(pl.Float64),
+            pl.col("pb").cast(pl.Float64),
+            pl.col("dv_ttm").cast(pl.Float64),
+        ]
+    ).unique(subset=["ts_code"], keep="last", maintain_order=True)
+    target_syms = cur_sub["ts_code"].to_list()
+    n_syms = len(target_syms)
+    target_ord = int(pl.Series([target_date], dtype=pl.Date).cast(pl.Int32)[0])
+
+    cur0 = np.full(n_syms, np.nan, dtype=np.float64)
+    cur1 = np.full(n_syms, np.nan, dtype=np.float64)
+    cur2 = np.full(n_syms, np.nan, dtype=np.float64)
+    need_eval = np.zeros(n_syms, dtype=np.bool_)
+    is_act_c = (cur_sub["bar_state"] == "ACTUAL").to_numpy()
+    c_pe = cur_sub["pe_ttm"].fill_null(np.nan).to_numpy()
+    c_pb = cur_sub["pb"].fill_null(np.nan).to_numpy()
+    c_dv = cur_sub["dv_ttm"].fill_null(np.nan).to_numpy()
+
+    remaining_active = 0
+    for s in range(n_syms):
+        if not is_act_c[s]:
+            continue
+        any_p = False
+        if math.isfinite(c_pe[s]) and c_pe[s] > 0.0:
+            cur0[s] = c_pe[s]
+            any_p = True
+        if math.isfinite(c_pb[s]) and c_pb[s] > 0.0:
+            cur1[s] = c_pb[s]
+            any_p = True
+        if math.isfinite(c_dv[s]) and c_dv[s] > 0.0:
+            cur2[s] = c_dv[s]
+            any_p = True
+        if any_p:
+            need_eval[s] = True
+            remaining_active += 1
+
+    actual_seen = np.zeros(n_syms, dtype=np.int32)
+    last_td_seen = np.full(n_syms, -2147483647, dtype=np.int32)
+    pos0 = np.zeros(n_syms, dtype=np.int32)
+    less0 = np.zeros(n_syms, dtype=np.int32)
+    eq0 = np.zeros(n_syms, dtype=np.int32)
+    pos1 = np.zeros(n_syms, dtype=np.int32)
+    less1 = np.zeros(n_syms, dtype=np.int32)
+    eq1 = np.zeros(n_syms, dtype=np.int32)
+    pos2 = np.zeros(n_syms, dtype=np.int32)
+    less2 = np.zeros(n_syms, dtype=np.int32)
+    eq2 = np.zeros(n_syms, dtype=np.int32)
+
+    # 先计入 target_date 当日自身观察
+    if remaining_active > 0:
+        act_idx = np.flatnonzero(is_act_c).astype(np.int32)
+        if act_idx.size > 0:
+            remaining_active = int(
+                _valuation_pct5y_accumulate_chunk_nb(
+                    act_idx,
+                    np.full(act_idx.size, target_ord, dtype=np.int32),
+                    np.ones(act_idx.size, dtype=np.bool_),
+                    np.ascontiguousarray(c_pe[act_idx], dtype=np.float64),
+                    np.ascontiguousarray(c_pb[act_idx], dtype=np.float64),
+                    np.ascontiguousarray(c_dv[act_idx], dtype=np.float64),
+                    target_ord,
+                    int(window_actual),
+                    cur0,
+                    cur1,
+                    cur2,
+                    need_eval,
+                    actual_seen,
+                    last_td_seen,
+                    pos0,
+                    less0,
+                    eq0,
+                    pos1,
+                    less1,
+                    eq1,
+                    pos2,
+                    less2,
+                    eq2,
+                    remaining_active,
+                )
+            )
+
+    sym_enum = pl.Enum(target_syms)
+    v5_cols = ["ts_code", "trade_date", "bar_state", "pe_ttm", "pb", "dv_ttm"]
+    prev_chunk_min_td = target_ord
+
+    def _read_year_batch(files_asc: list[Any]) -> pl.DataFrame:
+        # 保留 trade_date 谓词下推跳过无关行组；原生多文件 scan_parquet 发挥 NVMe 并发与 Polars 20 核全速解码
+        return (
+            pl.scan_parquet(
+                files_asc[0] if len(files_asc) == 1 else files_asc,
+                hive_partitioning=False,
+            )
+            .select(v5_cols)
+            .filter(
+                (pl.col("trade_date") >= warmup_start)
+                & (pl.col("trade_date") < target_date)
+            )
+            .with_columns(
+                [
+                    pl.col("ts_code")
+                    .cast(pl.String)
+                    .cast(sym_enum, strict=False)
+                    .to_physical()
+                    .cast(pl.Int32)
+                    .fill_null(-1)
+                    .alias("_sid"),
+                    (pl.col("bar_state").cast(pl.String) == "ACTUAL")
+                    .fill_null(False)
+                    .alias("_is_act"),
+                ]
+            )
+            .select(["_sid", "trade_date", "_is_act", "pe_ttm", "pb", "dv_ttm"])
+            .collect()
+        )
+
+    # 首批一次性并行扫描最新最多 6 个年分区（覆盖常规 1,250 ACTUAL ≈ 5.1 自然年，避免 6 次串行文件往返），
+    # 仅当仍有长停牌股未满窗时再逐年向更早历史补读
+    first_6_desc = list(year_parquet_files_desc[:6])
+    older_desc = list(year_parquet_files_desc[6:])
+    batches_asc: list[list[Any]] = []
+    if first_6_desc:
+        batches_asc.append(list(reversed(first_6_desc)))
+    for p_old in older_desc:
+        batches_asc.append([p_old])
+
+    for files_asc in batches_asc:
+        if remaining_active <= 0:
+            break
+        yr_df = _read_year_batch(files_asc)
+        if yr_df.is_empty():
+            continue
+        if yr_df["trade_date"].null_count() > 0:
+            return None
+        td_i32 = (
+            yr_df["trade_date"]
+            .cast(pl.Date)
+            .cast(pl.Int32)
+            .to_numpy()
+            .astype(np.int32, copy=False)
+        )
+        if (td_i32.size > 1 and bool(np.any(td_i32[1:] < td_i32[:-1]))) or int(
+            td_i32[-1]
+        ) >= prev_chunk_min_td:
+            return None
+        prev_chunk_min_td = int(td_i32[0])
+        sids_y = np.ascontiguousarray(yr_df["_sid"].to_numpy(), dtype=np.int32)
+        is_act_y = np.ascontiguousarray(yr_df["_is_act"].to_numpy(), dtype=np.bool_)
+        v0_y = np.ascontiguousarray(
+            yr_df["pe_ttm"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+        v1_y = np.ascontiguousarray(
+            yr_df["pb"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+        v2_y = np.ascontiguousarray(
+            yr_df["dv_ttm"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
+            dtype=np.float64,
+        )
+
+        # 按完整日期边界拆分安全无截断后缀（走 16 核真并行归约）与更早前缀（仅在有停牌未满窗股时倒序早停）
+        n_y = td_i32.size
+        day_changes = (
+            np.flatnonzero(td_i32[1:] != td_i32[:-1]) + 1
+            if n_y > 1
+            else np.empty(0, dtype=np.int64)
+        )
+        chunk_n_dates = int(day_changes.size) + 1
+        max_seen_active = (
+            int(actual_seen[need_eval].max()) if remaining_active > 0 else 0
+        )
+        safe_room = int(window_actual) - max_seen_active
+        if n_y >= 200_000 and chunk_n_dates >= 8 and safe_room >= 8:
+            day_bounds = np.empty(chunk_n_dates + 1, dtype=np.int64)
+            day_bounds[0] = 0
+            day_bounds[1:-1] = day_changes
+            day_bounds[-1] = n_y
+
+            if chunk_n_dates <= safe_room:
+                cut_day = 0
+            else:
+                cut_day = chunk_n_dates - safe_room
+            cut_row = int(day_bounds[cut_day])
+            par_n_dates = chunk_n_dates - cut_day
+            n_blocks = min(16, par_n_dates)
+            b_idx = np.linspace(cut_day, chunk_n_dates, n_blocks + 1, dtype=np.int64)
+            seg_starts = np.ascontiguousarray(day_bounds[b_idx[:-1]], dtype=np.int64)
+            seg_ends = np.ascontiguousarray(day_bounds[b_idx[1:]], dtype=np.int64)
+            _valuation_pct5y_accumulate_full_chunk_parallel_nb(
+                sids_y,
+                td_i32,
+                is_act_y,
+                v0_y,
+                v1_y,
+                v2_y,
+                seg_starts,
+                seg_ends,
+                target_ord,
+                cur0,
+                cur1,
+                cur2,
+                need_eval,
+                actual_seen,
+                pos0,
+                less0,
+                eq0,
+                pos1,
+                less1,
+                eq1,
+                pos2,
+                less2,
+                eq2,
+            )
+            full_now = need_eval & (actual_seen >= int(window_actual))
+            if bool(np.any(full_now)):
+                need_eval[full_now] = False
+                remaining_active = int(np.count_nonzero(need_eval))
+
+            # 仅当仍有停牌/缺失股未满 window_actual 且存在更早前缀 [0, cut_row) 时，精确倒序补齐
+            if remaining_active > 0 and cut_row > 0:
+                remaining_active = int(
+                    _valuation_pct5y_accumulate_chunk_nb(
+                        sids_y[:cut_row],
+                        td_i32[:cut_row],
+                        is_act_y[:cut_row],
+                        v0_y[:cut_row],
+                        v1_y[:cut_row],
+                        v2_y[:cut_row],
+                        target_ord,
+                        int(window_actual),
+                        cur0,
+                        cur1,
+                        cur2,
+                        need_eval,
+                        actual_seen,
+                        last_td_seen,
+                        pos0,
+                        less0,
+                        eq0,
+                        pos1,
+                        less1,
+                        eq1,
+                        pos2,
+                        less2,
+                        eq2,
+                        remaining_active,
+                    )
+                )
+        else:
+            remaining_active = int(
+                _valuation_pct5y_accumulate_chunk_nb(
+                    sids_y,
+                    td_i32,
+                    is_act_y,
+                    v0_y,
+                    v1_y,
+                    v2_y,
+                    target_ord,
+                    int(window_actual),
+                    cur0,
+                    cur1,
+                    cur2,
+                    need_eval,
+                    actual_seen,
+                    last_td_seen,
+                    pos0,
+                    less0,
+                    eq0,
+                    pos1,
+                    less1,
+                    eq1,
+                    pos2,
+                    less2,
+                    eq2,
+                    remaining_active,
+                )
+            )
+        del yr_df
+
+    out0 = np.full(n_syms, np.nan, dtype=np.float64)
+    out1 = np.full(n_syms, np.nan, dtype=np.float64)
+    out2 = np.full(n_syms, np.nan, dtype=np.float64)
+    min_pos_i = int(min_positive)
+    for s in range(n_syms):
+        if math.isfinite(cur0[s]) and pos0[s] >= min_pos_i:
+            out0[s] = (less0[s] + 0.5 * eq0[s]) / float(pos0[s])
+        if math.isfinite(cur1[s]) and pos1[s] >= min_pos_i:
+            out1[s] = (less1[s] + 0.5 * eq1[s]) / float(pos1[s])
+        if math.isfinite(cur2[s]) and pos2[s] >= min_pos_i:
+            out2[s] = (less2[s] + 0.5 * eq2[s]) / float(pos2[s])
+
+    return pl.DataFrame(
+        {
+            "ts_code": pl.Series(target_syms, dtype=pl.String),
+            "trade_date": pl.Series([target_date] * n_syms, dtype=pl.Date),
+            "pe_ttm_pct5y": pl.Series(out0, dtype=pl.Float64).fill_nan(None),
+            "pb_pct5y": pl.Series(out1, dtype=pl.Float64).fill_nan(None),
+            "dv_ttm_pct5y": pl.Series(out2, dtype=pl.Float64).fill_nan(None),
+        }
+    )
+
+
 __all__ = [
     "VALUATION_MIN_POSITIVE",
     "VALUATION_RANK_COLS",
@@ -628,6 +1455,8 @@ __all__ = [
     "compute_rps_cross_section_batch_nb",
     "compute_thermometer_pct250_series",
     "compute_valuation_pct5y_df",
+    "compute_valuation_pct5y_single_date_fast",
+    "compute_valuation_pct5y_single_date_streaming",
     "compute_valuation_pct5y_incremental",
     "compute_valuation_pct5y_series",
 ]

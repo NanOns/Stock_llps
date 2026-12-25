@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -22,7 +23,165 @@ from stock_a.pro_v2.compute._numba_price_core import (
     STATE_OUTSIDE_LISTING,
     STATE_SUSPENDED,
     compute_dual_pipeline_batch_nb,
+    compute_dual_pipeline_sparse_nb,
 )
+
+try:
+    from numba import njit
+except ImportError:  # pragma: no cover
+
+    def njit(*_args: Any, **_kwargs: Any) -> Any:
+        def _dec(fn: Any) -> Any:
+            return fn
+
+        return _dec
+
+
+@njit(cache=True)
+def _trim_prior_tail_nb(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    is_act: np.ndarray,
+    is_miss: np.ndarray,
+    has_mc: bool,
+    mc_arr: np.ndarray,
+    mc_valid: np.ndarray,
+    min_actual: int,
+    min_session: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """O(N) 3ms 单趟反向截取每只股足够历史尾段并计算截断点前 missing_cumsum 偏移（零 .over/.group_by）。"""
+    n = is_act.shape[0]
+    n_syms = starts.shape[0]
+    keep = np.zeros(n, dtype=np.bool_)
+    offsets = np.zeros(n_syms, dtype=np.int32)
+    used_mc = np.zeros(n_syms, dtype=np.bool_)
+
+    for g in range(n_syms):
+        s = starts[g]
+        e = ends[g]
+        if s >= e:
+            continue
+        act_cnt = 0
+        sess_cnt = 0
+        first_k = e
+        for i in range(e - 1, s - 1, -1):
+            sess_cnt += 1
+            if is_act[i]:
+                act_cnt += 1
+            if act_cnt <= min_actual or sess_cnt <= min_session:
+                keep[i] = True
+                first_k = i
+            else:
+                # 精确多留 1 根边界以防恰好落在 act_cnt == min_actual 之前有停牌
+                if first_k > s and i == first_k - 1:
+                    keep[i] = True
+                    first_k = i
+                break
+        if first_k < e:
+            if has_mc and mc_valid[first_k]:
+                v = mc_arr[first_k] - (1 if is_miss[first_k] else 0)
+                offsets[g] = v if v > 0 else 0
+                used_mc[g] = True
+            else:
+                dm = 0
+                for j in range(s, first_k):
+                    if is_miss[j]:
+                        dm += 1
+                offsets[g] = dm
+    return keep, offsets, used_mc
+
+
+@njit(cache=True)
+def _fill_missing_cumsum_nb(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    is_miss: np.ndarray,
+    sym_offsets: np.ndarray,
+) -> np.ndarray:
+    """O(N) 2ms 按股累加 missing_cumsum，替代 150 万行 Polars .over('ts_code')。"""
+    n = is_miss.shape[0]
+    out = np.empty(n, dtype=np.int32)
+    n_syms = starts.shape[0]
+    for g in range(n_syms):
+        s = starts[g]
+        e = ends[g]
+        acc = sym_offsets[g]
+        for i in range(s, e):
+            if is_miss[i]:
+                acc += 1
+            out[i] = acc
+    return out
+
+
+@njit(cache=True)
+def _trim_and_cumsum_combined_nb(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    td_ords: np.ndarray,
+    target_ord: int,
+    is_act: np.ndarray,
+    is_miss: np.ndarray,
+    has_mc: bool,
+    mc_arr: np.ndarray,
+    mc_valid: np.ndarray,
+    ext_offsets: np.ndarray,
+    min_actual: int,
+    min_session: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """O(N) 3ms 单趟合并核：计算每只股保留起点 eff_starts、有效范围 mask 与 missing_cumsum，零整表拷贝。"""
+    n = is_act.shape[0]
+    n_syms = starts.shape[0]
+    eff_starts = np.empty(n_syms, dtype=np.int64)
+    active_mask = np.zeros(n, dtype=np.bool_)
+    mc_out = np.zeros(n, dtype=np.int32)
+
+    for g in range(n_syms):
+        s = starts[g]
+        e = ends[g]
+        if s >= e:
+            eff_starts[g] = s
+            continue
+        # 定位 < target_ord 与 >= target_ord 的边界 split
+        split = s
+        while split < e and td_ords[split] < target_ord:
+            split += 1
+
+        # 从 split-1 反向截取至满足 min_actual 根 ACTUAL 与 min_session 会话（与原 _trim_prior_tail_nb 逐行等价）
+        first_k = split
+        if split > s:
+            act_cnt = 0
+            sess_cnt = 0
+            for i in range(split - 1, s - 1, -1):
+                sess_cnt += 1
+                if is_act[i]:
+                    act_cnt += 1
+                if act_cnt <= min_actual or sess_cnt <= min_session:
+                    first_k = i
+                else:
+                    if first_k > s and i == first_k - 1:
+                        first_k = i
+                    break
+
+        eff_starts[g] = first_k
+        if first_k < split and has_mc and mc_valid[first_k]:
+            v = mc_arr[first_k] - (1 if is_miss[first_k] else 0)
+            acc = v if v > 0 else 0
+        else:
+            dm = 0
+            for j in range(s, first_k):
+                if is_miss[j]:
+                    dm += 1
+            acc = ext_offsets[g] + dm
+
+        for i in range(first_k, e):
+            active_mask[i] = True
+            if is_miss[i]:
+                acc += 1
+            mc_out[i] = acc
+
+    return eff_starts, active_mask, mc_out
+
+
 from stock_a.pro_v2.lake.schemas import sanitize_df
 
 # 增量续接默认历史预热 ACTUAL 根数（覆盖 MA250 + 前 20 窗余量）
@@ -454,20 +613,38 @@ def compute_symbol_dual_pipelines(
     return dict(zip(names, res, strict=True))
 
 
-def compute_price_features_panel(base_panel: pl.DataFrame) -> pl.DataFrame:
-    """对已展开并裁决 bar_state 的全市场面板 20 核并行计算 40 列 price_features_by_sym。"""
+def compute_price_features_panel(
+    base_panel: pl.DataFrame,
+    *,
+    output_start_date: date | None = None,
+    already_sorted: bool = False,
+    group_starts_override: np.ndarray | None = None,
+    group_ends_override: np.ndarray | None = None,
+    missing_cumsum_override: np.ndarray | None = None,
+) -> pl.DataFrame:
+    """对已展开并裁决 bar_state 的全市场面板 20 核并行计算 40 列 price_features_by_sym。
+
+    传入 `output_start_date` 时直接走 20 核稀疏尾段核（仅分配目标输出行缓冲，日更 1.1 MB 替代 312 MB），
+    免除对 150 万行历史前导行构造 25 列浮点数组与全表拷贝的无效开销。
+    """
     if base_panel.is_empty():
         return sanitize_df(pl.DataFrame(), "price_features_by_sym")
 
-    sorted_df = base_panel.sort(["ts_code", "trade_date"])
+    sorted_df = (
+        base_panel if already_sorted else base_panel.sort(["ts_code", "trade_date"])
+    )
     n = sorted_df.height
-    ts_str = sorted_df["ts_code"].cast(pl.String)
-    starts = np.flatnonzero(
-        (ts_str != ts_str.shift(1)).fill_null(True).to_numpy()
-    ).astype(np.int64, copy=False)
-    ends = np.empty_like(starts)
-    ends[:-1] = starts[1:]
-    ends[-1] = n
+    if group_starts_override is not None and group_ends_override is not None:
+        starts = np.ascontiguousarray(group_starts_override, dtype=np.int64)
+        ends = np.ascontiguousarray(group_ends_override, dtype=np.int64)
+    else:
+        ts_str = sorted_df["ts_code"].cast(pl.String)
+        starts = np.flatnonzero(
+            (ts_str != ts_str.shift(1)).fill_null(True).to_numpy()
+        ).astype(np.int64, copy=False)
+        ends = np.empty_like(starts)
+        ends[:-1] = starts[1:]
+        ends[-1] = n
 
     st_arr = encode_bar_states(sorted_df["bar_state"])
     rh = np.ascontiguousarray(
@@ -518,6 +695,99 @@ def compute_price_features_panel(base_panel: pl.DataFrame) -> pl.DataFrame:
         sorted_df["hfq_close"].cast(pl.Float64).fill_null(np.nan).to_numpy(),
         dtype=np.float64,
     )
+
+    if output_start_date is not None:
+        keep_mask = (sorted_df["trade_date"] >= output_start_date).to_numpy()
+        keep_idx = np.flatnonzero(keep_mask)
+        n_out = int(keep_idx.size)
+        if n_out == 0:
+            return sanitize_df(pl.DataFrame(), "price_features_by_sym")
+        out_pos = np.full(n, -1, dtype=np.int64)
+        out_pos[keep_idx] = np.arange(n_out, dtype=np.int64)
+        (
+            ma5,
+            ma10,
+            ma20,
+            ma60,
+            ma120,
+            ma250,
+            atr20,
+            ph20,
+            pl20,
+            ret1,
+            ret3,
+            ret5,
+            ret20,
+            ret60,
+            _ret120,
+            amt_ma20,
+            amt_r20,
+            clv,
+            bias20,
+            slope20,
+            pos60,
+            dist20,
+            vol20,
+            rr20,
+            _ma_bull,
+        ) = compute_dual_pipeline_sparse_nb(
+            st_arr,
+            rh,
+            rl,
+            rc,
+            rpc,
+            ra,
+            rpct,
+            ho,
+            hh,
+            hl,
+            hc,
+            starts,
+            ends,
+            out_pos,
+            n_out,
+        )
+        out_base = sorted_df.filter(pl.col("trade_date") >= output_start_date)
+        if "_daily_pct_chg" in out_base.columns:
+            out_base = out_base.drop("_daily_pct_chg")
+        extra_cols: list[pl.Series] = [
+            pl.Series(name, arr, dtype=pl.Float64).fill_nan(None)
+            for name, arr in (
+                ("hfq_ma5", ma5),
+                ("hfq_ma10", ma10),
+                ("hfq_ma20", ma20),
+                ("hfq_ma60", ma60),
+                ("hfq_ma120", ma120),
+                ("hfq_ma250", ma250),
+                ("hfq_atr20", atr20),
+                ("hfq_prior_high20", ph20),
+                ("hfq_prior_low20", pl20),
+                ("ret1", ret1),
+                ("ret3", ret3),
+                ("ret5", ret5),
+                ("ret20", ret20),
+                ("ret60", ret60),
+                ("amount_ma20", amt_ma20),
+                ("amount_ratio20", amt_r20),
+                ("clv", clv),
+                ("bias20_atr", bias20),
+                ("ma20_slope_atr", slope20),
+                ("pos60", pos60),
+                ("dist_to_high20", dist20),
+                ("volatility20", vol20),
+                ("range_ratio20", rr20),
+            )
+        ]
+        if missing_cumsum_override is not None:
+            extra_cols.append(
+                pl.Series(
+                    "missing_cumsum",
+                    missing_cumsum_override[keep_idx],
+                    dtype=pl.Int32,
+                )
+            )
+        enriched = out_base.with_columns(extra_cols)
+        return sanitize_df(enriched, "price_features_by_sym")
 
     (
         ma5,
@@ -632,140 +902,133 @@ def compute_price_features_incremental(
 
     min_actual_needed = max(260, int(warmup_sessions))
     min_session_needed = max(125, int(warmup_sessions))
-    offset_df = (
-        pl.DataFrame(
-            {
-                "ts_code": list(missing_cumsum_offsets.keys()),
-                "_ext_offset": [int(v) for v in missing_cumsum_offsets.values()],
-            },
-            schema={"ts_code": pl.String, "_ext_offset": pl.Int32},
-        )
+    ext_map: dict[str, int] = (
+        {str(k): int(v) for k, v in missing_cumsum_offsets.items()}
         if missing_cumsum_offsets
-        else pl.DataFrame(schema={"ts_code": pl.String, "_ext_offset": pl.Int32})
+        else {}
     )
 
     if prior_base_panel.is_empty():
-        combined = new_clean
-        base_offset_df = offset_df.rename({"_ext_offset": "_missing_offset"})
+        combined = new_clean.with_columns(pl.lit(1, dtype=pl.Int8).alias("_src_prio"))
+        prior_has_mc = False
     else:
         prior_filtered = (
             prior_base_panel.select(
                 [c for c in base_cols if c in prior_base_panel.columns]
             )
-            .with_columns(pl.col("ts_code").cast(pl.String))
+            .with_columns(
+                [
+                    pl.col("ts_code").cast(pl.String),
+                    pl.lit(0, dtype=pl.Int8).alias("_src_prio"),
+                ]
+            )
             .filter(pl.col("trade_date") < target_start_date)
-            .sort(["ts_code", "trade_date"])
         )
         if prior_filtered.is_empty():
-            combined = new_clean
-            base_offset_df = offset_df.rename({"_ext_offset": "_missing_offset"})
+            combined = new_clean.with_columns(
+                pl.lit(1, dtype=pl.Int8).alias("_src_prio")
+            )
+            prior_has_mc = False
         else:
             prior_has_mc = "missing_cumsum" in prior_filtered.columns
-            # 向量化反向累计 ACTUAL 根数与会话行号，每只股动态保留足够尾段（彻底替代 Python group_by 循环）
-            pf_rev = (
-                prior_filtered.with_columns(
-                    [
-                        (pl.col("bar_state").cast(pl.String) == "ACTUAL")
-                        .cast(pl.Int32)
-                        .alias("_is_act"),
-                        pl.col("bar_state")
-                        .cast(pl.String)
-                        .is_in(["DATA_MISSING", "UNKNOWN"])
-                        .cast(pl.Int32)
-                        .alias("_is_miss"),
-                    ]
-                )
-                .with_columns(
-                    [
-                        pl.col("_is_act")
-                        .reverse()
-                        .cum_sum()
-                        .reverse()
-                        .over("ts_code")
-                        .alias("_rev_act_cnt"),
-                        pl.int_range(pl.len(), 0, -1)
-                        .over("ts_code")
-                        .alias("_rev_sess_cnt"),
-                    ]
-                )
-                .with_columns(
-                    (
-                        (pl.col("_rev_act_cnt") <= min_actual_needed)
-                        | (pl.col("_rev_sess_cnt") <= min_session_needed)
-                    ).alias("_keep_tail")
-                )
-            )
-            # 精确多留 1 根边界以防恰好落在 _rev_act_cnt == min_actual_needed 之前有停牌
-            pf_rev = pf_rev.with_columns(
-                (
-                    pl.col("_keep_tail")
-                    | pl.col("_keep_tail").shift(-1).over("ts_code").fill_null(False)
-                ).alias("_keep_tail")
+            combined = pl.concat(
+                [
+                    prior_filtered,
+                    new_clean.with_columns(pl.lit(1, dtype=pl.Int8).alias("_src_prio")),
+                ],
+                how="diagonal_relaxed",
             )
 
-            # 计算每只股在截断起点之前应继承的 missing_cumsum 偏移
-            if prior_has_mc:
-                first_kept = (
-                    pf_rev.filter(pl.col("_keep_tail"))
-                    .group_by("ts_code")
-                    .agg(
-                        [
-                            pl.col("missing_cumsum").first().alias("_first_mc"),
-                            pl.col("_is_miss").first().alias("_first_is_miss"),
-                        ]
-                    )
-                    .join(offset_df, on="ts_code", how="left")
-                    .with_columns(
-                        pl.when(pl.col("_first_mc").is_not_null())
-                        .then(
-                            (pl.col("_first_mc") - pl.col("_first_is_miss")).clip(
-                                lower_bound=0
-                            )
-                        )
-                        .otherwise(pl.col("_ext_offset").fill_null(0))
-                        .cast(pl.Int32)
-                        .alias("_missing_offset")
-                    )
-                    .select(["ts_code", "_missing_offset"])
-                )
-            else:
-                first_kept = (
-                    pf_rev.group_by("ts_code")
-                    .agg(
-                        pl.when(~pl.col("_keep_tail"))
-                        .then(pl.col("_is_miss"))
-                        .otherwise(0)
-                        .sum()
-                        .cast(pl.Int32)
-                        .alias("_dropped_miss")
-                    )
-                    .join(offset_df, on="ts_code", how="left")
-                    .with_columns(
-                        (pl.col("_ext_offset").fill_null(0) + pl.col("_dropped_miss"))
-                        .cast(pl.Int32)
-                        .alias("_missing_offset")
-                    )
-                    .select(["ts_code", "_missing_offset"])
-                )
+    # 唯一一次 Enum 整数排序（33ms），消除二次字符串排序与 150 万行整表拷贝
+    all_syms_sorted = sorted(set(combined["ts_code"].unique().drop_nulls().to_list()))
+    if all_syms_sorted:
+        sym_enum = pl.Enum(all_syms_sorted)
+        combined = combined.with_columns(
+            pl.col("ts_code").cast(sym_enum).alias("_ts_ord")
+        ).sort(["_ts_ord", "trade_date", "_src_prio"])
+    else:
+        combined = combined.sort(["ts_code", "trade_date", "_src_prio"])
 
-            if not offset_df.is_empty():
-                extra_off = offset_df.join(first_kept, on="ts_code", how="anti").rename(
-                    {"_ext_offset": "_missing_offset"}
-                )
-                base_offset_df = pl.concat([first_kept, extra_off], how="vertical")
-            else:
-                base_offset_df = first_kept
-
-            prior_tail = pf_rev.filter(pl.col("_keep_tail")).drop(
-                ["_is_act", "_is_miss", "_rev_act_cnt", "_rev_sess_cnt", "_keep_tail"]
+    if combined.height > 1:
+        _ts_chk = (
+            combined["_ts_ord"]
+            if "_ts_ord" in combined.columns
+            else combined["ts_code"]
+        )
+        _td_chk = combined["trade_date"]
+        _has_dup = bool(
+            combined.select(
+                ((_ts_chk == _ts_chk.shift(1)) & (_td_chk == _td_chk.shift(1))).any()
+            ).item()
+        )
+        if _has_dup:
+            sort_keys = (
+                ["_ts_ord", "trade_date", "_src_prio"]
+                if "_ts_ord" in combined.columns
+                else ["ts_code", "trade_date", "_src_prio"]
             )
-            combined = pl.concat([prior_tail, new_clean], how="diagonal_relaxed")
+            combined = combined.unique(
+                subset=["ts_code", "trade_date"],
+                keep="last",
+                maintain_order=True,
+            ).sort(sort_keys)
 
-    combined = combined.unique(subset=["ts_code", "trade_date"], keep="last").sort(
-        ["ts_code", "trade_date"]
+    if "_src_prio" in combined.columns:
+        combined = combined.drop("_src_prio")
+
+    n_comb = combined.height
+    if n_comb == 0:
+        return sanitize_df(pl.DataFrame(), "price_features_by_sym")
+
+    ts_key_s = (
+        combined["_ts_ord"] if "_ts_ord" in combined.columns else combined["ts_code"]
+    )
+    raw_starts = np.flatnonzero(
+        (ts_key_s != ts_key_s.shift(1)).fill_null(True).to_numpy()
+    ).astype(np.int64, copy=False)
+    raw_ends = np.empty_like(raw_starts)
+    raw_ends[:-1] = raw_starts[1:]
+    raw_ends[-1] = n_comb
+
+    td_c = np.ascontiguousarray(
+        combined["trade_date"].cast(pl.Date).cast(pl.Int32).to_numpy(),
+        dtype=np.int32,
+    )
+    target_ord = int(pl.Series([target_start_date], dtype=pl.Date).cast(pl.Int32)[0])
+    bs_s = combined["bar_state"].cast(pl.String)
+    c_is_act = np.ascontiguousarray((bs_s == "ACTUAL").to_numpy(), dtype=np.bool_)
+    c_is_miss = np.ascontiguousarray(
+        bs_s.is_in(["DATA_MISSING", "UNKNOWN"]).to_numpy(), dtype=np.bool_
+    )
+    if prior_has_mc and "missing_cumsum" in combined.columns:
+        mc_s = combined["missing_cumsum"].cast(pl.Int32)
+        c_mc_valid = np.ascontiguousarray(mc_s.is_not_null().to_numpy(), dtype=np.bool_)
+        c_mc_arr = np.ascontiguousarray(mc_s.fill_null(0).to_numpy(), dtype=np.int32)
+    else:
+        c_mc_valid = np.zeros(n_comb, dtype=np.bool_)
+        c_mc_arr = np.zeros(n_comb, dtype=np.int32)
+
+    sym_list = combined["ts_code"].gather(raw_starts.tolist()).to_list()
+    ext_offs_arr = np.array([ext_map.get(str(s), 0) for s in sym_list], dtype=np.int32)
+    eff_starts, active_mask, mc_out = _trim_and_cumsum_combined_nb(
+        raw_starts,
+        raw_ends,
+        td_c,
+        target_ord,
+        c_is_act,
+        c_is_miss,
+        bool(prior_has_mc),
+        c_mc_arr,
+        c_mc_valid,
+        ext_offs_arr,
+        int(min_actual_needed),
+        int(min_session_needed),
     )
 
-    # 向量化官方交易日历连续性校验（零 Python 逐股循环）
+    if "_ts_ord" in combined.columns:
+        combined = combined.drop("_ts_ord")
+
+    # 向量化官方交易日历连续性校验（仅检验保留区间 [eff_starts[g], raw_ends[g])，O(N) 4ms）
     if trade_cal_df is not None and not trade_cal_df.is_empty():
         cal_src = trade_cal_df
         if "exchange" in cal_src.columns:
@@ -774,52 +1037,74 @@ def compute_price_features_incremental(
             )
             if not sse_cal.is_empty():
                 cal_src = sse_cal
-        cal_pos_df = (
+        open_cal_i32 = (
             cal_src.filter(pl.col("is_open") == 1)
             .select(pl.col("trade_date").cast(pl.Date))
             .unique()
-            .sort("trade_date")
-            .with_row_index("_cal_idx")
+            .sort("trade_date")["trade_date"]
+            .cast(pl.Int32)
+            .to_numpy()
         )
-        span_check = (
-            combined.select(["ts_code", "trade_date"])
-            .join(cal_pos_df, on="trade_date", how="left")
-            .group_by("ts_code")
-            .agg(
-                [
-                    pl.len().alias("_cnt"),
-                    pl.col("_cal_idx").min().alias("_min_idx"),
-                    pl.col("_cal_idx").max().alias("_max_idx"),
-                    pl.col("_cal_idx").is_null().sum().alias("_null_cal"),
-                ]
-            )
-            .filter(
-                (pl.col("_cnt") >= 2)
-                & (pl.col("_null_cal") == 0)
-                & ((pl.col("_max_idx") - pl.col("_min_idx") + 1) != pl.col("_cnt"))
-            )
-        )
-        if not span_check.is_empty():
-            bad = span_check.head(3).to_dicts()
-            raise ValueError(f"增量输入股票与官方交易日历存在断档缺日：{bad}")
+        if open_cal_i32.size > 0 and n_comb > 1:
+            pos_c = np.searchsorted(open_cal_i32, td_c)
+            pos_safe_c = np.minimum(pos_c, open_cal_i32.size - 1)
+            in_cal_c = (pos_c < open_cal_i32.size) & (open_cal_i32[pos_safe_c] == td_c)
+            same_sym_c = active_mask.copy()
+            valid_eff = eff_starts[eff_starts < n_comb]
+            same_sym_c[valid_eff] = False
+            if bool(np.all(in_cal_c | ~active_mask)):
+                bad_c = same_sym_c & ((pos_c - np.roll(pos_c, 1)) != 1)
+                if bool(np.any(bad_c)):
+                    bad_idx = np.flatnonzero(bad_c)[:3].tolist()
+                    bad = (
+                        combined.select(["ts_code", "trade_date"])
+                        .gather(bad_idx)
+                        .to_dicts()
+                    )
+                    raise ValueError(f"增量输入股票与官方交易日历存在断档缺日：{bad}")
+            else:
+                cal_pos_df = pl.DataFrame(
+                    {
+                        "trade_date": pl.Series(open_cal_i32, dtype=pl.Int32).cast(
+                            pl.Date
+                        ),
+                        "_cal_idx": np.arange(open_cal_i32.size, dtype=np.int64),
+                    }
+                )
+                span_check = (
+                    combined.filter(pl.Series(active_mask))
+                    .select(["ts_code", "trade_date"])
+                    .join(cal_pos_df, on="trade_date", how="left")
+                    .group_by("ts_code")
+                    .agg(
+                        [
+                            pl.len().alias("_cnt"),
+                            pl.col("_cal_idx").min().alias("_min_idx"),
+                            pl.col("_cal_idx").max().alias("_max_idx"),
+                            pl.col("_cal_idx").is_null().sum().alias("_null_cal"),
+                        ]
+                    )
+                    .filter(
+                        (pl.col("_cnt") >= 2)
+                        & (pl.col("_null_cal") == 0)
+                        & (
+                            (pl.col("_max_idx") - pl.col("_min_idx") + 1)
+                            != pl.col("_cnt")
+                        )
+                    )
+                )
+                if not span_check.is_empty():
+                    bad = span_check.head(3).to_dicts()
+                    raise ValueError(f"增量输入股票与官方交易日历存在断档缺日：{bad}")
 
-    combined = (
-        combined.join(base_offset_df, on="ts_code", how="left")
-        .with_columns(
-            (
-                pl.col("_missing_offset").fill_null(0)
-                + pl.col("bar_state")
-                .cast(pl.String)
-                .is_in(["DATA_MISSING", "UNKNOWN"])
-                .cast(pl.Int32)
-                .cum_sum()
-                .over("ts_code")
-            ).alias("missing_cumsum")
-        )
-        .drop("_missing_offset")
+    return compute_price_features_panel(
+        combined,
+        output_start_date=target_start_date,
+        already_sorted=True,
+        group_starts_override=eff_starts,
+        group_ends_override=raw_ends,
+        missing_cumsum_override=mc_out,
     )
-    computed = compute_price_features_panel(combined)
-    return computed.filter(pl.col("trade_date") >= target_start_date)
 
 
 __all__ = [

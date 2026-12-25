@@ -28,6 +28,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from datetime import date
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -119,7 +120,7 @@ _LEVEL_TO_COL: dict[str, str] = {
 # =============================================================================
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _midrank_pct_slice_nb(
     values: np.ndarray,
     eligible: np.ndarray,
@@ -366,6 +367,76 @@ def _compute_rrg_series_matrix_nb(
 
 
 @njit(cache=True)
+def _reconstruct_hist_ret_s_from_index_nb(
+    cov_ok_mat: np.ndarray,
+    idx_mat: np.ndarray,
+    bench_close: np.ndarray,
+    max_gap: int,
+    hist_end_col: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """从父快照历史 sector_index_val 精确反推各行业历史组合日收益 ret_s，并检测历史缺基准事后补齐日。
+
+    返回 `(hist_ret_s, missing_day_mask, seg_start_mask)`：
+    - `seg_start_mask[s, t]` 标记父快照中被当成分段首日（`seg_k == 0 -> 1`，未乘 `1 + ret_s`）的观测；
+    - 当更早某历史日 `t0` 补齐基准进入 `missing_day_mask` 时，紧随其后 `<= max_gap + 1` 会话内
+      的 `seg_start_mask[s, t']` 日必须一并重算真实 `_ret_s`，杜绝首日 `0.0` 污染整段净值（域1 P1-01）。
+    """
+    n_sectors = cov_ok_mat.shape[0]
+    n_days = cov_ok_mat.shape[1]
+    hist_ret_s = np.full((n_sectors, n_days), np.nan, dtype=np.float64)
+    missing_day_mask = np.zeros(n_days, dtype=np.bool_)
+    seg_start_mask = np.zeros((n_sectors, n_days), dtype=np.bool_)
+
+    bench_pos = np.zeros(n_days, dtype=np.bool_)
+    bench_step_ok = np.zeros(n_days, dtype=np.bool_)
+    for t in range(hist_end_col):
+        bt = bench_close[t]
+        if math.isfinite(bt) and bt > 0.0:
+            bench_pos[t] = True
+            if t > 0:
+                bp = bench_close[t - 1]
+                if math.isfinite(bp) and bp > 0.0:
+                    bench_step_ok[t] = True
+
+    for s in range(n_sectors):
+        seg_k = 0
+        gap_cnt = 0
+        prev_idx = np.nan
+        for t in range(hist_end_col):
+            if seg_k > 0 and gap_cnt > max_gap:
+                seg_k = 0
+                gap_cnt = 0
+                prev_idx = np.nan
+
+            iv = idx_mat[s, t]
+            if math.isfinite(iv) and iv > 0.0 and cov_ok_mat[s, t]:
+                if seg_k == 0:
+                    # 分段首日 RRG 核固定复位 cur_idx=init_index_val, cur_rs=init_rs_val，不乘 1+ret_s
+                    hist_ret_s[s, t] = 0.0
+                    seg_start_mask[s, t] = True
+                    seg_k = 1
+                else:
+                    hist_ret_s[s, t] = iv / prev_idx - 1.0
+                    seg_k += 1
+                gap_cnt = 0
+                prev_idx = iv
+            else:
+                if cov_ok_mat[s, t]:
+                    bench_ok = bench_pos[t] if seg_k == 0 else bench_step_ok[t]
+                    if bench_ok:
+                        # 父快照该历史日满足覆盖且今日基准可用，但历史净值缺失（如旧日缺基准后补齐）
+                        missing_day_mask[t] = True
+                if seg_k > 0:
+                    gap_cnt += 1
+                    if gap_cnt > max_gap:
+                        seg_k = 0
+                        gap_cnt = 0
+                        prev_idx = np.nan
+
+    return hist_ret_s, missing_day_mask, seg_start_mask
+
+
+@njit(inline="always")
 def _median_sorted_nb(sorted_arr: np.ndarray, n: int) -> float:
     mid = n // 2
     if n % 2 == 1:
@@ -373,7 +444,7 @@ def _median_sorted_nb(sorted_arr: np.ndarray, n: int) -> float:
     return 0.5 * (sorted_arr[mid - 1] + sorted_arr[mid])
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _robust_standardize_day_nb(
     raw_col: np.ndarray,
     valid_mask: np.ndarray,
@@ -1080,44 +1151,41 @@ def _apply_dual_track_sector_scores(
 # =============================================================================
 
 
-def compute_sector_daily_metrics(
+_SECTOR_BASE_SCHEMA: dict[str, pl.DataType] = {
+    "trade_date": pl.Date,
+    "sector_level": pl.String,
+    "sector_code": pl.String,
+    "member_count": pl.Int32,
+    "active_count": pl.Int32,
+    "suspended_count": pl.Int32,
+    "missing_count": pl.Int32,
+    "conflict_count": pl.Int32,
+    "coverage_ratio": pl.Float64,
+    "_cov_ok": pl.Boolean,
+    "_ret_s": pl.Float64,
+    "breadth": pl.Float64,
+    "ma20_width": pl.Float64,
+    "top1_amount_concentration": pl.Float64,
+    "rs5_pct": pl.Float64,
+    "rs20_pct": pl.Float64,
+}
+
+
+def aggregate_sector_daily_base(
     *,
     cross_section_df: pl.DataFrame,
     price_features_df: pl.DataFrame | None = None,
     sw_members_df: pl.DataFrame | None = None,
-    sw_classify_df: pl.DataFrame | None = None,
-    trade_cal_df: pl.DataFrame,
-    index_daily_df: pl.DataFrame | None = None,
-    limit_commonality_df: pl.DataFrame | None = None,
     sw_pit_result: SwPitMembershipResult | None = None,
-    benchmark_index_code: str | None = None,
     sector_levels: Sequence[str] = ("L1", "L2", "L3"),
     open_end_date: date | None = None,
 ) -> pl.DataFrame:
-    """计算全历史（L1/L2/L3）申万 PIT 行业五分母、基础指标、L1/L2 自定义 RRG 与 W1 价格主线分。
+    """将一批交易日（按年或单日增量）的个股截面聚合为行业级五分母、日收益 `_ret_s` 与 `rs5_pct/rs20_pct`。
 
-    特点：
-    - 全 Polars 向量化聚合 + 20 核 Numba RRG 递推与标准化（无 Python 行级循环）；
-    - L1/L2 直接从权威起点全历史直推（约 165 行业 × 1500 日仅 ~25 万行），天然零截窗尾差；
-    - L3 全部 11 个 RRG 与主线得分列严格恒置 NULL；
-    - W2 资金列（`moneyflow_net_yuan / moneyflow_covered_amount / moneyflow_net_ratio / median_pe_ttm_pct5y`）
-      与 `sector_strength_score` 在 Step 3 初算置 NULL，交由 Step 4 `finalize_sector_strength_with_m4` 统一结算。
+    严格按当日截面独立计算，按年/按日分批聚合后垂直拼接与整表全量 0-ULP 完全一致。
     """
     if cross_section_df.is_empty():
-        return create_empty_polars_df("sector_daily_metrics")
-
-    open_dates = _extract_open_sessions(trade_cal_df)
-    if not open_dates:
-        open_dates = sorted(
-            d
-            for d in cross_section_df.select(pl.col("trade_date").cast(pl.Date))
-            .unique()
-            .to_series()
-            .to_list()
-            if isinstance(d, date)
-        )
-    if not open_dates:
-        return create_empty_polars_df("sector_daily_metrics")
+        return pl.DataFrame(schema=_SECTOR_BASE_SCHEMA)
 
     # 1) 过滤在市正式研究总体截面行（R2-P0-03：对齐 Step 2/4 严格排除 .BJ、非研究股及 PRE_LISTING/POST_DELISTING）
     cs_cols = [
@@ -1155,7 +1223,7 @@ def compute_sector_daily_metrics(
     if "is_research_universe" in cs_base.columns:
         cs_base = cs_base.filter(pl.col("is_research_universe") == True)  # noqa: E712
     if cs_base.is_empty():
-        return create_empty_polars_df("sector_daily_metrics")
+        return pl.DataFrame(schema=_SECTOR_BASE_SCHEMA)
 
     if price_features_df is not None and not price_features_df.is_empty():
         need_pf = [
@@ -1173,7 +1241,6 @@ def compute_sector_daily_metrics(
             ).unique(subset=["trade_date", "ts_code"], keep="last")
             cs_base = cs_base.join(pf_sub, on=["trade_date", "ts_code"], how="left")
 
-    # 补齐可能缺席的可选数值列（确保后续 Polars 表达式零 KeyError）
     for opt_col in ("pct_chg", "raw_amount", "hfq_close", "hfq_ma20", "ret5", "ret20"):
         if opt_col not in cs_base.columns:
             cs_base = cs_base.with_columns(
@@ -1182,7 +1249,7 @@ def compute_sector_daily_metrics(
         else:
             cs_base = cs_base.with_columns(pl.col(opt_col).cast(pl.Float64))
 
-    # 2) 获取唯一规范申万 PIT 成员映射（复用上游结果或立即调用 _common.resolve_sw_pit_membership）
+    # 2) 获取唯一规范申万 PIT 成员映射
     pairs_df = cs_base.select(["trade_date", "ts_code"])
     if sw_pit_result is None:
         sw_pit_result = resolve_sw_pit_membership(
@@ -1190,7 +1257,6 @@ def compute_sector_daily_metrics(
         )
 
     res_df = sw_pit_result.resolved_df
-    # R2-P0-03：仅保留属于正式研究总体在市集合的冲突行，防 .BJ 或非研究股冲突渗入 conflict_count / member_count
     conflicts_df = (
         sw_pit_result.conflicts_df.with_columns(
             [
@@ -1201,36 +1267,21 @@ def compute_sector_daily_metrics(
         if not sw_pit_result.conflicts_df.is_empty()
         else sw_pit_result.conflicts_df
     )
-    if res_df.height == cs_base.height:
-        panel = cs_base.join(
-            res_df.select(
-                [
-                    pl.col("trade_date").cast(pl.Date),
-                    pl.col("ts_code").cast(pl.String),
-                    pl.col("sw_l1_code").cast(pl.String),
-                    pl.col("sw_l2_code").cast(pl.String),
-                    pl.col("sw_l3_code").cast(pl.String),
-                ]
-            ).unique(subset=["trade_date", "ts_code"], keep="last"),
-            on=["trade_date", "ts_code"],
-            how="left",
-        )
-    else:
-        panel = cs_base.join(
-            res_df.select(
-                [
-                    pl.col("trade_date").cast(pl.Date),
-                    pl.col("ts_code").cast(pl.String),
-                    pl.col("sw_l1_code").cast(pl.String),
-                    pl.col("sw_l2_code").cast(pl.String),
-                    pl.col("sw_l3_code").cast(pl.String),
-                ]
-            ).unique(subset=["trade_date", "ts_code"], keep="last"),
-            on=["trade_date", "ts_code"],
-            how="left",
-        )
+    panel = cs_base.join(
+        res_df.select(
+            [
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("ts_code").cast(pl.String),
+                pl.col("sw_l1_code").cast(pl.String),
+                pl.col("sw_l2_code").cast(pl.String),
+                pl.col("sw_l3_code").cast(pl.String),
+            ]
+        ).unique(subset=["trade_date", "ts_code"], keep="last"),
+        on=["trade_date", "ts_code"],
+        how="left",
+    )
 
-    # 3) 预计算每只非冲突股的互斥五分母归属标记（冲突股在对应层级 sw_l*_code 已为 NULL，独立由 conflicts_df 聚合！）
+    # 3) 预计算每只非冲突股的互斥五分母归属标记
     pct_finite = pl.col("pct_chg").is_not_null() & pl.col("pct_chg").is_finite()
     is_active_expr = (pl.col("bar_state") == "ACTUAL") & pct_finite
     is_susp_expr = (~is_active_expr) & (pl.col("bar_state") == "SUSPENDED")
@@ -1287,7 +1338,6 @@ def compute_sector_daily_metrics(
         ]
     )
 
-    # 按层级聚合冲突计数（涉事全部行业均计 conflict_count 与 member_count）
     conf_agg = (
         conflicts_df.select(
             [
@@ -1366,22 +1416,20 @@ def compute_sector_daily_metrics(
         level_frames.append(merged)
 
     if not level_frames:
-        return create_empty_polars_df("sector_daily_metrics")
+        return pl.DataFrame(schema=_SECTOR_BASE_SCHEMA)
 
     sec_df = pl.concat(level_frames, how="vertical_relaxed")
 
     # 4) 严格计算五分母守恒、覆盖率、组合日收益 r_s(t) 与基础宽度/集中度
     sec_df = sec_df.with_columns(
-        [
-            (
-                pl.col("active_count")
-                + pl.col("suspended_count")
-                + pl.col("missing_count")
-                + pl.col("conflict_count")
-            )
-            .cast(pl.Int32)
-            .alias("member_count"),
-        ]
+        (
+            pl.col("active_count")
+            + pl.col("suspended_count")
+            + pl.col("missing_count")
+            + pl.col("conflict_count")
+        )
+        .cast(pl.Int32)
+        .alias("member_count")
     )
     sec_df = sec_df.with_columns(
         [
@@ -1392,7 +1440,6 @@ def compute_sector_daily_metrics(
             )
             .otherwise(None)
             .alias("coverage_ratio"),
-            # 覆盖门禁（整型交叉相乘防浮点尾差）
             (
                 (pl.col("member_count") >= SECTOR_MIN_MEMBER_COUNT)
                 & (
@@ -1405,7 +1452,6 @@ def compute_sector_daily_metrics(
                     >= pl.col("member_count") * SECTOR_MIN_ACTIVE_NUM
                 )
             ).alias("_cov_ok"),
-            # 每日等权再平衡组合日收益（停牌按 0% 计入分母 active+suspended）
             pl.when((pl.col("active_count") + pl.col("suspended_count")) > 0)
             .then(
                 pl.col("_sum_pct").fill_null(0.0)
@@ -1431,7 +1477,6 @@ def compute_sector_daily_metrics(
             .then(pl.col("_max_amt") / pl.col("_sum_amt"))
             .otherwise(None)
             .alias("top1_amount_concentration"),
-            # rs5/rs20 原始有效门禁：满足行业覆盖门禁且至少 1 只活跃成分股具对应周期收益
             (
                 (pl.col("member_count") >= SECTOR_MIN_MEMBER_COUNT)
                 & (
@@ -1461,7 +1506,7 @@ def compute_sector_daily_metrics(
         ]
     )
 
-    # 5) 20 核并行计算同层级 rs5_pct / rs20_pct（纯 W1 零基准依赖，L1/L2/L3 全算）
+    # 5) 20 核并行计算同层级 rs5_pct / rs20_pct（纯当日 W1，零跨日依赖）
     sec_df = sec_df.sort(["sector_level", "trade_date", "sector_code"])
     rs5_pct_arr = _compute_group_midrank_series(
         sec_df,
@@ -1475,10 +1520,51 @@ def compute_sector_daily_metrics(
         eligible_col="_rs20_elig",
         min_pool=RRG_MIN_SECTOR_POOL,
     )
-    sec_df = sec_df.with_columns(
+    return sec_df.with_columns(
         [
             pl.Series("rs5_pct", rs5_pct_arr, dtype=pl.Float64).fill_nan(None),
             pl.Series("rs20_pct", rs20_pct_arr, dtype=pl.Float64).fill_nan(None),
+        ]
+    ).select(list(_SECTOR_BASE_SCHEMA.keys()))
+
+
+def compute_sector_rrg_from_base(
+    *,
+    sector_base_df: pl.DataFrame,
+    trade_cal_df: pl.DataFrame,
+    index_daily_df: pl.DataFrame | None = None,
+    sw_classify_df: pl.DataFrame | None = None,
+    sw_members_df: pl.DataFrame | None = None,
+    limit_commonality_df: pl.DataFrame | None = None,
+    benchmark_index_code: str | None = None,
+    target_dates: list[date] | None = None,
+) -> pl.DataFrame:
+    """消费行业级基础聚合表直推全历史 L1/L2 自定义 RRG、合并涨停共性并结算 W1 价格主线分。
+
+    当指定 `target_dates` 时，RRG 仍基于全历史行业矩阵零误差直推，仅在出表前切片 `target_dates`
+    以避免对历史日执行冗余 join 与重复评分。
+    """
+    if sector_base_df.is_empty():
+        return create_empty_polars_df("sector_daily_metrics")
+
+    open_dates = _extract_open_sessions(trade_cal_df)
+    if not open_dates:
+        open_dates = sorted(
+            d
+            for d in sector_base_df.select(pl.col("trade_date").cast(pl.Date))
+            .unique()
+            .to_series()
+            .to_list()
+            if isinstance(d, date)
+        )
+    if not open_dates:
+        return create_empty_polars_df("sector_daily_metrics")
+
+    sec_df = sector_base_df.with_columns(
+        [
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("sector_level").cast(pl.String),
+            pl.col("sector_code").cast(pl.String),
         ]
     )
 
@@ -1491,6 +1577,7 @@ def compute_sector_daily_metrics(
         schema={"trade_date": pl.Date, "_ci": pl.Int32},
     )
 
+    t_filter_list = sorted(set(target_dates)) if target_dates is not None else None
     rrg_result_frames: list[pl.DataFrame] = []
     for rrg_lvl in ("L1", "L2"):
         sub_l = sec_df.filter(pl.col("sector_level") == rrg_lvl)
@@ -1532,7 +1619,7 @@ def compute_sector_daily_metrics(
         cov_ok_mat[ri_v, ci_v] = cov_vals[valid_pos]
         ret_s_mat[ri_v, ci_v] = ret_vals[valid_pos]
 
-        idx_mat, r_raw_mat, m_raw_mat, q_obs_mat, bench_ready_day = (
+        idx_mat, r_raw_mat, m_raw_mat, q_obs_mat, _bench_ready_day = (
             _compute_rrg_series_matrix_nb(
                 cov_ok_mat,
                 ret_s_mat,
@@ -1561,7 +1648,15 @@ def compute_sector_daily_metrics(
             )
         )
 
-        # 向量化抽取本层级全部 (trade_date, sector_code) 行对应的 RRG 结果（零 iter_rows 循环）
+        # 若指定 target_dates，仅抽取目标日期对应的 RRG 行，零历史行物化开销
+        if t_filter_list is not None:
+            sub_idx = sub_idx.filter(pl.col("trade_date").is_in(t_filter_list))
+            ri_all = sub_idx["_ri"].fill_null(-1).to_numpy()
+            ci_all = sub_idx["_ci"].fill_null(-1).to_numpy()
+            valid_pos = (ri_all >= 0) & (ci_all >= 0)
+            ri_v = ri_all[valid_pos]
+            ci_v = ci_all[valid_pos]
+
         m_rows = sub_idx.height
         out_idx = np.full(m_rows, np.nan, dtype=np.float64)
         out_r_raw = np.full(m_rows, np.nan, dtype=np.float64)
@@ -1582,8 +1677,6 @@ def compute_sector_daily_metrics(
         out_pq_code[valid_pos] = prev_quad_mat[ri_v, ci_v]
         out_streak[valid_pos] = streak_mat[ri_v, ci_v]
         obs_v = q_obs_mat[ri_v, ci_v]
-        # R2-P1-08：_compute_rrg_series_matrix_nb 已对 seg_k==1 校验 B(t)>0、对 seg_k>1 校验 B(t)>0 & B(t-1)>0；
-        # 凡 obs_v > 0 均已合法过基准校验，无需再要求全局 bench_ready_day[ci_v] 以免错杀分段首日/断段重起首日预热代位。
         out_warmup_fb[valid_pos] = (obs_v > 0) & (obs_v < RRG_MIN_QUALIFIED_OBS_FULL)
 
         def _quad_expr(arr_q: np.ndarray, name: str) -> pl.Expr:
@@ -1623,6 +1716,11 @@ def compute_sector_daily_metrics(
                 ]
             )
         )
+
+    if t_filter_list is not None:
+        sec_df = sec_df.filter(pl.col("trade_date").is_in(t_filter_list))
+    if sec_df.is_empty():
+        return create_empty_polars_df("sector_daily_metrics")
 
     if rrg_result_frames:
         rrg_df = pl.concat(rrg_result_frames, how="vertical_relaxed")
@@ -1675,17 +1773,24 @@ def compute_sector_daily_metrics(
         ("evolution_streak_days_ex_st", pl.Int32),
     ]
     if limit_commonality_df is not None and not limit_commonality_df.is_empty():
+        lim_src = (
+            limit_commonality_df.filter(
+                pl.col("trade_date").cast(pl.Date).is_in(t_filter_list)
+            )
+            if t_filter_list is not None
+            else limit_commonality_df
+        )
         lim_sel = [
             pl.col("trade_date").cast(pl.Date),
             pl.col("sector_level").cast(pl.String),
             pl.col("sector_code").cast(pl.String),
         ]
         for cname, dtype in limit_cols_defaults:
-            if cname in limit_commonality_df.columns:
+            if cname in lim_src.columns:
                 lim_sel.append(pl.col(cname).cast(dtype))
             else:
                 lim_sel.append(pl.lit(None, dtype=dtype).alias(cname))
-        lim_clean = limit_commonality_df.select(lim_sel).unique(
+        lim_clean = lim_src.select(lim_sel).unique(
             subset=["trade_date", "sector_level", "sector_code"], keep="last"
         )
         sec_df = sec_df.join(
@@ -1839,6 +1944,301 @@ def compute_sector_daily_metrics(
     return sanitize_df(out_df, "sector_daily_metrics")
 
 
+def compute_sector_daily_metrics(
+    *,
+    cross_section_df: pl.DataFrame,
+    price_features_df: pl.DataFrame | None = None,
+    sw_members_df: pl.DataFrame | None = None,
+    sw_classify_df: pl.DataFrame | None = None,
+    trade_cal_df: pl.DataFrame,
+    index_daily_df: pl.DataFrame | None = None,
+    limit_commonality_df: pl.DataFrame | None = None,
+    sw_pit_result: SwPitMembershipResult | None = None,
+    benchmark_index_code: str | None = None,
+    sector_levels: Sequence[str] = ("L1", "L2", "L3"),
+    open_end_date: date | None = None,
+) -> pl.DataFrame:
+    """计算全历史（L1/L2/L3）申万 PIT 行业五分母、基础指标、L1/L2 自定义 RRG 与 W1 价格主线分。"""
+    base_df = aggregate_sector_daily_base(
+        cross_section_df=cross_section_df,
+        price_features_df=price_features_df,
+        sw_members_df=sw_members_df,
+        sw_pit_result=sw_pit_result,
+        sector_levels=sector_levels,
+        open_end_date=open_end_date,
+    )
+    if base_df.is_empty():
+        return create_empty_polars_df("sector_daily_metrics")
+    return compute_sector_rrg_from_base(
+        sector_base_df=base_df,
+        trade_cal_df=trade_cal_df,
+        index_daily_df=index_daily_df,
+        sw_classify_df=sw_classify_df,
+        sw_members_df=sw_members_df,
+        limit_commonality_df=limit_commonality_df,
+        benchmark_index_code=benchmark_index_code,
+    )
+
+
+def compute_sector_daily_metrics_incremental(
+    *,
+    parent_sector_metrics_df: pl.DataFrame,
+    cross_section_df: pl.DataFrame,
+    price_features_df: pl.DataFrame | None = None,
+    sw_members_df: pl.DataFrame | None = None,
+    sw_classify_df: pl.DataFrame | None = None,
+    trade_cal_df: pl.DataFrame,
+    index_daily_df: pl.DataFrame | None = None,
+    limit_commonality_df: pl.DataFrame | None = None,
+    sw_pit_result: SwPitMembershipResult | None = None,
+    benchmark_index_code: str | None = None,
+    sector_levels: Sequence[str] = ("L1", "L2", "L3"),
+    open_end_date: date | None = None,
+    target_dates: list[date] | None = None,
+    missing_hist_cs_loader: Any = None,
+) -> pl.DataFrame:
+    """日更 Step 3 轻推入口（R2-P1-11）：复用父快照 ~24.7 万行行业历史直推 L1/L2 RRG，零 825 万行个股重载。
+
+    工作机理：
+    1) 仅对本轮新增/脏日个股（常规 1 日 = 5,500 行）聚合行业五分母与 `_ret_s`；
+    2) 从父快照 `sector_daily_metrics`（`< min_new_date` 的 L1/L2 行业行）反推历史 `_ret_s`；
+    3) 自动检测罕见的「历史日原缺基准、本轮补齐基准」场景，仅按缺日通过 `missing_hist_cs_loader(dates)`
+       精准补算缺日行业 `_ret_s`，常规场景 0 次回读个股历史；
+    4) 拼接历史 + 新日行业基数，全历史直推 L1/L2 RRG，并仅输出目标日期完整行业指标。
+    """
+    new_base = aggregate_sector_daily_base(
+        cross_section_df=cross_section_df,
+        price_features_df=price_features_df,
+        sw_members_df=sw_members_df,
+        sw_pit_result=sw_pit_result,
+        sector_levels=sector_levels,
+        open_end_date=open_end_date,
+    )
+    if new_base.is_empty():
+        return create_empty_polars_df("sector_daily_metrics")
+
+    min_new_date = new_base["trade_date"].min()
+    if (
+        parent_sector_metrics_df is None
+        or parent_sector_metrics_df.is_empty()
+        or not isinstance(min_new_date, date)
+    ):
+        return compute_sector_rrg_from_base(
+            sector_base_df=new_base,
+            trade_cal_df=trade_cal_df,
+            index_daily_df=index_daily_df,
+            sw_classify_df=sw_classify_df,
+            sw_members_df=sw_members_df,
+            limit_commonality_df=limit_commonality_df,
+            benchmark_index_code=benchmark_index_code,
+            target_dates=target_dates,
+        )
+
+    open_dates = _extract_open_sessions(trade_cal_df)
+    if not open_dates:
+        return compute_sector_rrg_from_base(
+            sector_base_df=new_base,
+            trade_cal_df=trade_cal_df,
+            index_daily_df=index_daily_df,
+            sw_classify_df=sw_classify_df,
+            sw_members_df=sw_members_df,
+            limit_commonality_df=limit_commonality_df,
+            benchmark_index_code=benchmark_index_code,
+            target_dates=target_dates,
+        )
+
+    hist_l12 = (
+        parent_sector_metrics_df.select(
+            [
+                pl.col("trade_date").cast(pl.Date),
+                pl.col("sector_level").cast(pl.String),
+                pl.col("sector_code").cast(pl.String),
+                pl.col("member_count").cast(pl.Int32).fill_null(0),
+                pl.col("active_count").cast(pl.Int32).fill_null(0),
+                pl.col("suspended_count").cast(pl.Int32).fill_null(0),
+                pl.col("missing_count").cast(pl.Int32).fill_null(0)
+                if "missing_count" in parent_sector_metrics_df.columns
+                else pl.lit(0, dtype=pl.Int32).alias("missing_count"),
+                pl.col("conflict_count").cast(pl.Int32).fill_null(0)
+                if "conflict_count" in parent_sector_metrics_df.columns
+                else pl.lit(0, dtype=pl.Int32).alias("conflict_count"),
+                pl.col("sector_index_val").cast(pl.Float64),
+            ]
+        )
+        .filter(
+            (pl.col("trade_date") < min_new_date)
+            & pl.col("sector_level").is_in(["L1", "L2"])
+        )
+        .unique(subset=["trade_date", "sector_level", "sector_code"], keep="last")
+    )
+    if hist_l12.is_empty():
+        return compute_sector_rrg_from_base(
+            sector_base_df=new_base,
+            trade_cal_df=trade_cal_df,
+            index_daily_df=index_daily_df,
+            sw_classify_df=sw_classify_df,
+            sw_members_df=sw_members_df,
+            limit_commonality_df=limit_commonality_df,
+            benchmark_index_code=benchmark_index_code,
+            target_dates=target_dates,
+        )
+
+    hist_l12 = hist_l12.with_columns(
+        (
+            (pl.col("member_count") >= SECTOR_MIN_MEMBER_COUNT)
+            & (
+                (pl.col("active_count") + pl.col("suspended_count"))
+                * SECTOR_MIN_COVERAGE_DEN
+                >= pl.col("member_count") * SECTOR_MIN_COVERAGE_NUM
+            )
+            & (
+                pl.col("active_count") * SECTOR_MIN_ACTIVE_DEN
+                >= pl.col("member_count") * SECTOR_MIN_ACTIVE_NUM
+            )
+        ).alias("_cov_ok")
+    )
+
+    bench_code = benchmark_index_code or get_primary_market_index_code()
+    bench_close = _extract_benchmark_closes(index_daily_df, open_dates, bench_code)
+    n_days = len(open_dates)
+    hist_end_col = int(sum(1 for d in open_dates if d < min_new_date))
+    date_map_df = pl.DataFrame(
+        {"trade_date": open_dates, "_ci": list(range(n_days))},
+        schema={"trade_date": pl.Date, "_ci": pl.Int32},
+    )
+
+    reconstructed_parts: list[pl.DataFrame] = []
+    missing_hist_dates_set: set[date] = set()
+    for rrg_lvl in ("L1", "L2"):
+        sub_h = hist_l12.filter(pl.col("sector_level") == rrg_lvl)
+        if sub_h.is_empty():
+            continue
+        sec_codes = sorted(sub_h["sector_code"].unique().to_list())
+        n_sec = len(sec_codes)
+        code_map_df = pl.DataFrame(
+            {"sector_code": sec_codes, "_ri": list(range(n_sec))},
+            schema={"sector_code": pl.String, "_ri": pl.Int32},
+        )
+        sub_idx = sub_h.join(code_map_df, on="sector_code", how="left").join(
+            date_map_df, on="trade_date", how="left"
+        )
+        ri_all = sub_idx["_ri"].fill_null(-1).to_numpy()
+        ci_all = sub_idx["_ci"].fill_null(-1).to_numpy()
+        valid_pos = (ri_all >= 0) & (ci_all >= 0) & (ci_all < hist_end_col)
+        ri_v = ri_all[valid_pos]
+        ci_v = ci_all[valid_pos]
+
+        cov_mat = np.zeros((n_sec, n_days), dtype=np.bool_)
+        idx_mat = np.full((n_sec, n_days), np.nan, dtype=np.float64)
+        cov_mat[ri_v, ci_v] = sub_idx["_cov_ok"].fill_null(False).to_numpy()[valid_pos]
+        idx_mat[ri_v, ci_v] = (
+            sub_idx["sector_index_val"]
+            .cast(pl.Float64)
+            .fill_null(float("nan"))
+            .to_numpy()[valid_pos]
+        )
+
+        hist_ret_mat, miss_mask, seg_start_mask = _reconstruct_hist_ret_s_from_index_nb(
+            cov_mat, idx_mat, bench_close, RRG_MAX_GAP_SESSIONS, hist_end_col
+        )
+        for t_i_raw in np.flatnonzero(miss_mask):
+            t_i = int(t_i_raw)
+            missing_hist_dates_set.add(open_dates[t_i])
+            # 域1 P1-01：若某历史日 t_i 补齐后在 <= RRG_MAX_GAP_SESSIONS + 1 会话内桥接了
+            # 父快照原分段首日 t'（seg_start_mask 为真，反推 ret_s=0.0），必须同步重算 t' 真实日收益
+            win_hi = min(hist_end_col, t_i + RRG_MAX_GAP_SESSIONS + 2)
+            for t_nxt in range(t_i + 1, win_hi):
+                if bool(np.any(seg_start_mask[:, t_nxt])):
+                    missing_hist_dates_set.add(open_dates[t_nxt])
+
+        out_ret = np.full(sub_idx.height, np.nan, dtype=np.float64)
+        out_ret[valid_pos] = hist_ret_mat[ri_v, ci_v]
+
+        reconstructed_parts.append(
+            sub_idx.select(
+                [
+                    "trade_date",
+                    "sector_level",
+                    "sector_code",
+                    "member_count",
+                    "active_count",
+                    "suspended_count",
+                    "missing_count",
+                    "conflict_count",
+                    "_cov_ok",
+                ]
+            )
+            .with_columns(
+                [
+                    pl.lit(None, dtype=pl.Float64).alias("coverage_ratio"),
+                    pl.Series("_ret_s", out_ret, dtype=pl.Float64).fill_nan(None),
+                    pl.lit(None, dtype=pl.Float64).alias("breadth"),
+                    pl.lit(None, dtype=pl.Float64).alias("ma20_width"),
+                    pl.lit(None, dtype=pl.Float64).alias("top1_amount_concentration"),
+                    pl.lit(None, dtype=pl.Float64).alias("rs5_pct"),
+                    pl.lit(None, dtype=pl.Float64).alias("rs20_pct"),
+                ]
+            )
+            .select(list(_SECTOR_BASE_SCHEMA.keys()))
+        )
+
+    hist_base = (
+        pl.concat(reconstructed_parts, how="vertical")
+        if reconstructed_parts
+        else pl.DataFrame(schema=_SECTOR_BASE_SCHEMA)
+    )
+
+    # 极罕见历史基准补齐兜底：仅精准回读那极少数缺基准历史日及紧邻原分段首日的个股 4 列补算 `_ret_s`
+    if missing_hist_dates_set:
+        miss_dates_sorted = sorted(missing_hist_dates_set)
+        if missing_hist_cs_loader is None:
+            raise ValueError(
+                f"MISSING_HIST_CS_LOADER_REQUIRED: 检测到 {len(miss_dates_sorted)} 个历史补基准/邻接首日"
+                f"（样例 {miss_dates_sorted[:3]}）缺失父快照净值但未提供 missing_hist_cs_loader，"
+                "拒绝静默使用残缺历史收益推算 RRG"
+            )
+        miss_cs_df = missing_hist_cs_loader(miss_dates_sorted)
+        if miss_cs_df is not None and not miss_cs_df.is_empty():
+            miss_base = aggregate_sector_daily_base(
+                cross_section_df=miss_cs_df,
+                price_features_df=None,
+                sw_members_df=sw_members_df,
+                sector_levels=("L1", "L2"),
+                open_end_date=open_end_date,
+            )
+            if not miss_base.is_empty():
+                hist_base = pl.concat(
+                    [
+                        hist_base.filter(
+                            ~pl.col("trade_date").is_in(miss_dates_sorted)
+                        ),
+                        miss_base,
+                    ],
+                    how="vertical",
+                )
+
+    combined_base = (
+        pl.concat([hist_base, new_base], how="vertical")
+        if not hist_base.is_empty()
+        else new_base
+    )
+    eff_targets = (
+        sorted(set(target_dates))
+        if target_dates is not None
+        else sorted(new_base["trade_date"].unique().to_list())
+    )
+    return compute_sector_rrg_from_base(
+        sector_base_df=combined_base,
+        trade_cal_df=trade_cal_df,
+        index_daily_df=index_daily_df,
+        sw_classify_df=sw_classify_df,
+        sw_members_df=sw_members_df,
+        limit_commonality_df=limit_commonality_df,
+        benchmark_index_code=benchmark_index_code,
+        target_dates=eff_targets,
+    )
+
+
 def finalize_sector_strength_with_m4(
     sector_df: pl.DataFrame,
     *,
@@ -1943,6 +2343,9 @@ __all__ = [
     "RRG_MIN_QUALIFIED_OBS_FULL",
     "RRG_MIN_QUALIFIED_OBS_MOM_LAG",
     "RRG_MIN_QUALIFIED_OBS_RAW",
+    "aggregate_sector_daily_base",
     "compute_sector_daily_metrics",
+    "compute_sector_daily_metrics_incremental",
+    "compute_sector_rrg_from_base",
     "finalize_sector_strength_with_m4",
 ]

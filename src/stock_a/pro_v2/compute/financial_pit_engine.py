@@ -2070,6 +2070,293 @@ def build_fundamentals_pit_table(
     return pl.DataFrame(out_rows, infer_schema_length=None), details_by_sym
 
 
+@dataclass(frozen=True)
+class FundamentalsPitIndex:
+    """一次性按 ts_code 预索引的 4 张财报 + 分红结构（R2-P0-08：消除跨日/跨年重复 to_dicts 与无用 DataFrame 构造）。"""
+
+    inc_by_sym: dict[str, dict[date, list[tuple[date, dict[str, Any]]]]]
+    bs_by_sym: dict[str, dict[date, list[tuple[date, dict[str, Any]]]]]
+    cf_by_sym: dict[str, dict[date, list[tuple[date, dict[str, Any]]]]]
+    fi_by_sym: dict[str, dict[date, list[tuple[date, dict[str, Any]]]]]
+    div_by_sym: dict[str, list[dict[str, Any]]]
+
+
+_INC_VALUE_COLS = ("revenue", "oper_cost", "n_income", "n_income_attr_p")
+_BS_VALUE_COLS = (
+    "total_assets",
+    "total_liab",
+    "total_cur_assets",
+    "total_cur_liab",
+    "total_share",
+)
+_CF_VALUE_COLS = ("n_cashflow_act", "stot_out_inv_act", "n_incr_cash_cash_equ")
+_FI_VALUE_COLS = (
+    "roe",
+    "debt_to_assets",
+    "current_ratio",
+    "grossprofit_margin",
+    "profit_dedt",
+)
+
+
+def _index_pit_statements_by_symbol(
+    df: pl.DataFrame | None,
+    *,
+    require_consolidated: bool = True,
+) -> dict[str, dict[date, list[tuple[date, dict[str, Any]]]]]:
+    """全历史仅 1 次 to_dicts，按 ts_code -> end_date -> [(pit_dt, row_with_pit)] 建索引。"""
+    if df is None or df.is_empty():
+        return {}
+    out: dict[str, dict[date, list[tuple[date, dict[str, Any]]]]] = {}
+    for row in df.to_dicts():
+        ts_code = row.get("ts_code")
+        end_dt = row.get("end_date")
+        if not ts_code or not isinstance(end_dt, date):
+            continue
+        if require_consolidated and "report_type" in row:
+            rt = row.get("report_type")
+            if rt is not None and str(rt).strip() not in ("", "1"):
+                continue
+        pit_dt = _resolve_pit_ann_date(row)
+        if pit_dt is None:
+            continue
+        sym_s = str(ts_code)
+        row["_pit"] = pit_dt
+        out.setdefault(sym_s, {}).setdefault(end_dt, []).append((pit_dt, row))
+    return out
+
+
+def _select_symbol_pit_periods_from_index(
+    sym_end_map: dict[date, list[tuple[date, dict[str, Any]]]] | None,
+    *,
+    ts_code: str,
+    as_of_date: date,
+    value_cols: tuple[str, ...],
+) -> dict[date, PitPeriodRecord]:
+    """基于预索引按单股提取 as_of_date 严格可见报表版本（与 select_pit_statement_periods 逐行等价）。"""
+    if not sym_end_map:
+        return {}
+    result: dict[date, PitPeriodRecord] = {}
+    for end_dt, entries in sym_end_map.items():
+        max_pit: date | None = None
+        for p_dt, _ in entries:
+            if p_dt <= as_of_date and (max_pit is None or p_dt > max_pit):
+                max_pit = p_dt
+        if max_pit is None:
+            continue
+        latest = [row for p_dt, row in entries if p_dt == max_pit]
+        chosen, conflict, reason = _resolve_same_day_candidates(latest, value_cols)
+        vals = {col: _safe_float(chosen.get(col)) for col in value_cols}
+        uf = chosen.get("update_flag")
+        uf_str = str(uf).strip() if uf is not None and str(uf).strip() != "" else None
+        result[end_dt] = PitPeriodRecord(
+            ts_code=ts_code,
+            end_date=end_dt,
+            pit_ann_date=max_pit,
+            update_flag=uf_str,
+            values=vals,
+            pit_conflict=conflict,
+            pit_conflict_reason=reason,
+        )
+    return result
+
+
+def _index_dividends_by_symbol(
+    dividend_df: pl.DataFrame | None,
+) -> dict[str, list[dict[str, Any]]]:
+    if dividend_df is None or dividend_df.is_empty():
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {}
+    for row in dividend_df.to_dicts():
+        ts_code = row.get("ts_code")
+        if not ts_code:
+            continue
+        out.setdefault(str(ts_code), []).append(row)
+    return out
+
+
+def _filter_symbol_pit_dividends_from_index(
+    rows: list[dict[str, Any]] | None,
+    *,
+    as_of_date: date,
+) -> list[dict[str, Any]]:
+    """单股分红分阶段严格 PIT 过滤（与 filter_pit_dividends 逐行等价）。"""
+    if not rows:
+        return []
+    by_end: dict[date | None, list[dict[str, Any]]] = {}
+    for row in rows:
+        ts_code = row.get("ts_code")
+        if not ts_code:
+            continue
+        ann_dt = row.get("ann_date")
+        imp_dt = row.get("imp_ann_date")
+        ex_dt = row.get("ex_date")
+        end_dt = row.get("end_date")
+        div_proc = str(row.get("div_proc") or "").strip()
+        is_cancelled = any(k in div_proc for k in _DIV_CANCELLED_KEYWORDS)
+        if div_proc == "实施":
+            if isinstance(imp_dt, date):
+                if imp_dt > as_of_date:
+                    continue
+            elif isinstance(ex_dt, date):
+                if ex_dt > as_of_date:
+                    continue
+            else:
+                continue
+        else:
+            if not isinstance(ann_dt, date) or ann_dt > as_of_date:
+                continue
+        vis_imp_dt = (
+            imp_dt if isinstance(imp_dt, date) and imp_dt <= as_of_date else None
+        )
+        vis_ex_dt = ex_dt if isinstance(ex_dt, date) and ex_dt <= as_of_date else None
+        ed_key = end_dt if isinstance(end_dt, date) else None
+        by_end.setdefault(ed_key, []).append(
+            {
+                "ts_code": str(ts_code),
+                "end_date": ed_key,
+                "ann_date": ann_dt if isinstance(ann_dt, date) else None,
+                "imp_ann_date": vis_imp_dt,
+                "ex_date": vis_ex_dt,
+                "div_proc": div_proc,
+                "is_cancelled": is_cancelled,
+                "ex_effective": vis_ex_dt is not None and not is_cancelled,
+                "stk_div": _safe_float(row.get("stk_div")),
+                "cash_div_tax": _safe_float(row.get("cash_div_tax")),
+                "_stage_prio": _DIV_STAGE_PRIORITY.get(div_proc, 0),
+            }
+        )
+
+    deduped: list[dict[str, Any]] = []
+    for items in by_end.values():
+        if any(it["div_proc"] == "实施" for it in items):
+            seen_ex: dict[date | None, dict[str, Any]] = {}
+            for it in items:
+                if it["div_proc"] != "实施":
+                    continue
+                prev = seen_ex.get(it["ex_date"])
+                if prev is None or (
+                    it["imp_ann_date"] is not None
+                    and (
+                        prev["imp_ann_date"] is None
+                        or it["imp_ann_date"] > prev["imp_ann_date"]
+                    )
+                ):
+                    seen_ex[it["ex_date"]] = it
+            deduped.extend(seen_ex.values())
+        else:
+            deduped.append(
+                max(
+                    items,
+                    key=lambda x: (
+                        x["_stage_prio"],
+                        x["ann_date"] or date(1900, 1, 1),
+                    ),
+                )
+            )
+    for it in deduped:
+        it.pop("_stage_prio", None)
+    return deduped
+
+
+def build_fundamentals_pit_index(
+    *,
+    income_df: pl.DataFrame | None,
+    balancesheet_df: pl.DataFrame | None,
+    cashflow_df: pl.DataFrame | None,
+    fina_indicator_df: pl.DataFrame | None,
+    dividend_df: pl.DataFrame | None,
+) -> FundamentalsPitIndex:
+    """一次性构建全池 4 张财报 + 分红预索引，供多日/跨年 M4 增量回填零重复解析复用。"""
+    return FundamentalsPitIndex(
+        inc_by_sym=_index_pit_statements_by_symbol(
+            income_df, require_consolidated=True
+        ),
+        bs_by_sym=_index_pit_statements_by_symbol(
+            balancesheet_df, require_consolidated=True
+        ),
+        cf_by_sym=_index_pit_statements_by_symbol(
+            cashflow_df, require_consolidated=True
+        ),
+        fi_by_sym=_index_pit_statements_by_symbol(
+            fina_indicator_df, require_consolidated=False
+        ),
+        div_by_sym=_index_dividends_by_symbol(dividend_df),
+    )
+
+
+def compute_symbol_pit_factors_from_index(
+    *,
+    ts_code: str,
+    as_of_date: date,
+    sw_l1_code: str | None,
+    pit_index: FundamentalsPitIndex,
+    dividend_data_available: bool = True,
+) -> dict[str, Any] | None:
+    """基于预索引直接调用官方单股 F-Score / SUE / Sloan 权威函数（零 Polars 拼表与无用投影开销）。"""
+    inc_p = _select_symbol_pit_periods_from_index(
+        pit_index.inc_by_sym.get(ts_code),
+        ts_code=ts_code,
+        as_of_date=as_of_date,
+        value_cols=_INC_VALUE_COLS,
+    )
+    bs_p = _select_symbol_pit_periods_from_index(
+        pit_index.bs_by_sym.get(ts_code),
+        ts_code=ts_code,
+        as_of_date=as_of_date,
+        value_cols=_BS_VALUE_COLS,
+    )
+    cf_p = _select_symbol_pit_periods_from_index(
+        pit_index.cf_by_sym.get(ts_code),
+        ts_code=ts_code,
+        as_of_date=as_of_date,
+        value_cols=_CF_VALUE_COLS,
+    )
+    fi_p = _select_symbol_pit_periods_from_index(
+        pit_index.fi_by_sym.get(ts_code),
+        ts_code=ts_code,
+        as_of_date=as_of_date,
+        value_cols=_FI_VALUE_COLS,
+    )
+    if not (inc_p or bs_p or cf_p or fi_p):
+        return None
+    pit_divs = _filter_symbol_pit_dividends_from_index(
+        pit_index.div_by_sym.get(ts_code), as_of_date=as_of_date
+    )
+    f_res = compute_f_score_for_symbol(
+        ts_code=ts_code,
+        as_of_date=as_of_date,
+        sw_l1_code=sw_l1_code,
+        income_periods=inc_p,
+        bs_periods=bs_p,
+        cf_periods=cf_p,
+        fi_periods=fi_p,
+        pit_dividends=pit_divs,
+        dividend_data_available=dividend_data_available,
+    )
+    sue_res = compute_sue_for_symbol(
+        ts_code=ts_code,
+        as_of_date=as_of_date,
+        income_periods=inc_p,
+        fi_periods=fi_p,
+    )
+    sloan_res = compute_sloan_accrual_for_symbol(
+        ts_code=ts_code,
+        sw_l1_code=sw_l1_code,
+        income_periods=inc_p,
+        bs_periods=bs_p,
+        cf_periods=cf_p,
+    )
+    return {
+        "f_score_detail": f_res,
+        "sue_detail": sue_res,
+        "sloan_detail": sloan_res,
+        "_inc_periods": inc_p,
+        "_bs_periods": bs_p,
+        "_cf_periods": cf_p,
+    }
+
+
 def build_fundamentals_pit_history_table(
     *,
     as_of_date: date,

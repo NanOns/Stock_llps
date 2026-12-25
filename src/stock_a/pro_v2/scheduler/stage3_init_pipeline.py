@@ -1332,6 +1332,8 @@ def run_staged_init_pipeline(
     job_kind_override: str | None = None,
     batch_window_id: str | None = None,
     now_dt: datetime | None = None,
+    force_streaming: bool = False,
+    streaming_batch_syms: int | None = None,
 ) -> Any:
     """无长锁分片断点初始化主入口（供 WaveOrchestrator.run_minimal_init 与 FullInitG3Controller 统一调用）。"""
     from stock_a.pro_v2.scheduler import wave_orchestrator as _wo_mod
@@ -1417,6 +1419,9 @@ def run_staged_init_pipeline(
                         raise ValueError(
                             "ACTIVE_LAKE_SUBSET_FORBIDDEN: 禁止在活跃湖上以部分股票子集执行初始化覆写全市场名录与历史分区"
                         )
+                # 域2 P1-3：在发布独占锁内自动回收上次硬中断/SIGKILL 可能遗留的孤儿 _stream_init_* 目录
+                if hasattr(orch.snapshot_manager, "cleanup_orphan_stream_work_dirs"):
+                    orch.snapshot_manager.cleanup_orphan_stream_work_dirs(conn)
                 job_id = create_job_run(
                     conn,
                     job_kind=effective_job_kind,
@@ -2248,41 +2253,6 @@ def run_staged_init_pipeline(
             # 仅对 [start_date, latest_td] 连续有效交易日区间执行派生计算（杜绝跳日黑洞！）
             compute_end = latest_td
             compute_open_dates = [d for d in open_dates if d <= compute_end]
-            daily_all = _read_raw_yearly(
-                raw_root, "daily", start_date=start_date, end_date=compute_end
-            )
-            adj_all = _read_raw_yearly(
-                raw_root, "adj_factor", start_date=start_date, end_date=compute_end
-            )
-            basic_all = _read_raw_yearly(
-                raw_root, "daily_basic", start_date=start_date, end_date=compute_end
-            )
-            susp_all = _read_raw_yearly(
-                raw_root, "suspend_d", start_date=start_date, end_date=compute_end
-            )
-
-            base_panel = build_price_panel(
-                trade_cal_df=cal_df,
-                stock_basic_df=stock_basic_df,
-                daily_df=daily_all,
-                adj_factor_df=adj_all,
-                suspend_d_df=susp_all,
-                start_date=start_date,
-                end_date=compute_end,
-                ts_codes=norm_codes,
-            )
-            price_feats = compute_price_features_panel(base_panel)
-            cross_section, extended_cs = build_daily_cross_section(
-                price_features_df=price_feats,
-                stock_basic_df=stock_basic_df,
-                daily_basic_df=basic_all,
-                namechange_df=namechange_df,
-                sw_members_df=sw_mem_df,
-                trade_cal_df=cal_df,
-            )
-            stk_limit_all = _read_raw_yearly(
-                raw_root, "stk_limit", start_date=start_date, end_date=compute_end
-            )
 
             # 从内存 staged_statuses + 按股域就绪状态构造 M4 / W2 / W3 就绪与失败映射（含 moneyflow / margin_detail）
             m4_ready_dates_by_src: dict[str, set[date]] = {
@@ -2404,40 +2374,137 @@ def run_staged_init_pipeline(
                     d for d in recent_5 if top_inst_by_day.get(d) not in ready_ok
                 }
 
-            dag_out = orch._run_v3_linear_dag_pipeline(
-                price_features_df=price_feats,
-                cross_section_df=cross_section,
-                extended_cs_df=extended_cs,
-                stock_basic_df=stock_basic_df,
-                sw_members_df=sw_mem_df,
-                sw_classify_df=sw_cls_df,
-                stk_limit_df=stk_limit_all,
-                trade_cal_df=cal_df,
-                as_of_date=compute_end,
-                target_dates=None,
-                daily_df=daily_all,
-                daily_basic_df=basic_all,
-                warmup_start=start_date,
-                include_empty_m4=True,
-                top_inst_tier_status=m4_top_inst_tier,
-                source_ready_flags=m4_ready_flags or None,
-                top_inst_missing_dates=m4_top_inst_missing or None,
-                ready_dates_by_source=m4_ready_dates_by_src,
-                failed_dates_by_source=m4_failed_dates_by_src,
-                thermometer_full_history=True,
+            # R2-P0-04：大面板（估计行数 >= 400,000 或 force_streaming=True）自动下沉按股分批 + 按年流式低内存管线，
+            # 彻底消除 825 万行多宽表同驻 16.76 GB OOM 风险，零拷贝预建年分区直交 SnapshotManager。
+            from stock_a.pro_v2.scheduler.streaming_full_pipeline import (
+                DEFAULT_STREAM_BATCH_SYMS,
+                DEFAULT_STREAM_ROW_THRESHOLD,
+                run_streaming_full_init_pipeline,
             )
 
-            payloads: dict[str, pl.DataFrame] = {
-                "dims/trade_cal": cal_df,
-                "dims/stock_basic": stock_basic_df,
-                "price_features_by_sym": price_feats,
-                "daily_cross_section": dag_out.daily_cross_section,
-                "limit_events": dag_out.limit_events,
-                "limit_daily_status": dag_out.limit_daily_status,
-                "limit_board_coverage_day": dag_out.limit_board_coverage_day,
-                "sector_daily_metrics": dag_out.sector_daily_metrics,
-                **dag_out.m4_payloads,
-            }
+            n_est_syms = len(norm_codes) if norm_codes else stock_basic_df.height
+            est_total_rows = n_est_syms * len(compute_open_dates)
+            use_streaming_pipeline = bool(
+                force_streaming
+                or est_total_rows >= DEFAULT_STREAM_ROW_THRESHOLD
+                or effective_job_kind == "STAGE3_FULL_HISTORY"
+            )
+
+            stream_work_dir: Path | None = None
+            prebuilt_files: dict[str, Path | dict[int, Path]] | None = None
+            if use_streaming_pipeline:
+                import shutil
+                import uuid
+
+                stream_work_dir = (
+                    orch.config.staging_root
+                    / f"_stream_init_{job_id}_{uuid.uuid4().hex[:8]}"
+                )
+                stream_res = run_streaming_full_init_pipeline(
+                    raw_root=raw_root,
+                    work_dir=stream_work_dir,
+                    cal_df=cal_df,
+                    stock_basic_df=stock_basic_df,
+                    namechange_df=namechange_df,
+                    sw_mem_df=sw_mem_df,
+                    sw_cls_df=sw_cls_df,
+                    regime_calendar=orch.config.regime_calendar,
+                    start_date=start_date,
+                    compute_end=compute_end,
+                    ts_codes=norm_codes,
+                    batch_syms=(
+                        int(streaming_batch_syms)
+                        if streaming_batch_syms is not None
+                        else DEFAULT_STREAM_BATCH_SYMS
+                    ),
+                    include_empty_m4=True,
+                    top_inst_tier_status=m4_top_inst_tier,
+                    source_ready_flags=m4_ready_flags or None,
+                    top_inst_missing_dates=m4_top_inst_missing or None,
+                    ready_dates_by_source=m4_ready_dates_by_src,
+                    failed_dates_by_source=m4_failed_dates_by_src,
+                )
+                prebuilt_files = stream_res.prebuilt_table_files
+                payloads: dict[str, pl.DataFrame] = {
+                    "dims/trade_cal": cal_df,
+                    "dims/stock_basic": stock_basic_df,
+                    **stream_res.small_table_payloads,
+                }
+            else:
+                daily_all = _read_raw_yearly(
+                    raw_root, "daily", start_date=start_date, end_date=compute_end
+                )
+                adj_all = _read_raw_yearly(
+                    raw_root, "adj_factor", start_date=start_date, end_date=compute_end
+                )
+                basic_all = _read_raw_yearly(
+                    raw_root, "daily_basic", start_date=start_date, end_date=compute_end
+                )
+                susp_all = _read_raw_yearly(
+                    raw_root, "suspend_d", start_date=start_date, end_date=compute_end
+                )
+
+                base_panel = build_price_panel(
+                    trade_cal_df=cal_df,
+                    stock_basic_df=stock_basic_df,
+                    daily_df=daily_all,
+                    adj_factor_df=adj_all,
+                    suspend_d_df=susp_all,
+                    start_date=start_date,
+                    end_date=compute_end,
+                    ts_codes=norm_codes,
+                )
+                del adj_all, susp_all
+                price_feats = compute_price_features_panel(base_panel)
+                del base_panel
+                cross_section, extended_cs = build_daily_cross_section(
+                    price_features_df=price_feats,
+                    stock_basic_df=stock_basic_df,
+                    daily_basic_df=basic_all,
+                    namechange_df=namechange_df,
+                    sw_members_df=sw_mem_df,
+                    trade_cal_df=cal_df,
+                    return_extended=False,
+                )
+                stk_limit_all = _read_raw_yearly(
+                    raw_root, "stk_limit", start_date=start_date, end_date=compute_end
+                )
+
+                dag_out = orch._run_v3_linear_dag_pipeline(
+                    price_features_df=price_feats,
+                    cross_section_df=cross_section,
+                    extended_cs_df=extended_cs,
+                    stock_basic_df=stock_basic_df,
+                    sw_members_df=sw_mem_df,
+                    sw_classify_df=sw_cls_df,
+                    stk_limit_df=stk_limit_all,
+                    trade_cal_df=cal_df,
+                    as_of_date=compute_end,
+                    target_dates=None,
+                    daily_df=daily_all,
+                    daily_basic_df=basic_all,
+                    warmup_start=start_date,
+                    include_empty_m4=True,
+                    top_inst_tier_status=m4_top_inst_tier,
+                    source_ready_flags=m4_ready_flags or None,
+                    top_inst_missing_dates=m4_top_inst_missing or None,
+                    ready_dates_by_source=m4_ready_dates_by_src,
+                    failed_dates_by_source=m4_failed_dates_by_src,
+                    thermometer_full_history=True,
+                )
+                del daily_all, basic_all, stk_limit_all, cross_section, extended_cs
+
+                payloads = {
+                    "dims/trade_cal": cal_df,
+                    "dims/stock_basic": stock_basic_df,
+                    "price_features_by_sym": price_feats,
+                    "daily_cross_section": dag_out.daily_cross_section,
+                    "limit_events": dag_out.limit_events,
+                    "limit_daily_status": dag_out.limit_daily_status,
+                    "limit_board_coverage_day": dag_out.limit_board_coverage_day,
+                    "sector_daily_metrics": dag_out.sector_daily_metrics,
+                    **dag_out.m4_payloads,
+                }
             if not namechange_df.is_empty():
                 payloads["dims/namechange"] = namechange_df
             if not stock_basic_df.is_empty():
@@ -2577,160 +2644,168 @@ def run_staged_init_pipeline(
                         )
 
             gate_res_out: dict[str, Any] | None = None
-            if is_stage2_gated and not missing_records:
-                # ---------- R2-P0-10：Stage 2 原子门禁前移至 _staging 校验，全过才切 active_snapshot 与提交水印 ----------
-                staged_snap = orch.snapshot_manager.stage_snapshot(
-                    conn,
-                    table_payloads=payloads,
-                    write_mode="FULL_PARTITION",
-                    latest_trade_date=latest_td,
-                    schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
-                    require_lock=False,
-                )
-                try:
-                    mark_job_run_verifying_gate(
+            try:
+                if is_stage2_gated and not missing_records:
+                    # ---------- R2-P0-10：Stage 2 原子门禁前移至 _staging 校验，全过才切 active_snapshot 与提交水印 ----------
+                    staged_snap = orch.snapshot_manager.stage_snapshot(
                         conn,
-                        job_run_id=job_id,
-                        snapshot_seq_after=None,
-                        summary_text=(
-                            f"Stage 2 候选快照 {staged_snap.snapshot_name} 已暂存于 _staging，"
-                            f"正在执行 V3.0 六项原子质量门禁校验（active_snapshot 未切换）"
-                        ),
-                        coverage_start_date=cov_start_d,
-                        coverage_end_date=cov_end_d,
+                        table_payloads=payloads,
+                        prebuilt_table_files=prebuilt_files,
+                        write_mode="FULL_PARTITION",
+                        latest_trade_date=latest_td,
+                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                        require_lock=False,
                     )
-                    conn.commit()
+                    try:
+                        mark_job_run_verifying_gate(
+                            conn,
+                            job_run_id=job_id,
+                            snapshot_seq_after=None,
+                            summary_text=(
+                                f"Stage 2 候选快照 {staged_snap.snapshot_name} 已暂存于 _staging，"
+                                f"正在执行 V3.0 六项原子质量门禁校验（active_snapshot 未切换）"
+                            ),
+                            coverage_start_date=cov_start_d,
+                            coverage_end_date=cov_end_d,
+                        )
+                        conn.commit()
 
-                    from stock_a.pro_v2.client.pilot_drill import (
-                        _run_post_init_quality_gate,
-                    )
+                        from stock_a.pro_v2.client.pilot_drill import (
+                            _run_post_init_quality_gate,
+                        )
 
-                    gate_res = _run_post_init_quality_gate(
-                        config=orch.config,
-                        dsn=orch.dsn,
-                        start_date=start_date,
-                        end_date=compute_end,
-                        include_extended_waves=include_extended_waves,
-                        require_downstream_nonempty=True,
-                        staging_snapshot_dir=staged_snap.staging_dir,
-                        staging_snapshot_seq=staged_snap.next_seq,
-                        expected_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
-                        include_stock_domains=include_stock_domains,
-                        ts_codes_subset=norm_codes,
-                    )
-                    gate_res_out = gate_res
-                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                    if not gate_res["ok"]:
-                        # 门禁任一项失败：彻底清理 _staging、零污染 active_snapshot 与水印，仅落 FAILED
+                        gate_res = _run_post_init_quality_gate(
+                            config=orch.config,
+                            dsn=orch.dsn,
+                            start_date=start_date,
+                            end_date=compute_end,
+                            include_extended_waves=include_extended_waves,
+                            require_downstream_nonempty=True,
+                            staging_snapshot_dir=staged_snap.staging_dir,
+                            staging_snapshot_seq=staged_snap.next_seq,
+                            expected_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                            include_stock_domains=include_stock_domains,
+                            ts_codes_subset=norm_codes,
+                        )
+                        gate_res_out = gate_res
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        if not gate_res["ok"]:
+                            # 门禁任一项失败：彻底清理 _staging、零污染 active_snapshot 与水印，仅落 FAILED
+                            orch.snapshot_manager.abort_staged_snapshot(staged_snap)
+                            final_status = "FAILED"
+                            fail_msg = "; ".join(gate_res["gate_failures"])[:450]
+                            summary = f"Stage 2 六项质量门禁未通过（已拦截切入 active_snapshot 并清理 _staging）：{fail_msg}"
+                            finish_job_run(
+                                conn,
+                                job_run_id=job_id,
+                                status="FAILED",
+                                elapsed_ms=elapsed_ms,
+                                snapshot_seq_after=None,
+                                summary_text=summary,
+                                error_code="STAGE2_QUALITY_GATE_FAILED",
+                                error_message=fail_msg,
+                                gate_verified=False,
+                                schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                                coverage_start_date=cov_start_d,
+                                coverage_end_date=cov_end_d,
+                            )
+                            conn.commit()
+                            return OrchestratorRunResult(
+                                job_run_id=job_id,
+                                job_kind=effective_job_kind,
+                                status=final_status,
+                                processed_dates=tuple(compute_open_dates),
+                                snapshot_seq=None,
+                                snapshot_dir=None,
+                                missing_sources=tuple(missing_records),
+                                elapsed_ms=elapsed_ms,
+                                summary=summary,
+                                quality_gate=gate_res_out,
+                            )
+
+                        # 全部 6 项门禁通过：秒级短锁内单事务原子切入 active_snapshot + 写水印 + 写 SUCCESS(gate_verified=TRUE)
+                        final_status = "SUCCESS"
+                        summary = (
+                            f"Stage 2 全池短窗六项质量门禁全部通过：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
+                            f"{stock_basic_df.height} 只证券，快照 seq={staged_snap.next_seq} (v3.0)"
+                        )
+
+                        def _atomic_stage2_commit_cb(
+                            pg_c: psycopg.Connection[Any],
+                            seq_val: int,
+                            _snap_name: str,
+                        ) -> None:
+                            _write_all_staged_watermarks(pg_c)
+                            finish_job_run(
+                                pg_c,
+                                job_run_id=job_id,
+                                status="SUCCESS",
+                                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                                snapshot_seq_after=seq_val,
+                                summary_text=summary,
+                                gate_verified=True,
+                                schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                                coverage_start_date=cov_start_d,
+                                coverage_end_date=cov_end_d,
+                            )
+
+                        with publish_lock_guard(conn):
+                            pub = orch.snapshot_manager.commit_staged_snapshot(
+                                conn,
+                                staged_snap,
+                                job_run_id=job_id,
+                                probe_dsn=orch.dsn,
+                                before_commit_cb=_atomic_stage2_commit_cb,
+                            )
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    except Exception:
                         orch.snapshot_manager.abort_staged_snapshot(staged_snap)
-                        final_status = "FAILED"
-                        fail_msg = "; ".join(gate_res["gate_failures"])[:450]
-                        summary = f"Stage 2 六项质量门禁未通过（已拦截切入 active_snapshot 并清理 _staging）：{fail_msg}"
+                        raise
+                else:
+                    # ---------- 非 Stage 2 门禁分支：秒级短锁原子提交水印 + 快照发布 ----------
+                    with publish_lock_guard(conn):
+                        _write_all_staged_watermarks(conn)
+                        pub = orch.snapshot_manager.publish_snapshot(
+                            conn,
+                            table_payloads=payloads,
+                            prebuilt_table_files=prebuilt_files,
+                            write_mode="FULL_PARTITION",
+                            latest_trade_date=latest_td,
+                            job_run_id=job_id,
+                            probe_dsn=orch.dsn,
+                            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                        )
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        final_status = (
+                            "SUCCESS" if not missing_records else "WAIT_SOURCE_READY"
+                        )
+                        summary = (
+                            f"初始化({effective_job_kind})完成：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
+                            f"{stock_basic_df.height} 只证券，快照 seq={pub.snapshot_seq}"
+                            + (
+                                f"，尚有 {len(missing_records)} 项单源待补"
+                                if missing_records
+                                else "，核心 W0/W1 齐全"
+                            )
+                        )
                         finish_job_run(
                             conn,
                             job_run_id=job_id,
-                            status="FAILED",
+                            status=final_status,
                             elapsed_ms=elapsed_ms,
-                            snapshot_seq_after=None,
+                            snapshot_seq_after=pub.snapshot_seq,
                             summary_text=summary,
-                            error_code="STAGE2_QUALITY_GATE_FAILED",
-                            error_message=fail_msg,
                             gate_verified=False,
                             schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                             coverage_start_date=cov_start_d,
                             coverage_end_date=cov_end_d,
                         )
                         conn.commit()
-                        return OrchestratorRunResult(
-                            job_run_id=job_id,
-                            job_kind=effective_job_kind,
-                            status=final_status,
-                            processed_dates=tuple(compute_open_dates),
-                            snapshot_seq=None,
-                            snapshot_dir=None,
-                            missing_sources=tuple(missing_records),
-                            elapsed_ms=elapsed_ms,
-                            summary=summary,
-                            quality_gate=gate_res_out,
-                        )
+            finally:
+                if stream_work_dir is not None and stream_work_dir.exists():
+                    import shutil
 
-                    # 全部 6 项门禁通过：秒级短锁内单事务原子切入 active_snapshot + 写水印 + 写 SUCCESS(gate_verified=TRUE)
-                    final_status = "SUCCESS"
-                    summary = (
-                        f"Stage 2 全池短窗六项质量门禁全部通过：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
-                        f"{stock_basic_df.height} 只证券，快照 seq={staged_snap.next_seq} (v3.0)"
-                    )
-
-                    def _atomic_stage2_commit_cb(
-                        pg_c: psycopg.Connection[Any],
-                        seq_val: int,
-                        _snap_name: str,
-                    ) -> None:
-                        _write_all_staged_watermarks(pg_c)
-                        finish_job_run(
-                            pg_c,
-                            job_run_id=job_id,
-                            status="SUCCESS",
-                            elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                            snapshot_seq_after=seq_val,
-                            summary_text=summary,
-                            gate_verified=True,
-                            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
-                            coverage_start_date=cov_start_d,
-                            coverage_end_date=cov_end_d,
-                        )
-
-                    with publish_lock_guard(conn):
-                        pub = orch.snapshot_manager.commit_staged_snapshot(
-                            conn,
-                            staged_snap,
-                            job_run_id=job_id,
-                            probe_dsn=orch.dsn,
-                            before_commit_cb=_atomic_stage2_commit_cb,
-                        )
-                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                except Exception:
-                    orch.snapshot_manager.abort_staged_snapshot(staged_snap)
-                    raise
-            else:
-                # ---------- 非 Stage 2 门禁分支：秒级短锁原子提交水印 + 快照发布 ----------
-                with publish_lock_guard(conn):
-                    _write_all_staged_watermarks(conn)
-                    pub = orch.snapshot_manager.publish_snapshot(
-                        conn,
-                        table_payloads=payloads,
-                        write_mode="FULL_PARTITION",
-                        latest_trade_date=latest_td,
-                        job_run_id=job_id,
-                        probe_dsn=orch.dsn,
-                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
-                    )
-                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                    final_status = (
-                        "SUCCESS" if not missing_records else "WAIT_SOURCE_READY"
-                    )
-                    summary = (
-                        f"初始化({effective_job_kind})完成：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
-                        f"{stock_basic_df.height} 只证券，快照 seq={pub.snapshot_seq}"
-                        + (
-                            f"，尚有 {len(missing_records)} 项单源待补"
-                            if missing_records
-                            else "，核心 W0/W1 齐全"
-                        )
-                    )
-                    finish_job_run(
-                        conn,
-                        job_run_id=job_id,
-                        status=final_status,
-                        elapsed_ms=elapsed_ms,
-                        snapshot_seq_after=pub.snapshot_seq,
-                        summary_text=summary,
-                        gate_verified=False,
-                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
-                        coverage_start_date=cov_start_d,
-                        coverage_end_date=cov_end_d,
-                    )
-                    conn.commit()
+                    shutil.rmtree(stream_work_dir, ignore_errors=True)
 
             result_obj = OrchestratorRunResult(
                 job_run_id=job_id,

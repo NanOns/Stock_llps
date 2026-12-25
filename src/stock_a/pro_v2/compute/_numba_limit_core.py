@@ -109,7 +109,7 @@ REASON_VOCAB: tuple[str, ...] = (
 )
 
 
-@njit(cache=True)
+@njit(inline="always")
 def _to_cents_nb(val: float) -> int:
     """正有限浮点数按 ROUND_HALF_UP 转整数分（非法/非正返回 -1）。"""
     if not math.isfinite(val) or val <= 0.0:
@@ -117,7 +117,7 @@ def _to_cents_nb(val: float) -> int:
     return int(math.floor(val * 100.0 + 0.5 + 1e-9))
 
 
-@njit(cache=True)
+@njit
 def _eval_single_row_nb(
     td_ord: int,
     bg: int,
@@ -663,6 +663,97 @@ def evaluate_limit_and_streak_batch_nb(
     )
 
 
+@njit(cache=True)
+def _compute_sector_evolution_streak_nb(
+    sec_starts: np.ndarray,
+    sec_ends: np.ndarray,
+    td_ords: np.ndarray,
+    prev_off_ords: np.ndarray,
+    k_tot: np.ndarray,
+    k_ex: np.ndarray,
+    comp_all: np.ndarray,
+    comp_ex: np.ndarray,
+    ext_prev_ord: np.ndarray,
+    ext_st_all: np.ndarray,
+    ext_st_ex: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """按行业切片线性递推涨停演化状态码、ex_st 可比标记与双口径连续涨停天数（零 Python 行循环）。
+
+    返回：
+    - evo_status_code: int8[n]（0=UNKNOWN, 1=COMPLETE, 2=PARTIAL）
+    - evo_ex_valid: bool[n]（has_prev_row & comp_ex & prev_comp_ex）
+    - streak_all: int32[n]（-1 表示 NULL）
+    - streak_ex: int32[n]（-1 表示 NULL）
+    """
+    n = td_ords.shape[0]
+    n_secs = sec_starts.shape[0]
+    evo_status_code = np.zeros(n, dtype=np.int8)
+    evo_ex_valid = np.zeros(n, dtype=np.bool_)
+    streak_all = np.full(n, -1, dtype=np.int32)
+    streak_ex = np.full(n, -1, dtype=np.int32)
+
+    for g in range(n_secs):
+        s = sec_starts[g]
+        e = sec_ends[g]
+        p_td = -1
+        p_comp_all = False
+        p_comp_ex = False
+        p_st_all = -1
+        p_st_ex = -1
+
+        for i in range(s, e):
+            td = td_ords[i]
+            po = prev_off_ords[i]
+            ca = comp_all[i]
+            ce = comp_ex[i]
+            kt = k_tot[i]
+            ke = k_ex[i]
+
+            st_a = 0 if (kt == 0 and ca) else -1
+            st_e = 0 if (ke == 0 and ce) else -1
+
+            if i == s:
+                # 截窗首日无缝衔接 prior_streak_map（R2-P2-10）
+                if po >= 0 and ext_prev_ord[g] == po:
+                    if ca and kt > 0 and ext_st_all[g] >= 0:
+                        st_a = ext_st_all[g] + 1
+                    if ce and ke > 0 and ext_st_ex[g] >= 0:
+                        st_e = ext_st_ex[g] + 1
+            elif po >= 0 and p_td == po:
+                if ca and p_comp_all:
+                    evo_status_code[i] = 1
+                    if kt == 0:
+                        st_a = 0
+                    elif p_st_all >= 0:
+                        st_a = p_st_all + 1
+                    else:
+                        st_a = -1
+                else:
+                    evo_status_code[i] = 2
+                    st_a = 0 if (kt == 0 and ca) else -1
+
+                if ce and p_comp_ex:
+                    evo_ex_valid[i] = True
+                    if ke == 0:
+                        st_e = 0
+                    elif p_st_ex >= 0:
+                        st_e = p_st_ex + 1
+                    else:
+                        st_e = -1
+                else:
+                    st_e = 0 if (ke == 0 and ce) else -1
+
+            streak_all[i] = st_a
+            streak_ex[i] = st_e
+            p_td = td
+            p_comp_all = ca
+            p_comp_ex = ce
+            p_st_all = st_a
+            p_st_ex = st_e
+
+    return evo_status_code, evo_ex_valid, streak_all, streak_ex
+
+
 __all__ = [
     "BG_BEIJING",
     "BG_GEM",
@@ -678,5 +769,6 @@ __all__ = [
     "STREAK_LOWER_BOUND",
     "STREAK_NA_RESET",
     "STREAK_UNKNOWN",
+    "_compute_sector_evolution_streak_nb",
     "evaluate_limit_and_streak_batch_nb",
 ]

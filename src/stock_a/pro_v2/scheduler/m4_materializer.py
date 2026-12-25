@@ -128,6 +128,7 @@ def read_raw_domain(
     date_col: str | None = None,
     start_date: date | None = None,
     end_date: date | None = None,
+    columns: list[str] | tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
     """统一读取 raw/ 下的单文件、year=YYYY 分区或 bucket=BB 分桶域，无文件时返回空 DataFrame。"""
     single_file = raw_root / f"{domain}.parquet"
@@ -168,20 +169,30 @@ def read_raw_domain(
     if not files:
         return pl.DataFrame()
 
-    if len(files) == 1:
-        df = pl.read_parquet(files[0])
-    else:
-        try:
-            lf = pl.scan_parquet(files, hive_partitioning=False)
-            if date_col and date_col in lf.collect_schema().names():
-                if start_date is not None:
-                    lf = lf.filter(pl.col(date_col) >= start_date)
-                if end_date is not None:
-                    lf = lf.filter(pl.col(date_col) <= end_date)
-            return lf.collect()
-        except Exception:
-            frames = [pl.read_parquet(p) for p in files]
-            df = pl.concat(frames, how="vertical_relaxed")
+    try:
+        lf = pl.scan_parquet(
+            files[0] if len(files) == 1 else files, hive_partitioning=False
+        )
+        avail_cols = set(lf.collect_schema().names())
+        if date_col and date_col in avail_cols:
+            if start_date is not None:
+                lf = lf.filter(pl.col(date_col) >= start_date)
+            if end_date is not None:
+                lf = lf.filter(pl.col(date_col) <= end_date)
+        if columns is not None:
+            keep = [c for c in columns if c in avail_cols]
+            if keep:
+                lf = lf.select(keep)
+        return lf.collect()
+    except Exception:
+        frames = [pl.read_parquet(p) for p in files]
+        df = (
+            frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical_relaxed")
+        )
+        if columns is not None:
+            keep = [c for c in columns if c in df.columns]
+            if keep:
+                df = df.select(keep)
 
     if date_col and date_col in df.columns:
         if start_date is not None:
@@ -859,6 +870,135 @@ def _build_simple_detail_projection(
     return sanitize_df(df, table_name)
 
 
+def can_inherit_parent_fin_zero_change(
+    raw_root: Path,
+    target_cs_df: pl.DataFrame,
+    parent_prev_fin_df: pl.DataFrame | None,
+) -> bool:
+    """毫秒级懒扫验证常规日更能否 0-ULP 精确继承父快照前一日财报因子（免全盘读取 5 张 35 万行宽表）。
+
+    必须同时满足全部 4 项硬条件，任一不满足立刻返回 False 回退完整读取与精准重算：
+    1) parent_prev_fin_df 为严格早于 min(target_dates) 的单日全市场快照；
+    2) target_cs_df 中每日股票集无新入池、研究总体集合与前日完全相等、sw_l1_code 零变动；
+    3) raw/{income,balancesheet,cashflow,fina_indicator,dividend} 仅懒扫日期列确认在
+       (prev_date, max_target_date] 内绝对无新增公告或除权日；
+    4) 至少存在 1 张非空财报源文件。
+    """
+    if (
+        target_cs_df.is_empty()
+        or parent_prev_fin_df is None
+        or parent_prev_fin_df.is_empty()
+    ):
+        return False
+    req_p = {
+        "ts_code",
+        "trade_date",
+        "is_research_universe",
+        "sw_l1_code",
+        "f_score",
+        "sue",
+        "sloan_accrual",
+        "risk_flags",
+        "risk_valid_mask",
+    }
+    if not req_p.issubset(set(parent_prev_fin_df.columns)):
+        return False
+    p_dates = parent_prev_fin_df["trade_date"].cast(pl.Date).unique().to_list()
+    if len(p_dates) != 1 or not isinstance(p_dates[0], date):
+        return False
+    prev_d = p_dates[0]
+    t_dates = sorted(target_cs_df["trade_date"].cast(pl.Date).unique().to_list())
+    if not t_dates or not isinstance(t_dates[0], date) or prev_d >= t_dates[0]:
+        return False
+    max_d = t_dates[-1]
+
+    # 条件 2：快速核对股票集、研究总体与 sw_l1_code 零变化
+    p_map = {
+        str(r[0]): (bool(r[1]), r[2])
+        for r in parent_prev_fin_df.select(
+            [
+                pl.col("ts_code").cast(pl.String),
+                pl.col("is_research_universe").cast(pl.Boolean).fill_null(False),
+                pl.col("sw_l1_code")
+                .cast(pl.String)
+                .str.strip_chars()
+                .replace("", None),
+            ]
+        )
+        .unique(subset=["ts_code"], keep="last")
+        .iter_rows()
+    }
+    p_ru = {s for s, (ru, _) in p_map.items() if ru}
+    t_sw_col = (
+        pl.col("sw_l1_code").cast(pl.String).str.strip_chars().replace("", None)
+        if "sw_l1_code" in target_cs_df.columns
+        else pl.lit(None, dtype=pl.String).alias("sw_l1_code")
+    )
+    t_ru_col = (
+        pl.col("is_research_universe").cast(pl.Boolean).fill_null(False)
+        if "is_research_universe" in target_cs_df.columns
+        else pl.lit(False, dtype=pl.Boolean).alias("is_research_universe")
+    )
+    t_check = target_cs_df.select(
+        [
+            pl.col("trade_date").cast(pl.Date),
+            pl.col("ts_code").cast(pl.String),
+            t_ru_col.alias("_ru"),
+            t_sw_col.alias("_sw"),
+        ]
+    )
+    for _, sub_d in t_check.group_by("trade_date", maintain_order=False):
+        day_ru: set[str] = set()
+        for sym_s, ru_b, sw_s in sub_d.select(["ts_code", "_ru", "_sw"]).iter_rows():
+            prev_t = p_map.get(str(sym_s))
+            if prev_t is None or prev_t[1] != sw_s:
+                return False
+            if ru_b:
+                day_ru.add(str(sym_s))
+        if day_ru != p_ru:
+            return False
+
+    # 条件 3 & 4：仅懒扫 5 张财报/分红 Parquet 日期列，毫秒级确认 (prev_d, max_d] 零新增公告
+    fin_date_cols = (
+        "f_ann_date",
+        "ann_date",
+        "imp_ann_date",
+        "pit_ann_date",
+        "ex_date",
+    )
+    has_any_fin_src = False
+    for dom in ("income", "balancesheet", "cashflow", "fina_indicator", "dividend"):
+        single_p = raw_root / f"{dom}.parquet"
+        dom_dir = raw_root / dom
+        files = (
+            [single_p]
+            if single_p.is_file()
+            else (
+                sorted(dom_dir.glob("year=*/part.parquet")) if dom_dir.is_dir() else []
+            )
+        )
+        if not files:
+            continue
+        if dom != "dividend":
+            has_any_fin_src = True
+        for fp in files:
+            lf = pl.scan_parquet(fp, hive_partitioning=False)
+            avail = set(lf.collect_schema().names())
+            dcols = [c for c in fin_date_cols if c in avail]
+            if not dcols:
+                continue
+            cond = None
+            for dc in dcols:
+                dc_e = pl.col(dc).cast(pl.Date, strict=False)
+                c_hit = (dc_e > prev_d) & (dc_e <= max_d)
+                cond = c_hit if cond is None else (cond | c_hit)
+            if cond is not None:
+                hit_df = lf.select(dcols).filter(cond).limit(1).collect()
+                if hit_df.height > 0:
+                    return False
+    return has_any_fin_src
+
+
 def materialize_m4_domain(
     *,
     raw_root: Path,
@@ -889,6 +1029,10 @@ def materialize_m4_domain(
     parent_snapshot_dir: Path | None = None,
     thermometer_full_history: bool = True,
     skip_thermometer: bool = False,
+    parent_thermometer_df: pl.DataFrame | None = None,
+    thermometer_recompute_from_date: date | None = None,
+    precomputed_daily_aggregates: dict[date, dict[str, Any]] | None = None,
+    thermometer_open_dates_override: list[date] | None = None,
 ) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
     """统一物化工作项 20–24 全域表，并逐日严格 PIT 回填 target_cross_section_df。
 
@@ -916,6 +1060,14 @@ def materialize_m4_domain(
         date_col="trade_date",
         start_date=warmup_start,
         end_date=as_of_date,
+        columns=(
+            "ts_code",
+            "trade_date",
+            "buy_lg_amount",
+            "buy_elg_amount",
+            "sell_lg_amount",
+            "sell_elg_amount",
+        ),
     )
     hsgt_df = read_raw_domain(
         raw_root,
@@ -937,6 +1089,15 @@ def materialize_m4_domain(
         date_col="trade_date",
         start_date=warmup_start,
         end_date=as_of_date,
+        columns=(
+            "ts_code",
+            "trade_date",
+            "rzye",
+            "rzmre",
+            "rzche",
+            "rqye",
+            "rzrqye",
+        ),
     )
     top_inst_df = read_raw_domain(
         raw_root,
@@ -953,12 +1114,90 @@ def materialize_m4_domain(
         end_date=as_of_date,
     )
 
-    # 财报与筹码域（历史纵深长，按 as_of_date 在计算期严格 PIT 过滤）
-    income_df = read_raw_domain(raw_root, "income")
-    balancesheet_df = read_raw_domain(raw_root, "balancesheet")
-    cashflow_df = read_raw_domain(raw_root, "cashflow")
-    fina_indicator_df = read_raw_domain(raw_root, "fina_indicator")
-    dividend_df = read_raw_domain(raw_root, "dividend")
+    # 财报与筹码域：常规增量先探测能否 0-ULP 继承父快照财报因子，仅在需要重算或物化财报明细表时全读 5 张财报大表
+    parent_prev_fin_df: pl.DataFrame | None = None
+    fin_zero_change_ok = False
+    is_inc_early = (
+        parent_snapshot_dir is not None
+        and target_dates is not None
+        and len(target_dates) > 0
+    )
+    if is_inc_early and parent_snapshot_dir is not None and target_dates is not None:
+        t_min_fin = min(target_dates)
+        fin_tbl_changed = False
+        if changed_w4_symbols_by_table is not None:
+            for ft in ("symbol_details/fundamentals_pit", "symbol_details/dividend"):
+                if ft in changed_w4_symbols_by_table:
+                    cset = changed_w4_symbols_by_table[ft]
+                    if cset is None or len(cset) > 0:
+                        fin_tbl_changed = True
+                        break
+        elif changed_w4_symbols is not None and len(changed_w4_symbols) > 0:
+            fin_tbl_changed = True
+        if not fin_tbl_changed:
+            prev_cs_dir = parent_snapshot_dir / "daily_cross_section"
+            if prev_cs_dir.is_dir():
+                p_fin_cols = [
+                    "ts_code",
+                    "trade_date",
+                    "is_research_universe",
+                    "sw_l1_code",
+                    "f_score",
+                    "sue",
+                    "sloan_accrual",
+                    "risk_flags",
+                    "risk_valid_mask",
+                ]
+                for p_yf in sorted(
+                    prev_cs_dir.glob("year=*/part.parquet"), reverse=True
+                ):
+                    y_tag = p_yf.parent.name
+                    if y_tag.startswith("year=") and y_tag[5:].isdigit():
+                        if int(y_tag[5:]) > t_min_fin.year:
+                            continue
+                    lf_pf = pl.scan_parquet(p_yf, hive_partitioning=False)
+                    if not set(p_fin_cols).issubset(
+                        set(lf_pf.collect_schema().names())
+                    ):
+                        break
+                    prev_max_df = (
+                        lf_pf.select(pl.col("trade_date").cast(pl.Date))
+                        .filter(pl.col("trade_date") < t_min_fin)
+                        .select(pl.col("trade_date").max().alias("m"))
+                        .collect()
+                    )
+                    prev_max_d = prev_max_df["m"][0] if prev_max_df.height > 0 else None
+                    if isinstance(prev_max_d, date):
+                        parent_prev_fin_df = (
+                            lf_pf.select(p_fin_cols)
+                            .filter(pl.col("trade_date").cast(pl.Date) == prev_max_d)
+                            .collect()
+                        )
+                        break
+            if (
+                parent_prev_fin_df is not None
+                and changed_w4_symbols_by_table is not None
+                and not changed_w4_symbols_by_table.get(
+                    "symbol_details/fundamentals_pit"
+                )
+                and not changed_w4_symbols_by_table.get("symbol_details/dividend")
+            ):
+                fin_zero_change_ok = can_inherit_parent_fin_zero_change(
+                    raw_root, target_cross_section_df, parent_prev_fin_df
+                )
+
+    if fin_zero_change_ok:
+        income_df = pl.DataFrame()
+        balancesheet_df = pl.DataFrame()
+        cashflow_df = pl.DataFrame()
+        fina_indicator_df = pl.DataFrame()
+        dividend_df = pl.DataFrame()
+    else:
+        income_df = read_raw_domain(raw_root, "income")
+        balancesheet_df = read_raw_domain(raw_root, "balancesheet")
+        cashflow_df = read_raw_domain(raw_root, "cashflow")
+        fina_indicator_df = read_raw_domain(raw_root, "fina_indicator")
+        dividend_df = read_raw_domain(raw_root, "dividend")
     forecast_df = read_raw_domain(raw_root, "forecast")
     express_df = read_raw_domain(raw_root, "express")
     holdernumber_df = read_raw_domain(raw_root, "stk_holdernumber")
@@ -1032,7 +1271,26 @@ def materialize_m4_domain(
         open_dates = sorted(full_cross_section_df["trade_date"].unique().to_list())
 
     if not skip_thermometer:
-        if thermometer_full_history and not full_cross_section_df.is_empty():
+        if thermometer_open_dates_override is not None:
+            thermo_open_dates = sorted(set(thermometer_open_dates_override))
+        elif (
+            thermometer_full_history
+            and parent_thermometer_df is not None
+            and not parent_thermometer_df.is_empty()
+            and thermometer_recompute_from_date is not None
+        ):
+            p_min_d = parent_thermometer_df["trade_date"].min()
+            cs_min_d = (
+                full_cross_section_df["trade_date"].min()
+                if not full_cross_section_df.is_empty()
+                else None
+            )
+            eff_candidates = [d for d in (p_min_d, cs_min_d) if isinstance(d, date)]
+            eff_thermo_start = min(eff_candidates) if eff_candidates else warmup_start
+            thermo_open_dates = [
+                d for d in full_sse_open_dates if eff_thermo_start <= d <= as_of_date
+            ] or open_dates
+        elif thermometer_full_history and not full_cross_section_df.is_empty():
             cs_min_d = full_cross_section_df["trade_date"].min()
             eff_thermo_start = cs_min_d if isinstance(cs_min_d, date) else warmup_start
             thermo_open_dates = [
@@ -1071,6 +1329,9 @@ def materialize_m4_domain(
             hsgt_df=hsgt_df if not hsgt_df.is_empty() else None,
             margin_df=margin_df if not margin_df.is_empty() else None,
             hk_closed_dates=eff_hk_closed if eff_hk_closed else None,
+            parent_thermometer_df=parent_thermometer_df,
+            recompute_from_date=thermometer_recompute_from_date,
+            precomputed_daily_aggregates=precomputed_daily_aggregates,
         )
         thermo_out = (
             thermo_full
@@ -1303,6 +1564,8 @@ def materialize_m4_domain(
         ready_map=ready_map,
         ready_dates_by_source=ready_dates_by_source,
         failed_dates_by_source=failed_by_src,
+        parent_prev_fin_df=parent_prev_fin_df,
+        fin_zero_change_verified=fin_zero_change_ok,
     )
     return cs_out, payloads
 
@@ -1334,6 +1597,10 @@ def _backfill_cross_section_m4_columns(
     ready_map: dict[str, bool],
     ready_dates_by_source: dict[str, set[date]] | None = None,
     failed_dates_by_source: dict[str, set[date]] | None = None,
+    preindexed_fin: Any = None,
+    fin_carry_state: dict[str, Any] | None = None,
+    parent_prev_fin_df: pl.DataFrame | None = None,
+    fin_zero_change_verified: bool = False,
 ) -> pl.DataFrame:
     """逐日严格 PIT 回填 daily_cross_section 的资金流、5/20日滚动资金比、两融净买比、财务三维与五灯三正向掩码。"""
     if target_cs_df.is_empty():
@@ -1502,7 +1769,7 @@ def _backfill_cross_section_m4_columns(
         ]
     )
 
-    # 7.2 预分组筹码/大宗/行情/股本，按目标日 td 逐日严格 PIT 评估五灯三正向与 F-Score/SUE/Sloan
+    # 7.2 R2-P0-08：全列式 + 事件驱动向量化回填五灯三正向与 F-Score/SUE/Sloan（彻底消除 O(N×T²) 与 825 万 Python dict）
     has_fin = any(
         not df.is_empty()
         for df in (income_df, balancesheet_df, cashflow_df, fina_indicator_df)
@@ -1528,502 +1795,39 @@ def _backfill_cross_section_m4_columns(
     ):
         return sanitize_df(cs, "daily_cross_section")
 
-    pledge_by_sym = _group_rows_by_ts_code(pledge_df)
-    ht_by_sym = _group_rows_by_ts_code(holdertrade_df)
-    hn_by_sym = _group_rows_by_ts_code(holdernumber_df)
-    rep_by_sym = _group_rows_by_ts_code(repurchase_df)
-    blk_by_sym = _group_rows_by_ts_code(block_trade_df)
-
-    # 纯 Polars 按股聚合有序 (dates, vals) 索引，彻底消灭整表 daily / daily_basic .to_dicts() 内存峰值
-    def _build_sorted_series_by_sym(
-        src_df: pl.DataFrame | None, val_col: str
-    ) -> dict[str, tuple[list[date], list[float]]]:
-        if src_df is None or src_df.is_empty() or val_col not in src_df.columns:
-            return {}
-        agg = (
-            src_df.select(
-                pl.col("ts_code").cast(pl.String),
-                pl.col("trade_date"),
-                pl.col(val_col).cast(pl.Float64, strict=False).alias("_v"),
-            )
-            .filter(
-                pl.col("ts_code").is_not_null()
-                & (pl.col("ts_code") != "")
-                & pl.col("trade_date").is_not_null()
-                & pl.col("_v").is_not_null()
-                & pl.col("_v").is_finite()
-                & (pl.col("_v") > 0)
-            )
-            .unique(subset=["ts_code", "trade_date"], keep="last")
-            .sort(["ts_code", "trade_date"])
-            .group_by("ts_code", maintain_order=False)
-            .agg(pl.col("trade_date").alias("_dates"), pl.col("_v").alias("_vals"))
-        )
-        return {
-            sym: (ds, vs)
-            for sym, ds, vs in zip(
-                agg["ts_code"].to_list(),
-                agg["_dates"].to_list(),
-                agg["_vals"].to_list(),
-            )
-        }
-
-    close_col = "raw_close" if "raw_close" in daily_df.columns else "close"
-    close_sorted_by_sym = _build_sorted_series_by_sym(daily_df, close_col)
-    fs_sorted_by_sym = _build_sorted_series_by_sym(daily_basic_df, "float_share")
-
-    ordered_open = sorted(open_dates)
-    open_idx = {d: i for i, d in enumerate(ordered_open)}
-
-    # 用 Polars 左连接将 is_delisting_period 挂到目标日截面，零全表 delist_map 字典开销且完整保留三态
-    if (
-        extended_cs_df is not None
-        and not extended_cs_df.is_empty()
-        and "is_delisting_period" in extended_cs_df.columns
-    ):
-        delist_ref = (
-            extended_cs_df.select(
-                pl.col("trade_date"),
-                pl.col("ts_code").cast(pl.String),
-                pl.col("is_delisting_period")
-                .cast(pl.Boolean, strict=False)
-                .alias("_is_delisting_period"),
-            )
-            .filter(pl.col("_is_delisting_period").is_not_null())
-            .unique(subset=["trade_date", "ts_code"], keep="last")
-        )
-        cs = cs.join(delist_ref, on=["trade_date", "ts_code"], how="left")
-    else:
-        cs = cs.with_columns(
-            pl.lit(None, dtype=pl.Boolean).alias("_is_delisting_period")
-        )
-
-    cs_symbols = set(cs["ts_code"].drop_nulls().unique().to_list())
-    fin_change_syms_by_date: dict[date, set[str]] = {}
-    if has_fin and cs_symbols:
-        for fdf in (
-            income_df,
-            balancesheet_df,
-            cashflow_df,
-            fina_indicator_df,
-            dividend_df,
-        ):
-            if fdf is None or fdf.is_empty() or "ts_code" not in fdf.columns:
-                continue
-            date_cols_present = [
-                c
-                for c in (
-                    "f_ann_date",
-                    "ann_date",
-                    "imp_ann_date",
-                    "pit_ann_date",
-                    "ex_date",
-                )
-                if c in fdf.columns
-            ]
-            if not date_cols_present:
-                continue
-            sub_fdf = fdf.select(
-                [pl.col("ts_code").cast(pl.String), *date_cols_present]
-            ).filter(pl.col("ts_code").is_in(cs_symbols))
-            if sub_fdf.is_empty():
-                continue
-            for col_c in date_cols_present:
-                pairs = (
-                    sub_fdf.select(["ts_code", col_c])
-                    .filter(pl.col(col_c).is_not_null())
-                    .unique()
-                )
-                for sym_v, dv in zip(
-                    pairs["ts_code"].to_list(), pairs[col_c].to_list()
-                ):
-                    if isinstance(dv, date):
-                        fin_change_syms_by_date.setdefault(dv, set()).add(sym_v)
-
-    cs_dates = sorted(cs["trade_date"].unique().to_list())
-    backfill_rows: list[dict[str, Any]] = []
-
-    fin_details: dict[str, dict[str, Any]] = {}
-    by_sym_inc: dict[str, dict[date, Any]] = {}
-    by_sym_bs: dict[str, dict[date, Any]] = {}
-    by_sym_cf: dict[str, dict[date, Any]] = {}
-    last_fin_eval_td: date | None = None
-    last_sw_l1_map: dict[str, str | None] = {}
-    last_research_syms: set[str] | None = None
-
-    def _slice_fin_df(fdf: pl.DataFrame, syms: set[str]) -> pl.DataFrame:
-        if fdf is None or fdf.is_empty() or "ts_code" not in fdf.columns:
-            return fdf
-        return fdf.filter(pl.col("ts_code").cast(pl.String).is_in(syms))
-
-    # 首次评估前先将财报/分红表按目标股集合裁小，避免无关全市场股票干扰
-    inc_scoped = _slice_fin_df(income_df, cs_symbols) if has_fin else income_df
-    bs_scoped = (
-        _slice_fin_df(balancesheet_df, cs_symbols) if has_fin else balancesheet_df
+    from stock_a.pro_v2.scheduler.m4_backfill_vectorized import (
+        backfill_m4_pit_lights_and_factors,
     )
-    cf_scoped = _slice_fin_df(cashflow_df, cs_symbols) if has_fin else cashflow_df
-    fi_scoped = (
-        _slice_fin_df(fina_indicator_df, cs_symbols) if has_fin else fina_indicator_df
+
+    cs_out = backfill_m4_pit_lights_and_factors(
+        cs=cs,
+        open_dates=open_dates,
+        full_sse_open_dates=full_sse_open_dates,
+        sse_cal_min_date=sse_cal_min_date,
+        daily_df=daily_df,
+        daily_basic_df=daily_basic_df,
+        income_df=income_df,
+        balancesheet_df=balancesheet_df,
+        cashflow_df=cashflow_df,
+        fina_indicator_df=fina_indicator_df,
+        dividend_df=dividend_df,
+        holdernumber_df=holdernumber_df,
+        holdertrade_df=holdertrade_df,
+        pledge_df=pledge_df,
+        repurchase_df=repurchase_df,
+        block_trade_df=block_trade_df,
+        inst_1d_agg=inst_1d_agg,
+        top_inst_tier_status=top_inst_tier_status,
+        top_inst_missing_dates=top_inst_missing_dates,
+        ready_map=ready_map,
+        ready_dates_by_source=ready_dates_by_source,
+        is_calendar_window_fully_ready_fn=_is_calendar_window_fully_ready,
+        preindexed_fin=preindexed_fin,
+        fin_carry_state=fin_carry_state,
+        parent_prev_fin_df=parent_prev_fin_df,
+        fin_zero_change_verified=fin_zero_change_verified,
     )
-    div_scoped = _slice_fin_df(dividend_df, cs_symbols) if has_fin else dividend_df
-
-    # 预构建质押周覆盖索引（每个非空 end_date -> 非北交股票集合），供计算 pledge_week_coverage_ratio
-    pledge_syms_by_end: dict[date, set[str]] = {}
-    if pledge_df is not None and not pledge_df.is_empty():
-        for p_sym, p_ed in zip(
-            pledge_df["ts_code"].cast(pl.String).to_list(),
-            pledge_df["end_date"].to_list(),
-        ):
-            if p_sym and not p_sym.endswith(".BJ") and isinstance(p_ed, date):
-                pledge_syms_by_end.setdefault(p_ed, set()).add(p_sym)
-
-    for td in cs_dates:
-        day_cs = cs.filter(pl.col("trade_date") == td)
-        sel_day_cols = [
-            "ts_code",
-            "is_bj",
-            "is_st",
-            "sw_l1_code",
-            "_is_delisting_period",
-        ]
-        if "is_research_universe" in day_cs.columns:
-            sel_day_cols.append("is_research_universe")
-        day_rows = day_cs.select(sel_day_cols).to_dicts()
-        sw_l1_map = {
-            str(r["ts_code"]): (str(r["sw_l1_code"]) if r.get("sw_l1_code") else None)
-            for r in day_rows
-        }
-        # P1-30：当日正式研究总体集合（排除 .BJ 与非研究股），专供 SUE 1%/99% 缩尾与质押周覆盖分母
-        research_syms = {
-            str(r["ts_code"])
-            for r in day_rows
-            if not (bool(r.get("is_bj")) or str(r["ts_code"]).endswith(".BJ"))
-            and (
-                r.get("is_research_universe") is True
-                if "is_research_universe" in r
-                else True
-            )
-        }
-
-        # 按股增量刷新财报 PIT：严格对齐当日 sw_l1_map.keys()（防止未入池股提前混入或离池股残留污染 SUE 缩尾），
-        # 并直接复用 build_fundamentals_pit_table 内部已选定的期间字典（消除重复 3 次全表扫描）
-        if has_fin:
-            day_syms = set(sw_l1_map.keys())
-            dropped_syms = set(fin_details.keys()) - day_syms
-            for s_drop in dropped_syms:
-                fin_details.pop(s_drop, None)
-                by_sym_inc.pop(s_drop, None)
-                by_sym_bs.pop(s_drop, None)
-                by_sym_cf.pop(s_drop, None)
-
-            if last_fin_eval_td is None:
-                dirty_fin_syms = day_syms
-                is_full_fin = True
-            else:
-                changed_syms: set[str] = set()
-                for ad, syms in fin_change_syms_by_date.items():
-                    if last_fin_eval_td < ad <= td:
-                        changed_syms.update(syms)
-                for sym_k, sw_v in sw_l1_map.items():
-                    if sym_k not in last_sw_l1_map or last_sw_l1_map[sym_k] != sw_v:
-                        changed_syms.add(sym_k)
-                dirty_fin_syms = changed_syms & day_syms
-                is_full_fin = False
-
-            if dirty_fin_syms:
-                if is_full_fin:
-                    _, new_details = build_fundamentals_pit_table(
-                        as_of_date=td,
-                        income_df=_slice_fin_df(inc_scoped, day_syms),
-                        balancesheet_df=_slice_fin_df(bs_scoped, day_syms),
-                        cashflow_df=_slice_fin_df(cf_scoped, day_syms),
-                        fina_indicator_df=_slice_fin_df(fi_scoped, day_syms),
-                        dividend_df=_slice_fin_df(div_scoped, day_syms),
-                        sw_l1_by_symbol=sw_l1_map,
-                        dividend_data_available=ready_map.get(
-                            "dividend", not dividend_df.is_empty()
-                        ),
-                        research_universe_symbols=research_syms,
-                    )
-                    fin_details = new_details
-                    by_sym_inc = {
-                        s: d.get("_inc_periods", {}) for s, d in new_details.items()
-                    }
-                    by_sym_bs = {
-                        s: d.get("_bs_periods", {}) for s, d in new_details.items()
-                    }
-                    by_sym_cf = {
-                        s: d.get("_cf_periods", {}) for s, d in new_details.items()
-                    }
-                else:
-                    _, partial_details = build_fundamentals_pit_table(
-                        as_of_date=td,
-                        income_df=_slice_fin_df(inc_scoped, dirty_fin_syms),
-                        balancesheet_df=_slice_fin_df(bs_scoped, dirty_fin_syms),
-                        cashflow_df=_slice_fin_df(cf_scoped, dirty_fin_syms),
-                        fina_indicator_df=_slice_fin_df(fi_scoped, dirty_fin_syms),
-                        dividend_df=_slice_fin_df(div_scoped, dirty_fin_syms),
-                        sw_l1_by_symbol={s: sw_l1_map.get(s) for s in dirty_fin_syms},
-                        dividend_data_available=ready_map.get(
-                            "dividend", not dividend_df.is_empty()
-                        ),
-                        research_universe_symbols=research_syms,
-                    )
-                    for s in dirty_fin_syms:
-                        if s in partial_details:
-                            det_s = partial_details[s]
-                            fin_details[s] = det_s
-                            by_sym_inc[s] = det_s.get("_inc_periods", {})
-                            by_sym_bs[s] = det_s.get("_bs_periods", {})
-                            by_sym_cf[s] = det_s.get("_cf_periods", {})
-                        else:
-                            fin_details.pop(s, None)
-                            by_sym_inc.pop(s, None)
-                            by_sym_bs.pop(s, None)
-                            by_sym_cf.pop(s, None)
-
-            research_changed = (
-                last_research_syms is not None and research_syms != last_research_syms
-            )
-            if (
-                (dirty_fin_syms or dropped_syms or research_changed)
-                and not is_full_fin
-                and fin_details
-            ):
-                from stock_a.pro_v2.compute.financial_pit_engine import (
-                    winsorize_sue_cross_section,
-                )
-
-                winsorize_sue_cross_section(
-                    [
-                        fin_details[s]["sue_detail"]
-                        for s in sw_l1_map
-                        if s in fin_details
-                    ],
-                    eligible_symbols=research_syms,
-                )
-            last_fin_eval_td = td
-            last_sw_l1_map = sw_l1_map
-            last_research_syms = set(research_syms)
-
-        idx = open_idx.get(td)
-        if idx is not None:
-            recent_5 = ordered_open[max(0, idx - 4) : idx + 1]
-        else:
-            recent_5 = [d for d in ordered_open if d <= td][-5:] or [td]
-
-        # P0-21：按完整未经 warmup_start 截断的官方日历核验真实 90/30 自然日全窗覆盖，
-        # 绝不拿短窗或单日就绪冒充 90/30 日无地雷（假安全 CLEAR）；质押按周频 10 自然日有效期判定！
-        eff_full_open = full_sse_open_dates if full_sse_open_dates else ordered_open
-        if ready_dates_by_source is not None:
-            bt_ready_dates = ready_dates_by_source.get("block_trade", set())
-            bt_day_ready = _is_calendar_window_fully_ready(
-                td,
-                BLOCK_DISCOUNT_WINDOW_DAYS,
-                eff_full_open,
-                sse_cal_min_date,
-                bt_ready_dates,
-                check_leading_weekend=False,
-            )
-            ti_ready_dates = ready_dates_by_source.get("top_inst", set())
-            # 仅按当前历史日 td 自己的 recent_5 判定缺口，绝不混入末日全局 top_inst_missing_dates
-            td_top_inst_missing = {d for d in recent_5 if d not in ti_ready_dates}
-            ht_ready_dates = ready_dates_by_source.get("stk_holdertrade", set())
-            ht_day_ready = _is_calendar_window_fully_ready(
-                td,
-                HEAVY_REDUCTION_WINDOW_DAYS,
-                eff_full_open,
-                sse_cal_min_date,
-                ht_ready_dates,
-                check_leading_weekend=True,
-            )
-            rep_ready_dates = ready_dates_by_source.get("repurchase", set())
-            rep_day_ready = _is_calendar_window_fully_ready(
-                td,
-                REPURCHASE_WINDOW_DAYS,
-                eff_full_open,
-                sse_cal_min_date,
-                rep_ready_dates,
-                check_leading_weekend=True,
-            )
-            hn_ready_dates = ready_dates_by_source.get("stk_holdernumber", set())
-            hn_day_ready = _is_calendar_window_fully_ready(
-                td,
-                HEAVY_REDUCTION_WINDOW_DAYS,
-                eff_full_open,
-                sse_cal_min_date,
-                hn_ready_dates,
-                check_leading_weekend=True,
-            )
-            plg_ready_dates = ready_dates_by_source.get("pledge_stat", set())
-            # 质押为周频源，只要 [td - 10d, td] 内存在合法就绪登记即视为本周源就绪（单股自身仍按 10 日有效期把关）
-            plg_day_ready = any(
-                0 <= (td - d).days <= PLEDGE_MAX_AGE_DAYS for d in plg_ready_dates
-            )
-            day_source_status = {
-                "pledge_stat": plg_day_ready,
-                "stk_holdertrade": ht_day_ready,
-                "block_trade": bt_day_ready,
-                "repurchase": rep_day_ready,
-                "stk_holdernumber": hn_day_ready,
-            }
-        else:
-            td_top_inst_missing = top_inst_missing_dates
-            day_source_status = {
-                "pledge_stat": ready_map.get("pledge_stat", False),
-                "stk_holdertrade": ready_map.get("stk_holdertrade", False),
-                "block_trade": ready_map.get("block_trade", False),
-                "repurchase": ready_map.get("repurchase", False),
-                "stk_holdernumber": ready_map.get("stk_holdernumber", False),
-            }
-
-        # 计算当日质押 10 日窗口内全市场研究池覆盖率，透传给 evaluate_high_pledge
-        pledge_week_cov_ratio: float | None = None
-        if research_syms:
-            plg_win_start = td - timedelta(days=PLEDGE_MAX_AGE_DAYS)
-            covered_plg_syms: set[str] = set()
-            for p_ed, p_syms in pledge_syms_by_end.items():
-                if plg_win_start <= p_ed <= td:
-                    covered_plg_syms.update(p_syms & research_syms)
-            pledge_week_cov_ratio = len(covered_plg_syms) / len(research_syms)
-
-        for r in day_rows:
-            sym = str(r["ts_code"])
-            is_bj = bool(r.get("is_bj")) or sym.endswith(".BJ")
-            is_st = r.get("is_st")
-            sw_l1 = sw_l1_map.get(sym)
-
-            f_score_v = None
-            sue_v = None
-            sloan_v = None
-            det = fin_details.get(sym)
-            if det:
-                f_score_v = det["f_score_detail"].get("f_score")
-                sue_v = det["sue_detail"].get("sue")
-                sloan_v = det["sloan_detail"].get("sloan_accrual")
-
-            # P0-12：仅按 bisect 切片 [td - 100d .. td] 供 30/90 日窗口使用，将 O(N×T²) 降至 O(N×T)
-            win_lo = td - timedelta(days=100)
-            c_pair = close_sorted_by_sym.get(sym)
-            if c_pair is not None:
-                c_ds, c_vs = c_pair
-                i_lo = bisect_left(c_ds, win_lo)
-                i_hi = bisect_right(c_ds, td)
-                sym_close_pit = {c_ds[k]: c_vs[k] for k in range(i_lo, i_hi)}
-            else:
-                sym_close_pit = {}
-
-            # R2-P2-15：解除 float_share 100 日硬卡，按近 90 日可见减持行最早 close_date 扩展下界并向前补足最近 1 条前值
-            sym_ht_rows = ht_by_sym.get(sym, [])
-            fs_lo = win_lo
-            ht_win_start = td - timedelta(days=89)
-            for hrow in sym_ht_rows:
-                h_ann = hrow.get("ann_date")
-                h_close = hrow.get("close_date")
-                if (
-                    isinstance(h_ann, date)
-                    and ht_win_start <= h_ann <= td
-                    and isinstance(h_close, date)
-                    and h_close < fs_lo
-                ):
-                    fs_lo = h_close
-            f_pair = fs_sorted_by_sym.get(sym)
-            if f_pair is not None:
-                f_ds, f_vs = f_pair
-                j_lo = bisect_left(f_ds, fs_lo)
-                if j_lo > 0:
-                    # 保留 fs_lo 之前紧邻的 1 条流通股本，防长停牌股精确当日缺行
-                    j_lo -= 1
-                j_hi = bisect_right(f_ds, td)
-                sym_fs_pit = {f_ds[k]: f_vs[k] for k in range(j_lo, j_hi)}
-            else:
-                sym_fs_pit = {}
-
-            lights = evaluate_symbol_five_lights_and_three_positives(
-                ts_code=sym,
-                as_of_date=td,
-                is_bj=is_bj,
-                sw_l1_code=sw_l1,
-                is_st=bool(is_st) if is_st is not None else None,
-                is_delisting_period=r.get("_is_delisting_period"),
-                effective_name=None,
-                latest_trade_date=as_of_date,
-                pledge_rows=pledge_by_sym.get(sym, []),
-                holdertrade_rows=ht_by_sym.get(sym, []),
-                float_share_by_date=sym_fs_pit,
-                block_rows=blk_by_sym.get(sym, []),
-                close_by_date=sym_close_pit,
-                income_periods=by_sym_inc.get(sym, {}),
-                bs_periods=by_sym_bs.get(sym, {}),
-                cf_periods=by_sym_cf.get(sym, {}),
-                repurchase_rows=rep_by_sym.get(sym, []),
-                inst_1d_agg=inst_1d_agg,
-                recent_5_trade_dates=recent_5,
-                holdernumber_rows=hn_by_sym.get(sym, []),
-                source_status=day_source_status,
-                top_inst_tier_status=top_inst_tier_status,
-                top_inst_missing_dates=td_top_inst_missing,
-                pledge_week_coverage_ratio=pledge_week_cov_ratio,
-            )
-            backfill_rows.append(
-                {
-                    "trade_date": td,
-                    "ts_code": sym,
-                    "_f_score": f_score_v,
-                    "_sue": sue_v,
-                    "_sloan_accrual": sloan_v,
-                    "_risk_flags": lights["risk_flags"],
-                    "_risk_valid_mask": lights["risk_valid_mask"],
-                    "_positive_flags": lights["positive_flags"],
-                    "_positive_valid_mask": lights["positive_valid_mask"],
-                }
-            )
-
-    if not backfill_rows:
-        return sanitize_df(cs.drop("_is_delisting_period"), "daily_cross_section")
-
-    bf_df = pl.DataFrame(
-        backfill_rows,
-        schema_overrides={
-            "trade_date": pl.Date,
-            "ts_code": pl.String,
-            "_f_score": pl.UInt8,
-            "_sue": pl.Float64,
-            "_sloan_accrual": pl.Float64,
-            "_risk_flags": pl.UInt8,
-            "_risk_valid_mask": pl.UInt8,
-            "_positive_flags": pl.UInt8,
-            "_positive_valid_mask": pl.UInt8,
-        },
-    )
-    cs = (
-        cs.join(bf_df, on=["trade_date", "ts_code"], how="left")
-        .with_columns(
-            [
-                # 目标日已逐日全员重算，直接覆盖彻底废除 pl.coalesce 留旧值（撤回/失效立清）
-                pl.col("_f_score").alias("f_score"),
-                pl.col("_sue").alias("sue"),
-                pl.col("_sloan_accrual").alias("sloan_accrual"),
-                pl.col("_risk_flags").alias("risk_flags"),
-                pl.col("_risk_valid_mask").alias("risk_valid_mask"),
-                pl.col("_positive_flags").alias("positive_flags"),
-                pl.col("_positive_valid_mask").alias("positive_valid_mask"),
-            ]
-        )
-        .drop(
-            [
-                "_is_delisting_period",
-                "_f_score",
-                "_sue",
-                "_sloan_accrual",
-                "_risk_flags",
-                "_risk_valid_mask",
-                "_positive_flags",
-                "_positive_valid_mask",
-            ]
-        )
-    )
-    return sanitize_df(cs, "daily_cross_section")
+    return sanitize_df(cs_out, "daily_cross_section")
 
 
 __all__ = [

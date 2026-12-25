@@ -690,8 +690,17 @@ def compute_market_thermometer_series(
     small_index_code: str | None = None,
     window: int = 250,
     min_periods: int = 20,
+    precomputed_daily_aggregates: dict[date, dict[str, Any]] | None = None,
+    parent_thermometer_df: pl.DataFrame | None = None,
+    recompute_from_date: date | None = None,
 ) -> pl.DataFrame:
-    """计算全量双轨市场温度计、6 维原值/分位、ALG-26 四轴环境与昨日变化原因摘要。"""
+    """计算全量双轨市场温度计、6 维原值/分位、ALG-26 四轴环境与昨日变化原因摘要。
+
+    性能优化支持（0-ULP 严格等价）：
+    - `precomputed_daily_aggregates`：Stage 3 按年流式收集完各年每日聚合后直接传入，免除二次扫 825 万行；
+    - `parent_thermometer_df + recompute_from_date`：常规日更复用父快照 1,500 行历史原值与轴标签，
+      仅对 `>= recompute_from_date` 及前 19 会话衔接窗计算个股聚合，全 1,500 日分位与滞后状态机仍完整直推。
+    """
     ordered_dates = sorted(open_trade_dates)
     n = len(ordered_dates)
     if n == 0:
@@ -717,14 +726,151 @@ def compute_market_thermometer_series(
         ordered_dates,
         primary_index_code=prim_code,
     )
-    mkt_agg = _compute_daily_market_aggregates(
-        daily_cross_section_df=daily_cross_section_df,
-        limit_events_df=limit_events_df,
-        daily_limit_states_df=daily_limit_states_df,
-        limit_board_coverage_df=limit_board_coverage_df,
-        price_features_df=price_features_df,
-        open_trade_dates=ordered_dates,
-    )
+
+    parent_by_date: dict[date, dict[str, Any]] = {}
+    if (
+        precomputed_daily_aggregates is None
+        and parent_thermometer_df is not None
+        and not parent_thermometer_df.is_empty()
+        and recompute_from_date is not None
+    ):
+        p_cols = [
+            c
+            for c in (
+                "trade_date",
+                "raw_amount_ma20_yuan",
+                "raw_advance_ratio",
+                "raw_seal_rate",
+                "raw_max_streak",
+                "max_streak_is_lower_bound",
+                "mkt02_breadth_delta3",
+                "breadth_axis",
+                "participation_axis",
+                "pressure_axis",
+            )
+            if c in parent_thermometer_df.columns
+        ]
+        for rec in (
+            parent_thermometer_df.select(p_cols)
+            .filter(pl.col("trade_date").cast(pl.Date) < recompute_from_date)
+            .iter_rows(named=True)
+        ):
+            td_p = rec.get("trade_date")
+            if isinstance(td_p, date):
+                parent_by_date[td_p] = rec
+
+    use_parent_fast_path = False
+    win_start_idx = 0
+    if parent_by_date and recompute_from_date is not None:
+        rec_idx = next(
+            (i for i, d in enumerate(ordered_dates) if d >= recompute_from_date), n
+        )
+        win_start_idx = max(0, rec_idx - 19)
+        early_dates = ordered_dates[:win_start_idx]
+        # 域1 P2-05：仅当早于衔接窗的全体历史日均在父快照有记录（或外部未提供个股全量输入可回退）时走快路径
+        has_missing_early = any(d not in parent_by_date for d in early_dates)
+        if not has_missing_early:
+            use_parent_fast_path = True
+        elif daily_cross_section_df is None or daily_cross_section_df.is_empty():
+            use_parent_fast_path = True
+
+    if precomputed_daily_aggregates is not None:
+        mkt_agg: dict[date, dict[str, Any]] = {}
+        for td in ordered_dates:
+            mkt_agg[td] = precomputed_daily_aggregates.get(
+                td,
+                {
+                    "active_count": 0,
+                    "active_non_suspended_count": 0,
+                    "up_count": 0,
+                    "down_count": 0,
+                    "flat_count": 0,
+                    "advance_ratio": None,
+                    "total_amount_yuan": None,
+                    "seal_rate": None,
+                    "max_streak": None,
+                    "max_streak_is_lower_bound": False,
+                    "mkt02_breadth_delta3": None,
+                    "mkt02_breadth_delta3_frac": None,
+                    "participation_median": None,
+                    "pressure_axis": "UNKNOWN",
+                    "assessable_count": 0,
+                    "limit_down_count": 0,
+                },
+            )
+    elif use_parent_fast_path:
+        # 仅计算 recompute_from_date 及其前 19 会话衔接窗的每日个股聚合，其余历史直接复用父快照
+        sub_dates = ordered_dates[win_start_idx:]
+        sub_agg = _compute_daily_market_aggregates(
+            daily_cross_section_df=daily_cross_section_df,
+            limit_events_df=limit_events_df,
+            daily_limit_states_df=daily_limit_states_df,
+            limit_board_coverage_df=limit_board_coverage_df,
+            price_features_df=price_features_df,
+            open_trade_dates=sub_dates,
+        )
+        mkt_agg = {}
+        for td in ordered_dates:
+            if td in parent_by_date:
+                pr = parent_by_date[td]
+                base_rec = sub_agg.get(td)
+                mkt_agg[td] = {
+                    "active_count": 0,
+                    "active_non_suspended_count": 0,
+                    "up_count": 0,
+                    "down_count": 0,
+                    "flat_count": 0,
+                    "advance_ratio": pr.get("raw_advance_ratio"),
+                    "total_amount_yuan": (
+                        base_rec["total_amount_yuan"] if base_rec is not None else None
+                    ),
+                    "seal_rate": pr.get("raw_seal_rate"),
+                    "max_streak": pr.get("raw_max_streak"),
+                    "max_streak_is_lower_bound": bool(
+                        pr.get("max_streak_is_lower_bound") or False
+                    ),
+                    "mkt02_breadth_delta3": pr.get("mkt02_breadth_delta3"),
+                    "mkt02_breadth_delta3_frac": None,
+                    "participation_median": None,
+                    "pressure_axis": str(pr.get("pressure_axis") or "UNKNOWN"),
+                    "_parent_amt_ma20": pr.get("raw_amount_ma20_yuan"),
+                    "_parent_breadth_axis": str(pr.get("breadth_axis") or "UNKNOWN"),
+                    "_parent_participation_axis": str(
+                        pr.get("participation_axis") or "UNKNOWN"
+                    ),
+                    "_from_parent": True,
+                }
+            else:
+                mkt_agg[td] = sub_agg.get(
+                    td,
+                    {
+                        "active_count": 0,
+                        "active_non_suspended_count": 0,
+                        "up_count": 0,
+                        "down_count": 0,
+                        "flat_count": 0,
+                        "advance_ratio": None,
+                        "total_amount_yuan": None,
+                        "seal_rate": None,
+                        "max_streak": None,
+                        "max_streak_is_lower_bound": False,
+                        "mkt02_breadth_delta3": None,
+                        "mkt02_breadth_delta3_frac": None,
+                        "participation_median": None,
+                        "pressure_axis": "UNKNOWN",
+                        "assessable_count": 0,
+                        "limit_down_count": 0,
+                    },
+                )
+    else:
+        mkt_agg = _compute_daily_market_aggregates(
+            daily_cross_section_df=daily_cross_section_df,
+            limit_events_df=limit_events_df,
+            daily_limit_states_df=daily_limit_states_df,
+            limit_board_coverage_df=limit_board_coverage_df,
+            price_features_df=price_features_df,
+            open_trade_dates=ordered_dates,
+        )
     hsgt_list = evaluate_hsgt_series(
         hsgt_df,
         open_trade_dates=ordered_dates,
@@ -737,7 +883,11 @@ def compute_market_thermometer_series(
     daily_amts = [mkt_agg[d]["total_amount_yuan"] for d in ordered_dates]
     amt_ma20: list[float | None] = [None] * n
     for i in range(n):
-        if i >= 19:
+        ag_i = mkt_agg[ordered_dates[i]]
+        if ag_i.get("_from_parent"):
+            p_ma = ag_i.get("_parent_amt_ma20")
+            amt_ma20[i] = float(p_ma) if p_ma is not None else None
+        elif i >= 19:
             win20 = daily_amts[i - 19 : i + 1]
             if all(v is not None for v in win20):
                 amt_ma20[i] = sum(float(v) for v in win20) / 20.0  # type: ignore[arg-type]
@@ -780,15 +930,19 @@ def compute_market_thermometer_series(
     for i, td in enumerate(ordered_dates):
         ag = mkt_agg[td]
         t_axis = alg26_trend_axes[i]
-        b_frac = ag.get("mkt02_breadth_delta3_frac")
-        b_val = ag["mkt02_breadth_delta3"]
-        # R2-P2-16：优先使用零误差精确 Fraction(pos_diff, common_n)，消除 round(val, 8) 扭曲边界
-        b_axis = classify_market_breadth(
-            b_frac
-            if b_frac is not None
-            else (Fraction(Decimal(str(b_val))) if b_val is not None else None)
-        )
-        p_axis = classify_market_participation(ag["participation_median"])
+        if ag.get("_from_parent"):
+            b_axis = str(ag.get("_parent_breadth_axis") or "UNKNOWN")
+            p_axis = str(ag.get("_parent_participation_axis") or "UNKNOWN")
+        else:
+            b_frac = ag.get("mkt02_breadth_delta3_frac")
+            b_val = ag["mkt02_breadth_delta3"]
+            # R2-P2-16：优先使用零误差精确 Fraction(pos_diff, common_n)，消除 round(val, 8) 扭曲边界
+            b_axis = classify_market_breadth(
+                b_frac
+                if b_frac is not None
+                else (Fraction(Decimal(str(b_val))) if b_val is not None else None)
+            )
+            p_axis = classify_market_participation(ag["participation_median"])
         pr_axis = ag["pressure_axis"]
         raw_env = market_environment_label(t_axis, b_axis, p_axis, pr_axis)
         axes_records.append(
@@ -992,3 +1146,6 @@ def _build_change_summary(
         parts.append(f"主要变动：{top_str}")
 
     return "；".join(parts) if parts else "较昨日无显著变动"
+
+
+compute_daily_market_aggregates = _compute_daily_market_aggregates

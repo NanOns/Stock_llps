@@ -390,7 +390,14 @@ class SnapshotManager:
                             written.append(target)
                         continue
                     merged = self._merge_with_existing(target, clean_part, dedup_keys)
-                atomic_write_parquet(merged, target)
+                if not merged.is_empty() and "trade_date" in merged.columns:
+                    raw_sort = (
+                        ["trade_date", "ts_code"]
+                        if "ts_code" in merged.columns
+                        else ["trade_date"]
+                    )
+                    merged = merged.sort(raw_sort)
+                atomic_write_parquet(merged, target, row_group_size=25_000)
                 written.append(target)
             return written
 
@@ -574,6 +581,7 @@ class SnapshotManager:
         conn: psycopg.Connection[Any],
         *,
         table_payloads: dict[str, pl.DataFrame | dict[int, pl.DataFrame]] | None = None,
+        prebuilt_table_files: dict[str, Path | dict[int, Path]] | None = None,
         write_mode: str = "UPSERT_DATES",
         clear_ranges: dict[str, Sequence[date]] | None = None,
         entity_clear_scopes: dict[str, tuple[Sequence[date], Sequence[str] | None]]
@@ -610,6 +618,25 @@ class SnapshotManager:
             )
 
         payloads = table_payloads or {}
+        prebuilt_files = prebuilt_table_files or {}
+        if prebuilt_files and write_mode != "FULL_PARTITION":
+            raise ValueError(
+                f"prebuilt_table_files 仅允许在 FULL_PARTITION 模式下使用（当前：{write_mode}）"
+            )
+        unknown_prebuilt = sorted(
+            t
+            for t in prebuilt_files
+            if t not in LAKE_TABLE_SCHEMAS or t in EXTERNAL_SNAPSHOT_TABLES
+        )
+        if unknown_prebuilt:
+            raise ValueError(
+                f"prebuilt_table_files 包含未登记或外部独立表：{unknown_prebuilt}"
+            )
+        overlap_prebuilt = sorted(set(payloads) & set(prebuilt_files))
+        if overlap_prebuilt:
+            raise ValueError(
+                f"table_payloads 与 prebuilt_table_files 存在冲突表：{overlap_prebuilt}"
+            )
         unknown_tables = sorted(
             t
             for t in payloads
@@ -656,7 +683,9 @@ class SnapshotManager:
             raise ValueError(
                 f"full_replace_tables 包含未登记或外部独立表：{unknown_fr}"
             )
-        missing_fr_payload = sorted(t for t in full_replace_set if t not in payloads)
+        missing_fr_payload = sorted(
+            t for t in full_replace_set if t not in payloads and t not in prebuilt_files
+        )
         if missing_fr_payload:
             raise ValueError(
                 f"full_replace_tables 指定了未提供 payload 的表：{missing_fr_payload}"
@@ -707,6 +736,100 @@ class SnapshotManager:
                 if table_name in EXTERNAL_SNAPSHOT_TABLES:
                     continue
                 is_partitioned = table_name in YEAR_PARTITIONED_SNAPSHOT_TABLES
+                has_prebuilt_entry = table_name in prebuilt_files
+                prebuilt_entry = prebuilt_files.get(table_name)
+                if has_prebuilt_entry:
+                    exp_hash = current_schema_hashes[table_name]
+                    if not is_partitioned:
+                        if (
+                            not isinstance(prebuilt_entry, Path)
+                            or not prebuilt_entry.is_file()
+                        ):
+                            raise ValueError(
+                                f"单文件预建表 {table_name} 缺少合法 Parquet 文件：{prebuilt_entry}"
+                            )
+                        actual_hash = compute_arrow_schema_hash(
+                            pq.read_schema(prebuilt_entry)
+                        )
+                        if actual_hash != exp_hash:
+                            raise ValueError(
+                                f"预建表 {table_name} 物理 Schema 哈希不匹配（expected={exp_hash}, actual={actual_hash}）"
+                            )
+                        dst = staging_dir / _snapshot_table_rel_path(table_name)
+                        safe_hardlink_or_copy(prebuilt_entry, dst)
+                        written_files += 1
+                    else:
+                        if not isinstance(prebuilt_entry, dict):
+                            raise ValueError(
+                                f"年分区预建表 {table_name} 必须提供 dict[int, Path]"
+                            )
+                        has_any_pb = False
+                        for y_k in sorted(prebuilt_entry):
+                            yv_int = int(y_k)
+                            src_p = prebuilt_entry[y_k]
+                            if not isinstance(src_p, Path) or not src_p.is_file():
+                                raise ValueError(
+                                    f"年分区预建表 {table_name} year={yv_int} 文件缺失：{src_p}"
+                                )
+                            actual_hash = compute_arrow_schema_hash(
+                                pq.read_schema(src_p)
+                            )
+                            if actual_hash != exp_hash:
+                                raise ValueError(
+                                    f"预建表 {table_name} year={yv_int} 物理 Schema 哈希不匹配"
+                                    f"（expected={exp_hash}, actual={actual_hash}）"
+                                )
+                            # 域2 P2-1：与 table_payloads 门禁对齐，毫秒级 Lazy 校验主日期列非空且年份一致
+                            pb_dcol = TABLE_DATE_COL.get(table_name)
+                            if pb_dcol is not None:
+                                stat = (
+                                    pl.scan_parquet(src_p)
+                                    .select(
+                                        [
+                                            pl.len().alias("cnt"),
+                                            pl.col(pb_dcol).null_count().alias("nc"),
+                                            pl.col(pb_dcol)
+                                            .cast(pl.Date)
+                                            .dt.year()
+                                            .min()
+                                            .alias("miny"),
+                                            pl.col(pb_dcol)
+                                            .cast(pl.Date)
+                                            .dt.year()
+                                            .max()
+                                            .alias("maxy"),
+                                        ]
+                                    )
+                                    .collect()
+                                )
+                                row_cnt = int(stat["cnt"][0])
+                                null_cnt = int(stat["nc"][0])
+                                if null_cnt > 0:
+                                    raise ValueError(
+                                        f"年分区预建表 {table_name} year={yv_int} 日期列 {pb_dcol} 含 {null_cnt} 条 NULL"
+                                    )
+                                if row_cnt > 0:
+                                    min_y = int(stat["miny"][0])
+                                    max_y = int(stat["maxy"][0])
+                                    if min_y != yv_int or max_y != yv_int:
+                                        raise ValueError(
+                                            f"年分区预建表 {table_name} year={yv_int} 日期列 {pb_dcol} "
+                                            f"实际年份范围 [{min_y}, {max_y}] 与分区键不符"
+                                        )
+                            dst_file = staging_dir / _snapshot_table_rel_path(
+                                table_name, year=yv_int
+                            )
+                            safe_hardlink_or_copy(src_p, dst_file)
+                            written_files += 1
+                            has_any_pb = True
+                        if not has_any_pb:
+                            dst_file = staging_dir / _snapshot_table_rel_path(
+                                table_name, year=0
+                            )
+                            write_empty_placeholder(table_name, dst_file)
+                            placeholder_files += 1
+                    continue
+
                 has_payload_entry = table_name in payloads
                 payload = payloads.get(table_name)
                 clear_dates = list(clear_map.get(table_name, ()))
@@ -1122,6 +1245,7 @@ class SnapshotManager:
         conn: psycopg.Connection[Any],
         *,
         table_payloads: dict[str, pl.DataFrame | dict[int, pl.DataFrame]] | None = None,
+        prebuilt_table_files: dict[str, Path | dict[int, Path]] | None = None,
         write_mode: str = "UPSERT_DATES",
         clear_ranges: dict[str, Sequence[date]] | None = None,
         entity_clear_scopes: dict[str, tuple[Sequence[date], Sequence[str] | None]]
@@ -1151,6 +1275,7 @@ class SnapshotManager:
         staged = self.stage_snapshot(
             conn,
             table_payloads=table_payloads,
+            prebuilt_table_files=prebuilt_table_files,
             write_mode=write_mode,
             clear_ranges=clear_ranges,
             entity_clear_scopes=entity_clear_scopes,
@@ -1467,6 +1592,43 @@ class SnapshotManager:
             "trash_removed": removed_trash,
             "staging_skipped_verifying_gate": int(has_verifying_gate),
         }
+
+    def cleanup_orphan_stream_work_dirs(
+        self,
+        conn: psycopg.Connection[Any],
+    ) -> int:
+        """在持有发布独占锁且无门禁校验任务时，回收崩溃/SIGKILL 遗留的 `_stream_init_*` 临时目录（域2 P1-3）。"""
+        assert_lock_alive(conn)
+        if not self.config.staging_root.is_dir():
+            return 0
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT EXISTS (SELECT 1 FROM stock.job_runs WHERE status = 'VERIFYING_GATE')"
+                )
+                row = cur.fetchone()
+                if row and row[0]:
+                    return 0
+        except psycopg.Error:
+            return 0
+
+        removed = 0
+        staging_root_res = self.config.staging_root.resolve()
+        for entry in list(self.config.staging_root.iterdir()):
+            if (
+                entry.is_symlink()
+                or not entry.is_dir()
+                or not entry.name.startswith("_stream_init_")
+            ):
+                continue
+            try:
+                if not entry.resolve().is_relative_to(staging_root_res):
+                    continue
+                shutil.rmtree(entry)
+                removed += 1
+            except OSError:
+                pass
+        return removed
 
 
 __all__ = [
