@@ -285,8 +285,8 @@ def _compute_daily_market_aggregates(
                     | (pl.col("is_delisting_period") == False)  # noqa: E712
                 )
 
-        # 正式研究总体（全状态，用于过滤 limit_events 与 daily_limit_states）
-        research_pairs_df = cs_ru.select(["trade_date", "ts_code"]).unique()
+        # 正式研究总体（全状态，用于过滤 limit_events 与 daily_limit_states；semi join 天然对右表去重，省去 825 万行全表 unique 拷贝）
+        research_pairs_df = cs_ru.select(["trade_date", "ts_code"])
 
         # ALG-26 压力轴覆盖率分母：正式研究池非停牌在市总数（含 ACTUAL + DATA_MISSING + UNKNOWN，仅扣除 SUSPENDED/PRE_LISTING/POST_DELISTING）
         if "bar_state" in cs_ru.columns:
@@ -306,6 +306,7 @@ def _compute_daily_market_aggregates(
             td = rec["trade_date"]
             if isinstance(td, date):
                 day_active_non_susp[td] = int(rec["non_susp_n"] or 0)
+        del non_susp_df
 
         # ACTUAL 交易日截面用于涨跌家数、三板成交额与 MKT-02
         if "bar_state" in cs_ru.columns:
@@ -317,7 +318,7 @@ def _compute_daily_market_aggregates(
         else:
             cs_f = cs_ru
 
-        eligible_pairs_df = cs_f.select(["trade_date", "ts_code"]).unique()
+        eligible_pairs_df = cs_f.select(["trade_date", "ts_code"])
 
         # 1) 单次 Polars group_by 聚合每日上涨/下跌家数与三板成交额
         agg_df = cs_f.group_by("trade_date").agg(
@@ -386,6 +387,8 @@ def _compute_daily_market_aggregates(
                 cn = int(rec["common_n"] or 0)
                 if isinstance(td, date) and cn > 0:
                     mkt02_delta3_by_day[td] = float(rec["pos_diff"]) / cn
+            del cs_pos, prev_view, m2_df
+        del cs_f, cs_ru
 
     # 3) 成交参与中位数（V3.2 M 类升级：管道 A `amount_ratio20`，优先 price_features_df，回退 daily_cross_section_df）
     part_src_df: pl.DataFrame | None = None
@@ -435,51 +438,119 @@ def _compute_daily_market_aggregates(
             mv = _safe_float(rec["med_amr"])
             if isinstance(td, date) and mv is not None:
                 amr_med_by_day[td] = Fraction(str(round(mv, 8)))
+        del pf_f, amr_df
+    eligible_pairs_df = None
 
-    # 4) 聚合涨跌停与封板率/连板高度（P1-31：严格按当日正式研究总体过滤，排除 .BJ/退市整理期/非研究股）
+    # 4) 聚合涨跌停与封板率/连板高度（P1-31：严格按当日正式研究总体过滤，纯 Polars 聚合消除 Python 字典开销）
     limit_by_day: dict[date, dict[str, Any]] = {}
     if limit_events_df is not None and not limit_events_df.is_empty():
-        le_df = limit_events_df.with_columns(pl.col("ts_code").cast(pl.String)).filter(
-            ~pl.col("ts_code").str.ends_with(".BJ")
+        le_cols = [
+            c
+            for c in (
+                "trade_date",
+                "ts_code",
+                "limit_regime_status",
+                "is_limit_up",
+                "is_broken_limit_up",
+                "is_limit_down",
+                "streak_days",
+                "streak_status",
+            )
+            if c in limit_events_df.columns
+        ]
+        le_df = (
+            limit_events_df.select(le_cols)
+            .with_columns(pl.col("ts_code").cast(pl.String))
+            .filter(~pl.col("ts_code").str.ends_with(".BJ"))
         )
         if research_pairs_df is not None:
             le_df = le_df.join(
                 research_pairs_df, on=["trade_date", "ts_code"], how="semi"
             )
-        for row in le_df.to_dicts():
-            td = row.get("trade_date")
-            if not isinstance(td, date):
-                continue
-            regime = str(row.get("limit_regime_status") or "")
-            st = limit_by_day.setdefault(
-                td,
-                {
-                    "limit_up_count": 0,
-                    "broken_up_count": 0,
-                    "limit_down_count": 0,
-                    "max_streak": 0,
-                    "max_streak_is_lower_bound": False,
-                    "valid_regime_count": 0,
-                },
+        if not le_df.is_empty():
+            sd_raw = (
+                pl.col("streak_days").cast(pl.Int32, strict=False)
+                if "streak_days" in le_df.columns
+                else pl.lit(1, dtype=pl.Int32)
             )
-            if regime == "ASSESSABLE":
-                st["valid_regime_count"] += 1
-                is_up = bool(row.get("is_limit_up"))
-                is_brk = bool(row.get("is_broken_limit_up"))
-                is_dn = bool(row.get("is_limit_down"))
-                if is_up:
-                    st["limit_up_count"] += 1
-                    sd = int(row.get("streak_days") or 1)
-                    is_lb = str(row.get("streak_status") or "") == "LOWER_BOUND"
-                    if sd > st["max_streak"]:
-                        st["max_streak"] = sd
-                        st["max_streak_is_lower_bound"] = is_lb
-                    elif sd == st["max_streak"] and is_lb:
-                        st["max_streak_is_lower_bound"] = True
-                if is_brk:
-                    st["broken_up_count"] += 1
-                if is_dn:
-                    st["limit_down_count"] += 1
+            sd_norm = (
+                pl.when(sd_raw.is_null() | (sd_raw <= 0))
+                .then(pl.lit(1, dtype=pl.Int32))
+                .otherwise(sd_raw)
+            )
+            is_assess = (
+                pl.col("limit_regime_status").cast(pl.String).fill_null("")
+                == "ASSESSABLE"
+                if "limit_regime_status" in le_df.columns
+                else pl.lit(False)
+            )
+            is_up = (
+                pl.col("is_limit_up").fill_null(False) == True  # noqa: E712
+                if "is_limit_up" in le_df.columns
+                else pl.lit(False)
+            )
+            is_brk = (
+                pl.col("is_broken_limit_up").fill_null(False) == True  # noqa: E712
+                if "is_broken_limit_up" in le_df.columns
+                else pl.lit(False)
+            )
+            is_dn = (
+                pl.col("is_limit_down").fill_null(False) == True  # noqa: E712
+                if "is_limit_down" in le_df.columns
+                else pl.lit(False)
+            )
+            is_lb = (
+                pl.col("streak_status").cast(pl.String).fill_null("") == "LOWER_BOUND"
+                if "streak_status" in le_df.columns
+                else pl.lit(False)
+            )
+            le_pre = le_df.with_columns(
+                [
+                    is_assess.alias("_assess"),
+                    is_up.alias("_up"),
+                    is_brk.alias("_brk"),
+                    is_dn.alias("_dn"),
+                    is_lb.alias("_lb"),
+                    pl.when(is_assess & is_up)
+                    .then(sd_norm)
+                    .otherwise(pl.lit(0, dtype=pl.Int32))
+                    .alias("_eff_sd"),
+                ]
+            ).with_columns(
+                pl.col("_eff_sd").max().over("trade_date").alias("_day_max_sd")
+            )
+            le_agg = le_pre.group_by("trade_date").agg(
+                [
+                    pl.col("_assess").sum().alias("valid_regime_count"),
+                    (pl.col("_assess") & pl.col("_up")).sum().alias("limit_up_count"),
+                    (pl.col("_assess") & pl.col("_brk")).sum().alias("broken_up_count"),
+                    (pl.col("_assess") & pl.col("_dn")).sum().alias("limit_down_count"),
+                    pl.col("_eff_sd").max().alias("max_streak"),
+                    (
+                        pl.col("_assess")
+                        & pl.col("_up")
+                        & (pl.col("_day_max_sd") > 0)
+                        & (pl.col("_eff_sd") == pl.col("_day_max_sd"))
+                        & pl.col("_lb")
+                    )
+                    .any()
+                    .alias("max_streak_is_lower_bound"),
+                ]
+            )
+            for rec in le_agg.iter_rows(named=True):
+                td = rec["trade_date"]
+                if not isinstance(td, date):
+                    continue
+                limit_by_day[td] = {
+                    "limit_up_count": int(rec["limit_up_count"] or 0),
+                    "broken_up_count": int(rec["broken_up_count"] or 0),
+                    "limit_down_count": int(rec["limit_down_count"] or 0),
+                    "max_streak": int(rec["max_streak"] or 0),
+                    "max_streak_is_lower_bound": bool(rec["max_streak_is_lower_bound"]),
+                    "valid_regime_count": int(rec["valid_regime_count"] or 0),
+                }
+            del le_pre, le_agg
+        del le_df
 
     # 5) ALG-26 压力轴权威分母 assessable_count 与 limit_down_count（优先全量 daily_limit_states_df -> limit_board_coverage_df -> limit_events_df）
     pressure_counts_by_day: dict[date, tuple[int, int]] = {}

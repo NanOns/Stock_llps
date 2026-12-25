@@ -632,13 +632,19 @@ def _run_post_init_quality_gate(
                         sm_src_g3 = leased.read_parquet_sql("sector_daily_metrics")
                         cs_sec_union_sql = (
                             f"  SELECT trade_date, 'L1' AS lvl, CAST(sw_l1_code AS VARCHAR) AS sc FROM {cs_src} "
-                            f"  WHERE trade_date BETWEEN ? AND ? AND sw_l1_code IS NOT NULL AND CAST(sw_l1_code AS VARCHAR) <> '' "
+                            f"  WHERE trade_date BETWEEN ? AND ? "
+                            f"    AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING') "
+                            f"    AND sw_l1_code IS NOT NULL AND CAST(sw_l1_code AS VARCHAR) <> '' "
                             f"  UNION "
                             f"  SELECT trade_date, 'L2' AS lvl, CAST(sw_l2_code AS VARCHAR) AS sc FROM {cs_src} "
-                            f"  WHERE trade_date BETWEEN ? AND ? AND sw_l2_code IS NOT NULL AND CAST(sw_l2_code AS VARCHAR) <> '' "
+                            f"  WHERE trade_date BETWEEN ? AND ? "
+                            f"    AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING') "
+                            f"    AND sw_l2_code IS NOT NULL AND CAST(sw_l2_code AS VARCHAR) <> '' "
                             f"  UNION "
                             f"  SELECT trade_date, 'L3' AS lvl, CAST(sw_l3_code AS VARCHAR) AS sc FROM {cs_src} "
-                            f"  WHERE trade_date BETWEEN ? AND ? AND sw_l3_code IS NOT NULL AND CAST(sw_l3_code AS VARCHAR) <> '' "
+                            f"  WHERE trade_date BETWEEN ? AND ? "
+                            f"    AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING') "
+                            f"    AND sw_l3_code IS NOT NULL AND CAST(sw_l3_code AS VARCHAR) <> '' "
                         )
                         sm_missing_keys = int(
                             leased.cursor.execute(
@@ -806,7 +812,7 @@ def _run_post_init_quality_gate(
                             leased.cursor.execute(
                                 f"SELECT COUNT(*) FROM {sm_src} WHERE trade_date BETWEEN ? AND ? "
                                 f"AND (rs_momentum_raw IS NOT NULL OR rs_momentum IS NOT NULL "
-                                f"OR (CAST(sector_level AS VARCHAR) IN ('L1', 'L2') AND CAST(rrg_quadrant AS VARCHAR) <> 'UNKNOWN'))",
+                                f"OR (CAST(sector_level AS VARCHAR) IN ('L1', 'L2') AND COALESCE(CAST(rrg_quadrant AS VARCHAR), '') <> 'UNKNOWN'))",
                                 [start_date, end_date],
                             ).fetchone()[0]
                             or 0

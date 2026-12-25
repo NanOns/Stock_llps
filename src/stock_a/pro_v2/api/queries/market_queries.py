@@ -21,6 +21,9 @@ from stock_a.pro_v2.compute.thresholds import (
     HIGH_GROWTH_YOY_THRESHOLD,
     LIMIT_ACTIVE_OBSERVATION_SESSIONS,
     LIMIT_MAX_SUSPENSION_ESTIMATE_AGE,
+    OVERVIEW_BREAKOUT_20D_MIN_AMR20,
+    OVERVIEW_BREAKOUT_20D_MIN_DIST_HIGH20,
+    OVERVIEW_FALLBACK_MIN_RPS20,
     OVERVIEW_MAX_HIGH_GROWTH,
     OVERVIEW_MAX_INST_TOP,
     OVERVIEW_MAX_RADAR_SECTORS,
@@ -381,38 +384,18 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         if watch_pool_alerts and leased.has_table("dims/stock_basic"):
             w_codes = sorted({w["ts_code"] for w in watch_pool_alerts})
             sb_src = leased.read_parquet_sql("dims/stock_basic")
-            nc_src_w = (
-                leased.read_parquet_sql("dims/namechange")
-                if leased.has_table("dims/namechange")
-                else None
-            )
+            nc_sql_w, nc_params_w = _build_pit_namechange_cte(leased, eff_date)
             ph = ",".join("?" for _ in w_codes)
-            if nc_src_w is not None:
-                nm_rows = leased.cursor.execute(
-                    f"""
-                    WITH nc AS (
-                        SELECT ts_code, name AS eff_name
-                        FROM {nc_src_w}
-                        WHERE ts_code IN ({ph})
-                          AND start_date <= ?
-                          AND (end_date IS NULL OR end_date >= ?)
-                          AND (ann_date IS NULL OR ann_date <= ?)
-                        QUALIFY ROW_NUMBER() OVER (
-                            PARTITION BY ts_code ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
-                        ) = 1
-                    )
-                    SELECT sb.ts_code, COALESCE(nc.eff_name, sb.name, sb.ts_code)
-                    FROM {sb_src} sb
-                    LEFT JOIN nc ON nc.ts_code = sb.ts_code
-                    WHERE sb.ts_code IN ({ph})
-                    """,
-                    [*w_codes, eff_date, eff_date, eff_date, *w_codes],
-                ).fetchall()
-            else:
-                nm_rows = leased.cursor.execute(
-                    f"SELECT ts_code, name FROM {sb_src} WHERE ts_code IN ({ph})",
-                    w_codes,
-                ).fetchall()
+            nm_rows = leased.cursor.execute(
+                f"""
+                WITH {nc_sql_w}
+                SELECT sb.ts_code, COALESCE(nc.eff_name, sb.name, sb.ts_code)
+                FROM {sb_src} sb
+                LEFT JOIN nc ON nc.ts_code = sb.ts_code
+                WHERE sb.ts_code IN ({ph})
+                """,
+                [*nc_params_w, *w_codes],
+            ).fetchall()
             nm_map = {str(r[0]): str(r[1] or r[0]) for r in nm_rows}
             for w in watch_pool_alerts:
                 w["name"] = nm_map.get(w["ts_code"], w["ts_code"])
@@ -425,11 +408,6 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         ):
             cs_src = leased.read_parquet_sql("daily_cross_section")
             sb_src = leased.read_parquet_sql("dims/stock_basic")
-            nc_src = (
-                leased.read_parquet_sql("dims/namechange")
-                if leased.has_table("dims/namechange")
-                else None
-            )
             cs_cols = {
                 str(c[0])
                 for c in leased.cursor.execute(
@@ -441,23 +419,8 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             def _csc(col: str, cast_t: str = "DOUBLE") -> str:
                 return f"cs.{col}" if col in cs_cols else f"NULL::{cast_t} AS {col}"
 
-            nc_cte = (
-                f"""
-                WITH nc AS (
-                    SELECT ts_code, name AS eff_name
-                    FROM {nc_src}
-                    WHERE start_date <= ?
-                      AND (end_date IS NULL OR end_date >= ?)
-                      AND (ann_date IS NULL OR ann_date <= ?)
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY ts_code ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
-                    ) = 1
-                )
-                """
-                if nc_src is not None
-                else "WITH nc AS (SELECT NULL::VARCHAR AS ts_code, NULL::VARCHAR AS eff_name WHERE FALSE)"
-            )
-            nc_p = [eff_date, eff_date, eff_date] if nc_src is not None else []
+            nc_sql_sig, nc_p = _build_pit_namechange_cte(leased, eff_date)
+            nc_cte = f"WITH {nc_sql_sig}"
 
             full_4d_cnt = (
                 int(
@@ -512,11 +475,13 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 )
             if "dist_to_high20" in cs_cols and "amount_ratio20" in cs_cols:
                 cond_parts.append(
-                    f"(cs.ma_bull = TRUE AND cs.dist_to_high20 >= -0.02 "
-                    f"AND cs.amount_ratio20 >= 1.5 AND {fund_zero_sql} AND {not_st_sql})"
+                    f"(cs.ma_bull = TRUE AND cs.dist_to_high20 >= {OVERVIEW_BREAKOUT_20D_MIN_DIST_HIGH20} "
+                    f"AND cs.amount_ratio20 >= {OVERVIEW_BREAKOUT_20D_MIN_AMR20} AND {fund_zero_sql} AND {not_st_sql})"
                 )
             elif not cond_parts:
-                cond_parts.append("(cs.ma_bull = TRUE AND cs.rps20 >= 80.0)")
+                cond_parts.append(
+                    f"(cs.ma_bull = TRUE AND cs.rps20 >= {OVERVIEW_FALLBACK_MIN_RPS20})"
+                )
 
             watch_codes = sorted(watch_by_sym.keys())
             q_params: list[Any] = [*nc_p, eff_date]
@@ -611,9 +576,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 if (
                     r[5] is True
                     and dist_h20 is not None
-                    and dist_h20 >= -0.02
+                    and dist_h20 >= OVERVIEW_BREAKOUT_20D_MIN_DIST_HIGH20
                     and amr20 is not None
-                    and amr20 >= 1.5
+                    and amr20 >= OVERVIEW_BREAKOUT_20D_MIN_AMR20
                     and fund_clear
                 ):
                     reasons.append("BREAKOUT_20D")
@@ -673,6 +638,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         "score_price_base_rank": None,
                         "unknown_risk_count": None,
                         "safety_eval_status": None,
+                        "fundamental_risk_evaluated": False,
                         "dist_to_high20": None,
                         "amount_ratio20": None,
                         "hit_reasons": rsns,
@@ -1053,11 +1019,6 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             else None
         )
         sb_src = leased.read_parquet_sql("dims/stock_basic")
-        nc_src = (
-            leased.read_parquet_sql("dims/namechange")
-            if leased.has_table("dims/namechange")
-            else None
-        )
         cal_src = leased.read_parquet_sql("dims/trade_cal")
 
         # 1. 板别覆盖统计
@@ -1126,23 +1087,8 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             ).fetchone()[0]
         )
         offset = (page - 1) * page_size
-        nc_cte = (
-            f"""
-            WITH nc AS (
-                SELECT ts_code, name AS eff_name
-                FROM {nc_src}
-                WHERE start_date <= ?
-                  AND (end_date IS NULL OR end_date >= ?)
-                  AND (ann_date IS NULL OR ann_date <= ?)
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY ts_code ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
-                ) = 1
-            )
-            """
-            if nc_src is not None
-            else "WITH nc AS (SELECT NULL::VARCHAR AS ts_code, NULL::VARCHAR AS eff_name WHERE FALSE)"
-        )
-        nc_p = [eff_date, eff_date, eff_date] if nc_src is not None else []
+        nc_sql_ev, nc_p = _build_pit_namechange_cte(leased, eff_date)
+        nc_cte = f"WITH {nc_sql_ev}"
 
         ev_rows = leased.cursor.execute(
             f"""
@@ -1591,11 +1537,6 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             if leased.has_table("dims/stock_basic")
             else None
         )
-        nc_src = (
-            leased.read_parquet_sql("dims/namechange")
-            if leased.has_table("dims/namechange")
-            else None
-        )
 
         sec_cols = {
             str(c[0])
@@ -1779,23 +1720,8 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             def _mc(col: str, cast_t: str = "DOUBLE") -> str:
                 return f"cs.{col}" if col in cs_cols else f"NULL::{cast_t} AS {col}"
 
-            nc_cte = (
-                f"""
-                WITH nc AS (
-                    SELECT ts_code, name AS eff_name
-                    FROM {nc_src}
-                    WHERE start_date <= ?
-                      AND (end_date IS NULL OR end_date >= ?)
-                      AND (ann_date IS NULL OR ann_date <= ?)
-                    QUALIFY ROW_NUMBER() OVER (
-                        PARTITION BY ts_code ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
-                    ) = 1
-                )
-                """
-                if nc_src is not None
-                else "WITH nc AS (SELECT NULL::VARCHAR AS ts_code, NULL::VARCHAR AS eff_name WHERE FALSE)"
-            )
-            nc_p = [eff_date, eff_date, eff_date] if nc_src is not None else []
+            nc_sql_mem, nc_p = _build_pit_namechange_cte(leased, eff_date)
+            nc_cte = f"WITH {nc_sql_mem}"
             mem_rows = leased.cursor.execute(
                 f"""
                 {nc_cte}

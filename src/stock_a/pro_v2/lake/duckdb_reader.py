@@ -453,7 +453,6 @@ class DuckDBReader:
                 anchor_adj_factor=anchor_adj_factor,
                 visible_bars=bars,
             )
-            d1_anchors: list[dict[str, Any]] = []
 
             payload: dict[str, Any] = {
                 "ok": True,
@@ -470,7 +469,6 @@ class DuckDBReader:
                 "schema_contract_version": leased.schema_contract_version,
                 "bars": bars,
                 "structure_annotations": structure_annotations,
-                "d1_anchors": d1_anchors,
             }
             if period_norm != "daily":
                 payload["calendar_max_date"] = (

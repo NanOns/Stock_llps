@@ -61,6 +61,7 @@ from stock_a.pro_v2.compute.thresholds import (
     SECTOR_MIN_COVERAGE_DEN,
     SECTOR_MIN_COVERAGE_NUM,
     SECTOR_MIN_MEMBER_COUNT,
+    SECTOR_MONEYFLOW_MIN_COVERAGE,
     SECTOR_PRICE_STRENGTH_WEIGHTS,
     SECTOR_RRG_SUB_WEIGHTS,
     SECTOR_TOP1_CONC_PENALTY_CAP,
@@ -1612,8 +1613,14 @@ def compute_sector_daily_metrics(
                 pl.lit(None, dtype=pl.Float64).alias("rs_momentum_raw"),
                 pl.lit(None, dtype=pl.Float64).alias("rs_ratio"),
                 pl.lit(None, dtype=pl.Float64).alias("rs_momentum"),
-                pl.lit(None, dtype=pl.String).alias("rrg_quadrant"),
-                pl.lit(None, dtype=pl.String).alias("rrg_prev_quadrant"),
+                pl.when(pl.col("sector_level").is_in(["L1", "L2"]))
+                .then(pl.lit("UNKNOWN"))
+                .otherwise(pl.lit(None, dtype=pl.String))
+                .alias("rrg_quadrant"),
+                pl.when(pl.col("sector_level").is_in(["L1", "L2"]))
+                .then(pl.lit("UNKNOWN"))
+                .otherwise(pl.lit(None, dtype=pl.String))
+                .alias("rrg_prev_quadrant"),
                 pl.lit(None, dtype=pl.Int32).alias("rrg_quadrant_streak"),
                 pl.lit(False, dtype=pl.Boolean).alias("_rrg_warmup_fallback"),
             ]
@@ -1812,7 +1819,7 @@ def finalize_sector_strength_with_m4(
     sector_df: pl.DataFrame,
     *,
     moneyflow_covered_active_df: pl.DataFrame | None = None,
-    moneyflow_min_coverage: float = 0.80,
+    moneyflow_min_coverage: float = SECTOR_MONEYFLOW_MIN_COVERAGE,
 ) -> pl.DataFrame:
     """Step 4 W2 资金流回填后，结算 L1/L2 完整 `sector_strength_score` 与更新 `sector_score_coverage_mask`。
 
