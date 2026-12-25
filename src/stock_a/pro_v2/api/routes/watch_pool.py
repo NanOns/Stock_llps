@@ -23,6 +23,11 @@ class WatchPoolCreateRequest(BaseModel):
     entry_hfq_close: float | None = None
     entry_reason: str = ""
     note: str | None = None
+    request_idempotency_key: str | None = None
+    stop_loss_pct: float | None = None
+    max_drawdown_exit_pct: float | None = None
+    exit_on_ma20_break: bool = False
+    max_hold_sessions: int | None = None
 
 
 class WatchPoolExitRequest(BaseModel):

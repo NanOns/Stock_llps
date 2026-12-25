@@ -6,6 +6,7 @@ import {
   NEmpty,
   NGi,
   NGrid,
+  NPagination,
   NRadioButton,
   NRadioGroup,
   NStatistic,
@@ -17,23 +18,42 @@ import { useRouter } from "vue-router";
 import { apiGet } from "../api/client.js";
 import EChartPanel from "../components/EChartPanel.vue";
 import { useTerminalStore } from "../stores/terminal.js";
-import { fmtNum, fmtPct } from "../utils/format.js";
+import { colorClass, fmtNum, fmtPct } from "../utils/format.js";
 
 const store = useTerminalStore();
 const router = useRouter();
 
 const horizon = ref(5);
+const sectorLevel = ref("L2");
+const page = ref(1);
+const pageSize = ref(50);
 const loading = ref(false);
 const errorMsg = ref("");
+const isPostEventReview = ref(false);
 const coverage = ref([]);
 const events = ref([]);
+const eventsTotalCount = ref(0);
 const commonality = ref([]);
 
 let ctrlRef = null;
 
+function formatRelimit(val) {
+  if (val === true) return "是";
+  if (val === false) return "否";
+  return "未知";
+}
+
+function stateBadgeType(st) {
+  if (st === "ACTUAL") return "success";
+  if (st === "SUSPENDED_ESTIMATED") return "warning";
+  if (st === "SUSPENDED_OVER_AGE" || st === "DATA_MISSING") return "error";
+  return "default";
+}
+
 const chartOption = computed(() => {
   const ex = store.excludeSt;
   const rows = [...commonality.value]
+    .filter((r) => !r.is_fully_receded)
     .sort(
       (a, b) =>
         Number((ex ? b.excess_limit_up_ex_st : b.excess_limit_up) ?? 0) -
@@ -103,11 +123,11 @@ const eventColumns = computed(() => [
         h("div", { class: "mono", style: { fontSize: "11px", opacity: 0.65 } }, row.ts_code),
       ]),
   },
-  { title: "板别", key: "board_group", width: 92 },
+  { title: "板别", key: "board_group", width: 88 },
   {
     title: "状态",
     key: "status",
-    width: 92,
+    width: 88,
     render: (row) => {
       if (row.is_one_word_up) return h(NTag, { size: "tiny", type: "success", round: true }, () => "一字板");
       if (row.is_limit_up) return h(NTag, { size: "tiny", type: "success", round: true }, () => "涨停");
@@ -119,7 +139,7 @@ const eventColumns = computed(() => [
   {
     title: "连板",
     key: "streak_days",
-    width: 68,
+    width: 64,
     align: "right",
     render: (row) =>
       h(
@@ -132,20 +152,61 @@ const eventColumns = computed(() => [
           : "—",
       ),
   },
-  { title: "前置形态(T0-1)", key: "prior_pattern", width: 120, render: (row) => row.prior_pattern || "—" },
-  {
-    title: "前5日/20位",
-    key: "pre",
-    width: 126,
-    align: "right",
-    render: (row) => h("span", { class: "num" }, `${fmtPct(row.pre_ret5)} / ${fmtPct(row.pre_pos20)}`),
-  },
+  { title: "前置形态(T0-1)", key: "prior_pattern", width: 112, render: (row) => row.prior_pattern || "—" },
   {
     title: `${horizon.value}日收益`,
-    key: "fwd_ret",
-    width: 88,
+    key: "selected_horizon_ret",
+    width: 136,
     align: "right",
-    render: (row) => h("span", { class: "num" }, fmtPct(row?.[`fwd_ret_${horizon.value}d`])),
+    render: (row) =>
+      h("div", { style: { display: "flex", justifyContent: "flex-end", alignItems: "center", gap: "4px" } }, [
+        h(
+          "span",
+          { class: ["num", colorClass(row.selected_horizon_ret)] },
+          fmtPct(row.selected_horizon_ret, 2, true),
+        ),
+        h(
+          NTag,
+          { size: "tiny", round: true, type: stateBadgeType(row.selected_horizon_state) },
+          () =>
+            row.selected_horizon_state === "SUSPENDED_ESTIMATED"
+              ? `停估${row.selected_horizon_suspend_age ?? ""}d`
+              : row.selected_horizon_state || "—",
+        ),
+      ]),
+  },
+  {
+    title: "MFE / MAE / MDD",
+    key: "path",
+    width: 162,
+    align: "right",
+    render: (row) =>
+      h(
+        "span",
+        { class: "num" },
+        `${fmtPct(row.obs_mfe, 1, true)} / ${fmtPct(row.obs_mae, 1, true)} / ${fmtPct(row.obs_mdd, 1, true)}`,
+      ),
+  },
+  {
+    title: "再板",
+    key: "fwd_ever_relimit",
+    width: 66,
+    align: "center",
+    render: (row) =>
+      h(
+        NTag,
+        {
+          size: "tiny",
+          round: true,
+          type:
+            row.fwd_ever_relimit === true
+              ? "success"
+              : row.fwd_ever_relimit === false
+                ? "default"
+                : "warning",
+        },
+        () => formatRelimit(row.fwd_ever_relimit),
+      ),
   },
   { title: "成熟度", key: "fwd_maturity_status", width: 112 },
 ]);
@@ -154,20 +215,25 @@ const commonalityColumns = computed(() => {
   const ex = store.excludeSt;
   return [
     {
-      title: "行业",
+      title: `申万 ${sectorLevel.value} 行业`,
       key: "sector_code",
-      width: 128,
+      width: 138,
       fixed: "left",
       render: (row) =>
         h("div", [
-          h("div", { style: { fontWeight: 600 } }, row.sector_name),
+          h("div", { style: { fontWeight: 600, display: "flex", alignItems: "center", gap: "4px" } }, [
+            row.sector_name,
+            row.is_fully_receded
+              ? h(NTag, { size: "tiny", type: "warning", round: true }, () => "全退潮")
+              : null,
+          ]),
           h("div", { class: "mono", style: { fontSize: "11px", opacity: 0.65 } }, row.sector_code),
         ]),
     },
     {
       title: "涨停",
       key: "lu",
-      width: 60,
+      width: 58,
       align: "right",
       render: (row) => {
         const v = ex ? row.limit_up_count_ex_st : row.limit_up_count;
@@ -177,21 +243,21 @@ const commonalityColumns = computed(() => {
     {
       title: "期望",
       key: "exp",
-      width: 66,
+      width: 64,
       align: "right",
       render: (row) => h("span", { class: "num" }, fmtNum(ex ? row.expected_limit_up_ex_st : row.expected_limit_up)),
     },
     {
       title: "超额",
       key: "exc",
-      width: 66,
+      width: 64,
       align: "right",
       render: (row) => h("span", { class: "num" }, fmtNum(ex ? row.excess_limit_up_ex_st : row.excess_limit_up)),
     },
     {
       title: "倍数",
       key: "lift",
-      width: 72,
+      width: 68,
       align: "right",
       render: (row) => {
         const val = ex ? row.commonality_lift_ex_st : row.commonality_lift;
@@ -244,6 +310,7 @@ async function fetchLimitBoard() {
   if (!store.initialized || !store.tradeDate) {
     coverage.value = [];
     events.value = [];
+    eventsTotalCount.value = 0;
     commonality.value = [];
     return;
   }
@@ -260,13 +327,18 @@ async function fetchLimitBoard() {
         as_of_date: store.effectiveAsOfDate,
         horizon: horizon.value,
         exclude_st: store.excludeSt ? "true" : "false",
+        sector_level: sectorLevel.value,
+        page: page.value,
+        page_size: pageSize.value,
       },
       { signal: ctrl.signal },
     );
     if (ctrlRef !== ctrl) return;
     store.reconcileSnapshotSeq(res?.snapshot_seq);
+    isPostEventReview.value = Boolean(res?.is_post_event_review);
     coverage.value = Array.isArray(res?.coverage) ? res.coverage : [];
     events.value = Array.isArray(res?.events) ? res.events : [];
+    eventsTotalCount.value = Number(res?.events_total_count ?? res?.total_count ?? events.value.length);
     commonality.value = Array.isArray(res?.commonality) ? res.commonality : [];
   } catch (err) {
     if (err?.name === "AbortError") return;
@@ -283,14 +355,18 @@ watch(
     store.effectiveAsOfDate,
     store.snapshotVersion,
     store.excludeSt,
-    horizon.value,
+    sectorLevel.value,
   ],
-  () => fetchLimitBoard(),
+  () => {
+    page.value = 1;
+    fetchLimitBoard();
+  },
   { immediate: true },
 );
+watch([horizon, page, pageSize], () => fetchLimitBoard());
 
 onBeforeUnmount(() => {
-  if (ctrlRef) ctrlRef.abort();
+  ctrlRef?.abort();
 });
 </script>
 
@@ -301,18 +377,26 @@ onBeforeUnmount(() => {
         <div class="title-block">
           <h2>涨停出生事件、双 ST 覆盖与分制度共性演化</h2>
           <span class="sub">
-            权威 stk_limit 四态 · 三历史制度（含 2026-07-06 主板 ST 10%）· as_of_date={{ store.effectiveAsOfDate || "—" }} 严格防未来泄露
+            默认 as_of=trade_date 零未来泄漏 · 当前视角 {{ store.effectiveAsOfDate || "—" }}
+            <NTag v-if="isPostEventReview" size="tiny" type="warning" round style="margin-left: 6px">
+              事后复盘视角
+            </NTag>
           </span>
         </div>
         <div class="controls">
           <div class="st-inline">
-            <span>剔除 ST 口径重算期望</span>
+            <span>剔除 ST</span>
             <NSwitch
               size="small"
               :value="store.excludeSt"
               @update:value="store.setExcludeSt($event)"
             />
           </div>
+          <NRadioGroup v-model:value="sectorLevel" size="small">
+            <NRadioButton v-for="lv in ['L1', 'L2', 'L3']" :key="lv" :value="lv">
+              {{ lv }}
+            </NRadioButton>
+          </NRadioGroup>
           <NRadioGroup v-model:value="horizon" size="small">
             <NRadioButton v-for="h in [1, 3, 5, 10, 20, 30]" :key="h" :value="h">
               {{ h }}日
@@ -348,35 +432,45 @@ onBeforeUnmount(() => {
         </NGi>
       </NGrid>
 
-      <NCard v-if="commonality.length" size="small" title="申万 L2 涨停共性聚集（实际 / 超额 / 倍数）">
+      <NCard v-if="commonality.length" size="small" :title="`申万 ${sectorLevel} 涨停共性聚集（实际 / 超额 / 倍数）`">
         <EChartPanel :option="chartOption" height="175px" />
       </NCard>
 
       <div class="split-grid">
-        <NCard size="small" :title="`当日涨停/跌停/炸板事件（${events.length} 条）`">
+        <NCard size="small" :title="`当日涨停/跌停/炸板事件（共 ${eventsTotalCount} 条 · 第 ${page} 页）`">
           <NDataTable
             size="small"
             virtual-scroll
-            :max-height="320"
+            :max-height="310"
             :loading="loading"
             :columns="eventColumns"
             :data="events"
             :row-key="(row) => row.ts_code"
             :row-props="eventRowProps"
-            :scroll-x="800"
+            :scroll-x="960"
           />
+          <div v-if="eventsTotalCount > pageSize" class="pager-bar">
+            <NPagination
+              v-model:page="page"
+              v-model:page-size="pageSize"
+              :item-count="eventsTotalCount"
+              :page-sizes="[50, 100, 200]"
+              size="small"
+              show-size-picker
+            />
+          </div>
         </NCard>
 
-        <NCard size="small" :title="`申万 L2 分制度涨停共性与演化（${commonality.length} 行业）`">
+        <NCard size="small" :title="`申万 ${sectorLevel} 分制度涨停共性与演化（${commonality.length} 行业，含全退潮）`">
           <NDataTable
             size="small"
             virtual-scroll
-            :max-height="320"
+            :max-height="340"
             :loading="loading"
             :columns="commonalityColumns"
             :data="commonality"
             :row-key="(row) => row.sector_code"
-            :scroll-x="570"
+            :scroll-x="580"
           />
         </NCard>
       </div>
@@ -412,7 +506,8 @@ onBeforeUnmount(() => {
 .controls {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 .st-inline {
   display: inline-flex;
@@ -431,9 +526,14 @@ onBeforeUnmount(() => {
 }
 .split-grid {
   display: grid;
-  grid-template-columns: 1.32fr 1fr;
+  grid-template-columns: 1.38fr 1fr;
   gap: 10px;
   flex: 1;
-  min-height: 320px;
+  min-height: 340px;
+}
+.pager-bar {
+  margin-top: 8px;
+  display: flex;
+  justify-content: flex-end;
 }
 </style>

@@ -54,9 +54,17 @@ def build_system_routes(get_router: Callable[[], Any]) -> APIRouter:
         target_end_date: str | None = Query(
             default=None, description="目标截止日 YYYY-MM-DD"
         ),
+        include_extended_waves: str | None = Query(
+            default=None, description="是否包含扩展波段 W2/W3/W4"
+        ),
     ) -> Response:
         return strict_json(
-            get_router()._get_jobs_plan(q_dict(target_end_date=target_end_date))
+            get_router()._get_jobs_plan(
+                q_dict(
+                    target_end_date=target_end_date,
+                    include_extended_waves=include_extended_waves,
+                )
+            )
         )
 
     @sub.post("/jobs/cancel", tags=["调度与运维"], summary="协作式取消运行中任务")
@@ -70,5 +78,20 @@ def build_system_routes(get_router: Callable[[], Any]) -> APIRouter:
     @sub.get("/diagnostics", tags=["调度与运维"], summary="环境与单源缺口诊断")
     def diagnostics() -> Response:
         return strict_json(get_router()._get_diagnostics())
+
+    @sub.get(
+        "/diagnostics/lineage",
+        tags=["调度与运维"],
+        summary="基于落盘质量证据的数据血缘与核验诊断",
+    )
+    def diagnostics_lineage(
+        trade_date: str | None = Query(default=None, description="交易日 YYYY-MM-DD"),
+        ts_code: str | None = Query(default=None, description="可选单股代码"),
+    ) -> Response:
+        return strict_json(
+            get_router()._get_diagnostics_lineage(
+                q_dict(trade_date=trade_date, ts_code=ts_code)
+            )
+        )
 
     return sub

@@ -28,7 +28,11 @@ from stock_a.pro_v2.config import (
 from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
 from stock_a.pro_v2.scheduler.pg_state import apply_migrations
 
-_HOST, _PORT = load_dev_server_binding()
+
+def _get_dev_server_binding() -> tuple[str, int]:
+    """延迟加载 DEV 服务绑定地址，消除模块导入期磁盘 I/O（闭合 P1-11）。"""
+    return load_dev_server_binding()
+
 
 _FRONTEND_MIME: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -188,6 +192,7 @@ def create_pro_v2_app(
                 "state": "LAKE_UNINITIALIZED",
                 "initialized": False,
                 "snapshot_seq": 0,
+                "schema_contract_version": None,
                 "trade_date": None,
                 "message": str(exc),
             },
@@ -288,21 +293,27 @@ app = create_pro_v2_app()
 
 def run_pro_v2_server(
     *,
-    host: str = _HOST,
-    port: int = _PORT,
+    host: str | None = None,
+    port: int | None = None,
     config: ProV2Config | None = None,
     dsn: str | None = None,
     ensure_migrations: bool = True,
     reload: bool = False,
 ) -> int:
     """独立启动 Stock A 本地 FastAPI/Uvicorn 服务（127.0.0.1:28766）。"""
-    if host != _HOST or type(port) is not int or port != _PORT:
-        print(f"拒绝启动：DEV 服务只允许绑定 {_HOST}:{_PORT}。", file=sys.stderr)
+    bound_host, bound_port = _get_dev_server_binding()
+    eff_host = bound_host if host is None else host
+    eff_port = bound_port if port is None else port
+    if eff_host != bound_host or type(eff_port) is not int or eff_port != bound_port:
+        print(
+            f"拒绝启动：DEV 服务只允许绑定 {bound_host}:{bound_port}。",
+            file=sys.stderr,
+        )
         return 2
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.2)
-        if probe.connect_ex((host, port)) == 0:
-            print(f"拒绝启动：{_HOST}:{_PORT} 已有监听者。", file=sys.stderr)
+        if probe.connect_ex((eff_host, eff_port)) == 0:
+            print(f"拒绝启动：{bound_host}:{bound_port} 已有监听者。", file=sys.stderr)
             return 3
     if reload:
         os.environ["STOCK_A_V2_SKIP_MIGRATIONS"] = "0" if ensure_migrations else "1"
@@ -310,14 +321,14 @@ def run_pro_v2_server(
             ensure_lake_dirs=False, validate_volume=False
         )
         print(
-            f"Stock A 热更新开发服务启动中：http://{host}:{port}/"
-            f"（Swagger 文档：http://{host}:{port}/docs ；Ctrl+C 安全停止）",
+            f"Stock A 热更新开发服务启动中：http://{eff_host}:{eff_port}/"
+            f"（Swagger 文档：http://{eff_host}:{eff_port}/docs ；Ctrl+C 安全停止）",
             flush=True,
         )
         uvicorn.run(
             "stock_a.pro_v2.api.server:app",
-            host=host,
-            port=port,
+            host=eff_host,
+            port=eff_port,
             reload=True,
             reload_dirs=[str(reload_cfg.workspace_root / "src" / "stock_a" / "pro_v2")],
             log_level="warning",
@@ -331,13 +342,13 @@ def run_pro_v2_server(
         router=router, config=cfg, dsn=dsn, ensure_migrations=False
     )
     print(
-        f"Stock A 服务已启动：http://{host}:{port}/"
-        f"（Swagger 文档：http://{host}:{port}/docs ；目标库：{cfg.postgresql.database}，"
+        f"Stock A 服务已启动：http://{eff_host}:{eff_port}/"
+        f"（Swagger 文档：http://{eff_host}:{eff_port}/docs ；目标库：{cfg.postgresql.database}，"
         f"数据湖：{cfg.lake_root}；Ctrl+C 安全停止）",
         flush=True,
     )
     try:
-        uvicorn.run(asgi_app, host=host, port=port, log_level="warning")
+        uvicorn.run(asgi_app, host=eff_host, port=eff_port, log_level="warning")
     except KeyboardInterrupt:
         print("正在停止 Stock A 服务。", flush=True)
     finally:

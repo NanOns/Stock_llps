@@ -5,10 +5,10 @@ import { useRouter } from "vue-router";
 import { apiGet } from "../api/client.js";
 import EChartPanel from "../components/EChartPanel.vue";
 import { useTerminalStore } from "../stores/terminal.js";
-import { fmtNum as _fmtNum, fmtPct as _fmtPct } from "../utils/format.js";
+import { colorClass, fmtNum as _fmtNum, fmtPct as _fmtPct } from "../utils/format.js";
 
 const fmtNum = (v, digits = 1) => _fmtNum(v, digits);
-const fmtPct = (v) => _fmtPct(v, 1);
+const fmtPct = (v, signed = false) => _fmtPct(v, 1, signed);
 
 const store = useTerminalStore();
 const router = useRouter();
@@ -18,13 +18,23 @@ const loading = ref(false);
 const errorMsg = ref("");
 const sectors = ref([]);
 const selectedSector = ref(null);
-const frozenBasket = ref([]);
-const basketLoading = ref(false);
+const members = ref([]);
+const rrgTrail = ref([]);
+const detailLoading = ref(false);
 
 let boardCtrl = null;
-let basketCtrl = null;
+let detailCtrl = null;
+
+function quadTagType(q) {
+  if (q === "LEADING") return "success";
+  if (q === "IMPROVING") return "info";
+  if (q === "WEAKENING") return "warning";
+  if (q === "LAGGING") return "error";
+  return "default";
+}
 
 const chartOption = computed(() => {
+  const ex = store.excludeSt;
   const top = [...sectors.value]
     .filter((s) => s.rs20_pct !== null && s.rs20_pct !== undefined)
     .sort((a, b) => Number(b.rs20_pct || 0) - Number(a.rs20_pct || 0))
@@ -61,16 +71,17 @@ const chartOption = computed(() => {
         })),
       },
       {
-        name: "涨停共性倍",
+        name: ex ? "涨停共性倍(剔ST)" : "涨停共性倍",
         type: "line",
         yAxisIndex: 1,
         smooth: true,
         symbolSize: 6,
         lineStyle: { color: "#06b6d4", width: 2 },
         itemStyle: { color: "#06b6d4" },
-        data: top.map((s) =>
-          s.commonality_lift != null ? Number(Number(s.commonality_lift).toFixed(2)) : null,
-        ),
+        data: top.map((s) => {
+          const val = ex ? s.commonality_lift_ex_st : s.commonality_lift;
+          return val != null ? Number(Number(val).toFixed(2)) : null;
+        }),
       },
     ],
   };
@@ -83,105 +94,121 @@ function onChartClick(params) {
   if (target) openSectorDetail(target);
 }
 
-const sectorColumns = [
-  {
-    title: "行业",
-    key: "sector_name",
-    width: 140,
-    fixed: "left",
-    render: (row) =>
-      h("div", [
-        h("div", { style: { fontWeight: 600 } }, row.sector_name),
-        h("div", { class: "mono", style: { fontSize: "11px", opacity: 0.65 } }, row.sector_code),
-      ]),
-  },
-  {
-    title: "资格",
-    key: "qual_tier",
-    width: 96,
-    render: (row) =>
-      h(
-        NTag,
-        {
-          size: "tiny",
-          round: true,
-          type:
-            row.qual_tier === "CONFIRMED"
-              ? "success"
-              : row.qual_tier === "WARM"
-                ? "info"
-                : "warning",
-        },
-        { default: () => row.qual_tier || "UNKNOWN" },
-      ),
-  },
-  { title: "轮动", key: "rotation_state", width: 96 },
-  {
-    title: "成员/有效",
-    key: "member_count",
-    width: 88,
-    align: "right",
-    render: (row) => h("span", { class: "num" }, `${row.member_count}/${row.active_count}`),
-  },
-  {
-    title: "RS5%",
-    key: "rs5_pct",
-    width: 72,
-    align: "right",
-    sorter: (a, b) => Number(a.rs5_pct ?? -1) - Number(b.rs5_pct ?? -1),
-    render: (row) => h("span", { class: "num" }, fmtNum(row.rs5_pct, 1)),
-  },
-  {
-    title: "RS20%",
-    key: "rs20_pct",
-    width: 76,
-    align: "right",
-    sorter: (a, b) => Number(a.rs20_pct ?? -1) - Number(b.rs20_pct ?? -1),
-    render: (row) => h("span", { class: "num" }, fmtNum(row.rs20_pct, 1)),
-  },
-  {
-    title: "宽度",
-    key: "breadth",
-    width: 72,
-    align: "right",
-    render: (row) => h("span", { class: "num" }, fmtPct(row.breadth)),
-  },
-  {
-    title: "Wilson",
-    key: "wilson_lower",
-    width: 74,
-    align: "right",
-    render: (row) => h("span", { class: "num" }, fmtPct(row.wilson_lower)),
-  },
-  {
-    title: "涨停/倍",
-    key: "commonality_lift",
-    width: 96,
-    align: "right",
-    render: (row) =>
-      h("span", { class: "num" }, `${row.limit_up_count ?? "—"} / ${fmtNum(row.commonality_lift, 2)}x`),
-  },
-  {
-    title: "演化(续/增/离)",
-    key: "evolution",
-    width: 112,
-    align: "right",
-    render: (row) =>
-      h(
-        "span",
-        { class: "num" },
-        row.evolution_continued !== null && row.evolution_continued !== undefined
-          ? `${row.evolution_continued}/${row.evolution_added}/${row.evolution_left}`
-          : "—",
-      ),
-  },
-];
+const sectorColumns = computed(() => {
+  const ex = store.excludeSt;
+  const isL3 = level.value === "L3";
+  return [
+    {
+      title: "行业",
+      key: "sector_name",
+      width: 136,
+      fixed: "left",
+      render: (row) =>
+        h("div", [
+          h("div", { style: { fontWeight: 600 } }, row.sector_name),
+          h("div", { class: "mono", style: { fontSize: "11px", opacity: 0.65 } }, row.sector_code),
+        ]),
+    },
+    {
+      title: "RRG 象限",
+      key: "rrg_quadrant",
+      width: 112,
+      render: (row) =>
+        isL3
+          ? h("span", { class: "c-muted" }, "—")
+          : h(
+              NTag,
+              { size: "tiny", round: true, type: quadTagType(row.rrg_quadrant) },
+              {
+                default: () =>
+                  row.rrg_quadrant
+                    ? `${row.rrg_quadrant}${row.rrg_quadrant_streak ? `(${row.rrg_quadrant_streak}d)` : ""}`
+                    : "UNKNOWN",
+              },
+            ),
+    },
+    {
+      title: "主线分(全/价)",
+      key: "strength",
+      width: 108,
+      align: "right",
+      render: (row) =>
+        h(
+          "span",
+          { class: "num" },
+          isL3
+            ? "—"
+            : `${fmtNum(row.sector_strength_score, 1)} / ${fmtNum(row.sector_price_strength, 1)}`,
+        ),
+    },
+    {
+      title: "五分母(总/活/停/缺/冲)",
+      key: "denom",
+      width: 140,
+      align: "right",
+      render: (row) =>
+        h(
+          "span",
+          { class: "num" },
+          `${row.member_count}/${row.active_count}/${row.suspended_count ?? "—"}/${row.missing_count ?? "—"}/${row.conflict_count ?? "—"}`,
+        ),
+    },
+    {
+      title: "RS20%",
+      key: "rs20_pct",
+      width: 72,
+      align: "right",
+      sorter: (a, b) => Number(a.rs20_pct ?? -1) - Number(b.rs20_pct ?? -1),
+      render: (row) => h("span", { class: "num" }, fmtNum(row.rs20_pct, 1)),
+    },
+    {
+      title: "宽度/MA20宽",
+      key: "breadth",
+      width: 104,
+      align: "right",
+      render: (row) => h("span", { class: "num" }, `${fmtPct(row.breadth)} / ${fmtPct(row.ma20_width)}`),
+    },
+    {
+      title: "资金占比",
+      key: "moneyflow_net_ratio",
+      width: 82,
+      align: "right",
+      render: (row) =>
+        h("span", { class: ["num", colorClass(row.moneyflow_net_ratio)] }, fmtPct(row.moneyflow_net_ratio, true)),
+    },
+    {
+      title: ex ? "涨停/倍(剔ST)" : "涨停/倍",
+      key: "commonality_lift",
+      width: 104,
+      align: "right",
+      render: (row) => {
+        const cnt = ex ? row.limit_up_count_ex_st : row.limit_up_count;
+        const lift = ex ? row.commonality_lift_ex_st : row.commonality_lift;
+        return h("span", { class: "num" }, `${cnt ?? "—"} / ${fmtNum(lift, 2)}x`);
+      },
+    },
+    {
+      title: "演化(续/增/离)",
+      key: "evolution",
+      width: 108,
+      align: "right",
+      render: (row) =>
+        h(
+          "span",
+          { class: "num" },
+          row.evolution_continued !== null && row.evolution_continued !== undefined
+            ? `${row.evolution_continued}/${row.evolution_added}/${row.evolution_left}`
+            : "—",
+        ),
+    },
+  ];
+});
 
-const basketColumns = [
+const memberColumns = [
   {
-    title: "代码/名称",
+    title: "成分股",
     key: "ts_code",
-    width: 120,
+    width: 126,
     fixed: "left",
     render: (row) =>
       h("div", [
@@ -189,59 +216,59 @@ const basketColumns = [
         h("div", { class: "mono", style: { fontSize: "11px", opacity: 0.65 } }, row.ts_code),
       ]),
   },
-  { title: "出生日", key: "birth_date", width: 96 },
   {
-    title: "来源",
-    key: "birth_price_source",
-    width: 98,
+    title: "状态",
+    key: "bar_state",
+    width: 90,
     render: (row) =>
-      h(
-        NTag,
-        {
-          size: "tiny",
-          round: true,
-          type: row.birth_price_source === "MARKED_ESTIMATE" ? "warning" : "success",
-        },
-        {
-          default: () =>
-            row.birth_price_source === "MARKED_ESTIMATE"
-              ? `停牌估(${row.suspend_quote_age}d)`
-              : "实价",
-        },
-      ),
+      h("div", { style: { display: "flex", gap: "4px" } }, [
+        h(
+          NTag,
+          { size: "tiny", round: true, type: row.bar_state === "ACTUAL" ? "success" : "warning" },
+          () => row.bar_state,
+        ),
+        row.is_st === true
+          ? h(NTag, { size: "tiny", round: true, type: "warning" }, () => "ST")
+          : row.is_st === null
+            ? h(NTag, { size: "tiny", round: true, type: "default" }, () => "ST?")
+            : null,
+      ]),
   },
   {
-    title: "权重",
-    key: "weight",
+    title: "真价收盘",
+    key: "raw_close",
+    width: 78,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, fmtNum(row.raw_close, 2)),
+  },
+  {
+    title: "涨跌幅",
+    key: "pct_chg",
+    width: 80,
+    align: "right",
+    render: (row) => h("span", { class: ["num", colorClass(row.pct_chg)] }, fmtPct(row.pct_chg, true)),
+  },
+  {
+    title: "RPS20",
+    key: "rps20",
     width: 68,
     align: "right",
-    render: (row) => h("span", { class: "num" }, fmtPct(row.weight)),
+    render: (row) => h("span", { class: "num" }, fmtNum(row.rps20, 1)),
   },
   {
-    title: "b价/p价",
-    key: "prices",
-    width: 108,
-    align: "right",
-    render: (row) => h("span", { class: "num" }, `${fmtNum(row.b_price, 2)} / ${fmtNum(row.p_price, 2)}`),
-  },
-  {
-    title: "S0/U0/H0",
-    key: "flags",
-    width: 82,
-    render: (row) =>
-      h(
-        "span",
-        { class: "mono" },
-        `${row.in_s0_seed ? "S" : "·"}${row.in_u0_up ? "U" : "·"}${row.in_h0_strong ? "H" : "·"}`,
-      ),
-  },
-  {
-    title: "形成/后继",
-    key: "ret",
-    width: 112,
+    title: "综合 / 基础分",
+    key: "score",
+    width: 102,
     align: "right",
     render: (row) =>
-      h("span", { class: "num" }, `${fmtPct(row.formation_r)} / ${fmtPct(row.post_r)}`),
+      h("span", { class: "num" }, `${fmtNum(row.composite_score, 1)} / ${fmtNum(row.score_price_base, 1)}`),
+  },
+  {
+    title: "未知灯",
+    key: "unknown_risk_count",
+    width: 64,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, row.unknown_risk_count ?? "—"),
   },
 ];
 
@@ -258,7 +285,7 @@ function sectorRowProps(row) {
   };
 }
 
-function basketRowProps(row) {
+function memberRowProps(row) {
   return {
     style: { cursor: "pointer" },
     onClick: () => {
@@ -272,7 +299,8 @@ async function fetchBoard() {
   if (!store.initialized || !store.tradeDate) {
     sectors.value = [];
     selectedSector.value = null;
-    frozenBasket.value = [];
+    members.value = [];
+    rrgTrail.value = [];
     return;
   }
   if (boardCtrl) boardCtrl.abort();
@@ -283,7 +311,11 @@ async function fetchBoard() {
   try {
     const res = await apiGet(
       "/api/v2/sectors/board",
-      { trade_date: store.tradeDate, sector_level: level.value },
+      {
+        trade_date: store.tradeDate,
+        sector_level: level.value,
+        exclude_st: store.excludeSt ? "true" : "false",
+      },
       { signal: ctrl.signal },
     );
     if (boardCtrl !== ctrl) return;
@@ -294,15 +326,13 @@ async function fetchBoard() {
         (s) => s.sector_code === selectedSector.value.sector_code,
       );
       if (matched) {
-        // 切日/切层级后同步刷新右侧冻结篮子，杜绝跨日未来成员与收益残留
         await openSectorDetail(matched);
       } else {
-        if (basketCtrl) {
-          basketCtrl.abort();
-          basketCtrl = null;
-        }
+        detailCtrl?.abort();
+        detailCtrl = null;
         selectedSector.value = null;
-        frozenBasket.value = [];
+        members.value = [];
+        rrgTrail.value = [];
       }
     }
   } catch (err) {
@@ -316,13 +346,14 @@ async function fetchBoard() {
 async function openSectorDetail(row) {
   selectedSector.value = row;
   if (!row || !store.tradeDate) {
-    frozenBasket.value = [];
+    members.value = [];
+    rrgTrail.value = [];
     return;
   }
-  if (basketCtrl) basketCtrl.abort();
+  if (detailCtrl) detailCtrl.abort();
   const ctrl = new AbortController();
-  basketCtrl = ctrl;
-  basketLoading.value = true;
+  detailCtrl = ctrl;
+  detailLoading.value = true;
   try {
     const res = await apiGet(
       "/api/v2/sectors/board",
@@ -330,28 +361,32 @@ async function openSectorDetail(row) {
         trade_date: store.tradeDate,
         sector_level: level.value,
         sector_code: row.sector_code,
+        trail_days: 10,
+        exclude_st: store.excludeSt ? "true" : "false",
       },
       { signal: ctrl.signal },
     );
-    if (basketCtrl !== ctrl) return;
-    frozenBasket.value = Array.isArray(res?.frozen_basket) ? res.frozen_basket : [];
+    if (detailCtrl !== ctrl) return;
+    members.value = Array.isArray(res?.members) ? res.members : [];
+    rrgTrail.value = Array.isArray(res?.rrg_trail) ? res.rrg_trail : [];
   } catch (err) {
     if (err?.name === "AbortError") return;
-    frozenBasket.value = [];
+    members.value = [];
+    rrgTrail.value = [];
   } finally {
-    if (basketCtrl === ctrl) basketLoading.value = false;
+    if (detailCtrl === ctrl) detailLoading.value = false;
   }
 }
 
 watch(
-  () => [store.initialized, store.tradeDate, store.snapshotVersion, level.value],
+  () => [store.initialized, store.tradeDate, store.snapshotVersion, store.excludeSt, level.value],
   () => fetchBoard(),
   { immediate: true },
 );
 
 onBeforeUnmount(() => {
-  if (boardCtrl) boardCtrl.abort();
-  if (basketCtrl) basketCtrl.abort();
+  boardCtrl?.abort();
+  detailCtrl?.abort();
 });
 </script>
 
@@ -360,9 +395,9 @@ onBeforeUnmount(() => {
     <NCard size="small" class="header-card">
       <div class="header-bar">
         <div class="title-block">
-          <h2>申万 PIT 行业板块与 R03 轮动</h2>
+          <h2>申万 PIT 行业板块与自定义 RRG 轮动（V3.2）</h2>
           <span class="sub">
-            仅消费申万 PIT 区间（历史物理排除 TDX GN）· 有效门 ≥5 且 ≥80% · Wilson z=1.96
+            申万 PIT 左闭右开五分母互斥（历史物理排除 TDX GN）· L1/L2 计算项目自定义 RRG 与双轨主线分 · L3 仅保留基础指标/资金/涨停共性
           </span>
         </div>
         <NRadioGroup v-model:value="level" size="small">
@@ -379,12 +414,12 @@ onBeforeUnmount(() => {
     </NCard>
 
     <template v-else>
-      <NCard v-if="sectors.length" size="small" title="Top 15 行业 RS20 强度与涨停共性倍数（点击柱子联动右侧篮子）">
+      <NCard v-if="sectors.length" size="small" title="Top 15 行业 RS20 强度与涨停共性倍数（点击柱子联动右侧成分股）">
         <EChartPanel :option="chartOption" height="190px" @chart-click="onChartClick" />
       </NCard>
 
       <div class="split-grid">
-        <NCard size="small" class="table-pane" :title="`${level} 行业强度与涨停共性（共 ${sectors.length} 个）`">
+        <NCard size="small" class="table-pane" :title="`${level} 行业强度、RRG 与涨停共性（共 ${sectors.length} 个）`">
           <NDataTable
             size="small"
             virtual-scroll
@@ -394,7 +429,7 @@ onBeforeUnmount(() => {
             :data="sectors"
             :row-key="(row) => row.sector_code"
             :row-props="sectorRowProps"
-            :scroll-x="920"
+            :scroll-x="1020"
           />
         </NCard>
 
@@ -403,32 +438,47 @@ onBeforeUnmount(() => {
           class="detail-pane"
           :title="
             selectedSector
-              ? `${selectedSector.sector_name} (${selectedSector.sector_code}) 冻结篮子与冲突审计`
-              : '点击左侧行业或上方柱子查看冻结篮子成员'
+              ? `${selectedSector.sector_name} (${selectedSector.sector_code}) PIT 成分股 (${members.length})`
+              : '点击左侧行业或上方柱子查看当日 PIT 成分股与 RRG 尾迹'
           "
         >
-          <div v-if="selectedSector" class="detail-meta">
-            <span>重叠冲突股数：<b>{{ selectedSector.overlap_conflict_count }}</b></span>
-            <span>停牌估值出生：<b>{{ selectedSector.has_suspended_birth_member ? "是" : "否" }}</b></span>
-            <span>
-              成员迁移(入/出)：<b>{{ selectedSector.evolution_migrated_in ?? "—" }}/{{ selectedSector.evolution_migrated_out ?? "—" }}</b>
+          <div v-if="selectedSector" class="detail-meta num">
+            <span>覆盖率：<b>{{ fmtPct(selectedSector.coverage_ratio) }}</b></span>
+            <span>冲突股：<b>{{ selectedSector.conflict_count ?? "—" }}</b></span>
+            <span>Top1集中度：<b>{{ fmtPct(selectedSector.top1_amount_concentration) }}</b></span>
+            <span v-if="level !== 'L3'">
+              RRG(Ratio/Mom)：<b>{{ fmtNum(selectedSector.rs_ratio, 1) }} / {{ fmtNum(selectedSector.rs_momentum, 1) }}</b>
             </span>
           </div>
+
+          <div v-if="level !== 'L3' && rrgTrail.length" class="trail-strip num">
+            <span class="c-muted">近 {{ rrgTrail.length }} 日 RRG 尾迹：</span>
+            <NTag
+              v-for="t in rrgTrail.slice(-5)"
+              :key="t.trade_date"
+              size="tiny"
+              round
+              :type="quadTagType(t.rrg_quadrant)"
+            >
+              {{ t.trade_date.slice(5) }} {{ t.rrg_quadrant || "UNK" }} ({{ fmtNum(t.rs_ratio, 1) }}/{{ fmtNum(t.rs_momentum, 1) }})
+            </NTag>
+          </div>
+
           <NEmpty
-            v-if="selectedSector && !basketLoading && !frozenBasket.length"
-            :description="`当前该行业无活跃 R03 冻结篮子（轮动状态：${selectedSector.rotation_state}）`"
+            v-if="selectedSector && !detailLoading && !members.length"
+            description="当日该行业无非冲突 PIT 成分股记录"
           />
           <NDataTable
-            v-else-if="selectedSector || basketLoading"
+            v-else-if="selectedSector || detailLoading"
             size="small"
             virtual-scroll
-            :max-height="320"
-            :loading="basketLoading"
-            :columns="basketColumns"
-            :data="frozenBasket"
+            :max-height="300"
+            :loading="detailLoading"
+            :columns="memberColumns"
+            :data="members"
             :row-key="(row) => row.ts_code"
-            :row-props="basketRowProps"
-            :scroll-x="690"
+            :row-props="memberRowProps"
+            :scroll-x="620"
           />
         </NCard>
       </div>
@@ -470,9 +520,17 @@ onBeforeUnmount(() => {
 .detail-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
+  gap: 12px;
   font-size: 12px;
   color: var(--text-secondary);
-  margin-bottom: 10px;
+  margin-bottom: 8px;
+}
+.trail-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  margin-bottom: 8px;
 }
 </style>

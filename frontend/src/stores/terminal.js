@@ -19,6 +19,7 @@ export const useTerminalStore = defineStore("terminal", () => {
   const snapshotSeq = ref(0);
   const snapshotVersion = ref(0);
   const snapshotDir = ref(null);
+  const schemaContractVersion = ref(null);
   const availableDates = ref([]);
   const versions = ref([]);
   const tradeDate = ref(null);
@@ -28,10 +29,12 @@ export const useTerminalStore = defineStore("terminal", () => {
 
   // 当日逐源状态
   const dayStatus = ref("UNKNOWN");
+  const missingWaves = ref([]);
   const waves = ref([]);
   const sources = ref([]);
   const missingSourceCount = ref(0);
   const runningAsync = ref(false);
+  const runningJobStatus = ref(null);
 
   // 全局选中证券
   const selectedSymbol = ref(null);
@@ -81,6 +84,7 @@ export const useTerminalStore = defineStore("terminal", () => {
     database.value = data?.database || "stock_a_v2";
     snapshotSeq.value = Number(data?.snapshot_seq || 0);
     snapshotDir.value = data?.snapshot_dir || null;
+    schemaContractVersion.value = data?.schema_contract_version || null;
     versions.value = Array.isArray(data?.versions) ? data.versions : [];
     availableDates.value = Array.isArray(data?.dates) ? data.dates : [];
     latestTradeDate.value = data?.latest_trade_date || null;
@@ -127,9 +131,14 @@ export const useTerminalStore = defineStore("terminal", () => {
       ]);
       if (gen !== dateGeneration.value) return;
       dayStatus.value = st?.day_status || "UNKNOWN";
+      missingWaves.value = Array.isArray(st?.missing_waves) ? st.missing_waves : [];
       waves.value = Array.isArray(st?.waves) ? st.waves : [];
       sources.value = Array.isArray(st?.sources) ? st.sources : [];
       runningAsync.value = Boolean(st?.running_async);
+      runningJobStatus.value = st?.running_job_status || null;
+      if (st?.schema_contract_version) {
+        schemaContractVersion.value = st.schema_contract_version;
+      }
       if (st?.snapshot_seq) {
         snapshotSeq.value = Number(st.snapshot_seq);
       }
@@ -183,6 +192,7 @@ export const useTerminalStore = defineStore("terminal", () => {
     snapshotSeq,
     snapshotVersion,
     snapshotDir,
+    schemaContractVersion,
     availableDates,
     versions,
     tradeDate,
@@ -192,10 +202,12 @@ export const useTerminalStore = defineStore("terminal", () => {
     latestTradeDate,
     dateGeneration,
     dayStatus,
+    missingWaves,
     waves,
     sources,
     missingSourceCount,
     runningAsync,
+    runningJobStatus,
     selectedSymbol,
     applyTheme,
     toggleTheme,

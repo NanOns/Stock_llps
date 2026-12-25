@@ -40,8 +40,13 @@ from stock_a.pro_v2.compute.thresholds import (
     REPURCHASE_COMPLETED_KEYWORDS as _REPURCHASE_COMPLETED_KEYWORDS,
     REPURCHASE_TERMINATED_KEYWORDS as _REPURCHASE_TERMINATED_KEYWORDS,
     REPURCHASE_WINDOW_DAYS,
+    WATCH_TECH_RISK_BIT_OFFSET,
 )
-from stock_a.pro_v2.lake.schemas import POSITIVE_BIT_SPEC, RISK_BIT_SPEC
+from stock_a.pro_v2.lake.schemas import (
+    POSITIVE_BIT_SPEC,
+    RISK_BIT_SPEC,
+    TECH_RISK_BIT_SPEC,
+)
 
 
 def _light_entry(
@@ -1051,3 +1056,80 @@ def decode_bitmask_summary(
         )
 
     return {"risk_lights": risk_lights, "positive_tags": pos_tags}
+
+
+def decode_tech_risk_summary(
+    *,
+    tech_risk_flags: int | None,
+    tech_risk_valid_mask: int | None,
+    is_research_universe: bool | None = None,
+    bar_state: str | None = None,
+) -> list[dict[str, Any]]:
+    """从日截面量价风控位掩码还原 5 维轻量量价风控灯（供 /stock/profile 与 /stocks/screen 复用）。"""
+    tf = int(tech_risk_flags or 0)
+    tvm = int(tech_risk_valid_mask or 0)
+    not_app = (is_research_universe is False) or (
+        bar_state is not None and str(bar_state) != "ACTUAL"
+    )
+    out: list[dict[str, Any]] = []
+    for spec in TECH_RISK_BIT_SPEC:
+        if not_app:
+            st = "NOT_APPLICABLE"
+        elif (tvm & spec.mask) == 0:
+            st = "UNKNOWN"
+        else:
+            st = "HIT" if (tf & spec.mask) else "CLEAR"
+        out.append(
+            {
+                "key": spec.key,
+                "label": spec.label_cn,
+                "status": st,
+                "description": spec.description,
+            }
+        )
+    return out
+
+
+def decode_watch_alert_summary(
+    *,
+    alert_flags: int | None,
+    alert_valid_mask: int | None,
+) -> list[dict[str, Any]]:
+    """从观察池双层 10 灯位图（bits 0-4 基本面 + bits 8-12 量价）还原四态警示明细。"""
+    af = int(alert_flags or 0)
+    avm = int(alert_valid_mask or 0)
+    out: list[dict[str, Any]] = []
+    for spec in RISK_BIT_SPEC:
+        bit_mask = spec.mask
+        if (avm & bit_mask) == 0:
+            st = "UNKNOWN"
+        else:
+            st = "HIT" if (af & bit_mask) else "CLEAR"
+        out.append(
+            {
+                "layer": "FUNDAMENTAL",
+                "bit": spec.bit,
+                "key": spec.key,
+                "label": spec.label_cn,
+                "status": st,
+                "description": spec.description,
+            }
+        )
+    for spec in TECH_RISK_BIT_SPEC:
+        bit_pos = WATCH_TECH_RISK_BIT_OFFSET + spec.bit
+        bit_mask = 1 << bit_pos
+        if (avm & bit_mask) == 0:
+            st = "UNKNOWN"
+        else:
+            st = "HIT" if (af & bit_mask) else "CLEAR"
+        out.append(
+            {
+                "layer": "TECH",
+                "bit": bit_pos,
+                "key": spec.key,
+                "label": spec.label_cn,
+                "status": st,
+                "description": spec.description,
+            }
+        )
+    return out

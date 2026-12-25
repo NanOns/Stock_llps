@@ -945,17 +945,36 @@ class WaveOrchestrator:
             return self._bg_thread is not None and self._bg_thread.is_alive()
 
     def get_initialize_status(self) -> dict[str, Any]:
-        """返回数据湖当前初始化状态、最新快照、最近任务与未齐源摘要。"""
+        """返回数据湖当前初始化状态、契约版本、Stage 2 门禁态、最新快照、最近任务与未齐源摘要。"""
+        from stock_a.pro_v2.client.pilot_drill import has_verified_stage2_in_pg
+
         with connect_v2(config=self.config, dsn=self.dsn, read_only=True) as conn:
             active = get_active_snapshot(conn)
             runs = list_job_runs(conn, limit=10)
             missing = list_missing_wave_sources(conn)
+            stage2_verified = has_verified_stage2_in_pg(conn)
+        active_job_status: str | None = None
+        for r in runs:
+            st = str(r.get("status") or "")
+            if st in {"RUNNING", "VERIFYING_GATE"}:
+                active_job_status = st
+                break
         return {
             "ok": True,
             "initialized": active is not None,
             "active_snapshot_dir": active.active_snapshot_dir if active else None,
             "snapshot_seq": active.snapshot_seq if active else 0,
+            "schema_contract_version": (
+                active.schema_contract_version if active else None
+            ),
+            "stage2_verified": bool(stage2_verified),
+            "active_job_status": active_job_status,
             "latest_trade_date": (
+                active.latest_trade_date.isoformat()
+                if active and active.latest_trade_date
+                else None
+            ),
+            "trade_date": (
                 active.latest_trade_date.isoformat()
                 if active and active.latest_trade_date
                 else None

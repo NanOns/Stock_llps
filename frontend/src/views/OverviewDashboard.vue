@@ -16,15 +16,21 @@ const router = useRouter();
 const topItems = ref([]);
 const totalStocks = ref(0);
 const loading = ref(false);
-const radarStocks = ref([]);
-const radarSectors = ref([]);
-const nearMissTop = ref([]);
+const stockSignals = ref([]);
+const sectorSignals = ref([]);
+const watchAlerts = ref([]);
+const limitUpSummary = ref(null);
+const overviewCounts = ref({});
 const thermometer = ref(null);
 const instTop10 = ref([]);
 const highGrowthList = ref([]);
 const overviewLoading = ref(false);
 let topCtrl = null;
 let overviewCtrl = null;
+
+const isDayGreen = computed(() =>
+  ["ALL_READY", "SENTIMENT_READY", "CORE_READY", "READY"].includes(store.dayStatus),
+);
 
 const rpsChartOption = computed(() => {
   const rows = topItems.value.slice(0, 15);
@@ -83,14 +89,14 @@ const topColumns = [
   {
     title: "收盘",
     key: "raw_close",
-    width: 82,
+    width: 78,
     align: "right",
     render: (row) => h("span", { class: "num" }, fmtNum(row.raw_close)),
   },
   {
     title: "涨跌幅",
     key: "pct_chg",
-    width: 90,
+    width: 86,
     align: "right",
     render: (row) =>
       h(
@@ -100,34 +106,49 @@ const topColumns = [
       ),
   },
   {
+    title: "综合 / 基础分",
+    key: "score",
+    width: 112,
+    align: "right",
+    render: (row) =>
+      h(
+        "span",
+        { class: "num" },
+        `${fmtNum(row.composite_score, 1)} / ${fmtNum(row.score_price_base, 1)}`,
+      ),
+  },
+  {
     title: "RPS20",
     key: "rps20",
-    width: 74,
+    width: 70,
     align: "right",
     render: (row) => h("span", { class: "num" }, fmtNum(row.rps20, 1)),
   },
   {
-    title: "多头",
-    key: "ma_bull",
-    width: 74,
+    title: "分层",
+    key: "score_tier",
+    width: 96,
     render: (row) =>
       h(
         NTag,
-        { size: "tiny", round: true, type: row.ma_bull ? "error" : "default" },
-        () => (row.ma_bull ? "多头" : "非多头"),
+        {
+          size: "tiny",
+          round: true,
+          type:
+            row.score_tier === "FULL_4D"
+              ? "success"
+              : row.score_tier === "BASE_ONLY"
+                ? "info"
+                : "default",
+        },
+        () => row.score_tier || "UNSCORED",
       ),
-  },
-  {
-    title: "筛选/落选说明",
-    key: "exclusion_reason",
-    ellipsis: { tooltip: true },
-    render: (row) => row.exclusion_reason || "—",
   },
 ];
 
 const sourceColumns = [
-  { title: "波段", key: "wave_code", width: 84 },
-  { title: "数据源", key: "source_name", width: 132 },
+  { title: "波段", key: "wave_code", width: 92 },
+  { title: "数据源", key: "source_name", width: 130 },
   {
     title: "状态",
     key: "status",
@@ -177,6 +198,7 @@ async function loadTop() {
       "/api/v2/stocks/screen",
       {
         trade_date: store.tradeDate,
+        ranking_mode: "ALL",
         page: 1,
         page_size: 20,
         sort_by: "rps20",
@@ -187,7 +209,7 @@ async function loadTop() {
     if (topCtrl !== ctrl) return;
     store.reconcileSnapshotSeq(res?.snapshot_seq);
     topItems.value = Array.isArray(res?.items) ? res.items : [];
-    totalStocks.value = Number(res?.total ?? topItems.value.length);
+    totalStocks.value = Number(res?.total_count ?? res?.total ?? topItems.value.length);
   } catch (err) {
     if (err?.name === "AbortError" || topCtrl !== ctrl) return;
     topItems.value = [];
@@ -196,11 +218,11 @@ async function loadTop() {
   }
 }
 
-const radarStockColumns = [
+const stockSignalColumns = [
   {
     title: "标的",
     key: "ts_code",
-    width: 140,
+    width: 145,
     render: (row) =>
       h("div", [
         h("b", null, row.name || row.ts_code),
@@ -208,63 +230,150 @@ const radarStockColumns = [
       ]),
   },
   {
-    title: "变化事件",
-    key: "event_type",
-    width: 120,
+    title: "命中理由 (hit_reasons)",
+    key: "hit_reasons",
+    width: 210,
+    render: (row) =>
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "4px" } },
+        (row.hit_reasons || []).map((rsn) =>
+          h(
+            NTag,
+            {
+              size: "tiny",
+              round: true,
+              type: rsn.startsWith("WATCH_")
+                ? "error"
+                : rsn === "COMPOSITE_TOP"
+                  ? "success"
+                  : "info",
+            },
+            () => rsn,
+          ),
+        ),
+      ),
+  },
+  {
+    title: "主榜 / 基础分",
+    key: "score",
+    width: 112,
+    align: "right",
+    render: (row) =>
+      h(
+        "span",
+        { class: "num" },
+        `${fmtNum(row.composite_score, 1)} / ${fmtNum(row.score_price_base, 1)}`,
+      ),
+  },
+  {
+    title: "未知灯",
+    key: "unknown_risk_count",
+    width: 68,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, row.unknown_risk_count ?? "—"),
+  },
+  {
+    title: "L2 RRG",
+    key: "sw_l2_rrg_quadrant",
+    width: 96,
+    render: (row) => row.sw_l2_rrg_quadrant || "—",
+  },
+  {
+    title: "RPS20",
+    key: "rps20",
+    width: 68,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, fmtNum(row.rps20, 1)),
+  },
+];
+
+const sectorSignalColumns = [
+  {
+    title: "申万 L2 行业",
+    key: "sector_name",
+    width: 145,
+    render: (row) =>
+      h("div", [
+        h("b", null, row.sector_name || row.sector_code),
+        h("span", { class: "mono c-muted", style: { marginLeft: "6px", fontSize: "11px" } }, row.sector_code),
+      ]),
+  },
+  {
+    title: "信号理由",
+    key: "hit_reasons",
+    width: 210,
+    render: (row) =>
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "4px" } },
+        (row.hit_reasons || []).map((r) =>
+          h(
+            NTag,
+            {
+              size: "tiny",
+              round: true,
+              type: r.startsWith("RRG_TURN:") ? "success" : r === "COMMONALITY_SURGE" ? "warning" : "info",
+            },
+            () => r,
+          ),
+        ),
+      ),
+  },
+  {
+    title: "RRG 象限(前→今)",
+    key: "rrg",
+    width: 150,
+    render: (row) => `${row.rrg_prev_quadrant || "—"} → ${row.rrg_quadrant || "—"}`,
+  },
+  {
+    title: "主线分(全/价)",
+    key: "str",
+    width: 112,
+    align: "right",
+    render: (row) =>
+      h("span", { class: "num" }, `${fmtNum(row.sector_strength_score, 1)} / ${fmtNum(row.sector_price_strength, 1)}`),
+  },
+  {
+    title: "涨停/共性倍",
+    key: "comm",
+    width: 100,
+    align: "right",
+    render: (row) => h("span", { class: "num" }, `${row.limit_up_count ?? 0} / ${fmtNum(row.commonality_lift, 2)}x`),
+  },
+];
+
+const watchAlertColumns = [
+  {
+    title: "标的",
+    key: "ts_code",
+    width: 145,
+    render: (row) =>
+      h("div", [
+        h("b", null, row.name || row.ts_code),
+        h("span", { class: "mono c-muted", style: { marginLeft: "6px", fontSize: "11px" } }, row.ts_code),
+      ]),
+  },
+  {
+    title: "信号状态",
+    key: "track_signal_status",
+    width: 130,
     render: (row) =>
       h(
         NTag,
-        {
-          size: "tiny",
-          round: true,
-          type:
-            row.event_type === "INVALIDATED" || row.event_type === "EXPIRED" || row.event_type === "RISK_WORSENED"
-              ? "error"
-              : row.event_type === "UPGRADED" || row.event_type === "FIRST_ENROLLED"
-                ? "success"
-                : "info",
-        },
-        () => row.event_type || "—",
+        { size: "tiny", round: true, type: row.track_signal_status === "STOP_TRIGGERED" ? "error" : "warning" },
+        () => row.track_signal_status,
       ),
   },
-  { title: "场景", key: "scenario", width: 126, render: (row) => row.scenario || "—" },
+  { title: "轨道", key: "strategy_track", width: 110 },
+  { title: "入池日", key: "entry_date", width: 96 },
   {
-    title: "Priority",
-    key: "priority_rank",
-    width: 72,
-    align: "right",
-    render: (row) => h("span", { class: "num" }, row.priority_rank != null ? `#${row.priority_rank}` : "—"),
-  },
-  { title: "风险", key: "risk_level", width: 84, render: (row) => row.risk_level || "—" },
-  { title: "为何上榜", key: "why_now", ellipsis: { tooltip: true }, render: (row) => row.why_now || "—" },
-];
-
-const nearMissColumns = [
-  {
-    title: "标的",
-    key: "ts_code",
+    title: "累计收益 / 当前回撤",
+    key: "ret",
     width: 140,
+    align: "right",
     render: (row) =>
-      h("div", [
-        h("b", null, row.name || row.ts_code),
-        h("span", { class: "mono c-muted", style: { marginLeft: "6px", fontSize: "11px" } }, row.ts_code),
-      ]),
-  },
-  { title: "场景", key: "scenario", width: 132, render: (row) => row.scenario || "—" },
-  { title: "差一项谓词", key: "failed_predicate_id", width: 138, render: (row) => row.failed_predicate_id || "—" },
-  {
-    title: "实际 / 阈值",
-    key: "val",
-    width: 124,
-    align: "right",
-    render: (row) => h("span", { class: "num" }, `${fmtNum(row.actual_value, 2)} / ${fmtNum(row.threshold_value, 2)}`),
-  },
-  {
-    title: "归一化距离",
-    key: "normalized_distance",
-    width: 92,
-    align: "right",
-    render: (row) => h("span", { class: "num" }, fmtNum(row.normalized_distance, 3)),
+      h("span", { class: "num" }, `${fmtPct(row.cum_return_hfq)} / ${fmtPct(row.current_drawdown_hfq)}`),
   },
 ];
 
@@ -342,9 +451,11 @@ const highGrowthColumns = [
 
 async function loadOverview() {
   if (!store.initialized || !store.tradeDate) {
-    radarStocks.value = [];
-    radarSectors.value = [];
-    nearMissTop.value = [];
+    stockSignals.value = [];
+    sectorSignals.value = [];
+    watchAlerts.value = [];
+    limitUpSummary.value = null;
+    overviewCounts.value = {};
     thermometer.value = null;
     instTop10.value = [];
     highGrowthList.value = [];
@@ -363,21 +474,25 @@ async function loadOverview() {
     if (overviewCtrl !== ctrl) return;
     store.reconcileSnapshotSeq(res?.snapshot_seq);
     thermometer.value = res?.thermometer || null;
+    limitUpSummary.value = res?.limit_up_summary || null;
+    overviewCounts.value = res?.counts || {};
     instTop10.value = Array.isArray(res?.inst_net_buy_top10) ? res.inst_net_buy_top10 : [];
     highGrowthList.value = Array.isArray(res?.high_growth_turnaround)
       ? res.high_growth_turnaround
       : [];
-    radarStocks.value = Array.isArray(res?.radar_stocks) ? res.radar_stocks : [];
-    radarSectors.value = Array.isArray(res?.radar_sectors) ? res.radar_sectors : [];
-    nearMissTop.value = Array.isArray(res?.near_miss_top) ? res.near_miss_top : [];
+    stockSignals.value = Array.isArray(res?.stock_signals) ? res.stock_signals : [];
+    sectorSignals.value = Array.isArray(res?.sector_signals) ? res.sector_signals : [];
+    watchAlerts.value = Array.isArray(res?.watch_pool_alerts) ? res.watch_pool_alerts : [];
   } catch (err) {
     if (err?.name === "AbortError" || overviewCtrl !== ctrl) return;
     thermometer.value = null;
+    limitUpSummary.value = null;
+    overviewCounts.value = {};
     instTop10.value = [];
     highGrowthList.value = [];
-    radarStocks.value = [];
-    radarSectors.value = [];
-    nearMissTop.value = [];
+    stockSignals.value = [];
+    sectorSignals.value = [];
+    watchAlerts.value = [];
   } finally {
     if (overviewCtrl === ctrl) overviewLoading.value = false;
   }
@@ -410,7 +525,7 @@ onBeforeUnmount(() => {
             size="tiny"
             round
             :type="
-              store.dayStatus === 'READY' || store.dayStatus === 'CORE_READY'
+              isDayGreen
                 ? 'success'
                 : store.dayStatus === 'FAILED' || store.dayStatus === 'ERROR'
                   ? 'error'
@@ -423,21 +538,33 @@ onBeforeUnmount(() => {
       </NGi>
       <NGi>
         <NCard size="small">
-          <NStatistic label="独立新库与快照" :value="`seq ${store.snapshotSeq}`" />
-          <span class="kpi-sub mono">{{ store.database }}</span>
+          <NStatistic
+            label="当日涨停速览"
+            :value="limitUpSummary ? `${limitUpSummary.limit_up_total} 家` : '—'"
+          />
+          <span class="kpi-sub num">
+            剔ST {{ limitUpSummary?.limit_up_ex_st ?? 0 }} · 炸板 {{ limitUpSummary?.broken_limit_up_total ?? 0 }} · 最高
+            {{
+              limitUpSummary?.max_streak_days != null
+                ? `${limitUpSummary.max_streak_is_lower_bound ? "≥" : ""}${limitUpSummary.max_streak_days}板`
+                : "—"
+            }}
+          </span>
         </NCard>
       </NGi>
       <NGi>
         <NCard size="small">
           <NStatistic label="当日全池覆盖" :value="totalStocks" />
-          <span class="kpi-sub">含沪深正式池、落选股与北交所</span>
+          <span class="kpi-sub mono">
+            seq {{ store.snapshotSeq }} · {{ store.schemaContractVersion || "—" }}
+          </span>
         </NCard>
       </NGi>
       <NGi>
         <NCard size="small">
           <NStatistic label="单源缺口告警" :value="store.missingSourceCount" />
           <span class="kpi-sub">
-            {{ store.missingSourceCount > 0 ? "可一键定向补缺" : "核心 W0/W1 来源齐全" }}
+            {{ store.missingSourceCount > 0 ? "可一键定向补缺" : "核心波段来源齐全" }}
           </span>
         </NCard>
       </NGi>
@@ -449,33 +576,54 @@ onBeforeUnmount(() => {
       <EChartPanel :option="rpsChartOption" height="175px" @chart-click="onBarClick" />
     </NCard>
 
-    <NCard size="small" title="盘后研究雷达与近阈值候选（/api/v2/market/overview）">
+    <NCard size="small" title="盘后 V3.2 研究驾驶舱（去重聚合 · 总数透明）">
       <NTabs type="line" size="small" animated>
-        <NTabPane name="radar_stocks" :tab="`个股变化雷达 (${radarStocks.length}/30)`">
+        <NTabPane
+          name="stock_signals"
+          :tab="`综合强榜/突破/预警 (${stockSignals.length}/${overviewCounts.stock_signals_total_count ?? stockSignals.length})`"
+        >
           <NDataTable
             size="small"
             :max-height="260"
             :loading="overviewLoading"
-            :columns="radarStockColumns"
-            :data="radarStocks"
-            :row-key="(row) => `${row.ts_code}-${row.event_type}`"
+            :columns="stockSignalColumns"
+            :data="stockSignals"
+            :row-key="(row) => row.ts_code"
             :row-props="stockRowProps"
+            :scroll-x="740"
+          />
+        </NTabPane>
+        <NTabPane
+          name="sector_signals"
+          :tab="`L2 RRG 切换与主线 (${sectorSignals.length}/${overviewCounts.sector_signals_total_count ?? sectorSignals.length})`"
+        >
+          <NDataTable
+            size="small"
+            :max-height="260"
+            :loading="overviewLoading"
+            :columns="sectorSignalColumns"
+            :data="sectorSignals"
+            :row-key="(row) => `${row.sector_level}-${row.sector_code}`"
+            :row-props="(row) => ({ style: { cursor: 'pointer' }, onClick: () => router.push('/sectors') })"
             :scroll-x="720"
           />
         </NTabPane>
-        <NTabPane name="near_miss" :tab="`Near-Miss 差一步 (${nearMissTop.length})`">
+        <NTabPane name="watch_alerts" :tab="`观察池预警 (${watchAlerts.length})`">
           <NDataTable
             size="small"
             :max-height="260"
             :loading="overviewLoading"
-            :columns="nearMissColumns"
-            :data="nearMissTop"
-            :row-key="(row) => `${row.ts_code}-${row.scenario}-${row.failed_predicate_id}`"
+            :columns="watchAlertColumns"
+            :data="watchAlerts"
+            :row-key="(row) => row.watch_id"
             :row-props="stockRowProps"
-            :scroll-x="640"
+            :scroll-x="620"
           />
         </NTabPane>
-        <NTabPane name="inst_top10" :tab="`机构净买 Top 10 (${instTop10.length})`">
+        <NTabPane
+          name="inst_top10"
+          :tab="`机构净买 Top 10 (${instTop10.length}/${overviewCounts.inst_net_buy_total_count ?? instTop10.length})`"
+        >
           <NDataTable
             size="small"
             :max-height="260"
@@ -487,7 +635,10 @@ onBeforeUnmount(() => {
             :scroll-x="540"
           />
         </NTabPane>
-        <NTabPane name="high_growth" :tab="`业绩高增长/扭亏 (${highGrowthList.length})`">
+        <NTabPane
+          name="high_growth"
+          :tab="`业绩高增长/扭亏 (${highGrowthList.length}/${overviewCounts.high_growth_total_count ?? highGrowthList.length})`"
+        >
           <NDataTable
             size="small"
             :max-height="260"
@@ -498,22 +649,6 @@ onBeforeUnmount(() => {
             :row-props="stockRowProps"
             :scroll-x="580"
           />
-        </NTabPane>
-        <NTabPane name="radar_sectors" :tab="`板块轮动雷达 (${radarSectors.length}/15)`">
-          <div v-if="radarSectors.length" class="wave-pills">
-            <NTag
-              v-for="s in radarSectors"
-              :key="s.sector_code"
-              size="small"
-              round
-              type="info"
-              style="cursor: pointer"
-              @click="router.push('/sectors')"
-            >
-              {{ s.sector_name || s.sector_code }} · {{ s.rotation_state || s.qual_tier || "—" }}
-            </NTag>
-          </div>
-          <div v-else class="kpi-sub">当日暂无活跃板块轮动雷达事件</div>
         </NTabPane>
       </NTabs>
     </NCard>

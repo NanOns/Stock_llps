@@ -14,6 +14,19 @@ const fmtPct = (v) => _fmtPct(v, 2, true);
     <template #header-extra>
       <NTag size="tiny" round type="info">{{ thermometer.regime_period }}</NTag>
       <NTag
+        v-if="thermometer.warmup_status"
+        size="tiny"
+        round
+        style="margin-left: 6px"
+        :type="thermometer.warmup_status === 'READY' ? 'success' : 'warning'"
+      >
+        {{
+          thermometer.warmup_status === "READY"
+            ? `250日分位就绪 (${thermometer.pct_sample_count ?? 250})`
+            : `预热中 ${thermometer.warmup_status} (${thermometer.pct_sample_count ?? "—"}/250)`
+        }}
+      </NTag>
+      <NTag
         size="tiny"
         round
         style="margin-left: 6px"

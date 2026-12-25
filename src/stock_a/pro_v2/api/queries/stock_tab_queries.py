@@ -1,27 +1,382 @@
-"""个股深度研究三 Tab（fund / finance / chips）按需懒加载防穿越查询模块。"""
+"""个股深度研究三 Tab（fund / finance / chips）按需懒加载防穿越查询模块（V3.2 契约补全）。"""
 
 from __future__ import annotations
 
 from datetime import date, timedelta
+from decimal import Decimal
 from typing import Any
 
 from stock_a.pro_v2.api.common import (
     _clean_num,
-    _parse_bool_param,
     _parse_date_param,
     _parse_int_param,
-    _pure_code,
 )
-from stock_a.pro_v2.api.serializers import build_v2_envelope, sanitize_json_value
-from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
+from stock_a.pro_v2.api.serializers import build_v2_envelope
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
-from stock_a.pro_v2.compute.financial_pit_engine import filter_pit_dividends
+from stock_a.pro_v2.compute._common import SW_FINANCIAL_L1_CODES, compare_reports
+from stock_a.pro_v2.compute.financial_pit_engine import (
+    PitPeriodRecord,
+    compute_quarterly_series,
+    compute_ttm_value,
+    filter_pit_dividends,
+)
 from stock_a.pro_v2.compute.fund_flow_engine import compute_rolling_moneyflow_summary
-from stock_a.pro_v2.compute._common import compare_reports
+from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
+
+
+def _prev_year_same_end(ed: date) -> date:
+    try:
+        return date(ed.year - 1, ed.month, ed.day)
+    except ValueError:
+        return date(ed.year - 1, ed.month, 28)
+
+
+def _build_f_score_sue_sloan_details_from_pit(
+    *,
+    ts_code: str,
+    sw_l1_code: str | None,
+    periods: list[dict[str, Any]],
+    as_of_factors: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """仅基于已发布快照 symbol_details/fundamentals_pit 与当日截面构建 F-Score 9 分项、SUE 与 Sloan 详情（零读 raw/）。"""
+    auth_f = as_of_factors.get("f_score")
+    auth_sue = as_of_factors.get("sue")
+    auth_sloan = as_of_factors.get("sloan_accrual")
+
+    # 构造 PitPeriodRecord 复用 financial_pit_engine 唯一拆季/TTM 函数
+    pit_recs: dict[date, PitPeriodRecord] = {}
+    for p in periods:
+        ed_str = p.get("end_date")
+        ann_str = p.get("pit_ann_date")
+        if not ed_str or not ann_str:
+            continue
+        ed = date.fromisoformat(ed_str)
+        ann = date.fromisoformat(ann_str)
+        pit_recs[ed] = PitPeriodRecord(
+            ts_code=ts_code,
+            end_date=ed,
+            pit_ann_date=ann,
+            update_flag=str(p.get("update_flag") or "0"),
+            values={
+                "revenue": p.get("revenue"),
+                "n_income_attr_p": p.get("n_income_attr_p"),
+                "n_cashflow_act": p.get("n_cashflow_act"),
+                "total_assets": p.get("total_assets"),
+                "roe": p.get("roe"),
+                "debt_to_assets": p.get("debt_to_assets"),
+                "current_ratio": p.get("current_ratio"),
+                "grossprofit_margin": p.get("grossprofit_margin"),
+            },
+            pit_conflict=False,
+        )
+
+    np_q = compute_quarterly_series(pit_recs, "n_income_attr_p")
+    rev_q = compute_quarterly_series(pit_recs, "revenue")
+    cfo_q = compute_quarterly_series(pit_recs, "n_cashflow_act")
+
+    latest_seen_ed = max(pit_recs.keys()) if pit_recs else None
+    complete_eds = [
+        date.fromisoformat(p["end_date"])
+        for p in periods
+        if p.get("end_date")
+        and p.get("revenue") is not None
+        and p.get("n_income_attr_p") is not None
+        and p.get("n_cashflow_act") is not None
+        and p.get("total_assets") is not None
+    ]
+    latest_complete_ed = max(complete_eds) if complete_eds else None
+
+    f_end_candidates = [
+        date.fromisoformat(p["end_date"])
+        for p in periods
+        if p.get("end_date") and p.get("f_score") is not None
+    ]
+    sue_end_candidates = [
+        date.fromisoformat(p["end_date"])
+        for p in periods
+        if p.get("end_date") and p.get("sue") is not None
+    ]
+    sloan_end_candidates = [
+        date.fromisoformat(p["end_date"])
+        for p in periods
+        if p.get("end_date") and p.get("sloan_accrual") is not None
+    ]
+    f_ed = max(f_end_candidates) if f_end_candidates else latest_complete_ed
+    sue_ed = (
+        max(sue_end_candidates)
+        if sue_end_candidates
+        else (max(np_q.keys()) if np_q else latest_complete_ed)
+    )
+    sloan_ed = max(sloan_end_candidates) if sloan_end_candidates else latest_complete_ed
+
+    def _avg_assets(end_d: date) -> float | None:
+        prev_d = _prev_year_same_end(end_d)
+        r_cur = pit_recs.get(end_d)
+        r_prev = pit_recs.get(prev_d)
+        if r_cur is None or r_prev is None:
+            return None
+        a_cur = r_cur.values.get("total_assets")
+        a_prev = r_prev.values.get("total_assets")
+        if a_cur is None or a_prev is None or a_cur <= 0 or a_prev <= 0:
+            return None
+        return 0.5 * (a_cur + a_prev)
+
+    # 1. F-Score 9 分项详情（严守完整报告期口径，绝不把上一完整期挂到不完整最新期上）
+    if sw_l1_code is None or str(sw_l1_code).strip() == "":
+        f_score_detail: dict[str, Any] = {
+            "status": "UNKNOWN_INDUSTRY",
+            "f_score": auth_f,
+            "report_end_date": f_ed.isoformat() if f_ed else None,
+            "latest_seen_period": latest_seen_ed.isoformat()
+            if latest_seen_ed
+            else None,
+            "is_financial_sector": None,
+            "items": [],
+            "reason": "PIT 申万一级行业不明，严禁默认按工业企业计算 F-Score",
+        }
+    elif str(sw_l1_code).strip() in SW_FINANCIAL_L1_CODES:
+        f_score_detail = {
+            "status": "NOT_APPLICABLE_FINANCIAL_SECTOR",
+            "f_score": None,
+            "report_end_date": f_ed.isoformat() if f_ed else None,
+            "latest_seen_period": latest_seen_ed.isoformat()
+            if latest_seen_ed
+            else None,
+            "is_financial_sector": True,
+            "items": [],
+            "reason": f"申万一级行业 {sw_l1_code} 属银行/非银金融，不适用工业 F-Score",
+        }
+    elif f_ed is None:
+        f_score_detail = {
+            "status": "NO_COMPLETE_REPORT",
+            "f_score": auth_f,
+            "report_end_date": None,
+            "latest_seen_period": latest_seen_ed.isoformat()
+            if latest_seen_ed
+            else None,
+            "is_financial_sector": False,
+            "items": [],
+            "reason": "当前观测日尚无可见三表完整的 PIT 合并报表",
+        }
+    else:
+        t_end = f_ed
+        t_prev = _prev_year_same_end(t_end)
+        np_ttm_t = compute_ttm_value(pit_recs, np_q, t_end, "n_income_attr_p")
+        np_ttm_prev = compute_ttm_value(pit_recs, np_q, t_prev, "n_income_attr_p")
+        cfo_ttm_t = compute_ttm_value(pit_recs, cfo_q, t_end, "n_cashflow_act")
+        rev_ttm_t = compute_ttm_value(pit_recs, rev_q, t_end, "revenue")
+        rev_ttm_prev = compute_ttm_value(pit_recs, rev_q, t_prev, "revenue")
+        avg_a_t = _avg_assets(t_end)
+        avg_a_prev = _avg_assets(t_prev)
+
+        roa_t = (
+            (np_ttm_t / avg_a_t)
+            if (np_ttm_t is not None and avg_a_t is not None)
+            else None
+        )
+        roa_prev = (
+            (np_ttm_prev / avg_a_prev)
+            if (np_ttm_prev is not None and avg_a_prev is not None)
+            else None
+        )
+        cur_rec = pit_recs.get(t_end)
+        prev_rec = pit_recs.get(t_prev)
+        lev_t = cur_rec.values.get("debt_to_assets") if cur_rec else None
+        lev_prev = prev_rec.values.get("debt_to_assets") if prev_rec else None
+        cr_t = cur_rec.values.get("current_ratio") if cur_rec else None
+        cr_prev = prev_rec.values.get("current_ratio") if prev_rec else None
+        gm_t = cur_rec.values.get("grossprofit_margin") if cur_rec else None
+        gm_prev = prev_rec.values.get("grossprofit_margin") if prev_rec else None
+        at_t = (
+            (rev_ttm_t / avg_a_t)
+            if (rev_ttm_t is not None and avg_a_t is not None)
+            else None
+        )
+        at_prev = (
+            (rev_ttm_prev / avg_a_prev)
+            if (rev_ttm_prev is not None and avg_a_prev is not None)
+            else None
+        )
+
+        f_items: list[dict[str, Any]] = [
+            {
+                "key": "roa_positive",
+                "label": "1. ROA_TTM > 0",
+                "passed": (roa_t > 0.0) if roa_t is not None else None,
+                "value": _clean_num(roa_t),
+                "prev_value": None,
+                "unit": "ratio",
+                "reason": "OK" if roa_t is not None else "TTM归母净利或平均总资产缺失",
+            },
+            {
+                "key": "cfo_positive",
+                "label": "2. 经营现金流_TTM > 0",
+                "passed": (cfo_ttm_t > 0.0) if cfo_ttm_t is not None else None,
+                "value": _clean_num(cfo_ttm_t),
+                "prev_value": None,
+                "unit": "yuan",
+                "reason": "OK" if cfo_ttm_t is not None else "经营现金流TTM缺失",
+            },
+            {
+                "key": "delta_roa_positive",
+                "label": "3. ΔROA_TTM > 0",
+                "passed": (
+                    (roa_t > roa_prev)
+                    if (roa_t is not None and roa_prev is not None)
+                    else None
+                ),
+                "value": _clean_num(roa_t),
+                "prev_value": _clean_num(roa_prev),
+                "unit": "ratio",
+                "reason": "OK"
+                if (roa_t is not None and roa_prev is not None)
+                else "当期或上年同期ROA_TTM缺失",
+            },
+            {
+                "key": "cfo_gt_net_income",
+                "label": "4. CFO_TTM > 归母净利_TTM",
+                "passed": (
+                    (cfo_ttm_t > np_ttm_t)
+                    if (cfo_ttm_t is not None and np_ttm_t is not None)
+                    else None
+                ),
+                "value": _clean_num(cfo_ttm_t),
+                "prev_value": _clean_num(np_ttm_t),
+                "unit": "yuan",
+                "reason": "OK"
+                if (cfo_ttm_t is not None and np_ttm_t is not None)
+                else "CFO_TTM或归母净利TTM缺失",
+            },
+            {
+                "key": "delta_leverage_down",
+                "label": "5. 资产负债率下降",
+                "passed": (
+                    (lev_t < lev_prev)
+                    if (lev_t is not None and lev_prev is not None)
+                    else None
+                ),
+                "value": _clean_num(lev_t),
+                "prev_value": _clean_num(lev_prev),
+                "unit": "ratio",
+                "reason": "OK"
+                if (lev_t is not None and lev_prev is not None)
+                else "当期或上年同期资产负债率缺失",
+            },
+            {
+                "key": "delta_current_ratio_up",
+                "label": "6. 流动比率上升",
+                "passed": (
+                    (cr_t > cr_prev)
+                    if (cr_t is not None and cr_prev is not None)
+                    else None
+                ),
+                "value": _clean_num(cr_t),
+                "prev_value": _clean_num(cr_prev),
+                "unit": "number",
+                "reason": "OK"
+                if (cr_t is not None and cr_prev is not None)
+                else "当期或上年同期流动比率缺失",
+            },
+            {
+                "key": "no_equity_dilution",
+                "label": "7. 未显著稀释股本(<=1.005x)",
+                "passed": None,
+                "value": None,
+                "prev_value": None,
+                "unit": "shares",
+                "reason": (
+                    "权威总分已由生产层基于三表与送转连乘精确落盘；当前快照 fundamentals_pit 未持久化 total_share 原列"
+                ),
+            },
+            {
+                "key": "delta_gross_margin_up",
+                "label": "8. Δ毛利率 > 0（同报告期配对）",
+                "passed": (
+                    (gm_t > gm_prev)
+                    if (gm_t is not None and gm_prev is not None)
+                    else None
+                ),
+                "value": _clean_num(gm_t),
+                "prev_value": _clean_num(gm_prev),
+                "unit": "ratio",
+                "reason": "YTD_PAIRED"
+                if (gm_t is not None and gm_prev is not None)
+                else "当期或上年同期毛利率缺失",
+            },
+            {
+                "key": "delta_asset_turnover_up",
+                "label": "9. Δ资产周转率_TTM > 0",
+                "passed": (
+                    (at_t > at_prev)
+                    if (at_t is not None and at_prev is not None)
+                    else None
+                ),
+                "value": _clean_num(at_t),
+                "prev_value": _clean_num(at_prev),
+                "unit": "number",
+                "reason": "OK"
+                if (at_t is not None and at_prev is not None)
+                else "当期或上年同期资产周转率缺失",
+            },
+        ]
+        f_score_detail = {
+            "status": "COMPUTED" if auth_f is not None else "INCOMPLETE",
+            "f_score": auth_f,
+            "report_end_date": t_end.isoformat(),
+            "latest_seen_period": latest_seen_ed.isoformat()
+            if latest_seen_ed
+            else None,
+            "latest_period_incomplete": (
+                latest_seen_ed is not None and latest_seen_ed != t_end
+            ),
+            "is_financial_sector": False,
+            "items": f_items,
+            "reason": "OK"
+            if auth_f is not None
+            else "生产层权威 F-Score 缺失（部分三表或历史期不足）",
+        }
+
+    # 2. SUE 详情
+    q_np_list = [
+        {"end_date": d.isoformat(), "quarterly_n_income_attr_p": _clean_num(v)}
+        for d, v in sorted(np_q.items(), reverse=True)[:8]
+    ]
+    sue_detail: dict[str, Any] = {
+        "status": "COMPUTED" if auth_sue is not None else "NOT_COMPUTED",
+        "sue": auth_sue,
+        "report_end_date": sue_ed.isoformat() if sue_ed else None,
+        "latest_seen_period": latest_seen_ed.isoformat() if latest_seen_ed else None,
+        "formula_note": "基于单季归母净利润同比变动除以近 8 季标准差（含中位数下限保护与研究总体 1%/99% 缩尾）",
+        "recent_quarterly_profit": q_np_list,
+    }
+
+    # 3. Sloan 应计详情
+    sloan_np = (
+        compute_ttm_value(pit_recs, np_q, sloan_ed, "n_income_attr_p")
+        if sloan_ed
+        else None
+    )
+    sloan_cfo = (
+        compute_ttm_value(pit_recs, cfo_q, sloan_ed, "n_cashflow_act")
+        if sloan_ed
+        else None
+    )
+    sloan_avg_a = _avg_assets(sloan_ed) if sloan_ed else None
+    sloan_detail: dict[str, Any] = {
+        "status": "COMPUTED" if auth_sloan is not None else "NOT_COMPUTED",
+        "sloan_accrual": auth_sloan,
+        "report_end_date": sloan_ed.isoformat() if sloan_ed else None,
+        "latest_seen_period": latest_seen_ed.isoformat() if latest_seen_ed else None,
+        "np_ttm": _clean_num(sloan_np),
+        "cfo_ttm": _clean_num(sloan_cfo),
+        "avg_total_assets": _clean_num(sloan_avg_a),
+        "formula_note": "Sloan 应计 = (归母净利润_TTM - 经营现金流_TTM) / 平均总资产（负方向：越低盈利质量越高）",
+    }
+    return f_score_detail, sue_detail, sloan_detail
 
 
 def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
-    """工作项 23：个股 3 个按需懒加载深度详情 Tab（name=fund|finance|chips），严格防未来穿越。"""
+    """GET /api/v2/stock/tab：个股 3 个按需懒加载深度详情 Tab（name=fund|finance|chips），严格防未来穿越。"""
     raw_code = (query.get("ts_code") or query.get("symbol") or "").strip()
     if not raw_code:
         raise ValueError("缺少必需参数 ts_code")
@@ -38,7 +393,6 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             raise LakeUninitializedError("当前快照暂无交易日数据")
 
         if tab_name == "fund":
-            # P1-08：加载截至 eff_date 的 SSE 官方交易日历，用于资金滚动窗口按会话对齐与两融严格相邻差分
             official_sessions: list[date] = []
             if leased.has_table("dims/trade_cal"):
                 cal_src = leased.read_parquet_sql("dims/trade_cal")
@@ -66,6 +420,43 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 official_sessions = [r[0] for r in cal_rows if isinstance(r[0], date)]
             sess_pos = {d: i for i, d in enumerate(official_sessions)}
 
+            cs_flow_summary: dict[str, Any] = {
+                "flow_5d_ratio": None,
+                "flow_20d_ratio": None,
+                "margin_net_buy_ratio": None,
+                "is_margin_eligible": None,
+            }
+            if leased.has_table("daily_cross_section"):
+                cs_src_f = leased.read_parquet_sql("daily_cross_section")
+                cs_cols_f = {
+                    str(c[0])
+                    for c in leased.cursor.execute(
+                        f"DESCRIBE SELECT * FROM {cs_src_f}"
+                    ).fetchall()
+                }
+                sel_f = [
+                    c if c in cs_cols_f else f"NULL AS {c}"
+                    for c in (
+                        "flow_5d_ratio",
+                        "flow_20d_ratio",
+                        "margin_net_buy_ratio",
+                        "is_margin_eligible",
+                    )
+                ]
+                cf_row = leased.cursor.execute(
+                    f"SELECT {', '.join(sel_f)} FROM {cs_src_f} WHERE ts_code = ? AND trade_date = ? LIMIT 1",
+                    [ts_code, eff_date],
+                ).fetchone()
+                if cf_row is not None:
+                    cs_flow_summary = {
+                        "flow_5d_ratio": _clean_num(cf_row[0]),
+                        "flow_20d_ratio": _clean_num(cf_row[1]),
+                        "margin_net_buy_ratio": _clean_num(cf_row[2]),
+                        "is_margin_eligible": (
+                            None if cf_row[3] is None else bool(cf_row[3])
+                        ),
+                    }
+
             mf_rows: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/moneyflow_margin"):
                 mf_src = leased.read_parquet_sql("symbol_details/moneyflow_margin")
@@ -89,8 +480,8 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     else (amt_parts[0] if amt_parts else "NULL::DOUBLE")
                 )
                 cs_join = "\n                    ".join(joins)
-                # 预热行数至少取 max(limit, 25)，确保 limit=1 时 5/10/20 日滚动汇总仍基于完整官方窗
-                query_limit = max(limit, 25)
+                # 多拉 1 日确保返回窗口最旧一条（第 limit 条）亦可准确计算相邻交易日 rzye_diff
+                query_limit = max(limit + 1, 25)
                 raw_rows = leased.cursor.execute(
                     f"""
                     SELECT m.trade_date, m.moneyflow_net_yuan, m.moneyflow_net_ratio,
@@ -104,7 +495,6 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     """,
                     [ts_code, eff_date, query_limit],
                 ).fetchall()
-                # 按升序补算余额差交叉核验列：严格仅当与前一行在官方交易日历中相邻时才计算 rzye_diff（P1-08）
                 asc_rows = list(reversed(raw_rows))
                 prev_rzye: float | None = None
                 prev_td: date | None = None
@@ -171,10 +561,35 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     else None,
                 )
 
+            latest_margin_row = next(
+                (
+                    x
+                    for x in mf_rows
+                    if x.get("rzye") is not None or x.get("margin_net_buy") is not None
+                ),
+                None,
+            )
+            margin_summary = {
+                **cs_flow_summary,
+                "latest_margin_date": (
+                    latest_margin_row["trade_date"] if latest_margin_row else None
+                ),
+                "rzye": latest_margin_row["rzye"] if latest_margin_row else None,
+                "rzmre": latest_margin_row["rzmre"] if latest_margin_row else None,
+                "rzche": latest_margin_row["rzche"] if latest_margin_row else None,
+                "margin_net_buy": (
+                    latest_margin_row["margin_net_buy"] if latest_margin_row else None
+                ),
+                "rzye_diff": (
+                    latest_margin_row["rzye_diff"] if latest_margin_row else None
+                ),
+            }
+
             top_inst_rows: list[dict[str, Any]] = []
+            top_inst_1d_daily: list[dict[str, Any]] = []
+            top_inst_total_count = 0
             if leased.has_table("symbol_details/top_list_inst"):
                 ti_src = leased.read_parquet_sql("symbol_details/top_list_inst")
-                # 按官方 60 个交易日定位起点（不再写死 95 自然日，P1-08）
                 start_60 = (
                     official_sessions[-60]
                     if len(official_sessions) >= 60
@@ -183,6 +598,12 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         if official_sessions
                         else eff_date - timedelta(days=95)
                     )
+                )
+                top_inst_total_count = int(
+                    leased.cursor.execute(
+                        f"SELECT COUNT(*) FROM {ti_src} WHERE ts_code = ? AND trade_date <= ? AND trade_date >= ?",
+                        [ts_code, eff_date, start_60],
+                    ).fetchone()[0]
                 )
                 for tr in leased.cursor.execute(
                     f"""
@@ -207,6 +628,35 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                             "reason": tr[8],
                         }
                     )
+                # 5 键去重按日汇总近 60 交易日 1D 机构净买
+                for dr in leased.cursor.execute(
+                    f"""
+                    WITH dedup_1d AS (
+                        SELECT DISTINCT trade_date,
+                               TRIM(CAST(exalter AS VARCHAR)) AS exalter_norm,
+                               ROUND(COALESCE(buy, 0), 4) AS buy_r,
+                               ROUND(COALESCE(sell, 0), 4) AS sell_r
+                        FROM {ti_src}
+                        WHERE ts_code = ? AND trade_date <= ? AND trade_date >= ?
+                          AND board_span = '1D'
+                          AND TRIM(CAST(exalter AS VARCHAR)) = '机构专用'
+                    )
+                    SELECT trade_date, SUM(buy_r), SUM(sell_r), SUM(buy_r - sell_r), COUNT(*)
+                    FROM dedup_1d
+                    GROUP BY trade_date
+                    ORDER BY trade_date DESC
+                    """,
+                    [ts_code, eff_date, start_60],
+                ).fetchall():
+                    top_inst_1d_daily.append(
+                        {
+                            "trade_date": dr[0].isoformat() if dr[0] else None,
+                            "inst_buy_1d": _clean_num(dr[1]),
+                            "inst_sell_1d": _clean_num(dr[2]),
+                            "inst_net_buy_1d": _clean_num(dr[3]),
+                            "dedup_seat_count": int(dr[4] or 0),
+                        }
+                    )
 
             return build_v2_envelope(
                 {
@@ -215,25 +665,31 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     "moneyflow_note": "主力资金为大单+特大单买减卖（元单位，按订单规模统计，不冒充机构身份）；滚动占比为区间总净额/区间总成交额",
                     "margin_note": "融资净买入 = 买入额 - 偿还额；融券余额受标的股价波动影响",
                     "rolling_moneyflow": rolling_summary,
+                    "margin_summary": margin_summary,
                     "moneyflow_margin": mf_rows,
                     "top_list_inst": top_inst_rows,
+                    "top_list_inst_total_count": top_inst_total_count,
+                    "top_list_inst_1d_daily": top_inst_1d_daily,
                 },
                 snapshot_seq=leased.snapshot_seq,
                 trade_date=eff_date,
+                schema_contract_version=getattr(
+                    leased, "schema_contract_version", None
+                ),
             )
 
         if tab_name == "finance":
-            # P0-07：从当日 daily_cross_section 读取严格无前视污染的复合因子（f_score/sue/sloan_accrual）
             as_of_factors: dict[str, Any] = {
                 "f_score": None,
                 "sue": None,
                 "sloan_accrual": None,
             }
+            sw_l1_code: str | None = None
             if leased.has_table("daily_cross_section"):
                 cs_src = leased.read_parquet_sql("daily_cross_section")
                 f_row = leased.cursor.execute(
                     f"""
-                    SELECT f_score, sue, sloan_accrual
+                    SELECT f_score, sue, sloan_accrual, sw_l1_code
                     FROM {cs_src}
                     WHERE ts_code = ? AND trade_date = ?
                     LIMIT 1
@@ -246,40 +702,39 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         "sue": _clean_num(f_row[1]),
                         "sloan_accrual": _clean_num(f_row[2]),
                     }
+                    sw_l1_code = str(f_row[3]) if f_row[3] is not None else None
 
             periods: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/fundamentals_pit"):
                 fp_src = leased.read_parquet_sql("symbol_details/fundamentals_pit")
-                for idx_p, fr in enumerate(
-                    leased.cursor.execute(
-                        f"""
-                        SELECT end_date, pit_ann_date, update_flag, revenue, n_income_attr_p,
-                               n_cashflow_act, total_assets, roe, debt_to_assets,
-                               current_ratio, grossprofit_margin, f_score, sue, sloan_accrual
-                        FROM {fp_src}
-                        WHERE ts_code = ? AND pit_ann_date <= ?
-                        QUALIFY ROW_NUMBER() OVER (
-                            PARTITION BY end_date
-                            ORDER BY pit_ann_date DESC,
-                                     CASE WHEN update_flag = '1' THEN 1 WHEN update_flag = '0' THEN 0 ELSE -1 END DESC
-                        ) = 1
-                        ORDER BY end_date DESC
-                        LIMIT ?
-                        """,
-                        [ts_code, eff_date, min(limit, 40)],
-                    ).fetchall()
-                ):
+                for fr in leased.cursor.execute(
+                    f"""
+                    SELECT end_date, pit_ann_date, update_flag, revenue, n_income_attr_p,
+                           n_cashflow_act, total_assets, roe, debt_to_assets,
+                           current_ratio, grossprofit_margin, f_score, sue, sloan_accrual
+                    FROM {fp_src}
+                    WHERE ts_code = ? AND pit_ann_date <= ?
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY end_date
+                        ORDER BY pit_ann_date DESC,
+                                 CASE WHEN update_flag = '1' THEN 1 WHEN update_flag = '0' THEN 0 ELSE -1 END DESC
+                    ) = 1
+                    ORDER BY end_date DESC
+                    LIMIT ?
+                    """,
+                    [ts_code, eff_date, min(limit, 40)],
+                ).fetchall():
+                    # 严禁将 daily_cross_section 的 as_of_factors 无条件回填到 periods[0] 行
+                    # （若最新期仅为部分三表/快报，权威因子归属上一完整报告期，绝不跨期错配）
                     row_f = int(fr[11]) if fr[11] is not None else None
                     row_sue = _clean_num(fr[12])
                     row_sloan = _clean_num(fr[13])
-                    # 最新可见期自动补齐当日截面无前视复合因子（绝不因历史明细置 None 而丢失消费）
-                    if idx_p == 0:
-                        if row_f is None:
-                            row_f = as_of_factors["f_score"]
-                        if row_sue is None:
-                            row_sue = as_of_factors["sue"]
-                        if row_sloan is None:
-                            row_sloan = as_of_factors["sloan_accrual"]
+                    if as_of_factors["f_score"] is None and row_f is not None:
+                        as_of_factors["f_score"] = row_f
+                    if as_of_factors["sue"] is None and row_sue is not None:
+                        as_of_factors["sue"] = row_sue
+                    if as_of_factors["sloan_accrual"] is None and row_sloan is not None:
+                        as_of_factors["sloan_accrual"] = row_sloan
                     periods.append(
                         {
                             "end_date": fr[0].isoformat() if fr[0] else None,
@@ -299,10 +754,20 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         }
                     )
 
-            # 计算 FUND_CHANGE 摘要（最新可见完整期 vs 上年同期）
+            f_score_detail, sue_detail, sloan_detail = (
+                _build_f_score_sue_sloan_details_from_pit(
+                    ts_code=ts_code,
+                    sw_l1_code=sw_l1_code,
+                    periods=periods,
+                    as_of_factors=as_of_factors,
+                )
+            )
+
+            # 完整 FUND_CHANGE 摘要（显式透出 is_ratio / unit / direction / percentage_points / anomaly_reasons）
             fund_change: dict[str, Any] = {
                 "status": "NO_COMPARABLE_PERIOD",
                 "metrics": [],
+                "anomaly_reasons": [],
             }
             by_end = {p["end_date"]: p for p in periods if p["end_date"]}
             complete = [
@@ -316,17 +781,11 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             if complete:
                 cur = complete[0]
                 cur_ed = date.fromisoformat(cur["end_date"])
-                try:
-                    prior_ed = date(
-                        cur_ed.year - 1, cur_ed.month, cur_ed.day
-                    ).isoformat()
-                except ValueError:
-                    prior_ed = date(cur_ed.year - 1, cur_ed.month, 28).isoformat()
+                prior_ed = _prev_year_same_end(cur_ed).isoformat()
                 prev = by_end.get(prior_ed)
                 if prev:
-                    from decimal import Decimal
-
                     metrics_out: list[dict[str, Any]] = []
+                    anomaly_reasons: list[str] = []
                     for k, lbl, is_ratio, is_profit in (
                         ("revenue", "营业收入", False, False),
                         ("n_income_attr_p", "归母净利润", False, True),
@@ -342,10 +801,22 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                             ratio=is_ratio,
                             profit=is_profit,
                         )
+                        if chg.difference is None:
+                            direction = "UNKNOWN"
+                        elif chg.difference > 0:
+                            direction = "UP"
+                        elif chg.difference < 0:
+                            direction = "DOWN"
+                        else:
+                            direction = "FLAT"
+                        if chg.profit_transition in ("TURN_LOSS", "TURN_PROFIT"):
+                            anomaly_reasons.append(f"{lbl}发生{chg.profit_transition}")
                         metrics_out.append(
                             {
                                 "key": k,
                                 "label": lbl,
+                                "is_ratio": is_ratio,
+                                "unit": "ratio" if is_ratio else "yuan",
                                 "current": cv,
                                 "previous": pv,
                                 "difference": float(chg.difference)
@@ -358,6 +829,7 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                                 if chg.percentage_points is not None
                                 else None,
                                 "profit_transition": chg.profit_transition,
+                                "direction": direction,
                             }
                         )
                     fund_change = {
@@ -368,13 +840,12 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         "latest_period_incomplete": periods[0]["end_date"]
                         != cur["end_date"],
                         "metrics": metrics_out,
+                        "anomaly_reasons": anomaly_reasons,
                     }
 
             fc_rows: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/forecast_express"):
                 fe_src = leased.read_parquet_sql("symbol_details/forecast_express")
-                # P0-20：按请求日 eff_date 动态裁决每个 (source_kind, end_date) 的最新修订版，
-                # 并按 eff_date 可见的快报动态计算 is_preferred_for_summary（严禁直接读落盘静态值导致未来快报泄露）
                 fe_raw_rows = leased.cursor.execute(
                     f"""
                     SELECT source_kind, end_date, pit_ann_date, forecast_type,
@@ -430,7 +901,6 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             div_rows: list[dict[str, Any]] = []
             if leased.has_table("symbol_details/dividend"):
                 dv_src = leased.read_parquet_sql("symbol_details/dividend")
-                # P0-20 + P2-14：实施行严禁缺 imp_ann_date 时回退 ann_date；全历史读出后交 filter_pit_dividends 按 eff_date 动态裁决与脱敏
                 raw_div = leased.cursor.execute(
                     f"""
                     SELECT ts_code, end_date, ann_date, imp_ann_date, ex_date, div_proc, stk_div, cash_div_tax
@@ -492,6 +962,9 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 {
                     "ts_code": ts_code,
                     "tab": "finance",
+                    "f_score_detail": f_score_detail,
+                    "sue_detail": sue_detail,
+                    "sloan_detail": sloan_detail,
                     "fundamentals_pit": periods,
                     "fund_change": fund_change,
                     "forecast_express": fc_rows,
@@ -499,6 +972,9 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 },
                 snapshot_seq=leased.snapshot_seq,
                 trade_date=eff_date,
+                schema_contract_version=getattr(
+                    leased, "schema_contract_version", None
+                ),
             )
 
         # tab_name == "chips"
@@ -682,4 +1158,5 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             },
             snapshot_seq=leased.snapshot_seq,
             trade_date=eff_date,
+            schema_contract_version=getattr(leased, "schema_contract_version", None),
         )

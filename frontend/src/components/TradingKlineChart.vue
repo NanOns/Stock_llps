@@ -1,6 +1,6 @@
 <script setup>
 import { ColorType, createChart, CrosshairMode } from "lightweight-charts";
-import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useTerminalStore } from "../stores/terminal.js";
 import { fmtAmt, fmtNum as fmt } from "../utils/format.js";
 
@@ -8,7 +8,8 @@ const store = useTerminalStore();
 
 const props = defineProps({
   bars: { type: Array, default: () => [] },
-  d1Anchors: { type: Array, default: () => [] },
+  structureAnnotations: { type: Object, default: null },
+  klineStatus: { type: String, default: "READY" },
   coord: { type: String, default: "QFQ" },
   period: { type: String, default: "daily" },
   coordNotice: { type: String, default: "" },
@@ -20,8 +21,29 @@ const emit = defineEmits(["update:coord", "update:period"]);
 
 const chartHost = ref(null);
 const showMA = reactive({ ma5: true, ma10: true, ma20: true, ma60: true });
+const showAnnotations = ref(true);
 const hoverBar = ref(null);
 const activeRange = ref(60);
+
+const isCoordUnavailable = computed(
+  () => props.klineStatus === "COORD_SCALE_UNAVAILABLE",
+);
+
+const annotSummary = computed(() => {
+  const sa = props.structureAnnotations;
+  if (!sa || sa.status !== "READY") return null;
+  return {
+    boxes: Array.isArray(sa.boxes) ? sa.boxes : [],
+    gaps: Array.isArray(sa.gaps) ? sa.gaps : [],
+    volumeBars: Array.isArray(sa.volume_bars) ? sa.volume_bars : [],
+    swingHighs: Array.isArray(sa.swing_highs) ? sa.swing_highs : [],
+    swingLows: Array.isArray(sa.swing_lows) ? sa.swing_lows : [],
+    targetPeriod: sa.target_period || props.period,
+    projectedPeriodCount: sa.period_projections
+      ? Object.keys(sa.period_projections).length
+      : 0,
+  };
+});
 
 const RANGE_PRESETS = {
   daily: [
@@ -228,7 +250,8 @@ function applyData(resetRange = true) {
       l <= h &&
       b.bar_state !== "DATA_MISSING" &&
       b.bar_state !== "SUSPENDED" &&
-      b.period_integrity !== "SUSPENDED";
+      b.period_integrity !== "SUSPENDED" &&
+      b.period_integrity !== "INCOMPLETE";
     if (!valid) continue;
     const isUp = c >= o;
     candles.push({ time: t, open: o, high: h, low: l, close: c });
@@ -261,21 +284,48 @@ function applyData(resetRange = true) {
     }
   }
   anchorPriceLines = [];
-  if (!isRaw && Array.isArray(props.d1Anchors) && props.d1Anchors.length > 0) {
-    const activeAnchors = props.d1Anchors
-      .filter((a) => !a.display_hidden && a.obs_state !== "BROKEN" && isFiniteNum(a.lower_bound))
-      .slice(0, 8);
-    for (const anc of activeAnchors) {
-      const isRes = anc.relation === "RESISTANCE";
-      const line = candleSeries.createPriceLine({
-        price: Number(anc.lower_bound),
-        color: isRes ? "#f59e0b" : anc.obs_state === "ACCEPTED" ? "#10b981" : "#38bdf8",
-        lineWidth: 1,
-        lineStyle: isRes ? 2 : 1,
-        axisLabelVisible: true,
-        title: `${anc.anchor_type}${anc.obs_state ? `(${anc.obs_state})` : ""}`,
-      });
-      anchorPriceLines.push(line);
+  const sa = props.structureAnnotations;
+  if (
+    props.coord === "QFQ" &&
+    showAnnotations.value &&
+    sa &&
+    sa.status === "READY"
+  ) {
+    const addLine = (price, color, lineStyle, title) => {
+      if (!isFiniteNum(price)) return;
+      anchorPriceLines.push(
+        candleSeries.createPriceLine({
+          price: Number(price),
+          color,
+          lineWidth: 1,
+          lineStyle,
+          axisLabelVisible: true,
+          title,
+        }),
+      );
+    };
+    // 1. 箱体上下沿与警戒线（20D / 60D）
+    for (const bx of (sa.boxes || []).slice(0, 4)) {
+      const isSup = bx.kind === "BOX_SUPPORT";
+      const tag = `${bx.window_bars || ""}D${isSup ? "箱底" : "箱顶"}(${bx.status || ""})`;
+      addLine(bx.price, isSup ? "#10b981" : "#f59e0b", 1, tag);
+      if (isSup && isFiniteNum(bx.guard_low)) {
+        addLine(bx.guard_low, "rgba(16, 185, 129, 0.55)", 2, `${bx.window_bars || ""}D警戒`);
+      } else if (!isSup && isFiniteNum(bx.guard_high)) {
+        addLine(bx.guard_high, "rgba(245, 158, 11, 0.55)", 2, `${bx.window_bars || ""}D突破带`);
+      }
+    }
+    // 2. 未回补缺口双边界（gap_low / gap_high，闭合 P1-24c 区间带上下沿）
+    for (const gp of (sa.gaps || []).slice(0, 2)) {
+      const isUp = gp.kind === "UNFILLED_GAP_UP";
+      const clr = isUp ? "#38bdf8" : "#fb7185";
+      addLine(gp.gap_low, clr, 2, `${isUp ? "↑" : "↓"}缺口下沿`);
+      addLine(gp.gap_high, clr, 2, `${isUp ? "↑" : "↓"}缺口上沿`);
+    }
+    // 3. 放量强阳线支撑带（zone_low / zone_high）
+    for (const vb of (sa.volume_bars || []).slice(0, 2)) {
+      addLine(vb.zone_low, "#a78bfa", 3, "量柱下沿");
+      addLine(vb.zone_high, "#a78bfa", 3, "量柱中位");
     }
   }
   renderedCount = candles.length;
@@ -315,7 +365,8 @@ watch(
   },
 );
 watch(() => props.coord, () => applyData(false));
-watch(() => props.d1Anchors, () => applyData(false));
+watch(() => props.structureAnnotations, () => applyData(false));
+watch(showAnnotations, () => applyData(false));
 watch(showMA, () => applyData(false));
 watch(() => store.theme, applyThemeToChart);
 
@@ -401,6 +452,15 @@ onBeforeUnmount(() => {
           >
             <span class="ma-dot"></span>{{ k.toUpperCase() }}
           </button>
+          <button
+            v-if="coord === 'QFQ'"
+            class="ma-pill mono"
+            :class="{ off: !showAnnotations }"
+            style="--mc: #10b981"
+            @click="showAnnotations = !showAnnotations"
+          >
+            <span class="ma-dot"></span>结构注解
+          </button>
         </div>
       </div>
 
@@ -441,8 +501,31 @@ onBeforeUnmount(() => {
       >
         {{ calendarWarning }}
       </div>
+      <div v-if="isCoordUnavailable && !loading" id="v2-coord-unavailable" class="kc-unavail">
+        <div class="kc-unavail-box">
+          <strong>当前研究日暂不支持前复权（COORD_SCALE_UNAVAILABLE）</strong>
+          <p>
+            该股在当前研究日可能处于停牌、退市或缺失有效复权锚定因子；为避免除权跳空误导，系统已拦截伪复权绘制。
+          </p>
+          <div class="kc-unavail-actions">
+            <button @click="emit('update:coord', 'RAW')">切换未复权 (RAW)</button>
+            <button @click="emit('update:coord', 'HFQ')">切换后复权 (HFQ)</button>
+          </div>
+        </div>
+      </div>
       <div v-if="loading" class="kc-loading">加载行情中…</div>
       <div ref="chartHost" class="kc-canvas"></div>
+    </div>
+
+    <div v-if="coord === 'QFQ' && annotSummary" class="kc-annot-strip num">
+      <span class="c-muted">按需结构注解(250D QFQ):</span>
+      <span>箱体 {{ annotSummary.boxes.length }}</span>
+      <span>未补缺口 {{ annotSummary.gaps.length }}</span>
+      <span>量柱支撑 {{ annotSummary.volumeBars.length }}</span>
+      <span>波段高/低 {{ annotSummary.swingHighs.length }}/{{ annotSummary.swingLows.length }}</span>
+      <span v-if="period !== 'daily'" class="c-muted">
+        · 日K投影柱 {{ annotSummary.projectedPeriodCount }}
+      </span>
     </div>
   </div>
 </template>
@@ -555,5 +638,58 @@ onBeforeUnmount(() => {
   justify-content: center;
   color: var(--text-secondary);
   font-size: 12.5px;
+}
+.kc-unavail {
+  position: absolute;
+  inset: 0;
+  z-index: 11;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(6px);
+  padding: 16px;
+}
+.kc-unavail-box {
+  max-width: 440px;
+  padding: 16px 20px;
+  border-radius: 12px;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: var(--bg-glass-strong);
+  color: var(--text-primary);
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.kc-unavail-box p {
+  margin: 8px 0 12px 0;
+  color: var(--text-secondary);
+}
+.kc-unavail-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+}
+.kc-unavail-actions button {
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 12px;
+}
+.kc-unavail-actions button:hover {
+  border-color: var(--accent);
+}
+.kc-annot-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 4px 14px 8px 14px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  border-top: 1px solid var(--border-glass);
 }
 </style>

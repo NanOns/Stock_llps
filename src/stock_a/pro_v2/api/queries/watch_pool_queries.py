@@ -803,8 +803,14 @@ def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         items.append(proj)
 
     name_map = _lookup_symbol_names(ctx, sorted({it["ts_code"] for it in items}))
+    from stock_a.pro_v2.compute.chips_lights_engine import decode_watch_alert_summary
+
     for it in items:
         it["name"] = name_map.get(it["ts_code"], "")
+        it["alerts_decoded"] = decode_watch_alert_summary(
+            alert_flags=it.get("alert_flags"),
+            alert_valid_mask=it.get("alert_valid_mask"),
+        )
 
     by_sym: dict[str, dict[str, Any]] = {}
     for it in items:
@@ -1153,6 +1159,7 @@ def post_watch_pool_exit(
         },
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=exit_date,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 
@@ -1219,6 +1226,7 @@ def delete_watch_pool_entry(
         },
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=actual_today,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 
@@ -1262,6 +1270,7 @@ def get_watch_notes(ctx: Any, watch_id: int, query: dict[str, str]) -> dict[str,
         {"watch_id": watch_id, "as_of_date": as_of.isoformat(), "notes": notes},
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=as_of,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 
@@ -1324,6 +1333,7 @@ def post_watch_note(ctx: Any, watch_id: int, body: dict[str, Any]) -> dict[str, 
         },
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=note_date,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 
@@ -1358,12 +1368,19 @@ def get_watchlist(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 for r in cur.fetchall()
             ]
     name_map = _lookup_symbol_names(ctx, sorted({r["ts_code"] for r in rows}))
+    groups = sorted({r["group_name"] for r in rows})
     for r in rows:
         r["name"] = name_map.get(r["ts_code"], "")
     return build_v2_envelope(
-        {"total": len(rows), "items": rows},
+        {
+            "total": len(rows),
+            "total_count": len(rows),
+            "groups": groups,
+            "items": rows,
+        },
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=active.latest_trade_date if active else None,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 
@@ -1403,6 +1420,7 @@ def post_watchlist_item(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         },
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=active.latest_trade_date if active else None,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 
@@ -1425,6 +1443,7 @@ def delete_watchlist_item(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         {"ts_code": ts_code, "group_name": group_name, "deleted": int(deleted)},
         snapshot_seq=active.snapshot_seq if active else 0,
         trade_date=active.latest_trade_date if active else None,
+        schema_contract_version=active.schema_contract_version if active else None,
     )
 
 

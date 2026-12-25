@@ -1,8 +1,8 @@
 <script setup>
-import { NButton, NCheckbox, NTag } from "naive-ui";
+import { NButton, NCheckbox, NTag, useMessage } from "naive-ui";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { apiGet, apiPost } from "../api/client.js";
+import { apiDelete, apiGet, apiPost } from "../api/client.js";
 import StockFundamentalTabs from "../components/StockFundamentalTabs.vue";
 import TradingKlineChart from "../components/TradingKlineChart.vue";
 import { useTerminalStore } from "../stores/terminal.js";
@@ -13,36 +13,109 @@ const fmtAmt = (v) => _fmtAmt(v, 0);
 const store = useTerminalStore();
 const route = useRoute();
 const router = useRouter();
+const message = useMessage();
+
+const DEFAULT_WATCHLIST_GROUP = "默认自选";
 
 const filterText = ref("");
+const appliedFilter = ref("");
 const onlyUniverse = ref(false);
-const sortBy = ref("rps20");
+const excludeRiskHit = ref(false);
+const preset = ref("BALANCED");
+const rankingMode = ref("ALL");
+const sortBy = ref("preset_score");
+const page = ref(1);
+const pageSize = ref(50);
 const listLoading = ref(false);
 const items = ref([]);
 const totalCount = ref(0);
+const rankingUniverse = ref("ALL");
 
 const detailLoading = ref(false);
 const klineLoading = ref(false);
 const profileData = ref(null);
 const klineBars = ref([]);
-const klineAnchors = ref([]);
+const klineAnnotations = ref(null);
+const klineStatus = ref("READY");
 const coord = ref("QFQ");
 const period = ref("daily");
 const coordNotice = ref("");
 const calendarWarning = ref("");
 
+// 自选状态联动（/api/v2/watchlist）
+const watchlistCodes = ref(new Set());
+const wlBusy = ref(false);
+
 let listCtrl = null;
 let detailCtrl = null;
 
-const isQualified = computed(() =>
-  (profileData.value?.profile?.exclusion_reason || "").includes("通过基础多头"),
+const totalPages = computed(() =>
+  Math.max(1, Math.ceil(totalCount.value / pageSize.value)),
 );
+const isInWatchlist = computed(() =>
+  Boolean(store.selectedSymbol && watchlistCodes.value.has(store.selectedSymbol)),
+);
+
+const isQualified = computed(() => {
+  const p = profileData.value?.profile;
+  if (!p) return false;
+  return p.score_tier === "FULL_4D" || (p.exclusion_reason || "").includes("通过");
+});
+
+async function refreshWatchlistSet() {
+  try {
+    // 严格按 DEFAULT_WATCHLIST_GROUP 拉取，避免混入其他分组导致误判“已在默认自选”
+    const res = await apiGet("/api/v2/watchlist", {
+      group_name: DEFAULT_WATCHLIST_GROUP,
+    });
+    const arr = Array.isArray(res?.items) ? res.items : [];
+    watchlistCodes.value = new Set(arr.map((x) => x.ts_code));
+  } catch (_) {
+    // 忽略未初始化场景
+  }
+}
+
+async function toggleWatchlist() {
+  const sym = store.selectedSymbol;
+  if (!sym) return;
+  wlBusy.value = true;
+  try {
+    if (isInWatchlist.value) {
+      const res = await apiDelete("/api/v2/watchlist", {
+        ts_code: sym,
+        group_name: DEFAULT_WATCHLIST_GROUP,
+      });
+      if (Number(res?.deleted ?? 0) > 0) {
+        message.success(`已从「${DEFAULT_WATCHLIST_GROUP}」移出 ${sym}`);
+      } else {
+        message.warning(`${sym} 当前不在「${DEFAULT_WATCHLIST_GROUP}」分组中，已同步状态`);
+      }
+    } else {
+      await apiPost("/api/v2/watchlist", {
+        ts_code: sym,
+        group_name: DEFAULT_WATCHLIST_GROUP,
+      });
+      message.success(`已加入「${DEFAULT_WATCHLIST_GROUP}」 ${sym}`);
+    }
+    await refreshWatchlistSet();
+  } catch (err) {
+    message.error(err?.message || "更新自选股失败");
+  } finally {
+    wlBusy.value = false;
+  }
+}
+
+function applySearch() {
+  appliedFilter.value = filterText.value.trim();
+  page.value = 1;
+  loadList();
+}
 
 async function loadList() {
   if (!store.initialized || !store.tradeDate) {
     items.value = [];
     totalCount.value = 0;
-    return false;
+    return { ok: false, symbolChanged: false };
   }
   if (listCtrl) listCtrl.abort();
   const ctrl = new AbortController();
@@ -53,29 +126,38 @@ async function loadList() {
       "/api/v2/stocks/screen",
       {
         trade_date: store.tradeDate,
-        q: filterText.value.trim(),
+        q: appliedFilter.value,
+        preset: preset.value,
+        ranking_mode: rankingMode.value,
         only_research_universe: onlyUniverse.value,
-        page: 1,
-        page_size: 100,
+        exclude_st: store.excludeSt,
+        exclude_any_risk_hit: excludeRiskHit.value,
+        page: page.value,
+        page_size: pageSize.value,
         sort_by: sortBy.value,
         sort_dir: "desc",
       },
       { signal: ctrl.signal },
     );
-    if (listCtrl !== ctrl) return false;
+    if (listCtrl !== ctrl) return { ok: false, symbolChanged: false };
     store.reconcileSnapshotSeq(res?.snapshot_seq);
     items.value = Array.isArray(res?.items) ? res.items : [];
-    totalCount.value = Number(res?.total ?? items.value.length);
+    totalCount.value = Number(res?.total_count ?? res?.total ?? items.value.length);
+    rankingUniverse.value = res?.ranking_universe || "ALL";
+    let symbolChanged = false;
     if (!store.selectedSymbol && items.value.length > 0) {
       store.selectedSymbol = items.value[0].ts_code;
+      symbolChanged = true;
       router.replace({ path: "/stocks", query: { symbol: store.selectedSymbol } });
     }
-    return true;
+    return { ok: true, symbolChanged };
   } catch (err) {
-    if (err?.name === "AbortError" || listCtrl !== ctrl) return false;
+    if (err?.name === "AbortError" || listCtrl !== ctrl) {
+      return { ok: false, symbolChanged: false };
+    }
     items.value = [];
     totalCount.value = 0;
-    return false;
+    return { ok: false, symbolChanged: false };
   } finally {
     if (listCtrl === ctrl) {
       listLoading.value = false;
@@ -88,7 +170,8 @@ async function loadDetail() {
   if (!sym || !store.initialized || !store.tradeDate) {
     profileData.value = null;
     klineBars.value = [];
-    klineAnchors.value = [];
+    klineAnnotations.value = null;
+    klineStatus.value = "READY";
     calendarWarning.value = "";
     return;
   }
@@ -120,14 +203,16 @@ async function loadDetail() {
     store.reconcileSnapshotSeq(prof?.snapshot_seq ?? kline?.snapshot_seq);
     profileData.value = prof;
     klineBars.value = Array.isArray(kline?.bars) ? kline.bars : [];
-    klineAnchors.value = Array.isArray(kline?.d1_anchors) ? kline.d1_anchors : [];
+    klineAnnotations.value = kline?.structure_annotations || null;
+    klineStatus.value = kline?.status || "READY";
     coordNotice.value = kline?.coord_notice || "";
     calendarWarning.value = kline?.calendar_coverage_warning || "";
   } catch (err) {
     if (err?.name === "AbortError" || detailCtrl !== ctrl) return;
     profileData.value = null;
     klineBars.value = [];
-    klineAnchors.value = [];
+    klineAnnotations.value = null;
+    klineStatus.value = "READY";
     coordNotice.value = "";
     calendarWarning.value = "";
   } finally {
@@ -143,6 +228,14 @@ function selectStock(tsCode) {
   router.replace({ path: "/stocks", query: { symbol: tsCode } });
 }
 
+function goPage(nextPage) {
+  const clamped = Math.max(1, Math.min(totalPages.value, nextPage));
+  if (clamped !== page.value) {
+    page.value = clamped;
+    loadList();
+  }
+}
+
 watch(
   () => route.query.symbol,
   (sym) => {
@@ -156,17 +249,22 @@ watch(
 watch(
   () => [store.initialized, store.tradeDate, store.snapshotVersion],
   async () => {
-    const ok = await loadList();
-    if (ok) await loadDetail();
+    page.value = 1;
+    const r = await loadList();
+    if (r.ok && !r.symbolChanged) await loadDetail();
   },
 );
 watch(() => [store.selectedSymbol, coord.value, period.value], loadDetail);
-watch([onlyUniverse, sortBy], loadList);
+watch([onlyUniverse, excludeRiskHit, preset, rankingMode, sortBy, () => store.excludeSt], () => {
+  page.value = 1;
+  loadList();
+});
 
 onMounted(async () => {
+  refreshWatchlistSet();
   if (store.initialized && store.tradeDate) {
-    await loadList();
-    await loadDetail();
+    const r = await loadList();
+    if (r.ok && !r.symbolChanged) await loadDetail();
   }
 });
 onBeforeUnmount(() => {
@@ -181,7 +279,7 @@ onBeforeUnmount(() => {
     <div class="bento hero-card">
       <div class="chip chip-accent mono" style="align-self: flex-start">
         <span class="pulse-dot ok"></span>
-        STOCK A · QUANT ENGINE V2
+        STOCK A · QUANT ENGINE V3.2
       </div>
       <h1 class="hero-title">开启你的下一代 A 股量化研究</h1>
       <p class="hero-desc">
@@ -201,12 +299,16 @@ onBeforeUnmount(() => {
 
   <!-- 主工作台 Bento Grid -->
   <div v-else class="bento-workspace">
-    <!-- 左栏：现代报价卡片流 -->
+    <!-- 左栏：现代报价卡片流 + 真实分页 + V3.2 预设筛选 -->
     <aside class="bento side-feed">
       <div class="bento-head">
         <span>市场报价 <span class="num c-muted">{{ totalCount }}</span></span>
         <select v-model="sortBy" class="m-select sf-sort">
+          <option value="preset_score">综合预设分</option>
+          <option value="score_price_base">W1 基础分</option>
           <option value="rps20">RPS20 强度</option>
+          <option value="flow_5d_ratio">5日资金比</option>
+          <option value="f_score">F-Score</option>
           <option value="pct_chg">当日涨跌幅</option>
           <option value="raw_amount">成交额</option>
           <option value="ts_code">代码</option>
@@ -218,10 +320,30 @@ onBeforeUnmount(() => {
           v-model="filterText"
           type="text"
           class="m-input sf-search"
-          placeholder="筛选代码或名称…"
-          @keyup.enter="loadList"
+          placeholder="筛选代码或名称（回车生效）…"
+          @keyup.enter="applySearch"
         />
-        <NCheckbox v-model:checked="onlyUniverse" size="small">沪深</NCheckbox>
+      </div>
+
+      <div class="sf-filters">
+        <select v-model="preset" class="m-select sf-mini">
+          <option value="BALANCED">均衡全维</option>
+          <option value="MOMENTUM">强势动量</option>
+          <option value="FLOW_TREND">资金趋势</option>
+          <option value="VALUE_QUALITY">价值质量</option>
+          <option value="LOW_RISK">排雷稳健</option>
+        </select>
+        <select v-model="rankingMode" class="m-select sf-mini">
+          <option value="ALL">全池 ({{ rankingUniverse }})</option>
+          <option value="AUTO">自动主榜</option>
+          <option value="FULL_4D">仅四维满榜</option>
+          <option value="PRICE_BASE">仅W1基础榜</option>
+        </select>
+      </div>
+
+      <div class="sf-checks">
+        <NCheckbox v-model:checked="onlyUniverse" size="small">沪深池</NCheckbox>
+        <NCheckbox v-model:checked="excludeRiskHit" size="small">零红灯(全已核)</NCheckbox>
       </div>
 
       <div class="sf-list">
@@ -237,7 +359,8 @@ onBeforeUnmount(() => {
             <div class="st-id">
               <span class="st-name">{{ it.name || it.ts_code }}</span>
               <span v-if="it.is_bj" class="st-tag warn">BJ</span>
-              <span v-else-if="it.is_st" class="st-tag warn">ST</span>
+              <span v-else-if="it.is_st === true" class="st-tag warn">ST</span>
+              <span v-else-if="it.is_st === null" class="st-tag">ST?</span>
             </div>
             <span class="st-price num" :class="colorClass(it.pct_chg)">
               {{ fmtNum(it.raw_close) }}
@@ -253,7 +376,15 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <div class="st-bot">
-            <span class="st-rps-lbl mono">RPS20 {{ fmtNum(it.rps20, 1) }}</span>
+            <span class="st-rps-lbl mono">
+              {{
+                it.preset_composite_score != null
+                  ? `综合 ${fmtNum(it.preset_composite_score, 1)}`
+                  : it.score_price_base != null
+                    ? `基础 ${fmtNum(it.score_price_base, 1)}`
+                    : `RPS20 ${fmtNum(it.rps20, 1)}`
+              }}
+            </span>
             <div class="st-rps-track">
               <div
                 class="st-rps-bar"
@@ -269,11 +400,17 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+
+      <!-- 真实分页栏（闭合 P1-12） -->
+      <div class="sf-pager num">
+        <button :disabled="page <= 1" @click="goPage(page - 1)">上一页</button>
+        <span>{{ page }} / {{ totalPages }}</span>
+        <button :disabled="page >= totalPages" @click="goPage(page + 1)">下一页</button>
+      </div>
     </aside>
 
     <!-- 右侧主区：行情头栏 + K线大卡 + 4 张 Bento 因子卡 -->
     <section class="main-col">
-      <!-- 行情头栏 Bento -->
       <div class="bento hero-quote">
         <template v-if="profileData?.basic">
           <div class="hq-row">
@@ -281,7 +418,8 @@ onBeforeUnmount(() => {
               <div class="hq-title-line">
                 <h2 class="hq-name">{{ profileData.basic.name }}</h2>
                 <span class="hq-code mono">{{ profileData.basic.ts_code }}</span>
-                <NTag v-if="profileData.basic.is_st" size="tiny" type="warning" round>ST</NTag>
+                <NTag v-if="profileData.basic.is_st === true" size="tiny" type="warning" round>ST</NTag>
+                <NTag v-else-if="profileData.basic.is_st === null" size="tiny" type="default" round>ST未知</NTag>
                 <NTag
                   size="tiny"
                   round
@@ -292,17 +430,50 @@ onBeforeUnmount(() => {
                 <span class="chip chip-neutral mono">
                   {{ profileData.profile?.bar_state || "UNKNOWN" }}
                 </span>
+                <NTag
+                  v-if="profileData.basic.sw_l2_name"
+                  size="tiny"
+                  round
+                  type="info"
+                >
+                  {{ profileData.basic.sw_l1_name }} / {{ profileData.basic.sw_l2_name }}
+                  <template v-if="profileData.profile?.sw_l2_rrg_quadrant">
+                    · {{ profileData.profile.sw_l2_rrg_quadrant }}
+                  </template>
+                </NTag>
+                <NButton
+                  size="tiny"
+                  :type="isInWatchlist ? 'warning' : 'primary'"
+                  secondary
+                  :loading="wlBusy"
+                  @click="toggleWatchlist"
+                >
+                  {{ isInWatchlist ? "★ 已加自选" : "☆ 加自选" }}
+                </NButton>
               </div>
 
-              <!-- 精炼流光诊断胶囊 -->
               <div
                 id="v2-exclusion-reason"
                 class="hq-diag"
                 :class="isQualified ? 'pass' : 'drop'"
               >
                 <span class="pulse-dot" :class="isQualified ? 'ok' : 'warn'"></span>
-                <span class="hq-diag-tag">{{ isQualified ? "研究入围" : "落选诊断" }}</span>
+                <span class="hq-diag-tag">{{ profileData.profile?.score_tier || (isQualified ? "研究入围" : "落选诊断") }}</span>
                 <span class="hq-diag-msg">{{ profileData.profile?.exclusion_reason || "—" }}</span>
+              </div>
+
+              <!-- 最新交易日 TDX 概念（历史日严格不展示） -->
+              <div v-if="profileData.tdx_gn_tags?.length" class="gn-strip">
+                <span class="c-muted" style="font-size: 11px">当日概念(仅最新日):</span>
+                <NTag
+                  v-for="gn in profileData.tdx_gn_tags.slice(0, 8)"
+                  :key="gn.gn_code"
+                  size="tiny"
+                  round
+                  :bordered="false"
+                >
+                  {{ gn.gn_name }}
+                </NTag>
               </div>
             </div>
 
@@ -346,42 +517,57 @@ onBeforeUnmount(() => {
           v-model:coord="coord"
           v-model:period="period"
           :bars="klineBars"
-          :d1-anchors="klineAnchors"
+          :structure-annotations="klineAnnotations"
+          :kline-status="klineStatus"
           :coord-notice="coordNotice"
           :calendar-warning="calendarWarning"
           :loading="klineLoading"
         />
       </div>
 
-      <!-- 底部 4 张 Bento 量化因子卡 -->
+      <!-- 底部 4 张 Bento 量化因子卡（全面对接 V3.2 双榜评分与量价特征） -->
       <div class="factor-bento-row">
-        <!-- 卡 1：RPS 动量 -->
         <div class="bento f-card">
           <div class="f-head">
-            <span>RPS 横截面动量</span>
+            <span>V3.2 双轨评分</span>
             <span class="chip chip-accent mono">
-              {{ fmtNum(profileData?.profile?.rps20, 1) }}
+              {{ profileData?.profile?.score_tier || "UNSCORED" }}
             </span>
           </div>
-          <div class="f-rps-grid num">
-            <div class="f-rps-box">
-              <span class="f-lbl">RPS5</span>
-              <strong class="f-big">{{ fmtNum(profileData?.profile?.rps5, 1) }}</strong>
-              <span class="f-sub" :class="colorClass(profileData?.profile?.rps5_chg1)">
-                1D {{ fmtNum(profileData?.profile?.rps5_chg1, 1) }} · 3D {{ fmtNum(profileData?.profile?.rps5_chg3, 1) }}
-              </span>
+          <div class="core-kv num">
+            <div>
+              <span>综合主榜分 / 排名</span>
+              <b>
+                {{ fmtNum(profileData?.profile?.composite_score, 1) }}
+                <span v-if="profileData?.profile?.composite_rank" class="c-muted">(#{{ profileData.profile.composite_rank }})</span>
+              </b>
             </div>
-            <div class="f-rps-box">
-              <span class="f-lbl">RPS20</span>
-              <strong class="f-big">{{ fmtNum(profileData?.profile?.rps20, 1) }}</strong>
-              <span class="f-sub" :class="colorClass(profileData?.profile?.rps20_chg1)">
-                1D {{ fmtNum(profileData?.profile?.rps20_chg1, 1) }} · 3D {{ fmtNum(profileData?.profile?.rps20_chg3, 1) }}
-              </span>
+            <div>
+              <span>W1 基础分 / 排名</span>
+              <b>
+                {{ fmtNum(profileData?.profile?.score_price_base, 1) }}
+                <span v-if="profileData?.profile?.score_price_base_rank" class="c-muted">(#{{ profileData.profile.score_price_base_rank }})</span>
+              </b>
+            </div>
+            <div>
+              <span>动量 / 安全 / 资金 / 财务</span>
+              <b>
+                {{ fmtNum(profileData?.profile?.score_momentum, 0) }} /
+                {{ fmtNum(profileData?.profile?.score_safety, 0) }} /
+                {{ fmtNum(profileData?.profile?.score_flow, 0) }} /
+                {{ fmtNum(profileData?.profile?.score_fundamental_group_pct, 0) }}
+              </b>
+            </div>
+            <div>
+              <span>未知灯 / 安全区间</span>
+              <b>
+                {{ profileData?.profile?.unknown_risk_count ?? "—" }} ·
+                [{{ fmtNum(profileData?.profile?.score_safety_min, 0) }}..{{ fmtNum(profileData?.profile?.score_safety_max, 0) }}]
+              </b>
             </div>
           </div>
         </div>
 
-        <!-- 卡 2：5 年估值分位刻度 -->
         <div class="bento f-card">
           <div class="f-head">
             <span>5 年估值中秩分位</span>
@@ -407,10 +593,9 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 卡 3：Core 量价结构 -->
         <div class="bento f-card">
           <div class="f-head">
-            <span>Core 量价结构</span>
+            <span>Core 量价与资金比</span>
             <span
               class="chip"
               :class="
@@ -431,14 +616,13 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <div class="core-kv num">
-            <div><span>ATR20 (QFQ)</span><b>{{ fmtNum(profileData?.technical?.qfq_atr20, 3) }}</b></div>
-            <div><span>前20高 (QFQ)</span><b>{{ fmtNum(profileData?.technical?.qfq_prior_high20, 2) }}</b></div>
-            <div><span>换手 60D 分位</span><b>{{ fmtNum(profileData?.profile?.turnover_pct60, 1) }}</b></div>
-            <div><span>RPS60 / 120</span><b>{{ fmtNum(profileData?.profile?.rps60, 0) }} / {{ fmtNum(profileData?.profile?.rps120, 0) }}</b></div>
+            <div><span>量比20 / CLV</span><b>{{ fmtNum(profileData?.profile?.amount_ratio20, 2) }} / {{ fmtNum(profileData?.profile?.clv, 2) }}</b></div>
+            <div><span>乖离 / 箱位60</span><b>{{ fmtNum(profileData?.profile?.bias20_atr, 2) }} / {{ fmtPct(profileData?.profile?.pos60, 0) }}</b></div>
+            <div><span>5日/20日资金比</span><b>{{ fmtPct(profileData?.profile?.flow_5d_ratio, 2, true) }} / {{ fmtPct(profileData?.profile?.flow_20d_ratio, 2, true) }}</b></div>
+            <div><span>RPS20 / 60 / 120</span><b>{{ fmtNum(profileData?.profile?.rps20, 0) }} / {{ fmtNum(profileData?.profile?.rps60, 0) }} / {{ fmtNum(profileData?.profile?.rps120, 0) }}</b></div>
           </div>
         </div>
 
-        <!-- 卡 4：4 格红绿微光区间收益 -->
         <div class="bento f-card">
           <div class="f-head">
             <span>固定会话区间收益</span>
@@ -448,9 +632,9 @@ onBeforeUnmount(() => {
             <div
               v-for="r in [
                 { lbl: '1D', val: profileData?.technical?.ret1 },
-                { lbl: '3D', val: profileData?.technical?.ret3 },
                 { lbl: '5D', val: profileData?.technical?.ret5 },
                 { lbl: '20D', val: profileData?.technical?.ret20 },
+                { lbl: '60D', val: profileData?.technical?.ret60 },
               ]"
               :key="r.lbl"
               class="ret-tile"
@@ -469,49 +653,6 @@ onBeforeUnmount(() => {
         :trade-date="store.tradeDate"
         :snapshot-version="store.snapshotVersion"
       />
-
-      <!-- Phase 2 研究上下文（D2 周期 / 雷达变化 / Near-Miss） -->
-      <div
-        v-if="
-          (profileData?.research_context?.d2_episodes?.length || 0) > 0 ||
-          (profileData?.research_context?.radar_events?.length || 0) > 0 ||
-          (profileData?.research_context?.near_miss?.length || 0) > 0
-        "
-        class="bento f-card"
-        style="margin-top: 10px"
-      >
-        <div class="f-head">
-          <span>Phase 2 研究状态上下文（D2 / Radar / Near-Miss）</span>
-          <span class="c-muted mono" style="font-size: 10.5px">
-            D2: {{ profileData?.research_context?.d2_episodes?.length || 0 }} ·
-            Radar: {{ profileData?.research_context?.radar_events?.length || 0 }} ·
-            Near-Miss: {{ profileData?.research_context?.near_miss?.length || 0 }}
-          </span>
-        </div>
-        <div class="core-kv num">
-          <div
-            v-for="ep in (profileData?.research_context?.d2_episodes || []).slice(0, 3)"
-            :key="ep.episode_id"
-          >
-            <span>D2 {{ ep.scenario }} ({{ ep.episode_class }})</span>
-            <b>{{ ep.state }} · {{ ep.validity }} / {{ ep.tracking }}</b>
-          </div>
-          <div
-            v-for="rd in (profileData?.research_context?.radar_events || []).slice(0, 2)"
-            :key="`${rd.event_type}-${rd.episode_id || ''}`"
-          >
-            <span>Radar {{ rd.event_type }}</span>
-            <b>{{ rd.why_now || rd.risk_level || "—" }}</b>
-          </div>
-          <div
-            v-for="nm in (profileData?.research_context?.near_miss || []).slice(0, 2)"
-            :key="`${nm.scenario}-${nm.failed_predicate_id}`"
-          >
-            <span>Near-Miss {{ nm.scenario }}</span>
-            <b>{{ nm.failed_predicate_id }} (距 {{ fmtNum(nm.distance, 2) }})</b>
-          </div>
-        </div>
-      </div>
     </section>
   </div>
 </template>
@@ -552,7 +693,7 @@ onBeforeUnmount(() => {
 
 .bento-workspace {
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
+  grid-template-columns: 286px minmax(0, 1fr);
   gap: 10px;
   flex: 1;
   height: calc(100vh - 76px);
@@ -577,28 +718,37 @@ onBeforeUnmount(() => {
 .sf-tools {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 12px 10px 12px;
+  gap: 6px;
+  padding: 0 10px 6px 10px;
+}
+.sf-filters {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 0 10px 6px 10px;
+}
+.sf-mini {
+  height: 26px;
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 7px;
+}
+.sf-checks {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px 8px 12px;
 }
 .sf-search {
   flex: 1;
   height: 30px;
   font-size: 12px;
 }
-.sf-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  white-space: nowrap;
-}
 .sf-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 0 8px 10px 8px;
+  padding: 0 8px 6px 8px;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -607,6 +757,28 @@ onBeforeUnmount(() => {
   padding: 28px 12px;
   text-align: center;
   color: var(--text-muted);
+}
+.sf-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px 8px 10px;
+  border-top: 1px solid var(--border-glass);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.sf-pager button {
+  padding: 3px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-glass);
+  background: var(--bg-pill);
+  color: var(--text-primary);
+  cursor: pointer;
+  font-size: 11.5px;
+}
+.sf-pager button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .stock-tile {
@@ -648,11 +820,15 @@ onBeforeUnmount(() => {
   font-weight: 600;
   font-size: 13px;
 }
-.st-tag.warn {
+.st-tag {
   font-size: 9.5px;
   font-weight: 700;
   padding: 1px 5px;
   border-radius: 99px;
+  background: var(--bg-pill);
+  color: var(--text-secondary);
+}
+.st-tag.warn {
   background: var(--warn-bg);
   color: var(--warn);
 }
@@ -715,7 +891,7 @@ onBeforeUnmount(() => {
 .hq-left {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
 }
 .hq-title-line {
@@ -761,6 +937,12 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.gn-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
 }
 
 .hq-right {
@@ -826,23 +1008,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: var(--text-secondary);
 }
-.f-rps-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-.f-rps-box {
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--bg-pill);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.f-lbl { font-size: 10.5px; color: var(--text-muted); }
-.f-big { font-size: 18px; font-weight: 700; }
-.f-sub { font-size: 10.5px; }
-
 .val-list {
   display: flex;
   flex-direction: column;
@@ -878,7 +1043,7 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 .core-kv span { font-size: 10.5px; color: var(--text-muted); }
-.core-kv b { font-size: 13px; }
+.core-kv b { font-size: 12.5px; }
 
 .ret-tiles {
   display: grid;

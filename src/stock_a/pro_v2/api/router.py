@@ -97,6 +97,9 @@ class ProV2ApiRouter:
     def _get_diagnostics(self) -> dict[str, Any]:
         return system_queries.get_diagnostics(self)
 
+    def _get_diagnostics_lineage(self, query: dict[str, str]) -> dict[str, Any]:
+        return system_queries.get_diagnostics_lineage(self, query)
+
     def _get_watch_pool(self, query: dict[str, str]) -> dict[str, Any]:
         return watch_pool_queries.get_watch_pool(self, query)
 

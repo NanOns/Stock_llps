@@ -28,6 +28,23 @@ const isNextDisabled = computed(() => {
   return idx < 0 || idx >= store.availableDates.length - 1;
 });
 
+const isStatusGreen = computed(() => {
+  if (!store.initialized) return false;
+  if (store.runningJobStatus === "VERIFYING_GATE") return false;
+  return ["ALL_READY", "SENTIMENT_READY", "CORE_READY", "READY"].includes(
+    store.dayStatus,
+  );
+});
+
+const statusLabel = computed(() => {
+  if (!store.initialized) return "待初始化";
+  if (store.runningJobStatus === "VERIFYING_GATE") {
+    return `门禁校验中 · v${store.snapshotSeq}`;
+  }
+  const ver = store.schemaContractVersion ? ` ${store.schemaContractVersion}` : "";
+  return `v${store.snapshotSeq}${ver} · ${store.dayStatus}`;
+});
+
 const asOfOptions = computed(() =>
   [...store.availableDates].reverse().filter((d) => !store.tradeDate || d >= store.tradeDate),
 );
@@ -175,7 +192,8 @@ onBeforeUnmount(() => {
               <span class="s-code mono">{{ item.ts_code }}</span>
             </div>
             <div class="s-item-r">
-              <NTag v-if="item.is_st" size="tiny" type="warning" round>ST</NTag>
+              <NTag v-if="item.is_st === true" size="tiny" type="warning" round>ST</NTag>
+              <NTag v-else-if="item.is_st === null" size="tiny" type="default" round>ST未知</NTag>
               <NTag size="tiny" :type="item.is_bj ? 'warning' : 'info'" round>
                 {{ item.is_bj ? "北交所" : "沪深" }}
               </NTag>
@@ -268,30 +286,14 @@ onBeforeUnmount(() => {
         <span
           id="date-status-badge"
           class="chip"
-          :class="
-            !store.initialized
-              ? 'chip-warn'
-              : store.dayStatus === 'CORE_READY' || store.dayStatus === 'READY'
-                ? 'chip-ok'
-                : 'chip-warn'
-          "
-          :title="`独立新库：${store.database} | 快照 seq=${store.snapshotSeq} | 日态=${store.dayStatus}`"
+          :class="isStatusGreen ? 'chip-ok' : 'chip-warn'"
+          :title="`独立新库：${store.database} | 契约：${store.schemaContractVersion || '未知'} | 快照 seq=${store.snapshotSeq} | 日态=${store.dayStatus}${store.runningJobStatus ? ` | 任务=${store.runningJobStatus}` : ''}`"
         >
           <span
             class="pulse-dot"
-            :class="
-              !store.initialized
-                ? 'warn'
-                : store.dayStatus === 'CORE_READY' || store.dayStatus === 'READY'
-                  ? 'ok'
-                  : 'warn'
-            "
+            :class="isStatusGreen ? 'ok' : 'warn'"
           ></span>
-          {{
-            !store.initialized
-              ? "待初始化"
-              : `v${store.snapshotSeq} · ${store.database}`
-          }}
+          {{ statusLabel }}
         </span>
 
         <NButton

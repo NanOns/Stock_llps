@@ -84,18 +84,54 @@ def strict_json(payload: Any, status_code: int = 200) -> Response:
 
 
 class StocksScreenRequest(BaseModel):
-    """POST /api/v2/stocks/screen 请求体。"""
+    """POST /api/v2/stocks/screen 请求体（V3.2 全维筛选、双榜分离与 5 套预设）。"""
 
     model_config = ConfigDict(extra="allow")
     trade_date: str | None = Field(default=None, description="交易日 YYYY-MM-DD")
     q: str | None = Field(default=None, description="代码或简称模糊过滤")
     page: int | str | None = Field(default=1, description="页码（>=1）")
     page_size: int | str | None = Field(default=50, description="每页条数（1..200）")
+    preset: str | None = Field(
+        default="BALANCED",
+        description="评分预设 BALANCED/MOMENTUM/FLOW_TREND/VALUE_QUALITY/LOW_RISK",
+    )
+    ranking_mode: str | None = Field(
+        default="AUTO",
+        description="榜单范围 AUTO/FULL_4D/PRICE_BASE/ALL",
+    )
     only_research_universe: bool | str | None = Field(
         default=False, description="仅看沪深正式研究池"
     )
+    exclude_st: bool | str | None = Field(
+        default=False, description="严格剔除 ST 与 ST 未知股"
+    )
     only_ma_bull: bool | str | None = Field(default=False, description="仅看多头排列")
-    sort_by: str | None = Field(default="rps20", description="排序字段")
+    sw_l1_code: str | None = Field(default=None, description="申万一级行业代码")
+    sw_l2_code: str | None = Field(default=None, description="申万二级行业代码")
+    sw_l3_code: str | None = Field(default=None, description="申万三级行业代码")
+    sw_l2_rrg_quadrant: str | None = Field(
+        default=None, description="所属申万 L2 RRG 象限"
+    )
+    score_tier: str | None = Field(
+        default=None, description="评分层级 FULL_4D/PARTIAL_COVERAGE/BASE_ONLY"
+    )
+    safety_eval_status: str | None = Field(
+        default=None, description="安全评估态 ALL_VERIFIED/PARTIAL_UNKNOWN/ALL_UNKNOWN"
+    )
+    max_unknown_risk_count: int | str | None = Field(
+        default=None, description="最大允许未知风险灯数量"
+    )
+    exclude_any_risk_hit: bool | str | None = Field(
+        default=False, description="排除任意基本面或量价红灯命中标的"
+    )
+    is_margin_eligible: bool | str | None = Field(
+        default=None, description="是否融资融券标的"
+    )
+    gn_code: str | None = Field(
+        default=None,
+        description="TDX 概念代码（仅限最新交易日且 observed_date==latest）",
+    )
+    sort_by: str | None = Field(default=None, description="排序字段")
     sort_dir: str | None = Field(default="desc", description="排序方向 asc/desc")
 
 
@@ -140,5 +176,8 @@ class JobsTriggerRequest(BaseModel):
     )
     include_stock_domains: bool | str | None = Field(
         default=None, description="是否同步推进按股财报/筹码/披露日历增量与周六游标"
+    )
+    daily_stock_batch_size: int | str | None = Field(
+        default=None, description="按股域单批刷新家数（1..500）"
     )
     sync: bool | str | None = Field(default=False, description="是否同步执行")
