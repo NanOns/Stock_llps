@@ -957,24 +957,20 @@ def main():
                 raise RuntimeError("EXT01工作树仅允许推送dev-ext")
             if set(local_sha) == {"0"}:
                 continue
-            is_new_remote = set(remote_sha) == {"0"}
-            if is_new_remote:
-                commits = (
-                    git("rev-list", local_sha, "--not", "--remotes")
-                    .decode("ascii")
-                    .splitlines()
-                )
-            else:
-                commits = (
-                    git("rev-list", remote_sha + ".." + local_sha)
-                    .decode("ascii")
-                    .splitlines()
-                )
-            if not commits:
-                # 无新提交时仅校验目标树路径白名单，不重复全量内容扫描。
-                check_records(tree_records(local_sha), errors, read_blob=None)
-                continue
-            # 对待推送范围内的每个提交仅扫描实际变更文件内容，同一 (path, oid) 去重只扫一次。
+            # 始终严格校验目标分支最新树路径白名单与配置目录，防止最终树夹带退役或违禁文件。
+            check_records(
+                tree_records(local_sha),
+                errors,
+                lambda p, c=local_sha: git("show", c + ":" + p),
+                content_paths={"config/runtime.defaults.json"},
+                checked_blobs=checked_blobs,
+            )
+            # 仅对尚未进入远端的新提交逐提交扫描实际变更内容，避免拿新版规则倒审已入远端的历史过渡提交。
+            commits = (
+                git("rev-list", local_sha, "--not", "--remotes")
+                .decode("ascii")
+                .splitlines()
+            )
             for commit in commits:
                 changed = commit_changed_paths(commit)
                 check_records(
