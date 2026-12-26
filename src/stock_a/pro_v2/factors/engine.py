@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
@@ -95,12 +96,25 @@ def input_versions(table: str, frame: pl.DataFrame) -> tuple[InputVersion, ...]:
     columns = tuple(sorted(frame.columns))
     keys = ("trade_date", "exchange") if table == _CALENDAR else PANEL_KEYS
     ordered = _project(frame, columns, keys=keys)
+    # 类型、列序和逻辑值共同定义版本，避免 Arrow 缓冲区偏移和位图尾位参与指纹。
+    layout = [(name, str(dtype)) for name, dtype in ordered.schema.items()]
     versions = []
     for day, group in ordered.partition_by("trade_date", as_dict=True).items():
-        # 合并分块并统一物理类型，防止 Parquet 读回或批次切分改变内容标识。
-        ipc = group.rechunk().write_ipc(None)
+        rows = [
+            [
+                0.0 if isinstance(value, float) and value == 0.0 else value
+                for value in row
+            ]
+            for row in group.iter_rows()
+        ]
+        logical = json.dumps(
+            ["factor-input-values-v1", layout, rows],
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=date.isoformat,
+        ).encode("utf-8")
         versions.append(
-            InputVersion(day[0], table, columns, sha256(ipc.getbuffer()).hexdigest())
+            InputVersion(day[0], table, columns, sha256(logical).hexdigest())
         )
     return tuple(versions)
 
@@ -327,13 +341,23 @@ def _proof_index(
                 for item in known
                 if item.version == actual and item.evidence_source.strip()
             ]
-            stamps = [
-                (ts, item.evidence_source)
-                for item in matched
-                if (ts := parse_evidence_timestamp_cst(item.available_at)) is not None
-            ]
-            if stamps:
-                timestamp, source = min(stamps)
+            by_capture = defaultdict(set)
+            for item in matched:
+                timestamp = parse_evidence_timestamp_cst(item.available_at)
+                if timestamp is not None:
+                    by_capture[
+                        item.origin_snapshot_seq, item.evidence_source.strip()
+                    ].add(timestamp)
+            if any(len(stamps) > 1 for stamps in by_capture.values()):
+                proof[table, actual.trade_date] = (
+                    None,
+                    None,
+                    "INPUT_VERSION_TIMESTAMP_CONFLICT",
+                )
+            elif by_capture:
+                timestamp, source = min(
+                    (min(stamps), source) for (_, source), stamps in by_capture.items()
+                )
                 proof[table, actual.trade_date] = (timestamp, source, None)
             elif any(type(item.available_at) is date for item in matched):
                 proof[table, actual.trade_date] = (
@@ -345,7 +369,7 @@ def _proof_index(
                 proof[table, actual.trade_date] = (
                     None,
                     None,
-                    "POST_CUTOFF_REVISION_MISMATCH",
+                    "INPUT_VERSION_MISMATCH",
                 )
     return proof
 
@@ -393,13 +417,13 @@ def _events(
         if latest is not None and cutoff is not None and latest > cutoff:
             rejected["LATE_EVENT_AFTER_CUTOFF"] += count
             continue
-        if "POST_CUTOFF_REVISION_MISMATCH" in flags:
-            rejected["POST_CUTOFF_REVISION_MISMATCH"] += count
-            continue
-
         reason = None
         tag = PIT_WAVE_TAG_STRICT
-        if flags == {"DAY_LEVEL_EVIDENCE_ONLY"}:
+        if "INPUT_VERSION_TIMESTAMP_CONFLICT" in flags:
+            reason, tag = "INPUT_VERSION_TIMESTAMP_CONFLICT", PIT_WAVE_TAG_UNVERIFIED
+        elif "INPUT_VERSION_MISMATCH" in flags:
+            reason, tag = "INPUT_VERSION_MISMATCH", PIT_WAVE_TAG_UNVERIFIED
+        elif flags == {"DAY_LEVEL_EVIDENCE_ONLY"}:
             reason, tag = "DAY_LEVEL_EVIDENCE_ONLY", PIT_WAVE_TAG_APPROX
         elif latest is None or flags or cutoff is None:
             reason = (
