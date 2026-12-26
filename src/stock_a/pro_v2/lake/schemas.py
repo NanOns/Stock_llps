@@ -630,7 +630,7 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "ts_code:cat symbol:str name:str area:str industry:str market:cat exchange:cat list_status:cat list_date:date delist_date:date is_bj:bool"
     ),
     "dims/security_alias_map": _s(
-        "canonical_security_id:str ts_code:cat alias_code:str alias_name:str effective_start:date effective_end:date relation_kind:cat"
+        "canonical_security_id:str ts_code:cat alias_code:str alias_name:str effective_start:date effective_end:date relation_kind:cat ann_date:date"
     ),
     "dims/namechange": _s(
         "ts_code:cat name:str start_date:date end_date:date ann_date:date change_reason:str is_st:bool is_delisting_period:bool"

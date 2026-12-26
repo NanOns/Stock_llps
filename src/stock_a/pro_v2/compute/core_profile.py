@@ -589,9 +589,11 @@ def build_daily_cross_section(
             turn_r, st_arr, starts, ends, 60, True
         )
 
-    # P0-07：以 (raw_close - raw_pre_close) / raw_pre_close 消除 x/y - 1.0 的浮点相消误差，
-    # 同时严格保留 price_features_by_sym.ret1 的 HFQ 连续收益语义；仅在 ret1 与 raw 涨跌幅同源一致（误差<=1e-9）
-    # 或 ret1 缺失时采用无相消误差的 raw_pct，杜绝 23.00/25.00-1.0=-0.07999999999999996 漏判恰好跌 8%。
+    # P0-07：严格分离截面交易所涨跌幅 pct_chg 与价格特征 HFQ 连续收益 ret1；
+    # 截面 pct_chg 唯一取自已证交易所未复权价 (raw_close - raw_pre_close) / raw_pre_close（消除 x/y - 1.0 相消误差），
+    # 除权日 HFQ ret1 与交易所涨跌幅偏离时绝不拿 HFQ ret1 覆盖截面 pct_chg，缺原价参考前收时诚实置 NULL。
+    if "raw_pre_close" not in df.columns:
+        df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("raw_pre_close"))
     raw_pct_exact = (
         pl.when(
             (pl.col("bar_state") == "ACTUAL")
@@ -609,20 +611,7 @@ def build_daily_cross_section(
         .then((pl.col("raw_close") - pl.col("raw_pre_close")) / pl.col("raw_pre_close"))
         .otherwise(None)
     )
-    pct_chg_expr = (
-        pl.when(pl.col("bar_state") == "ACTUAL")
-        .then(
-            pl.when(
-                pl.col("ret1").is_finite()
-                & raw_pct_exact.is_finite()
-                & ((pl.col("ret1") - raw_pct_exact).abs() <= 1e-9)
-            )
-            .then(raw_pct_exact)
-            .otherwise(pl.coalesce([pl.col("ret1"), raw_pct_exact]))
-        )
-        .otherwise(None)
-        .alias("pct_chg")
-    )
+    pct_chg_expr = raw_pct_exact.alias("pct_chg")
     ma_bull_expr = (
         pl.when(
             pl.col("hfq_close").is_not_null()

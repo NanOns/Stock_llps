@@ -1178,11 +1178,70 @@ def _run_post_init_quality_gate(
                             )
                         )
 
+                    sb_roster_g3 = sb_g3_df.select(
+                        [
+                            pl.col("ts_code")
+                            .cast(pl.String)
+                            .str.strip_chars()
+                            .alias("ts_code"),
+                            (
+                                pl.col("list_date").cast(pl.Date)
+                                if "list_date" in sb_g3_df.columns
+                                else pl.lit(None, dtype=pl.Date)
+                            ).alias("list_date"),
+                            (
+                                pl.col("delist_date").cast(pl.Date)
+                                if "delist_date" in sb_g3_df.columns
+                                else pl.lit(None, dtype=pl.Date)
+                            ).alias("delist_date"),
+                        ]
+                    ).filter(
+                        pl.col("ts_code").is_not_null() & (pl.col("ts_code") != "")
+                    )
+                    if subset_g3 is not None:
+                        sb_roster_g3 = sb_roster_g3.filter(
+                            pl.col("ts_code").is_in(subset_g3)
+                        )
+                    sb_roster_g3 = sb_roster_g3.unique(subset=["ts_code"], keep="last")
+                    open_dates_g3_df = pl.DataFrame(
+                        {"trade_date": exp_open_dates_g3},
+                        schema={"trade_date": pl.Date},
+                    )
+                    # P0-02 & P0-03：独立依据官方开市日与证券名录生成合法 PRE_LISTING / POST_DELISTING 占位键集合，
+                    # 彻底拦截名录外幽灵代码或非法日期伪装成占位行混过门禁 3
+                    exp_placeholder_df = (
+                        sb_roster_g3.join(open_dates_g3_df, how="cross")
+                        .with_columns(
+                            pl.when(
+                                pl.col("list_date").is_not_null()
+                                & (pl.col("trade_date") < pl.col("list_date"))
+                            )
+                            .then(pl.lit("PRE_LISTING", dtype=pl.String))
+                            .when(
+                                pl.col("delist_date").is_not_null()
+                                & (pl.col("trade_date") >= pl.col("delist_date"))
+                            )
+                            .then(pl.lit("POST_DELISTING", dtype=pl.String))
+                            .otherwise(pl.lit(None, dtype=pl.String))
+                            .alias("exp_placeholder_state")
+                        )
+                        .filter(pl.col("exp_placeholder_state").is_not_null())
+                        .select(["trade_date", "ts_code", "exp_placeholder_state"])
+                        .join(
+                            exp_sec_day_df.select(["trade_date", "ts_code"]),
+                            on=["trade_date", "ts_code"],
+                            how="anti",
+                        )
+                    )
+
                     leased.cursor.register(
                         "_g3_exp_sec_days", exp_sec_day_df.to_arrow()
                     )
+                    leased.cursor.register(
+                        "_g3_exp_placeholders", exp_placeholder_df.to_arrow()
+                    )
                     try:
-                        # Step 3.2：逐表独立双向键集差集（杜绝多表共同漏股或幽灵键混过！）
+                        # Step 3.2：逐表独立双向键集差集 + 占位行独立名录日期核验（杜绝共同漏股或伪装占位幽灵键！）
                         pf_missing_exp = int(
                             leased.cursor.execute(
                                 f"""
@@ -1193,7 +1252,7 @@ def _run_post_init_quality_gate(
                                            TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
                                     FROM {pf_src}
                                     WHERE trade_date BETWEEN ? AND ?
-                                      AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
+                                      AND COALESCE(CAST(bar_state AS VARCHAR), '') NOT IN ('PRE_LISTING', 'POST_DELISTING')
                                 )
                                 """,
                                 [start_date, end_date],
@@ -1208,10 +1267,31 @@ def _run_post_init_quality_gate(
                                            TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
                                     FROM {pf_src}
                                     WHERE trade_date BETWEEN ? AND ?
-                                      AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
+                                      AND COALESCE(CAST(bar_state AS VARCHAR), '') NOT IN ('PRE_LISTING', 'POST_DELISTING')
                                     EXCEPT
                                     SELECT trade_date, ts_code FROM _g3_exp_sec_days
                                 )
+                                """,
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        pf_invalid_placeholder = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*)
+                                FROM (
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                                           CAST(bar_state AS VARCHAR) AS bar_state
+                                    FROM {pf_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                      AND CAST(bar_state AS VARCHAR) IN ('PRE_LISTING', 'POST_DELISTING')
+                                ) p
+                                LEFT JOIN _g3_exp_placeholders ph
+                                  ON p.trade_date = ph.trade_date AND p.ts_code = ph.ts_code
+                                WHERE ph.ts_code IS NULL
+                                   OR p.bar_state <> ph.exp_placeholder_state
                                 """,
                                 [start_date, end_date],
                             ).fetchone()[0]
@@ -1227,6 +1307,7 @@ def _run_post_init_quality_gate(
                                            TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
                                     FROM {cs_src}
                                     WHERE trade_date BETWEEN ? AND ?
+                                      AND COALESCE(CAST(bar_state AS VARCHAR), '') NOT IN ('PRE_LISTING', 'POST_DELISTING')
                                 )
                                 """,
                                 [start_date, end_date],
@@ -1241,9 +1322,31 @@ def _run_post_init_quality_gate(
                                            TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
                                     FROM {cs_src}
                                     WHERE trade_date BETWEEN ? AND ?
+                                      AND COALESCE(CAST(bar_state AS VARCHAR), '') NOT IN ('PRE_LISTING', 'POST_DELISTING')
                                     EXCEPT
                                     SELECT trade_date, ts_code FROM _g3_exp_sec_days
                                 )
+                                """,
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        cs_invalid_placeholder = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*)
+                                FROM (
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                                           CAST(bar_state AS VARCHAR) AS bar_state
+                                    FROM {cs_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                      AND CAST(bar_state AS VARCHAR) IN ('PRE_LISTING', 'POST_DELISTING')
+                                ) c
+                                LEFT JOIN _g3_exp_placeholders ph
+                                  ON c.trade_date = ph.trade_date AND c.ts_code = ph.ts_code
+                                WHERE ph.ts_code IS NULL
+                                   OR c.bar_state <> ph.exp_placeholder_state
                                 """,
                                 [start_date, end_date],
                             ).fetchone()[0]
@@ -1274,8 +1377,27 @@ def _run_post_init_quality_gate(
                                     FROM {lds_src}
                                     WHERE trade_date BETWEEN ? AND ?
                                     EXCEPT
-                                    SELECT trade_date, ts_code FROM _g3_exp_sec_days
+                                    (
+                                        SELECT trade_date, ts_code FROM _g3_exp_sec_days
+                                        UNION
+                                        SELECT trade_date, ts_code FROM _g3_exp_placeholders
+                                    )
                                 )
+                                """,
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        lds_invalid_placeholder = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*)
+                                FROM {lds_src} l
+                                JOIN _g3_exp_placeholders ph
+                                  ON CAST(l.trade_date AS DATE) = ph.trade_date
+                                 AND TRIM(CAST(l.ts_code AS VARCHAR)) = ph.ts_code
+                                WHERE l.trade_date BETWEEN ? AND ?
+                                  AND CAST(l.limit_regime_status AS VARCHAR) = 'ASSESSABLE'
                                 """,
                                 [start_date, end_date],
                             ).fetchone()[0]
@@ -1685,10 +1807,13 @@ def _run_post_init_quality_gate(
                         g3_diff_count = (
                             pf_missing_exp
                             + pf_extra_exp
+                            + pf_invalid_placeholder
                             + cs_missing_exp
                             + cs_extra_exp
+                            + cs_invalid_placeholder
                             + lds_missing_exp
                             + lds_extra_exp
+                            + lds_invalid_placeholder
                             + raw_traded_state_bad
                             + sm_missing_keys
                             + sm_extra_keys
@@ -1698,10 +1823,13 @@ def _run_post_init_quality_gate(
                             "expected_open_sessions": len(exp_open_dates_g3),
                             "pf_missing": pf_missing_exp,
                             "pf_extra": pf_extra_exp,
+                            "pf_invalid_placeholder": pf_invalid_placeholder,
                             "cs_missing": cs_missing_exp,
                             "cs_extra": cs_extra_exp,
+                            "cs_invalid_placeholder": cs_invalid_placeholder,
                             "lds_missing": lds_missing_exp,
                             "lds_extra": lds_extra_exp,
+                            "lds_invalid_placeholder": lds_invalid_placeholder,
                             "raw_traded_state_bad": raw_traded_state_bad,
                             "sm_missing_keys": sm_missing_keys,
                             "sm_extra_keys": sm_extra_keys,
@@ -1709,9 +1837,12 @@ def _run_post_init_quality_gate(
                         }
                         if g3_diff_count > 0:
                             gate_failures.append(
-                                f"[G3] 独立应有键集双向差集非空（pf_miss={pf_missing_exp}, pf_extra={pf_extra_exp}, "
+                                f"[G3] 独立应有键集双向差集或占位行核验非空（pf_miss={pf_missing_exp}, pf_extra={pf_extra_exp}, "
+                                f"pf_bad_placeholder={pf_invalid_placeholder}, "
                                 f"cs_miss={cs_missing_exp}, cs_extra={cs_extra_exp}, "
+                                f"cs_bad_placeholder={cs_invalid_placeholder}, "
                                 f"lds_miss={lds_missing_exp}, lds_extra={lds_extra_exp}, "
+                                f"lds_bad_placeholder={lds_invalid_placeholder}, "
                                 f"raw_traded_bad={raw_traded_state_bad}, "
                                 f"sm_miss={sm_missing_keys}, sm_extra={sm_extra_keys}）"
                             )
@@ -1798,6 +1929,8 @@ def _run_post_init_quality_gate(
                     finally:
                         with suppress(Exception):
                             leased.cursor.unregister("_g3_exp_sec_days")
+                        with suppress(Exception):
+                            leased.cursor.unregister("_g3_exp_placeholders")
 
             # 门禁 4：未成熟指标精确诚实态（短窗严禁伪造 MA250 / 5年估值分位 / RRG第74日前）
             if distinct_days > 0 and distinct_days < 250:

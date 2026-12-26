@@ -87,15 +87,88 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         disp_name_sql = pit_display_name_sql(
             "sb.ts_code", "sb.name", is_latest_date=is_latest_d
         )
+        has_nc_table = leased.has_table("dims/namechange")
         has_alias = leased.has_table("dims/security_alias_map")
+        q_upper = q.upper()
+        like_pat = f"%{q_upper}%"
+
+        # P1-03：历史曾用名命中须同时受有效起日（start_date <= eff_date）与公告可见日（ann_date <= eff_date）约束，
+        # 优先复用 dims/namechange 的 PIT 证据，杜绝未到公告日的新名经 security_alias_map 提前泄露。
+        nc_hist_cte = ""
+        nc_hist_join = ""
+        nc_hist_cond = ""
+        nc_hist_params: list[Any] = []
+        if has_nc_table:
+            nc_src_hist = leased.read_parquet_sql("dims/namechange")
+            nc_hist_cte = f""",
+            nc_hist AS (
+                SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
+                FROM {nc_src_hist}
+                WHERE (? IS NULL OR start_date IS NULL OR start_date <= ?)
+                  AND (? IS NULL OR ann_date IS NULL OR ann_date <= ?)
+                  AND COALESCE(TRIM(CAST(name AS VARCHAR)), '') <> ''
+                  AND UPPER(CAST(name AS VARCHAR)) LIKE ?
+            )"""
+            nc_hist_join = (
+                "LEFT JOIN nc_hist ON CAST(sb.ts_code AS VARCHAR) = nc_hist.ts_code"
+            )
+            nc_hist_cond = "OR nc_hist.ts_code IS NOT NULL"
+            nc_hist_params = [eff_date, eff_date, eff_date, eff_date, like_pat]
+
         alias_cte = ""
         alias_join = ""
         alias_match_cond = ""
         alias_params: list[Any] = []
         if has_alias:
             alias_src = leased.read_parquet_sql("dims/security_alias_map")
-            # P1-03：严禁拿 PRIMARY_IDENTITY 的终态 alias_name 绕过历史 PIT 简称解析；
-            # 仅允许匹配已生效代码别名，以及 relation_kind='HISTORICAL_NAME' 且 effective_start<=eff_date 的历史曾用名
+            alias_cols = {
+                str(c[0])
+                for c in leased.cursor.execute(
+                    f"DESCRIBE SELECT * FROM {alias_src}"
+                ).fetchall()
+            }
+            has_alias_ann = "ann_date" in alias_cols
+            # 始终保留已生效代码别名（如 BSE_920_CODE / DELISTED_LEGACY_CODE / PRIMARY_IDENTITY）；
+            # HISTORICAL_NAME 在存在 dims/namechange 时已由 nc_hist 权威覆盖，此处仅对不在 dims/namechange 中
+            # 且具备公告日证据（ann_date <= eff_date）的静态/独立曾用名兜底放行。
+            if has_nc_table:
+                if has_alias_ann:
+                    nc_src_excl = leased.read_parquet_sql("dims/namechange")
+                    hist_name_branch = f"""
+                      OR (
+                          CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
+                          AND (? IS NULL OR ann_date IS NULL OR ann_date <= ?)
+                          AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
+                          AND UPPER(CAST(alias_name AS VARCHAR)) LIKE ?
+                          AND CAST(ts_code AS VARCHAR) NOT IN (
+                              SELECT DISTINCT CAST(ts_code AS VARCHAR) FROM {nc_src_excl}
+                          )
+                      )"""
+                    hist_name_params: list[Any] = [eff_date, eff_date, like_pat]
+                else:
+                    hist_name_branch = ""
+                    hist_name_params = []
+            elif has_alias_ann:
+                hist_name_branch = """
+                      OR (
+                          CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
+                          AND (? IS NULL OR ann_date IS NULL OR ann_date <= ?)
+                          AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
+                          AND UPPER(CAST(alias_name AS VARCHAR)) LIKE ?
+                      )"""
+                hist_name_params = [eff_date, eff_date, like_pat]
+            elif is_latest_d:
+                hist_name_branch = """
+                      OR (
+                          CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
+                          AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
+                          AND UPPER(CAST(alias_name AS VARCHAR)) LIKE ?
+                      )"""
+                hist_name_params = [like_pat]
+            else:
+                hist_name_branch = ""
+                hist_name_params = []
+
             alias_cte = f""",
             al AS (
                 SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
@@ -104,13 +177,8 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                   AND (
                       (
                           (? IS NULL OR effective_end IS NULL OR effective_end >= ?)
-                          AND UPPER(alias_code) LIKE ?
-                      )
-                      OR (
-                          CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
-                          AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
-                          AND UPPER(CAST(alias_name AS VARCHAR)) LIKE ?
-                      )
+                          AND UPPER(CAST(alias_code AS VARCHAR)) LIKE ?
+                      ){hist_name_branch}
                   )
             )"""
             alias_join = "LEFT JOIN al ON CAST(sb.ts_code AS VARCHAR) = al.ts_code"
@@ -120,12 +188,10 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 eff_date,
                 eff_date,
                 eff_date,
-                f"%{q.upper()}%",
-                f"%{q.upper()}%",
+                like_pat,
+                *hist_name_params,
             ]
 
-        q_upper = q.upper()
-        like_pat = f"%{q_upper}%"
         sql = f"""
             WITH sb AS (
                 SELECT ts_code, symbol, name, market, exchange, list_status, is_bj, list_date
@@ -136,7 +202,7 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 SELECT ts_code, bar_state, is_research_universe, is_st, raw_close, pct_chg, exclusion_reason
                 FROM {cs_src}
                 WHERE trade_date = ?
-            ){alias_cte}
+            ){nc_hist_cte}{alias_cte}
             SELECT
                 sb.ts_code,
                 sb.symbol,
@@ -162,12 +228,14 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             FROM sb
             LEFT JOIN nc ON CAST(sb.ts_code AS VARCHAR) = CAST(nc.ts_code AS VARCHAR)
             LEFT JOIN cs ON sb.ts_code = cs.ts_code
+            {nc_hist_join}
             {alias_join}
             WHERE (? IS NULL OR sb.list_date IS NULL OR sb.list_date <= ?)
               AND (
                   UPPER(sb.ts_code) LIKE ?
                   OR UPPER(sb.symbol) LIKE ?
                   OR UPPER({disp_name_sql}) LIKE ?
+                  {nc_hist_cond}
                   {alias_match_cond}
               )
             ORDER BY match_rank ASC, sb.ts_code ASC
@@ -179,6 +247,7 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             [
                 *nc_params,
                 eff_date,
+                *nc_hist_params,
                 *alias_params,
                 q_upper,
                 q_upper,

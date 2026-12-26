@@ -949,6 +949,233 @@ def _parse_year_partition_num(part_path: Path) -> int | None:
     return None
 
 
+def _collect_yearly_parquet_map(root_dir: Path, max_year: int) -> dict[int, Path]:
+    out: dict[int, Path] = {}
+    if not root_dir.is_dir():
+        return out
+    for p in sorted(root_dir.glob("year=*/part.parquet")):
+        yv = _parse_year_partition_num(p)
+        if yv is not None and yv <= max_year:
+            out[yv] = p
+    return out
+
+
+def _load_raw_sb_bounds(raw_root: Path) -> pl.DataFrame | None:
+    sb_path = raw_root / "stock_basic.parquet"
+    if not sb_path.is_file():
+        return None
+    try:
+        sb_schema = pl.scan_parquet(sb_path).collect_schema().names()
+        if "ts_code" not in sb_schema:
+            return None
+        return (
+            pl.scan_parquet(sb_path)
+            .select(
+                [
+                    pl.col("ts_code").cast(pl.String).alias("ts_code"),
+                    (
+                        pl.col("list_date").cast(pl.Date)
+                        if "list_date" in sb_schema
+                        else pl.lit(None, dtype=pl.Date)
+                    ).alias("_sb_list_date"),
+                    (
+                        pl.col("delist_date").cast(pl.Date)
+                        if "delist_date" in sb_schema
+                        else pl.lit(None, dtype=pl.Date)
+                    ).alias("_sb_delist_date"),
+                ]
+            )
+            .unique(subset=["ts_code"], keep="last")
+            .collect()
+        )
+    except Exception:
+        return None
+
+
+def _load_raw_valid_actual_year_for_syms(
+    *,
+    daily_path: Path,
+    adj_path: Path | None,
+    has_any_raw_adj: bool,
+    sb_bounds_df: pl.DataFrame | None,
+    sym_list: list[str],
+    upper_date_exclusive: date,
+    lower_date_inclusive: date | None = None,
+) -> pl.DataFrame:
+    """从原层 raw/daily（及可选 raw/adj_factor、raw/stock_basic）按证券日去重读取合法 ACTUAL 行。"""
+    empty_st = pl.DataFrame(
+        schema={"ts_code": pl.String, "trade_date": pl.Date, "bar_state": pl.String}
+    )
+    if not sym_list:
+        return empty_st
+    if has_any_raw_adj and adj_path is None:
+        return empty_st
+
+    d_names = set(
+        pl.scan_parquet(daily_path, hive_partitioning=False).collect_schema().names()
+    )
+    if not {"ts_code", "trade_date"}.issubset(d_names):
+        return empty_st
+    has_ohlcv = {"open", "high", "low", "close", "vol"}.issubset(d_names)
+    sel_cols = ["ts_code", "trade_date"] + (
+        ["open", "high", "low", "close", "vol"] if has_ohlcv else []
+    )
+    lf_d = pl.scan_parquet(daily_path, hive_partitioning=False).select(sel_cols)
+    d_cond = (pl.col("trade_date") < upper_date_exclusive) & (
+        pl.col("ts_code").cast(pl.String).is_in(sym_list)
+    )
+    if lower_date_inclusive is not None:
+        d_cond = (pl.col("trade_date") >= lower_date_inclusive) & d_cond
+    d_df = lf_d.filter(d_cond).collect()
+    if d_df.is_empty():
+        return empty_st
+    d_df = d_df.with_columns(
+        [
+            pl.col("ts_code").cast(pl.String),
+            pl.col("trade_date").cast(pl.Date),
+        ]
+    ).unique(subset=["ts_code", "trade_date"], keep="last")
+
+    if has_ohlcv:
+        d_df = d_df.with_columns(
+            [
+                pl.col(c).cast(pl.Float64)
+                for c in ("open", "high", "low", "close", "vol")
+            ]
+        ).filter(
+            pl.col("open").is_finite()
+            & pl.col("high").is_finite()
+            & pl.col("low").is_finite()
+            & pl.col("close").is_finite()
+            & (pl.col("open") > 0.0)
+            & (pl.col("high") > 0.0)
+            & (pl.col("low") > 0.0)
+            & (pl.col("close") > 0.0)
+            & (pl.col("low") <= pl.col("high"))
+            & (pl.col("low") <= pl.col("open"))
+            & (pl.col("low") <= pl.col("close"))
+            & (pl.col("open") <= pl.col("high"))
+            & (pl.col("close") <= pl.col("high"))
+            & pl.col("vol").is_finite()
+            & (pl.col("vol") > 0.0)
+        )
+        if d_df.is_empty():
+            return empty_st
+
+    if has_any_raw_adj and adj_path is not None:
+        a_names = set(
+            pl.scan_parquet(adj_path, hive_partitioning=False).collect_schema().names()
+        )
+        if not {"ts_code", "trade_date", "adj_factor"}.issubset(a_names):
+            return empty_st
+        a_cond = (pl.col("trade_date") < upper_date_exclusive) & (
+            pl.col("ts_code").cast(pl.String).is_in(sym_list)
+        )
+        if lower_date_inclusive is not None:
+            a_cond = (pl.col("trade_date") >= lower_date_inclusive) & a_cond
+        a_df = (
+            pl.scan_parquet(adj_path, hive_partitioning=False)
+            .select(["ts_code", "trade_date", "adj_factor"])
+            .filter(a_cond)
+            .collect()
+            .with_columns(
+                [
+                    pl.col("ts_code").cast(pl.String),
+                    pl.col("trade_date").cast(pl.Date),
+                    pl.col("adj_factor").cast(pl.Float64),
+                ]
+            )
+            .filter(pl.col("adj_factor").is_finite() & (pl.col("adj_factor") > 0.0))
+            .unique(subset=["ts_code", "trade_date"], keep="last")
+        )
+        if a_df.is_empty():
+            return empty_st
+        d_df = d_df.join(a_df, on=["ts_code", "trade_date"], how="inner")
+        if has_ohlcv and not d_df.is_empty():
+            d_df = d_df.filter(
+                (pl.col("open") * pl.col("adj_factor")).is_finite()
+                & (pl.col("high") * pl.col("adj_factor")).is_finite()
+                & (pl.col("low") * pl.col("adj_factor")).is_finite()
+                & (pl.col("close") * pl.col("adj_factor")).is_finite()
+            )
+        if d_df.is_empty():
+            return empty_st
+
+    if sb_bounds_df is not None and not sb_bounds_df.is_empty():
+        d_df = d_df.join(sb_bounds_df, on="ts_code", how="left").filter(
+            (
+                pl.col("_sb_list_date").is_null()
+                | (pl.col("trade_date") >= pl.col("_sb_list_date"))
+            )
+            & (
+                pl.col("_sb_delist_date").is_null()
+                | (pl.col("trade_date") < pl.col("_sb_delist_date"))
+            )
+        )
+        if d_df.is_empty():
+            return empty_st
+
+    return d_df.select(
+        [
+            pl.col("ts_code").cast(pl.String),
+            pl.col("trade_date").cast(pl.Date),
+            pl.lit("ACTUAL", dtype=pl.String).alias("bar_state"),
+        ]
+    ).unique(subset=["ts_code", "trade_date"], keep="last")
+
+
+def _load_raw_basic_year_for_syms(
+    *,
+    basic_path: Path,
+    sym_list: list[str],
+    upper_date_exclusive: date,
+    lower_date_inclusive: date | None = None,
+) -> pl.DataFrame:
+    empty_b = pl.DataFrame(
+        schema={
+            "ts_code": pl.String,
+            "trade_date": pl.Date,
+            "pe_ttm": pl.Float64,
+            "pb": pl.Float64,
+            "dv_ttm": pl.Float64,
+        }
+    )
+    if not sym_list:
+        return empty_b
+    b_names = set(
+        pl.scan_parquet(basic_path, hive_partitioning=False).collect_schema().names()
+    )
+    if not {"ts_code", "trade_date"}.issubset(b_names):
+        return empty_b
+    sel_cols = [
+        c for c in ("ts_code", "trade_date", "pe_ttm", "pb", "dv_ttm") if c in b_names
+    ]
+    b_cond = (pl.col("trade_date") < upper_date_exclusive) & (
+        pl.col("ts_code").cast(pl.String).is_in(sym_list)
+    )
+    if lower_date_inclusive is not None:
+        b_cond = (pl.col("trade_date") >= lower_date_inclusive) & b_cond
+    b_df = (
+        pl.scan_parquet(basic_path, hive_partitioning=False)
+        .select(sel_cols)
+        .filter(b_cond)
+        .collect()
+    )
+    if b_df.is_empty():
+        return empty_b
+    exprs = [
+        pl.col("ts_code").cast(pl.String),
+        pl.col("trade_date").cast(pl.Date),
+    ]
+    for c in ("pe_ttm", "pb", "dv_ttm"):
+        exprs.append(
+            pl.col(c).cast(pl.Float64)
+            if c in b_df.columns
+            else pl.lit(None, dtype=pl.Float64).alias(c)
+        )
+    return b_df.select(exprs).unique(subset=["ts_code", "trade_date"], keep="last")
+
+
 def patch_incremental_val5y_columns(
     *,
     full_cs_win: pl.DataFrame,
@@ -962,15 +1189,16 @@ def patch_incremental_val5y_columns(
     compute_end_date: date,
     read_raw_yearly_fn: Any,
 ) -> pl.DataFrame:
-    """常规日更 5 年估值分位增量回填（R2-P1-2 / P0-06 消除固定自然日硬截断）。
+    """常规日更 5 年估值分位增量回填（R2-P1-2 / P0-06 消除固定自然日硬截断 + 原层补齐）。
 
     - 常规单日向前推进（无历史日改写且父快照含 daily_cross_section）：
-      按年倒序流式扫描全部可用历史年分区（warmup_start=None），逐股读满前 1,249 根 ACTUAL
-      或读至已存历史起点，彻底消除长停牌股被 2,300 自然日下界截断；
+      按年倒序流式扫描父快照全部可用历史年分区（warmup_start=None）；若部分股票在父快照中
+      仍不足前 1,249 根 ACTUAL，仅对这些受影响股票向合法原层（raw/daily + raw/adj_factor +
+      raw/daily_basic）按证券日去重补读，直至读足 1,249 根或抵达原层历史起点；
     - 涉及历史补缺日、跨年多日追赶或回退路径：
       val5y_warmup_start 仅用于首批扫描窗口；对在 earliest_dirty 之前仍未满 1,249 根 ACTUAL
-      的长停牌股，逐年向更早历史分区继续补读 price_features_by_sym（或 raw/daily）与
-      raw/daily_basic，再送入统一 BIT 核 compute_valuation_pct5y_df。
+      的受影响股票（含同年内父快照未覆盖的早期原层日期与长停牌跨年历史），逐年向合法原层与
+      父快照补读并按证券日去重，再送入统一 BIT 核 compute_valuation_pct5y_df。
     """
     if full_cs_win.is_empty() or not dirty_dates_list:
         return full_cs_win
@@ -988,6 +1216,18 @@ def patch_incremental_val5y_columns(
         and prev_cs_root.is_dir()
     )
 
+    raw_daily_by_year = _collect_yearly_parquet_map(
+        raw_root / "daily", earliest_dirty.year
+    )
+    raw_adj_by_year = _collect_yearly_parquet_map(
+        raw_root / "adj_factor", earliest_dirty.year
+    )
+    has_any_raw_adj = bool(raw_adj_by_year)
+    raw_basic_by_year = _collect_yearly_parquet_map(
+        raw_root / "daily_basic", compute_end_date.year
+    )
+    sb_bounds_df: pl.DataFrame | None = None
+
     val_out: pl.DataFrame | None = None
     if use_single_day_fast and prev_cs_root is not None:
         t_single = earliest_dirty
@@ -999,13 +1239,192 @@ def patch_incremental_val5y_columns(
                 p_cs_files.append(p)
         if p_cs_files:
             cur_day_raw = full_cs_win.filter(pl.col("trade_date") == t_single)
-            stream_v5 = compute_valuation_pct5y_single_date_streaming(
-                cur_day_df=cur_day_raw,
-                year_parquet_files_desc=list(reversed(p_cs_files)),
-                target_date=t_single,
-                warmup_start=None,
+            stream_v5, unfinished_fast_syms = (
+                compute_valuation_pct5y_single_date_streaming(
+                    cur_day_df=cur_day_raw,
+                    year_parquet_files_desc=list(reversed(p_cs_files)),
+                    target_date=t_single,
+                    warmup_start=None,
+                    return_unfinished_syms=True,
+                )
             )
             if stream_v5 is not None:
+                # P0-06：父快照覆盖不足 1,249 根前序 ACTUAL 时，仅对受影响股票向合法原层补读并按证券日去重
+                if unfinished_fast_syms and raw_daily_by_year:
+                    if sb_bounds_df is None:
+                        sb_bounds_df = _load_raw_sb_bounds(raw_root)
+                    v5_cols = [
+                        "ts_code",
+                        "trade_date",
+                        "bar_state",
+                        "pe_ttm",
+                        "pb",
+                        "dv_ttm",
+                    ]
+                    parent_u_parts: list[pl.DataFrame] = []
+                    for p_cs in p_cs_files:
+                        p_part = (
+                            pl.scan_parquet(p_cs, hive_partitioning=False)
+                            .select(v5_cols)
+                            .filter(
+                                (pl.col("trade_date") < t_single)
+                                & pl.col("ts_code")
+                                .cast(pl.String)
+                                .is_in(unfinished_fast_syms)
+                            )
+                            .collect()
+                        )
+                        if not p_part.is_empty():
+                            parent_u_parts.append(
+                                p_part.with_columns(
+                                    [
+                                        pl.col("ts_code").cast(pl.String),
+                                        pl.col("trade_date").cast(pl.Date),
+                                        pl.col("bar_state").cast(pl.String),
+                                        pl.col("pe_ttm").cast(pl.Float64),
+                                        pl.col("pb").cast(pl.Float64),
+                                        pl.col("dv_ttm").cast(pl.Float64),
+                                    ]
+                                )
+                            )
+                    parent_u_df = (
+                        pl.concat(parent_u_parts, how="vertical_relaxed").unique(
+                            subset=["ts_code", "trade_date"], keep="last"
+                        )
+                        if parent_u_parts
+                        else pl.DataFrame(
+                            schema={
+                                "ts_code": pl.String,
+                                "trade_date": pl.Date,
+                                "bar_state": pl.String,
+                                "pe_ttm": pl.Float64,
+                                "pb": pl.Float64,
+                                "dv_ttm": pl.Float64,
+                            }
+                        )
+                    )
+                    parent_u_keys = parent_u_df.select(["ts_code", "trade_date"])
+                    p_cnt_map: dict[str, int] = {
+                        str(r[0]): int(r[1])
+                        for r in parent_u_df.filter(pl.col("bar_state") == "ACTUAL")
+                        .group_by("ts_code")
+                        .agg(pl.len().alias("_c"))
+                        .iter_rows()
+                    }
+                    still_need_u: set[str] = {
+                        s
+                        for s in unfinished_fast_syms
+                        if p_cnt_map.get(s, 0) < need_prior_actual
+                    }
+                    raw_extra_u_parts: list[pl.DataFrame] = []
+                    for yv in sorted(raw_daily_by_year, reverse=True):
+                        if not still_need_u:
+                            break
+                        s_batch = sorted(still_need_u)
+                        st_raw = _load_raw_valid_actual_year_for_syms(
+                            daily_path=raw_daily_by_year[yv],
+                            adj_path=raw_adj_by_year.get(yv),
+                            has_any_raw_adj=has_any_raw_adj,
+                            sb_bounds_df=sb_bounds_df,
+                            sym_list=s_batch,
+                            upper_date_exclusive=t_single,
+                        )
+                        if st_raw.is_empty():
+                            continue
+                        if not parent_u_keys.is_empty():
+                            st_new = st_raw.join(
+                                parent_u_keys,
+                                on=["ts_code", "trade_date"],
+                                how="anti",
+                            )
+                        else:
+                            st_new = st_raw
+                        if st_new.is_empty():
+                            continue
+                        if yv in raw_basic_by_year:
+                            b_raw = _load_raw_basic_year_for_syms(
+                                basic_path=raw_basic_by_year[yv],
+                                sym_list=s_batch,
+                                upper_date_exclusive=t_single,
+                            )
+                            st_new = st_new.join(
+                                b_raw, on=["ts_code", "trade_date"], how="left"
+                            )
+                        else:
+                            st_new = st_new.with_columns(
+                                [
+                                    pl.lit(None, dtype=pl.Float64).alias("pe_ttm"),
+                                    pl.lit(None, dtype=pl.Float64).alias("pb"),
+                                    pl.lit(None, dtype=pl.Float64).alias("dv_ttm"),
+                                ]
+                            )
+                        raw_extra_u_parts.append(st_new.select(v5_cols))
+                        for s_k, add_c in (
+                            st_new.group_by("ts_code")
+                            .agg(pl.len().alias("_c"))
+                            .iter_rows()
+                        ):
+                            sk = str(s_k)
+                            p_cnt_map[sk] = p_cnt_map.get(sk, 0) + int(add_c)
+                            if p_cnt_map[sk] >= need_prior_actual:
+                                still_need_u.discard(sk)
+
+                    if raw_extra_u_parts:
+                        cur_u_df = (
+                            cur_day_raw.select(v5_cols)
+                            .with_columns(
+                                [
+                                    pl.col("ts_code").cast(pl.String),
+                                    pl.col("trade_date").cast(pl.Date),
+                                    pl.col("bar_state").cast(pl.String),
+                                    pl.col("pe_ttm").cast(pl.Float64),
+                                    pl.col("pb").cast(pl.Float64),
+                                    pl.col("dv_ttm").cast(pl.Float64),
+                                ]
+                            )
+                            .filter(pl.col("ts_code").is_in(unfinished_fast_syms))
+                        )
+                        panel_u = pl.concat(
+                            [*raw_extra_u_parts, parent_u_df, cur_u_df],
+                            how="vertical_relaxed",
+                        ).unique(subset=["ts_code", "trade_date"], keep="last")
+                        recomp_u = (
+                            compute_valuation_pct5y_df(panel_u, target_dates=[t_single])
+                            .filter(pl.col("trade_date") == t_single)
+                            .select(
+                                [
+                                    pl.col("ts_code").cast(pl.String),
+                                    pl.col("trade_date").cast(pl.Date),
+                                    pl.col("pe_ttm_pct5y").alias("_u_pe"),
+                                    pl.col("pb_pct5y").alias("_u_pb"),
+                                    pl.col("dv_ttm_pct5y").alias("_u_dv"),
+                                    pl.lit(True).alias("_u_hit"),
+                                ]
+                            )
+                        )
+                        stream_v5 = (
+                            stream_v5.join(
+                                recomp_u, on=["ts_code", "trade_date"], how="left"
+                            )
+                            .with_columns(
+                                [
+                                    pl.when(pl.col("_u_hit").fill_null(False))
+                                    .then(pl.col("_u_pe"))
+                                    .otherwise(pl.col("pe_ttm_pct5y"))
+                                    .alias("pe_ttm_pct5y"),
+                                    pl.when(pl.col("_u_hit").fill_null(False))
+                                    .then(pl.col("_u_pb"))
+                                    .otherwise(pl.col("pb_pct5y"))
+                                    .alias("pb_pct5y"),
+                                    pl.when(pl.col("_u_hit").fill_null(False))
+                                    .then(pl.col("_u_dv"))
+                                    .otherwise(pl.col("dv_ttm_pct5y"))
+                                    .alias("dv_ttm_pct5y"),
+                                ]
+                            )
+                            .drop(["_u_pe", "_u_pb", "_u_dv", "_u_hit"])
+                        )
+
                 val_out = stream_v5.select(
                     [
                         "ts_code",
@@ -1017,6 +1436,8 @@ def patch_incremental_val5y_columns(
                 )
 
     if val_out is None:
+        if sb_bounds_df is None:
+            sb_bounds_df = _load_raw_sb_bounds(raw_root)
         target_syms = (
             full_cs_win.filter(pl.col("trade_date").is_in(dirty_dates_list))["ts_code"]
             .cast(pl.String)
@@ -1038,38 +1459,19 @@ def patch_incremental_val5y_columns(
             if prev_snap_dir is not None
             else None
         )
-        pf_files_by_year: dict[int, Path] = {}
-        if prev_pf_root is not None and prev_pf_root.is_dir():
-            for p_f in sorted(prev_pf_root.glob("year=*/part.parquet")):
-                yv = _parse_year_partition_num(p_f)
-                if yv is not None and yv <= earliest_dirty.year:
-                    pf_files_by_year[yv] = p_f
-
-        raw_daily_root = raw_root / "daily"
-        raw_daily_by_year: dict[int, Path] = {}
-        if raw_daily_root.is_dir():
-            for p_d in sorted(raw_daily_root.glob("year=*/part.parquet")):
-                yv = _parse_year_partition_num(p_d)
-                if yv is not None and yv <= earliest_dirty.year:
-                    raw_daily_by_year[yv] = p_d
-
-        raw_basic_root = raw_root / "daily_basic"
-        raw_basic_by_year: dict[int, Path] = {}
-        if raw_basic_root.is_dir():
-            for p_b in sorted(raw_basic_root.glob("year=*/part.parquet")):
-                yv = _parse_year_partition_num(p_b)
-                if yv is not None and yv <= compute_end_date.year:
-                    raw_basic_by_year[yv] = p_b
+        pf_files_by_year = (
+            _collect_yearly_parquet_map(prev_pf_root, earliest_dirty.year)
+            if prev_pf_root is not None
+            else {}
+        )
 
         # 1) 首批扫描：[val5y_warmup_start, earliest_dirty) 的历史 bar_state + [val5y_warmup_start, compute_end_date] 的 daily_basic
         prev_states_parts: list[pl.DataFrame] = []
-        scanned_state_years: set[int] = set()
         for yv in sorted(
             y
             for y in pf_files_by_year
             if val5y_warmup_start.year <= y <= earliest_dirty.year
         ):
-            scanned_state_years.add(yv)
             part_st = (
                 pl.scan_parquet(pf_files_by_year[yv], hive_partitioning=False)
                 .select(["ts_code", "trade_date", "bar_state"])
@@ -1082,29 +1484,21 @@ def patch_incremental_val5y_columns(
             if not part_st.is_empty():
                 prev_states_parts.append(part_st)
 
-        # 父快照缺早期分片时，从 raw/daily 补回 ACTUAL 状态（仅填补 pf_files_by_year 中未覆盖的年份）
+        # 父快照缺整年分片时，先从合法原层 raw/daily 补回 ACTUAL 状态
         for yv in sorted(
             y
             for y in raw_daily_by_year
             if val5y_warmup_start.year <= y <= earliest_dirty.year
             and y not in pf_files_by_year
         ):
-            scanned_state_years.add(yv)
-            part_d = (
-                pl.scan_parquet(raw_daily_by_year[yv], hive_partitioning=False)
-                .select(["ts_code", "trade_date"])
-                .filter(
-                    (pl.col("trade_date") >= val5y_warmup_start)
-                    & (pl.col("trade_date") < earliest_dirty)
-                )
-                .with_columns(
-                    [
-                        pl.col("ts_code").cast(pl.String),
-                        pl.col("trade_date").cast(pl.Date),
-                        pl.lit("ACTUAL", dtype=pl.String).alias("bar_state"),
-                    ]
-                )
-                .collect()
+            part_d = _load_raw_valid_actual_year_for_syms(
+                daily_path=raw_daily_by_year[yv],
+                adj_path=raw_adj_by_year.get(yv),
+                has_any_raw_adj=has_any_raw_adj,
+                sb_bounds_df=sb_bounds_df,
+                sym_list=target_syms,
+                upper_date_exclusive=earliest_dirty,
+                lower_date_inclusive=val5y_warmup_start,
             )
             if not part_d.is_empty():
                 prev_states_parts.append(part_d)
@@ -1121,7 +1515,7 @@ def patch_incremental_val5y_columns(
             .unique(subset=["ts_code", "trade_date"], keep="last")
         )
 
-        # 2) P0-06 长停牌股定向向更早年份补满前 1,249 根 ACTUAL（或至已存历史起点）
+        # 2) P0-06 受影响股票向合法原层与更早年份补满前 1,249 根 ACTUAL（含同年内父快照未覆盖的早期原层日）
         prior_counts_df = (
             base_states.filter(
                 (pl.col("trade_date") < earliest_dirty)
@@ -1140,29 +1534,28 @@ def patch_incremental_val5y_columns(
 
         extra_state_parts: list[pl.DataFrame] = []
         extra_basic_parts: list[pl.DataFrame] = []
+        known_keys_df = base_states.select(["ts_code", "trade_date"])
         all_hist_years_desc = sorted(
             (set(pf_files_by_year) | set(raw_daily_by_year)),
             reverse=True,
         )
-        # 检查 val5y_warmup_start 当年早于 val5y_warmup_start 的前半段以及所有更早年份
-        tail_years_desc = [
-            y for y in all_hist_years_desc if y <= val5y_warmup_start.year
-        ]
-        for yv in tail_years_desc:
+        for yv in all_hist_years_desc:
             if not unfinished_syms:
                 break
             sym_list = sorted(unfinished_syms)
-            # 若 yv == val5y_warmup_start.year，仅补读 < val5y_warmup_start 的部分；更早年份读整年 (< earliest_dirty)
-            upper_d = (
-                val5y_warmup_start if yv == val5y_warmup_start.year else earliest_dirty
-            )
-            st_chunk = pl.DataFrame()
-            if yv in pf_files_by_year:
-                st_chunk = (
+            added_chunks: list[pl.DataFrame] = []
+            # a) 对 <= val5y_warmup_start.year 的父快照早年分片补读未扫描部分
+            if yv <= val5y_warmup_start.year and yv in pf_files_by_year:
+                upper_pf = (
+                    val5y_warmup_start
+                    if yv == val5y_warmup_start.year
+                    else earliest_dirty
+                )
+                pf_chunk = (
                     pl.scan_parquet(pf_files_by_year[yv], hive_partitioning=False)
                     .select(["ts_code", "trade_date", "bar_state"])
                     .filter(
-                        (pl.col("trade_date") < upper_d)
+                        (pl.col("trade_date") < upper_pf)
                         & pl.col("ts_code").cast(pl.String).is_in(sym_list)
                     )
                     .with_columns(
@@ -1174,64 +1567,66 @@ def patch_incremental_val5y_columns(
                     )
                     .collect()
                 )
-            elif yv in raw_daily_by_year:
-                st_chunk = (
-                    pl.scan_parquet(raw_daily_by_year[yv], hive_partitioning=False)
-                    .select(["ts_code", "trade_date"])
-                    .filter(
-                        (pl.col("trade_date") < upper_d)
-                        & pl.col("ts_code").cast(pl.String).is_in(sym_list)
+                if not pf_chunk.is_empty():
+                    pf_new = pf_chunk.join(
+                        known_keys_df, on=["ts_code", "trade_date"], how="anti"
                     )
-                    .with_columns(
-                        [
-                            pl.col("ts_code").cast(pl.String),
-                            pl.col("trade_date").cast(pl.Date),
-                            pl.lit("ACTUAL", dtype=pl.String).alias("bar_state"),
-                        ]
-                    )
-                    .collect()
-                )
-            if not st_chunk.is_empty():
-                extra_state_parts.append(st_chunk)
-                # 同步按未满窗证券定向补读该年对应 raw/daily_basic
-                if yv in raw_basic_by_year:
-                    b_schema = pl.scan_parquet(
-                        raw_basic_by_year[yv], hive_partitioning=False
-                    ).collect_schema()
-                    b_cols = [
-                        c
-                        for c in ("ts_code", "trade_date", "pe_ttm", "pb", "dv_ttm")
-                        if c in b_schema.names()
-                    ]
-                    if {"ts_code", "trade_date"}.issubset(set(b_cols)):
-                        b_chunk = (
-                            pl.scan_parquet(
-                                raw_basic_by_year[yv], hive_partitioning=False
-                            )
-                            .select(b_cols)
-                            .filter(
-                                (pl.col("trade_date") < upper_d)
-                                & pl.col("ts_code").cast(pl.String).is_in(sym_list)
-                            )
-                            .collect()
+                    if not pf_new.is_empty():
+                        added_chunks.append(pf_new)
+                        known_keys_df = pl.concat(
+                            [known_keys_df, pf_new.select(["ts_code", "trade_date"])],
+                            how="vertical",
                         )
-                        if not b_chunk.is_empty():
-                            extra_basic_parts.append(b_chunk)
-                # 用去重后的新状态增量更新未满窗集合（排除已存在于 cur_states 的重叠日）
-                merged_so_far = (
-                    pl.concat([base_states, *extra_state_parts], how="vertical_relaxed")
-                    .filter(
-                        (pl.col("trade_date") < earliest_dirty)
-                        & (pl.col("bar_state") == "ACTUAL")
-                        & pl.col("ts_code").is_in(sym_list)
-                    )
-                    .unique(subset=["ts_code", "trade_date"], keep="last")
-                    .group_by("ts_code")
-                    .agg(pl.len().alias("_cnt"))
+
+            # b) 对全部存在原层 raw/daily 的年份（含与父快照同年但父快照未覆盖的早期日），补读合法原层 ACTUAL
+            if yv in raw_daily_by_year:
+                raw_chunk = _load_raw_valid_actual_year_for_syms(
+                    daily_path=raw_daily_by_year[yv],
+                    adj_path=raw_adj_by_year.get(yv),
+                    has_any_raw_adj=has_any_raw_adj,
+                    sb_bounds_df=sb_bounds_df,
+                    sym_list=sym_list,
+                    upper_date_exclusive=earliest_dirty,
                 )
-                for s_k, c_v in merged_so_far.iter_rows():
-                    if int(c_v) >= need_prior_actual:
-                        unfinished_syms.discard(str(s_k))
+                if not raw_chunk.is_empty():
+                    raw_new = raw_chunk.join(
+                        known_keys_df, on=["ts_code", "trade_date"], how="anti"
+                    )
+                    if not raw_new.is_empty():
+                        added_chunks.append(raw_new)
+                        known_keys_df = pl.concat(
+                            [known_keys_df, raw_new.select(["ts_code", "trade_date"])],
+                            how="vertical",
+                        )
+
+            if added_chunks:
+                st_chunk = pl.concat(added_chunks, how="vertical_relaxed")
+                extra_state_parts.append(st_chunk)
+                # 同步按未满窗证券定向补读该年对应 raw/daily_basic（当该年早于或跨 val5y_warmup_start）
+                if yv <= val5y_warmup_start.year and yv in raw_basic_by_year:
+                    upper_b = (
+                        val5y_warmup_start
+                        if yv == val5y_warmup_start.year
+                        else earliest_dirty
+                    )
+                    b_chunk = _load_raw_basic_year_for_syms(
+                        basic_path=raw_basic_by_year[yv],
+                        sym_list=sym_list,
+                        upper_date_exclusive=upper_b,
+                    )
+                    if not b_chunk.is_empty():
+                        extra_basic_parts.append(b_chunk)
+                # 更新未满窗集合
+                for s_k, add_c in (
+                    st_chunk.filter(pl.col("bar_state") == "ACTUAL")
+                    .group_by("ts_code")
+                    .agg(pl.len().alias("_c"))
+                    .iter_rows()
+                ):
+                    sk = str(s_k)
+                    cnt_map[sk] = cnt_map.get(sk, 0) + int(add_c)
+                    if cnt_map[sk] >= need_prior_actual:
+                        unfinished_syms.discard(sk)
 
         basic_5y = read_raw_yearly_fn(
             raw_root,

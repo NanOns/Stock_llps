@@ -424,6 +424,117 @@ def expand_backfill_propagation_dates(
     )
 
 
+def filter_published_source_keys_by_coverage(
+    candidate_keys: set[tuple[date, str, str]],
+    *,
+    catchup_payloads: dict[str, pl.DataFrame],
+    sparse_clear_ranges: dict[str, list[date]],
+    full_replace_allow_empty_tables: list[str] | set[str],
+    published_w1_dates: set[date],
+    published_m4_dates: set[date],
+    still_missing_by_date: dict[date, set[str]],
+    w4_source_to_detail_table: dict[str, str],
+) -> set[tuple[date, str, str]]:
+    """按本次实际随快照发布的表载荷与日期覆盖范围过滤可核销的逐源键（P0-01 杜绝未发先核销）。"""
+    allow_empty_set = set(full_replace_allow_empty_tables)
+    sparse_sets = {k: set(v) for k, v in sparse_clear_ranges.items()}
+    payload_keys = set(catchup_payloads)
+    has_cs = "daily_cross_section" in payload_keys
+    has_pf = "price_features_by_sym" in payload_keys
+    has_thermo = "market_thermometer" in payload_keys
+    dim_table_by_src = {
+        "sw_industry_members": "dims/sw_industry_members",
+        "sw_industry_classify": "dims/sw_industry_classify",
+        "stock_basic": "dims/stock_basic",
+        "namechange": "dims/namechange",
+        "trade_cal": "dims/trade_cal",
+        "hk_tradecal": "dims/trade_cal",
+    }
+
+    verified: set[tuple[date, str, str]] = set()
+    for td_k, wc_k, src_k in candidate_keys:
+        if src_k in still_missing_by_date.get(td_k, set()):
+            continue
+        if wc_k == "W0_PREOPEN":
+            dim_tbl = dim_table_by_src.get(src_k)
+            if dim_tbl and dim_tbl in payload_keys:
+                verified.add((td_k, wc_k, src_k))
+            continue
+        if wc_k in {"W0_EOD_VERIFY", "W1"}:
+            if src_k in {
+                "daily",
+                "adj_factor",
+                "daily_basic",
+                "stk_limit",
+                "suspend_d",
+            }:
+                if has_pf and has_cs and td_k in published_w1_dates:
+                    verified.add((td_k, wc_k, src_k))
+            elif src_k == "index_daily":
+                if td_k in published_m4_dates and bool(
+                    {"sector_daily_metrics", "market_thermometer", "dims/index_daily"}
+                    & payload_keys
+                ):
+                    verified.add((td_k, wc_k, src_k))
+            elif src_k == "tdx_gn_members":
+                if "tdx_gn_today_only" in payload_keys:
+                    verified.add((td_k, wc_k, src_k))
+            continue
+        if wc_k == "W2":
+            if src_k == "moneyflow":
+                if (
+                    has_cs
+                    and td_k in published_m4_dates
+                    and td_k
+                    in sparse_sets.get("symbol_details/moneyflow_margin", set())
+                ):
+                    verified.add((td_k, wc_k, src_k))
+            elif src_k == "moneyflow_hsgt":
+                if has_thermo and td_k in published_m4_dates:
+                    verified.add((td_k, wc_k, src_k))
+            elif src_k in {"top_list", "top_inst"}:
+                if (
+                    has_cs
+                    and td_k in published_m4_dates
+                    and td_k in sparse_sets.get("symbol_details/top_list_inst", set())
+                ):
+                    verified.add((td_k, wc_k, src_k))
+            elif src_k == "block_trade":
+                if (
+                    has_cs
+                    and td_k in published_m4_dates
+                    and td_k in sparse_sets.get("symbol_details/block_trade", set())
+                ):
+                    verified.add((td_k, wc_k, src_k))
+            continue
+        if wc_k == "W3":
+            if src_k == "margin":
+                if has_thermo and td_k in published_m4_dates:
+                    verified.add((td_k, wc_k, src_k))
+            elif src_k == "margin_detail":
+                if (
+                    has_cs
+                    and td_k in published_m4_dates
+                    and td_k
+                    in sparse_sets.get("symbol_details/moneyflow_margin", set())
+                ):
+                    verified.add((td_k, wc_k, src_k))
+            continue
+        if wc_k == "W4":
+            tbl_k = w4_source_to_detail_table.get(src_k)
+            if tbl_k is not None:
+                if tbl_k not in payload_keys:
+                    continue
+                tbl_df = catchup_payloads[tbl_k]
+                if tbl_df.is_empty() and tbl_k not in allow_empty_set:
+                    continue
+                if has_cs and td_k in published_m4_dates:
+                    verified.add((td_k, wc_k, src_k))
+            elif has_cs and td_k in published_m4_dates:
+                verified.add((td_k, wc_k, src_k))
+    return verified
+
+
 __all__ = [
     "BackfillPropagationPlan",
     "_THERMO_PROPAGATE_SOURCES",
@@ -432,5 +543,6 @@ __all__ = [
     "build_daily_catchup_plan",
     "build_expected_wave_source_pairs",
     "expand_backfill_propagation_dates",
+    "filter_published_source_keys_by_coverage",
     "load_sse_open_dates_cached",
 ]

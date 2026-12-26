@@ -1122,15 +1122,18 @@ def compute_valuation_pct5y_single_date_streaming(
     warmup_start: date | None = None,
     window_actual: int = VALUATION_WINDOW_ACTUAL,
     min_positive: int = VALUATION_MIN_POSITIVE,
-) -> pl.DataFrame | None:
+    return_unfinished_syms: bool = False,
+) -> pl.DataFrame | None | tuple[pl.DataFrame | None, list[str]]:
     """按年倒序流式累加单目标日 5 年估值中秩分位（满 window_actual 立即早停，零跨年 concat）。
 
     P0-06：warmup_start 默认 None（不设自然日硬下界），逐股倒序读满前 window_actual-1 根 ACTUAL
     或读至已存历史起点；超过首批 6 年的早年分片仅过滤尚未满窗的长停牌股。
+    当 return_unfinished_syms=True 时同步返回在所扫快照中仍不足 window_actual 根 ACTUAL 的
+    受影响股票列表，供上层仅对这些股票向合法原层定向补读。
     若检测到任一年分片日期乱序，返回 None 供调用方安全回退完整核。
     """
     if cur_day_df.is_empty():
-        return pl.DataFrame(
+        empty_df = pl.DataFrame(
             schema={
                 "ts_code": pl.String,
                 "trade_date": pl.Date,
@@ -1139,6 +1142,7 @@ def compute_valuation_pct5y_single_date_streaming(
                 "dv_ttm_pct5y": pl.Float64,
             }
         )
+        return (empty_df, []) if return_unfinished_syms else empty_df
     cur_sub = cur_day_df.select(
         [
             pl.col("ts_code").cast(pl.String),
@@ -1286,7 +1290,7 @@ def compute_valuation_pct5y_single_date_streaming(
         if yr_df.is_empty():
             continue
         if yr_df["trade_date"].null_count() > 0:
-            return None
+            return (None, []) if return_unfinished_syms else None
         td_i32 = (
             yr_df["trade_date"]
             .cast(pl.Date)
@@ -1297,7 +1301,7 @@ def compute_valuation_pct5y_single_date_streaming(
         if (td_i32.size > 1 and bool(np.any(td_i32[1:] < td_i32[:-1]))) or int(
             td_i32[-1]
         ) >= prev_chunk_min_td:
-            return None
+            return (None, []) if return_unfinished_syms else None
         prev_chunk_min_td = int(td_i32[0])
         sids_y = np.ascontiguousarray(yr_df["_sid"].to_numpy(), dtype=np.int32)
         is_act_y = np.ascontiguousarray(yr_df["_is_act"].to_numpy(), dtype=np.bool_)
@@ -1445,7 +1449,7 @@ def compute_valuation_pct5y_single_date_streaming(
         if math.isfinite(cur2[s]) and pos2[s] >= min_pos_i:
             out2[s] = (less2[s] + 0.5 * eq2[s]) / float(pos2[s])
 
-    return pl.DataFrame(
+    res_df = pl.DataFrame(
         {
             "ts_code": pl.Series(target_syms, dtype=pl.String),
             "trade_date": pl.Series([target_date] * n_syms, dtype=pl.Date),
@@ -1454,6 +1458,21 @@ def compute_valuation_pct5y_single_date_streaming(
             "dv_ttm_pct5y": pl.Series(out2, dtype=pl.Float64).fill_nan(None),
         }
     )
+    if return_unfinished_syms:
+        win_i = int(window_actual)
+        unfinished_syms = [
+            target_syms[s]
+            for s in range(n_syms)
+            if bool(is_act_c[s])
+            and (
+                math.isfinite(cur0[s])
+                or math.isfinite(cur1[s])
+                or math.isfinite(cur2[s])
+            )
+            and int(actual_seen[s]) < win_i
+        ]
+        return res_df, unfinished_syms
+    return res_df
 
 
 __all__ = [

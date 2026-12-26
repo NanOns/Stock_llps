@@ -968,6 +968,7 @@ class WaveOrchestrator:
             W2_SOURCES,
             W3_SOURCES,
             W4_ANN_SOURCES,
+            W4_STOCK_SOURCES,
             fetch_w1_index_for_date_range,
             fetch_w2_for_date,
             fetch_w3_for_date,
@@ -1222,6 +1223,9 @@ class WaveOrchestrator:
                             )
 
                     stock_basic_full = _read_raw_single(raw_root, "stock_basic.parquet")
+                    is_partial_code_subset = (
+                        norm_codes is not None and stock_basic_full.is_empty()
+                    )
                     if norm_codes is not None and not stock_basic_full.is_empty():
                         full_set = set(
                             stock_basic_full["ts_code"].cast(pl.String).to_list()
@@ -1293,6 +1297,12 @@ class WaveOrchestrator:
                     missing_by_date_wave: dict[tuple[date, str], set[str]] = {}
                     for m in list(missing_rows) + unreg_rows:
                         if str(m["wave_code"]) == "W0_PREOPEN":
+                            continue
+                        if (
+                            not run_stock_inc
+                            and str(m["wave_code"]) == "W4"
+                            and str(m["source_name"]) in W4_STOCK_SOURCES
+                        ):
                             continue
                         missing_by_date.setdefault(m["trade_date"], set()).add(
                             m["source_name"]
@@ -1989,7 +1999,13 @@ class WaveOrchestrator:
                                     except Exception:
                                         changed_w4_by_table[tbl_k] = None
 
-                            # 历史单源 W4 补缺与跨重启待发布 W4 源：仅把确实就绪（未在 still_missing 失败）且未走具体股局部合并的目标表置为 None（单表全量重投影，含合法空集撤回清旧行）
+                            # 历史单源 W4 补缺与跨重启待发布 W4 源：已就绪（未在 still_missing 失败）的跨重启待发布源
+                            # 或尚未覆盖的目标表显式置为 None（单表全量重投影，含合法空集撤回清旧行）
+                            pending_w4_sources: set[str] = {
+                                src_k
+                                for srcs in pending_publish_by_date.values()
+                                for src_k in (srcs & _W4_PROPAGATE_SOURCES)
+                            }
                             for srcs in list(missing_by_date.values()) + list(
                                 resolved_missing_by_date.values()
                             ):
@@ -1997,7 +2013,10 @@ class WaveOrchestrator:
                                     if src_k in still_missing_w4_sources:
                                         continue
                                     tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(src_k)
-                                    if tbl_k and tbl_k not in changed_w4_by_table:
+                                    if tbl_k and (
+                                        tbl_k not in changed_w4_by_table
+                                        or src_k in pending_w4_sources
+                                    ):
                                         changed_w4_by_table[tbl_k] = None
 
                             # 兼容外部自定义测试直接往 stock_inc_meta["updated_symbols"] 注入无分域信息的情况
@@ -2069,7 +2088,7 @@ class WaveOrchestrator:
                                     for k, v in dirty_m4_payloads.items()
                                     if k not in M4_FULL_HISTORY_DETAIL_TABLES
                                 }
-                                if norm_codes is not None
+                                if is_partial_code_subset
                                 else dict(dirty_m4_payloads)
                             )
                             # R2-P0-05 双保险：未触发全历史重算温度计时，严禁以任何残窗温度计覆写父快照健康历史
@@ -2554,7 +2573,9 @@ class WaveOrchestrator:
                                 daily_basic_df=basic_win_short,
                                 warmup_start=short_hist_start,
                                 include_empty_m4=False,
-                                include_empty_full_history_details=(norm_codes is None),
+                                include_empty_full_history_details=(
+                                    not is_partial_code_subset
+                                ),
                                 top_inst_tier_status=m4_top_inst_tier,
                                 source_ready_flags=m4_ready_flags or None,
                                 top_inst_missing_dates=m4_top_inst_missing or None,
@@ -2586,7 +2607,7 @@ class WaveOrchestrator:
                                     for k, v in dag_out.m4_payloads.items()
                                     if k not in M4_FULL_HISTORY_DETAIL_TABLES
                                 }
-                                if norm_codes is not None
+                                if is_partial_code_subset
                                 else dag_out.m4_payloads
                             )
                             catchup_payloads = {
@@ -2612,7 +2633,7 @@ class WaveOrchestrator:
                             if "market_thermometer" in catchup_payloads:
                                 full_replace_dims.append("market_thermometer")
 
-                        if norm_codes is None and not stock_basic_df.is_empty():
+                        if not is_partial_code_subset and not stock_basic_df.is_empty():
                             catchup_payloads["dims/stock_basic"] = stock_basic_df
                             full_replace_dims.append("dims/stock_basic")
                             alias_df = build_security_alias_map_df(
@@ -2621,7 +2642,7 @@ class WaveOrchestrator:
                             if not alias_df.is_empty():
                                 catchup_payloads["dims/security_alias_map"] = alias_df
                                 full_replace_dims.append("dims/security_alias_map")
-                        if norm_codes is None and not namechange_df.is_empty():
+                        if not is_partial_code_subset and not namechange_df.is_empty():
                             catchup_payloads["dims/namechange"] = namechange_df
                             full_replace_dims.append("dims/namechange")
                         if not sw_cls_refreshed.is_empty():
@@ -2661,8 +2682,26 @@ class WaveOrchestrator:
                                 for t in M4_FULL_HISTORY_DETAIL_TABLES
                                 if t in catchup_payloads
                             ]
-                            if norm_codes is None
+                            if not is_partial_code_subset
                             else []
+                        )
+                        from stock_a.pro_v2.scheduler.catchup_planner import (
+                            filter_published_source_keys_by_coverage,
+                        )
+
+                        published_source_keys_to_clear = (
+                            filter_published_source_keys_by_coverage(
+                                published_source_keys_to_clear,
+                                catchup_payloads=catchup_payloads,
+                                sparse_clear_ranges=sparse_clear_ranges,
+                                full_replace_allow_empty_tables=full_replace_m4_details,
+                                published_w1_dates=set(recompute_w1_dates)
+                                if "price_features_by_sym" in catchup_payloads
+                                else set(),
+                                published_m4_dates=set(dirty_dates_list),
+                                still_missing_by_date=still_missing_by_date,
+                                w4_source_to_detail_table=W4_SOURCE_TO_DETAIL_TABLE,
+                            )
                         )
                         # R3-P1-11：纯计算完毕，重新获取短时排他发布锁并复核活跃快照序号未被并发改写
                         if not lock_held:

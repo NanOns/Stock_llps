@@ -485,12 +485,15 @@ def build_security_alias_map_df(
                     "effective_start": rec["list_date"],
                     "effective_end": rec["delist_date"] or open_end_sentinel,
                     "relation_kind": kind,
+                    "ann_date": None,
                 }
             )
     if namechange_df is not None and not namechange_df.is_empty():
-        for rec in namechange_df.select(
-            ["ts_code", "name", "start_date", "end_date"]
-        ).iter_rows(named=True):
+        has_nc_ann = "ann_date" in namechange_df.columns
+        nc_sel_cols = ["ts_code", "name", "start_date", "end_date"] + (
+            ["ann_date"] if has_nc_ann else []
+        )
+        for rec in namechange_df.select(nc_sel_cols).iter_rows(named=True):
             ts_code = str(rec["ts_code"])
             rows.append(
                 {
@@ -501,10 +504,13 @@ def build_security_alias_map_df(
                     "effective_start": rec["start_date"],
                     "effective_end": rec["end_date"] or open_end_sentinel,
                     "relation_kind": "HISTORICAL_NAME",
+                    "ann_date": rec.get("ann_date") if has_nc_ann else None,
                 }
             )
     for item in static_aliases:
-        rows.append(dict(item))
+        row_item = dict(item)
+        row_item.setdefault("ann_date", None)
+        rows.append(row_item)
     if not rows:
         return create_empty_polars_df("dims/security_alias_map")
     df = pl.DataFrame(rows)
@@ -515,6 +521,7 @@ def build_security_alias_map_df(
             "alias_name",
             "effective_start",
             "relation_kind",
+            "ann_date",
         ],
         keep="last",
         maintain_order=True,

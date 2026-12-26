@@ -1839,7 +1839,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     LEFT JOIN nc ON nc.ts_code = tm.ts_code
                     WHERE {sec_mem_uni_tm_sql}
                       AND (sb.list_date IS NULL OR sb.list_date <= ?)
-                      AND (sb.delist_date IS NULL OR sb.delist_date >= ?)
+                      AND (sb.delist_date IS NULL OR sb.delist_date > ?)
                       AND (cs.ts_code IS NULL OR {sec_mem_uni_cs_sql})
                     ORDER BY
                         {_mc("composite_score").split(" AS ")[0]} DESC NULLS LAST,
@@ -1896,6 +1896,8 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     LEFT JOIN nc ON nc.ts_code = cs.ts_code
                     WHERE cs.trade_date = ?
                       AND CAST(cs.{sw_col} AS VARCHAR) = ?
+                      AND (sb.list_date IS NULL OR sb.list_date <= ?)
+                      AND (sb.delist_date IS NULL OR sb.delist_date > ?)
                       AND {sec_mem_uni_cs_sql}
                     ORDER BY
                         {_mc("composite_score").split(" AS ")[0]} DESC NULLS LAST,
@@ -1903,7 +1905,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         cs.rps20 DESC NULLS LAST,
                         cs.ts_code ASC
                     """,
-                    [*nc_p, eff_date, sector_code],
+                    [*nc_p, eff_date, sector_code, eff_date, eff_date],
                 ).fetchall()
                 members = [
                     {

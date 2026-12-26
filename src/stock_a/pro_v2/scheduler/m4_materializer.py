@@ -1402,14 +1402,26 @@ def materialize_m4_domain(
             pl.concat([kept, new_partial_df], how="vertical_relaxed"), table_name
         )
 
+    ready_by_src = ready_dates_by_source or {}
+
+    def _table_has_any_ready_source(table_name: str) -> bool:
+        srcs = W4_DETAIL_TABLE_SOURCES.get(table_name, ())
+        return any(bool(ready_map.get(s)) or bool(ready_by_src.get(s)) for s in srcs)
+
     def _table_all_sources_failed(table_name: str) -> bool:
         srcs = W4_DETAIL_TABLE_SOURCES.get(table_name, ())
-        return bool(srcs) and all(bool(failed_by_src.get(s)) for s in srcs)
+        if not srcs:
+            return False
+        if _table_has_any_ready_source(table_name):
+            return False
+        return all(bool(failed_by_src.get(s)) for s in srcs)
 
     def _table_all_sources_explicitly_unready(
         table_name: str, raw_frames: tuple[pl.DataFrame, ...]
     ) -> bool:
         if any(not df_r.is_empty() for df_r in raw_frames):
+            return False
+        if _table_has_any_ready_source(table_name):
             return False
         srcs = W4_DETAIL_TABLE_SOURCES.get(table_name, ())
         tracked = [s for s in srcs if s in ready_map]
@@ -1456,6 +1468,13 @@ def materialize_m4_domain(
         "symbol_details/fundamentals_pit",
         (income_df, balancesheet_df, cashflow_df, fina_indicator_df),
     )
+    emit_explicit_full_fin = (
+        is_incremental_snap
+        and fin_mode == "full"
+        and changed_w4_symbols_by_table is not None
+        and changed_w4_symbols_by_table.get("symbol_details/fundamentals_pit") is None
+        and "symbol_details/fundamentals_pit" in changed_w4_symbols_by_table
+    )
     if fin_parent_schema_evolved:
         fin_mode, fin_syms = "full", None
     elif is_incremental_snap and changed_w4_symbols_by_table is not None:
@@ -1479,7 +1498,12 @@ def materialize_m4_domain(
             not df.is_empty()
             for df in (inc_for_det, bs_for_det, cf_for_det, fi_for_det)
         )
-        if has_fin_raw or emit_partial_fin or fin_parent_schema_evolved:
+        if (
+            has_fin_raw
+            or emit_partial_fin
+            or fin_parent_schema_evolved
+            or emit_explicit_full_fin
+        ):
             if has_fin_raw:
                 from stock_a.pro_v2.compute.financial_pit_engine import (
                     build_fundamentals_pit_history_table,
@@ -1515,6 +1539,7 @@ def materialize_m4_domain(
                 or emit_empty_hist
                 or emit_partial_fin
                 or fin_parent_schema_evolved
+                or emit_explicit_full_fin
             ):
                 payloads["symbol_details/fundamentals_pit"] = sanitize_df(
                     fund_pit_df, "symbol_details/fundamentals_pit"
@@ -1532,6 +1557,7 @@ def materialize_m4_domain(
         if "symbol_details/dividend" in evolved_m4_tables:
             div_mode, div_syms = "full", None
         emit_partial_div = div_mode == "partial" and bool(div_syms)
+        emit_explicit_full_div = is_incremental_snap and div_mode == "full"
         div_proj = _build_dividend_projection(
             _scope_raw_for(dividend_df, div_syms), as_of_date=as_of_date
         )
@@ -1543,6 +1569,7 @@ def materialize_m4_domain(
             not div_proj.is_empty()
             or emit_empty_hist
             or emit_partial_div
+            or emit_explicit_full_div
             or "symbol_details/dividend" in evolved_m4_tables
         ):
             payloads["symbol_details/dividend"] = div_proj
@@ -1555,6 +1582,7 @@ def materialize_m4_domain(
         if "symbol_details/forecast_express" in evolved_m4_tables:
             fe_mode, fe_syms = "full", None
         emit_partial_fe = fe_mode == "partial" and bool(fe_syms)
+        emit_explicit_full_fe = is_incremental_snap and fe_mode == "full"
         fe_rows = build_forecast_express_history_panel(
             _scope_raw_for(forecast_df, fe_syms),
             _scope_raw_for(express_df, fe_syms),
@@ -1576,6 +1604,7 @@ def materialize_m4_domain(
             not fe_proj.is_empty()
             or emit_empty_hist
             or emit_partial_fe
+            or emit_explicit_full_fe
             or "symbol_details/forecast_express" in evolved_m4_tables
         ):
             payloads["symbol_details/forecast_express"] = fe_proj
@@ -1594,6 +1623,7 @@ def materialize_m4_domain(
         if tbl_mode == "skip":
             continue
         emit_partial_tbl = tbl_mode == "partial" and bool(tbl_syms)
+        emit_explicit_full_tbl = is_incremental_snap and tbl_mode == "full"
         proj = _build_simple_detail_projection(
             _scope_raw_for(raw_df_i, tbl_syms),
             table_name=tbl,
@@ -1606,6 +1636,7 @@ def materialize_m4_domain(
             not proj.is_empty()
             or emit_empty_hist
             or emit_partial_tbl
+            or emit_explicit_full_tbl
             or tbl in evolved_m4_tables
         ):
             payloads[tbl] = proj

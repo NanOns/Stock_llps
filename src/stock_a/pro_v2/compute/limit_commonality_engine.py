@@ -1987,7 +1987,7 @@ def compute_sector_limit_commonality_and_evolution(
             )
             & (
                 pl.col("_delist_date").is_null()
-                | (pl.col("trade_date") <= pl.col("_delist_date"))
+                | (pl.col("trade_date") < pl.col("_delist_date"))
             )
         )
     )

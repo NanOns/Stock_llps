@@ -644,11 +644,14 @@ class DuckDBReader:
     ) -> set[date] | None:
         """从 PG stock.wave_source_status 只读核验 (start_after_date, as_of_date] 区间内分红采集覆盖日（P1-02）。
 
-        严格独立于任何他股分红公告日；仅接受已随 <= snapshot_seq 发布（pending_publish=FALSE）
-        的 W4 dividend READY / LEGALLY_EMPTY 记录。无法连接或查询失败时 fail-closed 返回 None。
+        严格独立于任何他股分红公告日；仅接受已核销（pending_publish=FALSE）、明确绑定发布序号
+        （published_snapshot_seq IS NOT NULL）且 published_snapshot_seq <= 所读快照序号的
+        W4 dividend READY / LEGALLY_EMPTY 记录。snapshot_seq 未知或查询失败时一律 fail-closed 返回 None。
         """
-        if self._closed:
+        if self._closed or snapshot_seq is None:
             return None
+
+        target_seq = int(snapshot_seq)
 
         def _query_div_cov(pg_conn: psycopg.Connection[Any]) -> set[date]:
             with pg_conn.cursor() as cur:
@@ -661,10 +664,11 @@ class DuckDBReader:
                       AND status IN ('READY', 'LEGALLY_EMPTY')
                       AND trade_date > %s
                       AND trade_date <= %s
-                      AND COALESCE(pending_publish, FALSE) = FALSE
-                      AND (%s IS NULL OR published_snapshot_seq IS NULL OR published_snapshot_seq <= %s)
+                      AND pending_publish = FALSE
+                      AND published_snapshot_seq IS NOT NULL
+                      AND published_snapshot_seq <= %s
                     """,
-                    (start_after_date, as_of_date, snapshot_seq, snapshot_seq),
+                    (start_after_date, as_of_date, target_seq),
                 )
                 return {r[0] for r in cur.fetchall() if isinstance(r[0], date)}
 
@@ -724,7 +728,7 @@ class DuckDBReader:
         """解析动态 QFQ 锚定复权因子（严格防前视，P1-02 杜绝他股未来分红公告伪证覆盖）：
 
         1. EXACT_AS_OF：as_of_date 当日直接存在合法 adj_factor > 0（始终最高优先级）；
-        2. DELISTED_LAST_VALID：股票已退市（as_of_date > delist_date），回退至 <= delist_date 最近合法因子；
+        2. DELISTED_LAST_VALID：股票已退市（as_of_date >= delist_date），回退至 <= delist_date 最近合法因子；
         3. SUSPENDED_NO_EX_DIV_FALLBACK：当日 bar_state='SUSPENDED'、自最近合法因子日后至 as_of_date 全部 SSE 开市日
            连续为 SUSPENDED（零 DATA_MISSING 缺口）、且存在可核验的分红采集覆盖证据（覆盖全部停牌开市日，
            严禁拿 symbol_details/dividend 全表他股未来公告 MAX(ann_date) 伪证），且目标股在停牌区间内无除权除息；
@@ -748,13 +752,13 @@ class DuckDBReader:
         if exact_adj is not None and exact_adj > 0.0:
             return exact_adj, "EXACT_AS_OF"
 
-        # 情形 2：已退市股票（as_of_date > delist_date）安全回退至退市前最后有效复权因子
+        # 情形 2：已退市股票（as_of_date >= delist_date）安全回退至退市前最后有效复权因子
         sb_row = cur.execute(
             f"SELECT delist_date FROM {sb_src} WHERE ts_code = ? LIMIT 1",
             [code],
         ).fetchone()
         delist_dt = sb_row[0] if (sb_row and isinstance(sb_row[0], date)) else None
-        if delist_dt is not None and as_of_date > delist_dt:
+        if delist_dt is not None and as_of_date >= delist_dt:
             dl_row = cur.execute(
                 f"""
                 SELECT ARG_MAX(adj_factor, trade_date)
@@ -1038,10 +1042,8 @@ class DuckDBReader:
                         (SELECT list_date FROM sb_life),
                         (SELECT MIN(trade_date) FROM raw_sym WHERE bar_state NOT IN ('PRE_LISTING', 'POST_DELISTING'))
                     ) AS eff_start,
-                    LEAST(
-                        CAST(? AS DATE),
-                        COALESCE((SELECT delist_date FROM sb_life), CAST(? AS DATE))
-                    ) AS eff_end
+                    CAST(? AS DATE) AS as_of_end,
+                    (SELECT delist_date FROM sb_life) AS delist_end
             ),
             expected_days AS (
                 SELECT DISTINCT
@@ -1053,7 +1055,8 @@ class DuckDBReader:
                   AND (c.exchange IS NULL OR UPPER(c.exchange) = 'SSE')
                   AND es.eff_start IS NOT NULL
                   AND c.trade_date >= es.eff_start
-                  AND c.trade_date <= es.eff_end
+                  AND c.trade_date <= es.as_of_end
+                  AND (es.delist_end IS NULL OR c.trade_date < es.delist_end)
             ),
             joined AS (
                 SELECT
@@ -1277,7 +1280,6 @@ class DuckDBReader:
                 code,
                 as_of_date,
                 code,
-                as_of_date,
                 as_of_date,
                 scale_val,
                 scale_val,

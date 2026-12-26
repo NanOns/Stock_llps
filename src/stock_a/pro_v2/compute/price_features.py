@@ -455,7 +455,7 @@ def build_price_panel(
         pl.col("trade_date") < pl.col("list_date")
     )
     is_post = pl.col("delist_date").is_not_null() & (
-        pl.col("trade_date") > pl.col("delist_date")
+        pl.col("trade_date") >= pl.col("delist_date")
     )
 
     susp_evt_expr = (
