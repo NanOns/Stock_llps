@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -112,6 +113,7 @@ class LeasedSnapshotCursor:
 
 
 _RE_SPILL_DIR_NAME = re.compile(r"^(\d+)(?:_[0-9a-f]{8})?$")
+_LOGGER = logging.getLogger(__name__)
 
 
 class DuckDBReader:
@@ -135,6 +137,7 @@ class DuckDBReader:
         # 每实例分配独立 spill 子目录 (<pid>_<uuid8>)，防止同进程临时 Reader.close_all() 误删主 API spill 目录
         self._spill_dir = self._spill_root / f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
         self._active_leases: dict[str, SnapshotLease] = {}
+        self._pending_releases: set[str] = set()
         self._closed = False
         self._cleanup_orphan_spill_dirs()
 
@@ -183,65 +186,75 @@ class DuckDBReader:
 
     def _ensure_pg_conn(self) -> psycopg.Connection[Any]:
         """复用轻量级 PG 控制连接执行租约登记/续约/释放，消除每请求百毫秒级 TCP 握手开销。"""
-        if self._closed:
-            raise RuntimeError("DuckDBReader 已关闭，禁止重建 PG 连接")
         if self._pg_conn is not None and not self._pg_conn.closed:
             return self._pg_conn
         self._pg_conn = connect_v2(config=self.config, dsn=self.dsn, read_only=False)
         return self._pg_conn
 
-    def _run_pg_op(self, fn: Any) -> Any:
+    def _run_pg_op(self, fn: Any, *, during_close: bool = False) -> Any:
         with self._pg_lock:
+            if self._closed and not during_close:
+                raise RuntimeError("DuckDBReader 已关闭，禁止重建 PG 连接")
             for attempt in range(2):
-                conn = self._ensure_pg_conn()
+                conn = None
                 try:
+                    conn = self._ensure_pg_conn()
                     return fn(conn)
                 except psycopg.Error:
-                    with suppress(psycopg.Error):
-                        conn.close()
+                    if conn is not None:
+                        with suppress(psycopg.Error):
+                            conn.close()
                     self._pg_conn = None
                     if attempt == 1:
                         raise
                 except Exception:
                     if (
-                        not conn.closed
+                        conn is not None
+                        and not conn.closed
                         and conn.info.transaction_status != TransactionStatus.IDLE
                     ):
                         with suppress(psycopg.Error):
                             conn.rollback()
                     raise
 
+    def _release_tracked_leases(
+        self, leases: list[SnapshotLease], *, during_close: bool = False
+    ) -> None:
+        if not leases:
+            return
+
+        def _delete(conn: psycopg.Connection[Any]) -> None:
+            for lease in leases:
+                release_snapshot_lease(
+                    conn, snapshot_dir=lease.snapshot_dir, lease_token=lease.lease_token
+                )
+            conn.commit()
+            with self._lock:
+                for lease in leases:
+                    key = str(lease.lease_token)
+                    self._pending_releases.discard(key)
+                    self._active_leases.pop(key, None)
+
+        try:
+            self._run_pg_op(_delete, during_close=during_close)
+        except (psycopg.Error, RuntimeError):
+            _LOGGER.warning(
+                "快照读租约释放未确认，保留 %d 个清理句柄", len(leases), exc_info=True
+            )
+
     def close_all(self) -> None:
         """停机释放全部残留 PG 读租约、关闭唯一纯内存实例并清理本进程 <pid> spill 目录。"""
         with self._lock:
             self._closed = True
-            pending_leases = list(self._active_leases.values())
-            self._active_leases.clear()
             con = self._main_con
             self._main_con = None
 
+        # 等候正在登记的读端完成，以便本次停机能够收回其 UUID。
         with self._pg_lock:
-            if pending_leases:
-                with suppress(psycopg.Error):
-                    pg_conn = (
-                        self._pg_conn
-                        if (self._pg_conn is not None and not self._pg_conn.closed)
-                        else connect_v2(
-                            config=self.config, dsn=self.dsn, read_only=False
-                        )
-                    )
-                    try:
-                        for lease in pending_leases:
-                            release_snapshot_lease(
-                                pg_conn,
-                                snapshot_dir=lease.snapshot_dir,
-                                lease_token=lease.lease_token,
-                            )
-                        pg_conn.commit()
-                    finally:
-                        if pg_conn is not self._pg_conn:
-                            with suppress(psycopg.Error):
-                                pg_conn.close()
+            with self._lock:
+                pending_leases = list(self._active_leases.values())
+        self._release_tracked_leases(pending_leases, during_close=True)
+        with self._pg_lock:
             if self._pg_conn is not None:
                 with suppress(psycopg.Error):
                     self._pg_conn.close()
@@ -259,6 +272,9 @@ class DuckDBReader:
         """锁定当前活跃快照并向 PG 登记唯一 UUID 读租约（登记后二次复核目录可读性），派生只读游标。"""
         main_con = self._ensure_main_con()
         ttl = self.config.duckdb.lease_ttl_seconds
+        with self._lock:
+            pending = [self._active_leases[key] for key in self._pending_releases]
+        self._release_tracked_leases(pending)
 
         def _acquire_and_verify(
             pg_conn: psycopg.Connection[Any],
@@ -278,6 +294,8 @@ class DuckDBReader:
                     pg_conn.commit()
                     snap_root = self.config.snapshots_root / act.active_snapshot_dir
                     if snap_root.is_dir():
+                        with self._lock:
+                            self._active_leases[str(ls.lease_token)] = ls
                         return act, ls
                     release_snapshot_lease(
                         pg_conn,
@@ -303,8 +321,6 @@ class DuckDBReader:
         active, lease = self._run_pg_op(_acquire_and_verify)
 
         lease_key = str(lease.lease_token)
-        with self._lock:
-            self._active_leases[lease_key] = lease
 
         def _renew() -> bool:
             def _do_renew(c: psycopg.Connection[Any]) -> bool:
@@ -341,19 +357,11 @@ class DuckDBReader:
                 with suppress(duckdb.Error):
                     cur.close()
             with self._lock:
-                self._active_leases.pop(lease_key, None)
-            if not self._closed:
-                with suppress(psycopg.Error, RuntimeError):
-
-                    def _release_one(c: psycopg.Connection[Any]) -> None:
-                        release_snapshot_lease(
-                            c,
-                            snapshot_dir=lease.snapshot_dir,
-                            lease_token=lease.lease_token,
-                        )
-                        c.commit()
-
-                    self._run_pg_op(_release_one)
+                if lease_key in self._active_leases:
+                    self._pending_releases.add(lease_key)
+                closed = self._closed
+            if not closed:
+                self._release_tracked_leases([lease])
 
     def get_kline(
         self,

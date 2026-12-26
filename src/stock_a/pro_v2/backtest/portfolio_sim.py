@@ -312,7 +312,7 @@ class _Lot:
     announced_shares: int = 0
     dividend_cash: Decimal = _ZERO
     sell_proceeds: Decimal = _ZERO
-    sold_shares: int = 0
+    partial_bonus_exit: bool = False
     closed: date | None = None
     forced: bool = False
 
@@ -369,6 +369,7 @@ def _distributions(
     frame: pl.DataFrame,
     sessions: Sequence[date],
     mode: str,
+    start: date,
     through: date,
 ) -> tuple[_Distribution, ...]:
     required = _DIVIDEND_COLUMNS + (_DIVIDEND_DATES if mode == _STRICT_DIVIDEND else ())
@@ -383,10 +384,16 @@ def _distributions(
         if row["div_proc"] not in (None, "实施"):
             continue
         ex = row["ex_date"]
-        if type(ex) is not date or not first <= ex <= through:
+        if type(ex) is date and not first <= ex <= through:
             continue
-        if row["ann_date"] is not None and row["ann_date"] > ex:
-            raise ValueError("实施分红记录的公告晚于除权日")
+        if type(ex) is not date:
+            if mode != _STRICT_DIVIDEND:
+                continue
+            record, announced = row["record_date"], row["ann_date"]
+            if (type(record) is date and not start <= record <= through) or (
+                type(announced) is date and announced > through
+            ):
+                continue
         cash = (
             _decimal(row["cash_div_tax"]) if row["cash_div_tax"] is not None else _ZERO
         )
@@ -395,6 +402,10 @@ def _distributions(
             raise ValueError("实施分红记录的金额或送转比例非法")
         if not cash and not bonus:
             continue
+        if type(ex) is not date:
+            raise ValueError("严格分红模式的实施记录缺有效除权日")
+        if row["ann_date"] is not None and row["ann_date"] > ex:
+            raise ValueError("实施分红记录的公告晚于除权日")
         i = bisect_left(sessions, ex)
         if i == len(sessions) or sessions[i] != ex:
             raise ValueError("除权日缺失于官方交易日历")
@@ -804,12 +815,12 @@ class _PortfolioBook:
                 self.executions.append(order)
                 self.cash += order.net_cash
                 lot.sell_proceeds += order.net_cash
-                lot.sold_shares += order.shares
                 lot.shares = 0
                 if not lot.pending_shares and not lot.announced_shares:
                     lot.closed = day
                     del self.held[code]
                     continue
+                lot.partial_bonus_exit = True
             if close is None:
                 estimated.append(code)
             else:
@@ -848,7 +859,7 @@ class _PortfolioBook:
             )
             if lot.closed is None:
                 tag = "open_unclosed_at_end"
-                if lot.sold_shares and (lot.pending_shares or lot.announced_shares):
+                if lot.partial_bonus_exit:
                     counts["partially_closed_pending_bonus_count"] += 1
             elif lot.forced:
                 tag = "forced_delisted_closed"
@@ -1046,6 +1057,7 @@ def _robust_statistics(
         hac[lag] = mean / math.sqrt(variance / n) if n > 1 and variance > 0 else None
     phase_counts = []
     for phase in range(options.horizon):
+        guard.check("statistics_nonoverlapping")
         last_end, picked = -1, []
         for i, value in daily.items():
             if i % options.horizon == phase and i > last_end:
@@ -1167,7 +1179,7 @@ def _simulate(
     )
     actions = defaultdict(list)
     for action in _distributions(
-        dividends, sessions, options.corporate_action_mode, end_date
+        dividends, sessions, options.corporate_action_mode, start_date, end_date
     ):
         actions[action.record].append(action)
 
@@ -1299,6 +1311,7 @@ def _simulate(
         guard,
     )
     stats = _robust_statistics(outcomes, sessions, options, guard)
+    guard.check("statistics_end")
     assumptions = (
         "日线开盘或收盘价格代理，收盘卖款次日开盘可用。",
         "分红为税前应计，未模拟持股期差异税。",
@@ -1482,6 +1495,8 @@ def _evaluate_portfolio_snapshot(
     limits = load("limit_daily_status", _LIMIT_COLUMNS, bounded, dates)
     section = load("daily_cross_section", _SECTION_COLUMNS, bounded, dates)
     div_fields = (*_DIVIDEND_COLUMNS, "ann_date", "end_date", "div_proc")
+    div_where = "ex_date BETWEEN ? AND ?"
+    div_dates = dates
     if options.corporate_action_mode == _STRICT_DIVIDEND:
         actual_columns = (
             _timed_snapshot_call(
@@ -1497,9 +1512,12 @@ def _evaluate_portfolio_snapshot(
         if not set(_DIVIDEND_DATES).issubset(row[0] for row in actual_columns):
             raise ValueError("快照分红输入缺登记、派息或上市日期，严格交割不可用")
         div_fields += _DIVIDEND_DATES
-    dividends = load(
-        "symbol_details/dividend", div_fields, "ex_date BETWEEN ? AND ?", dates
-    )
+        div_where += (
+            " OR (ex_date IS NULL AND (record_date IS NULL OR record_date BETWEEN ? AND ?)"
+            " AND (ann_date IS NULL OR ann_date <= ?))"
+        )
+        div_dates += (start_date, end_date, end_date)
+    dividends = load("symbol_details/dividend", div_fields, div_where, div_dates)
     industry = load(
         "sector_daily_metrics",
         ("trade_date", "sector_level", "sector_code", "sector_index_val"),
@@ -1598,9 +1616,11 @@ def run_portfolio_sim_from_snapshot(
         kwargs.setdefault("real_lake_root", reader.config.lake_root)
     try:
         with reader.leased_cursor() as snapshot:
-            return evaluate_portfolio_snapshot(
+            result = evaluate_portfolio_snapshot(
                 snapshot, timeout_sec=guard.remaining(), **kwargs
             )
+        guard.check("snapshot_release")
+        return result
     except SignalStatsTimeoutError as exc:
         raise PortfolioSimTimeoutError(
             str(exc).replace("SIGNAL_STATS_TIMEOUT", "PORTFOLIO_SIM_TIMEOUT")
