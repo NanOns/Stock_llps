@@ -390,12 +390,20 @@ def _compile_kleene_expr(
     return pl.when(guard).then(cmp_res).otherwise(pl.lit(None, dtype=pl.Boolean))
 
 
+def compile_filter_kleene_expr(
+    filter_spec: Mapping[str, Any],
+    schema: Mapping[str, pl.DataType],
+) -> pl.Expr:
+    """将声明式筛选树编译为真 Kleene 三态 Polars 布尔表达式（True / False / None=UNKNOWN）。"""
+    return _compile_kleene_expr(filter_spec, schema)
+
+
 def compile_filter_expr(
     filter_spec: Mapping[str, Any],
     schema: Mapping[str, pl.DataType],
 ) -> pl.Expr:
     """将声明式筛选树按真 Kleene 三态编译并在顶层将 UNKNOWN 安全折叠为 False。"""
-    return _compile_kleene_expr(filter_spec, schema).fill_null(False)
+    return compile_filter_kleene_expr(filter_spec, schema).fill_null(False)
 
 
 @dataclass(frozen=True)
@@ -526,12 +534,39 @@ def list_resonance_templates() -> list[dict[str, Any]]:
     return [spec.to_metadata() for spec in RESONANCE_TEMPLATES.values()]
 
 
-def evaluate_resonance_template_events(
+@dataclass(frozen=True)
+class TemplateEvaluationResult:
+    """共振模板三态求值结果（完整保留候选、可评价、触发、已知落选、未知与原因计数）。"""
+
+    triggered_df: pl.DataFrame
+    candidate_count: int
+    evaluable_count: int
+    triggered_count: int
+    rejected_count: int
+    unknown_count: int
+    unknown_reasons: dict[str, int]
+
+
+def _f64_cmp_tri(col_name: str, op: str, threshold: float) -> pl.Expr:
+    col = pl.col(col_name).cast(pl.Float64)
+    valid = col.is_not_null() & col.is_finite()
+    if op == ">=":
+        cmp_expr = col >= threshold
+    elif op == ">":
+        cmp_expr = col > threshold
+    elif op == "<=":
+        cmp_expr = col <= threshold
+    else:
+        cmp_expr = col < threshold
+    return pl.when(valid).then(cmp_expr).otherwise(pl.lit(None, dtype=pl.Boolean))
+
+
+def evaluate_resonance_template_with_tri_state(
     pruned_cs: pl.DataFrame,
     spec: ResonanceTemplateSpec,
     params: Mapping[str, Any] | None = None,
-) -> pl.DataFrame:
-    """在已完成 decision_at 物理列裁剪的横截面表上求值指定现代共振模板，返回唯一 (trade_date, ts_code)。"""
+) -> TemplateEvaluationResult:
+    """在已完成 decision_at 列裁剪的横截面表上按真 Kleene 三态求值共振模板。"""
     merged = dict(spec.default_params)
     if params:
         unknown_p = set(params.keys()) - set(spec.default_params.keys())
@@ -544,6 +579,21 @@ def evaluate_resonance_template_events(
     base_ok = pl.col("is_research_universe").cast(pl.Boolean).eq(True).fill_null(
         False
     ) & (pl.col("bar_state").cast(pl.String) == "ACTUAL").fill_null(False)
+    candidates = pruned_cs.filter(base_ok)
+    cand_cnt = candidates.height
+    empty_df = pl.DataFrame(schema={"trade_date": pl.Date, "ts_code": pl.String})
+    if cand_cnt == 0:
+        return TemplateEvaluationResult(
+            triggered_df=empty_df,
+            candidate_count=0,
+            evaluable_count=0,
+            triggered_count=0,
+            rejected_count=0,
+            unknown_count=0,
+            unknown_reasons={},
+        )
+
+    ex_st_tri: pl.Expr | None = None
     if "exclude_st" in merged:
         ex_st = merged["exclude_st"]
         if not isinstance(ex_st, bool):
@@ -551,101 +601,154 @@ def evaluate_resonance_template_events(
                 f"模板 {spec.template_id} 参数 exclude_st 必须为 bool，收到 {ex_st!r}"
             )
         if ex_st:
-            base_ok = base_ok & pl.col("is_st").cast(pl.Boolean).eq(False).fill_null(
-                False
+            st_col = pl.col("is_st").cast(pl.Boolean)
+            ex_st_tri = (
+                pl.when(st_col.is_not_null())
+                .then(~st_col)
+                .otherwise(pl.lit(None, dtype=pl.Boolean))
             )
 
     tid = spec.template_id
+    unknown_reasons: dict[str, int] = {}
+
     if tid == RESONANCE_TEMPLATE_RRG_BREAKOUT_FLOW:
         quads = [str(q).strip().upper() for q in merged["target_quadrants"]]
         if not quads or any(
             q not in VALID_RRG_QUADRANTS or q == RRG_QUADRANT_UNKNOWN for q in quads
         ):
             raise ValueError(f"模板① target_quadrants 含非法或 UNKNOWN 象限：{quads!r}")
-        dist_col = pl.col("dist_to_high20").cast(pl.Float64)
-        amr_col = pl.col("amount_ratio20").cast(pl.Float64)
-        pct_col = pl.col("pct_chg").cast(pl.Float64)
-        f5_col = pl.col("flow_5d_ratio").cast(pl.Float64)
-        mf_col = pl.col("moneyflow_net_ratio").cast(pl.Float64)
-        cond = (
-            base_ok
-            & pl.col("sw_l2_rrg_quadrant").cast(pl.String).is_in(quads).fill_null(False)
-            & dist_col.is_not_null()
-            & dist_col.is_finite()
-            & (dist_col >= float(merged["min_dist_to_high20"]))
-            & amr_col.is_not_null()
-            & amr_col.is_finite()
-            & (amr_col >= float(merged["min_amount_ratio20"]))
-            & pct_col.is_not_null()
-            & pct_col.is_finite()
-            & (pct_col > float(merged["min_pct_chg"]))
-            & f5_col.is_not_null()
-            & f5_col.is_finite()
-            & (f5_col > float(merged["min_flow_5d_ratio"]))
-            & mf_col.is_not_null()
-            & mf_col.is_finite()
-            & (mf_col > float(merged["min_moneyflow_net_ratio"]))
+        q_col = pl.col("sw_l2_rrg_quadrant").cast(pl.String)
+        rrg_known = q_col.is_not_null() & (q_col != RRG_QUADRANT_UNKNOWN)
+        rrg_tri = (
+            pl.when(rrg_known)
+            .then(q_col.is_in(quads))
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
         )
-        return (
-            pruned_cs.filter(cond.fill_null(False))
+        tri = (
+            rrg_tri
+            & _f64_cmp_tri("dist_to_high20", ">=", float(merged["min_dist_to_high20"]))
+            & _f64_cmp_tri("amount_ratio20", ">=", float(merged["min_amount_ratio20"]))
+            & _f64_cmp_tri("pct_chg", ">", float(merged["min_pct_chg"]))
+            & _f64_cmp_tri("flow_5d_ratio", ">", float(merged["min_flow_5d_ratio"]))
+            & _f64_cmp_tri(
+                "moneyflow_net_ratio", ">", float(merged["min_moneyflow_net_ratio"])
+            )
+        )
+        if ex_st_tri is not None:
+            tri = ex_st_tri & tri
+        eval_df = candidates.with_columns(
+            [tri.alias("_tri"), (~rrg_known).alias("_rrg_unwarm")]
+        )
+        unk_df = eval_df.filter(pl.col("_tri").is_null())
+        unk_cnt = unk_df.height
+        if unk_cnt > 0:
+            rrg_u = int(unk_df["_rrg_unwarm"].sum())
+            if rrg_u > 0:
+                unknown_reasons["RRG_WARMUP_NOT_READY"] = rrg_u
+            other_u = unk_cnt - rrg_u
+            if other_u > 0:
+                unknown_reasons["INPUT_MISSING_OR_UNKNOWN"] = other_u
+        trig_df = (
+            eval_df.filter(pl.col("_tri").eq(True).fill_null(False))
             .select(
                 [pl.col("trade_date").cast(pl.Date), pl.col("ts_code").cast(pl.String)]
             )
             .unique()
             .sort(["trade_date", "ts_code"])
+        )
+        rej_cnt = eval_df.filter(pl.col("_tri").eq(False).fill_null(False)).height
+        return TemplateEvaluationResult(
+            triggered_df=trig_df,
+            candidate_count=cand_cnt,
+            evaluable_count=trig_df.height + rej_cnt,
+            triggered_count=trig_df.height,
+            rejected_count=rej_cnt,
+            unknown_count=unk_cnt,
+            unknown_reasons=unknown_reasons,
         )
 
     if tid == RESONANCE_TEMPLATE_VALUE_EARNINGS:
-        pe_col = pl.col("pe_ttm_pct5y").cast(pl.Float64)
-        pb_col = pl.col("pb_pct5y").cast(pl.Float64)
+        low_pe = _f64_cmp_tri("pe_ttm_pct5y", "<=", float(merged["max_pe_ttm_pct5y"]))
+        low_pb = _f64_cmp_tri("pb_pct5y", "<=", float(merged["max_pb_pct5y"]))
+        val_tri = low_pe | low_pb
         fs_col = pl.col("f_score").cast(pl.Int64)
-        sue_col = pl.col("sue").cast(pl.Float64)
-        low_pe = (
-            pe_col.is_not_null()
-            & pe_col.is_finite()
-            & (pe_col <= float(merged["max_pe_ttm_pct5y"]))
-        ).fill_null(False)
-        low_pb = (
-            pb_col.is_not_null()
-            & pb_col.is_finite()
-            & (pb_col <= float(merged["max_pb_pct5y"]))
-        ).fill_null(False)
-        cond = (
-            base_ok
-            & (low_pe | low_pb)
-            & fs_col.is_not_null()
-            & (fs_col >= int(merged["min_f_score"]))
-            & sue_col.is_not_null()
-            & sue_col.is_finite()
-            & (sue_col > float(merged["min_sue"]))
+        fs_tri = (
+            pl.when(fs_col.is_not_null())
+            .then(fs_col >= int(merged["min_f_score"]))
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
         )
-        return (
-            pruned_cs.filter(cond.fill_null(False))
+        sue_tri = _f64_cmp_tri("sue", ">", float(merged["min_sue"]))
+        tri = val_tri & fs_tri & sue_tri
+        if ex_st_tri is not None:
+            tri = ex_st_tri & tri
+        eval_df = candidates.with_columns(
+            [tri.alias("_tri"), val_tri.is_null().alias("_val_unwarm")]
+        )
+        unk_df = eval_df.filter(pl.col("_tri").is_null())
+        unk_cnt = unk_df.height
+        if unk_cnt > 0:
+            val_u = int(unk_df["_val_unwarm"].sum())
+            if val_u > 0:
+                unknown_reasons["VALUATION_WARMUP_NOT_READY"] = val_u
+            other_u = unk_cnt - val_u
+            if other_u > 0:
+                unknown_reasons["INPUT_MISSING_OR_UNKNOWN"] = other_u
+        trig_df = (
+            eval_df.filter(pl.col("_tri").eq(True).fill_null(False))
             .select(
                 [pl.col("trade_date").cast(pl.Date), pl.col("ts_code").cast(pl.String)]
             )
             .unique()
             .sort(["trade_date", "ts_code"])
+        )
+        rej_cnt = eval_df.filter(pl.col("_tri").eq(False).fill_null(False)).height
+        return TemplateEvaluationResult(
+            triggered_df=trig_df,
+            candidate_count=cand_cnt,
+            evaluable_count=trig_df.height + rej_cnt,
+            triggered_count=trig_df.height,
+            rejected_count=rej_cnt,
+            unknown_count=unk_cnt,
+            unknown_reasons=unknown_reasons,
         )
 
     if tid == RESONANCE_TEMPLATE_CHIPS_REPURCHASE_INST:
         pf_col = pl.col("positive_flags").cast(pl.Int64)
         pv_col = pl.col("positive_valid_mask").cast(pl.Int64)
         req_mask = TEMPLATE3_POSITIVE_REQUIRED_MASK
-        cond = (
-            base_ok
-            & pf_col.is_not_null()
-            & pv_col.is_not_null()
-            & ((pv_col & req_mask) == req_mask)
-            & ((pf_col & req_mask) == req_mask)
+        both_ok = pf_col.is_not_null() & pv_col.is_not_null()
+        verified_all = both_ok & ((pv_col & req_mask) == req_mask)
+        any_known_zero = both_ok & (((pv_col & req_mask) & (~pf_col)) != 0)
+        tri = (
+            pl.when(any_known_zero)
+            .then(pl.lit(False))
+            .when(verified_all & ((pf_col & req_mask) == req_mask))
+            .then(pl.lit(True))
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
         )
-        return (
-            pruned_cs.filter(cond.fill_null(False))
+        if ex_st_tri is not None:
+            tri = ex_st_tri & tri
+        eval_df = candidates.with_columns(tri.alias("_tri"))
+        unk_cnt = eval_df.filter(pl.col("_tri").is_null()).height
+        if unk_cnt > 0:
+            unknown_reasons["POSITIVE_FLAGS_UNVERIFIED"] = unk_cnt
+        trig_df = (
+            eval_df.filter(pl.col("_tri").eq(True).fill_null(False))
             .select(
                 [pl.col("trade_date").cast(pl.Date), pl.col("ts_code").cast(pl.String)]
             )
             .unique()
             .sort(["trade_date", "ts_code"])
+        )
+        rej_cnt = eval_df.filter(pl.col("_tri").eq(False).fill_null(False)).height
+        return TemplateEvaluationResult(
+            triggered_df=trig_df,
+            candidate_count=cand_cnt,
+            evaluable_count=trig_df.height + rej_cnt,
+            triggered_count=trig_df.height,
+            rejected_count=rej_cnt,
+            unknown_count=unk_cnt,
+            unknown_reasons=unknown_reasons,
         )
 
     if tid == RESONANCE_TEMPLATE_SAFETY_COMPOSITE_TOP_N:
@@ -653,6 +756,12 @@ def evaluate_resonance_template_events(
         if isinstance(top_n, bool) or not isinstance(top_n, int) or top_n <= 0:
             raise ValueError(f"模板④ top_n 必须为正整数，收到 {top_n!r}")
 
+        st_col = pl.col("is_st").cast(pl.Boolean)
+        not_st_tri = (
+            pl.when(st_col.is_not_null())
+            .then(~st_col)
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
+        )
         grp_col = pl.col("fundamental_applicable_group").cast(pl.String)
         rf_col = pl.col("risk_flags").cast(pl.Int64)
         rv_col = pl.col("risk_valid_mask").cast(pl.Int64)
@@ -663,40 +772,86 @@ def evaluate_resonance_template_events(
             .then(pl.lit(TEMPLATE4_FUND_MASK_NON_FINANCIAL, dtype=pl.Int64))
             .otherwise(None)
         )
-        comp_col = pl.col("composite_score").cast(pl.Float64)
-
-        cond = (
-            base_ok
-            & pl.col("is_st").cast(pl.Boolean).eq(False).fill_null(False)
-            & app_mask.is_not_null()
-            & rf_col.is_not_null()
-            & rv_col.is_not_null()
+        risk_both_ok = (
+            app_mask.is_not_null() & rf_col.is_not_null() & rv_col.is_not_null()
+        )
+        risk_any_hit = risk_both_ok & ((rf_col & rv_col & app_mask) != 0)
+        risk_all_clean = (
+            risk_both_ok
             & ((rv_col & app_mask) == app_mask)
             & ((rf_col & app_mask) == 0)
-            & (pl.col("unknown_risk_count").cast(pl.Int64) == 0).fill_null(False)
-            & (
-                pl.col("safety_eval_status").cast(pl.String) == SAFETY_EVAL_ALL_VERIFIED
-            ).fill_null(False)
-            & (pl.col("score_tier").cast(pl.String) == SCORE_TIER_FULL_4D).fill_null(
-                False
-            )
-            & (
-                pl.col("score_coverage_mask").cast(pl.Int64)
-                == TEMPLATE4_FULL_COVERAGE_MASK
-            ).fill_null(False)
-            & comp_col.is_not_null()
-            & comp_col.is_finite()
         )
-        elig = pruned_cs.filter(cond.fill_null(False))
+        risk_tri = (
+            pl.when(risk_any_hit)
+            .then(pl.lit(False))
+            .when(risk_all_clean)
+            .then(pl.lit(True))
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
+        )
+
+        unk_risk_col = pl.col("unknown_risk_count").cast(pl.Int64)
+        unk_risk_tri = (
+            pl.when(unk_risk_col.is_not_null())
+            .then(unk_risk_col == 0)
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
+        )
+        saf_col = pl.col("safety_eval_status").cast(pl.String)
+        saf_tri = (
+            pl.when(saf_col.is_not_null())
+            .then(saf_col == SAFETY_EVAL_ALL_VERIFIED)
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
+        )
+        tier_col = pl.col("score_tier").cast(pl.String)
+        tier_tri = (
+            pl.when(tier_col.is_not_null())
+            .then(tier_col == SCORE_TIER_FULL_4D)
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
+        )
+        cov_col = pl.col("score_coverage_mask").cast(pl.Int64)
+        cov_tri = (
+            pl.when(cov_col.is_not_null())
+            .then(cov_col == TEMPLATE4_FULL_COVERAGE_MASK)
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
+        )
+        comp_col = pl.col("composite_score").cast(pl.Float64)
+        comp_tri = (
+            pl.when(comp_col.is_not_null() & comp_col.is_finite())
+            .then(pl.lit(True))
+            .otherwise(pl.lit(None, dtype=pl.Boolean))
+        )
+
+        tri = (
+            not_st_tri
+            & risk_tri
+            & unk_risk_tri
+            & saf_tri
+            & tier_tri
+            & cov_tri
+            & comp_tri
+        )
+        eval_df = candidates.with_columns(tri.alias("_tri"))
+        unk_cnt = eval_df.filter(pl.col("_tri").is_null()).height
+        if unk_cnt > 0:
+            unknown_reasons["SAFETY_OR_COMPOSITE_UNVERIFIED"] = unk_cnt
+        base_rej_cnt = eval_df.filter(pl.col("_tri").eq(False).fill_null(False)).height
+        elig = eval_df.filter(pl.col("_tri").eq(True).fill_null(False))
         if elig.is_empty():
-            return pl.DataFrame(schema={"trade_date": pl.Date, "ts_code": pl.String})
+            return TemplateEvaluationResult(
+                triggered_df=empty_df,
+                candidate_count=cand_cnt,
+                evaluable_count=base_rej_cnt,
+                triggered_count=0,
+                rejected_count=base_rej_cnt,
+                unknown_count=unk_cnt,
+                unknown_reasons=unknown_reasons,
+            )
 
         # 与 scoring_engine.py 100% 同构的每日稳定并列排序键；先清 NaN/Inf 防 Polars 排序错位
         def _clean_sort_f64(c: str) -> pl.Expr:
             expr = pl.col(c).cast(pl.Float64)
             return pl.when(expr.is_finite()).then(expr).otherwise(None).alias(c)
 
-        return (
+        trig_df = (
             elig.with_columns(
                 [
                     pl.col("trade_date").cast(pl.Date),
@@ -725,8 +880,30 @@ def evaluate_resonance_template_events(
             .unique()
             .sort(["trade_date", "ts_code"])
         )
+        ranked_out_cnt = elig.height - trig_df.height
+        rej_cnt = base_rej_cnt + ranked_out_cnt
+        return TemplateEvaluationResult(
+            triggered_df=trig_df,
+            candidate_count=cand_cnt,
+            evaluable_count=trig_df.height + rej_cnt,
+            triggered_count=trig_df.height,
+            rejected_count=rej_cnt,
+            unknown_count=unk_cnt,
+            unknown_reasons=unknown_reasons,
+        )
 
     raise ValueError(f"未实现的共振模板 ID：{tid!r}")
+
+
+def evaluate_resonance_template_events(
+    pruned_cs: pl.DataFrame,
+    spec: ResonanceTemplateSpec,
+    params: Mapping[str, Any] | None = None,
+) -> pl.DataFrame:
+    """在已完成 decision_at 物理列裁剪的横截面表上求值指定现代共振模板，返回唯一 (trade_date, ts_code)。"""
+    return evaluate_resonance_template_with_tri_state(
+        pruned_cs, spec, params
+    ).triggered_df
 
 
 __all__ = [
@@ -735,9 +912,12 @@ __all__ = [
     "RESONANCE_TEMPLATES",
     "ResonanceTemplateSpec",
     "TEMPLATE3_POSITIVE_REQUIRED_MASK",
+    "TemplateEvaluationResult",
     "compile_filter_expr",
+    "compile_filter_kleene_expr",
     "ensure_virtual_evening_3d_column",
     "evaluate_resonance_template_events",
+    "evaluate_resonance_template_with_tri_state",
     "extract_filter_fields",
     "list_resonance_templates",
 ]

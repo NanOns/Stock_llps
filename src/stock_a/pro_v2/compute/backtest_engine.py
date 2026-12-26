@@ -34,16 +34,23 @@ from stock_a.pro_v2.api.serializers import sanitize_json_value
 from stock_a.pro_v2.compute.decision_contract import (
     DecisionAtViolationError,
     DecisionContractValidation,
+    LIMIT_DAILY_STATUS_AUTHORITATIVE_FIELDS,
+    LIMIT_EVENTS_EXCLUSIVE_FIELDS,
     VIRTUAL_EVENING_3D_COMPOSITE_FIELD,
+    build_snapshot_table_projections,
     validate_decision_at_fields,
+    validate_entry_field_sources,
+    verify_external_events_pit,
 )
 from stock_a.pro_v2.compute.limit_commonality_engine import resolve_board_group
 from stock_a.pro_v2.compute.signal_templates import (
     RESONANCE_TEMPLATES,
     ResonanceTemplateSpec,
     compile_filter_expr,
+    compile_filter_kleene_expr,
     ensure_virtual_evening_3d_column,
     evaluate_resonance_template_events,
+    evaluate_resonance_template_with_tri_state,
     extract_filter_fields,
     list_resonance_templates,
 )
@@ -69,14 +76,20 @@ from stock_a.pro_v2.lake.schemas import (
     HORIZON_STATE_NOT_DUE,
     HORIZON_STATE_SUSPENDED_ESTIMATED,
     HORIZON_STATE_SUSPENDED_OVER_AGE,
+    LAKE_TABLE_SCHEMAS,
     LEGACY_SCHEMA_CONTRACT_VERSION,
     MATCH_TIER_INSUFFICIENT,
     MATCH_TIER_L1_FALLBACK,
     MATCH_TIER_L2_EXACT,
     MATCH_TIER_NOT_APPLICABLE,
+    PIT_WAVE_TAG_UNVERIFIED,
     RRG_QUADRANT_UNKNOWN,
     SIGNAL_EVENT_TYPE_SECTOR_INDEX,
     SIGNAL_EVENT_TYPE_STOCK,
+    SIGNAL_STATE_INSUFFICIENT_INPUT,
+    SIGNAL_STATE_LEGALLY_EMPTY,
+    SIGNAL_STATE_READY,
+    SIGNAL_STATE_WARMUP_NOT_READY,
     TRADABILITY_BLOCKED_CLOSE_LIMIT_UP,
     TRADABILITY_BLOCKED_OPEN_LIMIT_UP,
     TRADABILITY_BLOCKED_SUSPENDED,
@@ -90,6 +103,7 @@ from stock_a.pro_v2.lake.schemas import (
 
 # 正式研究沪深三板允许板别集合（排除北交所与 UNKNOWN）
 _RESEARCH_BOARDS: frozenset[str] = frozenset({"MAIN_BOARD", "GEM", "STAR_BOARD"})
+_DEFAULT_EVAL_TEMPLATE_EVENTS = evaluate_resonance_template_events
 _BarTuple = tuple[
     str, float | None, float | None, float | None, float | None, float | None
 ]
@@ -329,8 +343,12 @@ def _evaluate_stock_forward_path(
             mae_map[h] = None
             mdd_map[h] = None
 
-    path_complete = t0_close is not None
-    actual_obs_count = 0
+    mfe_complete = t0_close is not None
+    mae_complete = t0_close is not None
+    mdd_complete = t0_close is not None
+    mfe_obs_count = 0
+    mae_obs_count = 0
+    mdd_obs_count = 0
     mfe_acc = 0.0
     mae_acc = 0.0
     running_peak = t0_close if t0_close is not None else 0.0
@@ -340,35 +358,41 @@ def _evaluate_stock_forward_path(
         obs_idx = t0_idx + age
         bar = sym_bars.get(sessions[obs_idx])
         if bar is None:
-            path_complete = False
+            mfe_complete = False
+            mae_complete = False
+            mdd_complete = False
         else:
             b_state, h_close, h_high, h_low, _ro, _rc = bar
             if b_state == "ACTUAL":
-                if (
-                    t0_close is not None
-                    and h_close is not None
-                    and h_close > 0.0
-                    and h_high is not None
-                    and h_high > 0.0
-                    and h_low is not None
-                    and h_low > 0.0
-                ):
-                    actual_obs_count += 1
+                if t0_close is not None and h_high is not None and h_high > 0.0:
+                    mfe_obs_count += 1
                     hi_ret = float(h_high / t0_close - 1.0)
-                    lo_ret = float(h_low / t0_close - 1.0)
                     if hi_ret > mfe_acc:
                         mfe_acc = hi_ret
+                else:
+                    mfe_complete = False
+
+                if t0_close is not None and h_low is not None and h_low > 0.0:
+                    mae_obs_count += 1
+                    lo_ret = float(h_low / t0_close - 1.0)
                     if lo_ret < mae_acc:
                         mae_acc = lo_ret
+                else:
+                    mae_complete = False
+
+                if t0_close is not None and h_close is not None and h_close > 0.0:
+                    mdd_obs_count += 1
                     if h_close > running_peak:
                         running_peak = h_close
                     dd_cur = float(h_close / running_peak - 1.0)
                     if dd_cur < mdd_acc:
                         mdd_acc = dd_cur
                 else:
-                    path_complete = False
+                    mdd_complete = False
             elif b_state != "SUSPENDED":
-                path_complete = False
+                mfe_complete = False
+                mae_complete = False
+                mdd_complete = False
 
         if age in horizon_set:
             outcomes[age] = _evaluate_stock_endpoint_ret(
@@ -380,14 +404,9 @@ def _evaluate_stock_forward_path(
                 t0_close=t0_close,
                 max_suspension_age=max_suspension_age,
             )
-            if path_complete and actual_obs_count > 0:
-                mfe_map[age] = mfe_acc
-                mae_map[age] = mae_acc
-                mdd_map[age] = mdd_acc
-            else:
-                mfe_map[age] = None
-                mae_map[age] = None
-                mdd_map[age] = None
+            mfe_map[age] = mfe_acc if (mfe_complete and mfe_obs_count > 0) else None
+            mae_map[age] = mae_acc if (mae_complete and mae_obs_count > 0) else None
+            mdd_map[age] = mdd_acc if (mdd_complete and mdd_obs_count > 0) else None
 
     return _StockPathResult(
         outcomes=outcomes, mfe=mfe_map, mae=mae_map, mdd_close=mdd_map
@@ -514,7 +533,7 @@ def _aggregate_horizon_cohort(
     by_horizon: dict[str, Any] = {}
     for h in horizons:
         matured_due = not_due = cnt_actual = cnt_susp_est = cnt_susp_over = 0
-        cnt_missing = cnt_matched_t0 = 0
+        cnt_missing = cnt_matched_t0 = cnt_all_path_complete = 0
         abs_obs: list[float] = []
         abs_obs_d: dict[date, list[float]] = {}
         abs_est: list[float] = []
@@ -565,17 +584,21 @@ def _aggregate_horizon_cohort(
             if r_est is not None:
                 abs_est.append(r_est)
                 abs_est_d.setdefault(td, []).append(r_est)
+            if hd["mfe"] is not None:
+                mfe_v.append(hd["mfe"])
+                mfe_d.setdefault(td, []).append(hd["mfe"])
+            if hd["mae"] is not None:
+                mae_v.append(hd["mae"])
+                mae_d.setdefault(td, []).append(hd["mae"])
+            if hd["mdd_close"] is not None:
+                mdd_v.append(hd["mdd_close"])
+                mdd_d.setdefault(td, []).append(hd["mdd_close"])
             if (
                 hd["mfe"] is not None
                 and hd["mae"] is not None
                 and hd["mdd_close"] is not None
             ):
-                mfe_v.append(hd["mfe"])
-                mfe_d.setdefault(td, []).append(hd["mfe"])
-                mae_v.append(hd["mae"])
-                mae_d.setdefault(td, []).append(hd["mae"])
-                mdd_v.append(hd["mdd_close"])
-                mdd_d.setdefault(td, []).append(hd["mdd_close"])
+                cnt_all_path_complete += 1
             if r_obs is not None and hd["bench_ret_obs"] is not None:
                 b_o = hd["bench_ret_obs"]
                 e_o = float(r_obs - b_o)
@@ -614,7 +637,13 @@ def _aggregate_horizon_cohort(
                 "suspended_estimated_events": cnt_susp_est,
                 "suspended_over_age_events": cnt_susp_over,
                 "data_missing_events": cnt_missing,
-                "path_complete_events": len(mfe_v),
+                "path_complete_events": cnt_all_path_complete,
+                "mfe_valid_events": len(mfe_v),
+                "mae_valid_events": len(mae_v),
+                "mdd_close_valid_events": len(mdd_v),
+                "mfe_valid_dates": len(mfe_d),
+                "mae_valid_dates": len(mae_d),
+                "mdd_close_valid_dates": len(mdd_d),
                 "matched_control_t0_events": cnt_matched_t0,
                 "paired_excess_obs_events": len(p_obs_e),
                 "paired_excess_incl_est_events": len(p_est_e),
@@ -815,6 +844,45 @@ def _select_matched_controls_for_date(
 # =============================================================================
 
 
+def _resolve_empty_signal_state(
+    candidate_count: int,
+    unknown_count: int,
+    unknown_reasons: Mapping[str, int],
+) -> tuple[str, str]:
+    """零触发时诚实区分合法零事件、预热未就绪与输入不足，绝不把未知混为 LEGALLY_EMPTY。"""
+    if unknown_count <= 0:
+        reason = "NO_CANDIDATES" if candidate_count == 0 else "ALL_CANDIDATES_REJECTED"
+        return SIGNAL_STATE_LEGALLY_EMPTY, reason
+    if (
+        unknown_reasons.get("RRG_WARMUP_NOT_READY", 0) > 0
+        or unknown_reasons.get("VALUATION_WARMUP_NOT_READY", 0) > 0
+    ):
+        return SIGNAL_STATE_WARMUP_NOT_READY, "WARMUP_NOT_READY"
+    return SIGNAL_STATE_INSUFFICIENT_INPUT, "INSUFFICIENT_INPUT"
+
+
+def _build_signal_evaluation_dict(
+    *,
+    candidate_count: int,
+    triggered_count: int,
+    rejected_count: int,
+    unknown_count: int,
+    unknown_reasons: Mapping[str, int] | None = None,
+    empty_reason: str | None = None,
+) -> dict[str, Any]:
+    evaluable_count = triggered_count + rejected_count
+    assert candidate_count == evaluable_count + unknown_count
+    return {
+        "candidate_count": candidate_count,
+        "evaluable_count": evaluable_count,
+        "triggered_count": triggered_count,
+        "rejected_count": rejected_count,
+        "unknown_count": unknown_count,
+        "unknown_reasons": dict(unknown_reasons or {}),
+        "empty_reason": empty_reason,
+    }
+
+
 def _validate_stock_signal_contract(
     *,
     template_id: str | None,
@@ -826,6 +894,7 @@ def _validate_stock_signal_contract(
     decision_at: str | None,
     entry_timing: str,
     require_research_universe: bool,
+    strict_pit: bool = False,
 ) -> tuple[str, ResonanceTemplateSpec | None, DecisionContractValidation]:
     """统一校验个股信号来源互斥性与字段级 decision_at 物理白名单。"""
     source_modes = [
@@ -901,6 +970,21 @@ def _validate_stock_signal_contract(
         entry_timing=entry_timing,
         min_required_decision_at=min_req,
     )
+    if source_mode in ("template_id", "filter_spec", "custom_predicate"):
+        validate_entry_field_sources(
+            SIGNAL_EVENT_TYPE_STOCK, contract.validated_fields, contract.decision_at
+        )
+    if source_mode == "custom_predicate":
+        if strict_pit:
+            raise DecisionAtViolationError(
+                "严格 PIT 路径拒绝不受控的任意 Python 回调 custom_predicate（闭包可能捕获未来信息），请改用声明式 filter_spec / template_id",
+                code="STRICT_PIT_REJECTS_UNCONTROLLED_CALLBACK",
+                decision_at=contract.decision_at,
+            )
+        contract = contract.with_pit_override(
+            PIT_WAVE_TAG_UNVERIFIED,
+            "UNCONTROLLED_PYTHON_CALLBACK",
+        )
     return source_mode, template_spec, contract
 
 
@@ -911,6 +995,7 @@ def compute_stock_signal_stats(
     price_features_df: pl.DataFrame,
     stock_basic_df: pl.DataFrame | None = None,
     limit_daily_status_df: pl.DataFrame | None = None,
+    limit_events_df: pl.DataFrame | None = None,
     template_id: str | None = None,
     template_params: Mapping[str, Any] | None = None,
     filter_spec: Mapping[str, Any] | None = None,
@@ -919,6 +1004,7 @@ def compute_stock_signal_stats(
     declared_fields: Sequence[str] | None = None,
     decision_at: str | None = None,
     entry_timing: str = ENTRY_TIMING_T1_OPEN,
+    strict_pit: bool = False,
     horizons: Sequence[int] = SIGNAL_STATS_DEFAULT_HORIZONS,
     start_date: date | None = None,
     end_date: date | None = None,
@@ -957,6 +1043,7 @@ def compute_stock_signal_stats(
         decision_at=decision_at,
         entry_timing=entry_timing,
         require_research_universe=require_research_universe,
+        strict_pit=strict_pit,
     )
     guard.check("decision_contract_validated")
 
@@ -985,7 +1072,7 @@ def compute_stock_signal_stats(
             {
                 "mode": "SIGNAL_STATS",
                 "event_type": SIGNAL_EVENT_TYPE_STOCK,
-                "state": "LEGALLY_EMPTY",
+                "state": SIGNAL_STATE_LEGALLY_EMPTY,
                 "source_mode": source_mode,
                 "template": template_spec.to_metadata() if template_spec else None,
                 "decision_contract": contract.to_metadata(),
@@ -996,9 +1083,18 @@ def compute_stock_signal_stats(
                     "effective_as_of_date": None,
                     "horizons": list(eff_horizons),
                 },
+                "signal_evaluation": _build_signal_evaluation_dict(
+                    candidate_count=0,
+                    triggered_count=0,
+                    rejected_count=0,
+                    unknown_count=0,
+                    empty_reason="NO_CANDIDATES",
+                ),
                 "denominators": {
                     "raw_event_count": 0,
                     "duplicate_event_count": 0,
+                    "filtered_late_events": 0,
+                    "filtered_unverified_evidence_events": 0,
                     "filtered_non_research_events": 0,
                     "itt_total_events": 0,
                     "tradable_events": 0,
@@ -1042,17 +1138,31 @@ def compute_stock_signal_stats(
         ).filter(pl.col("trade_date") <= eff_as_of)
         _assert_unique_keys(lds_cut, ("trade_date", "ts_code"), "limit_daily_status")
 
+    le_cut: pl.DataFrame | None = None
+    if limit_events_df is not None and not limit_events_df.is_empty():
+        le_cut = limit_events_df.with_columns(
+            [pl.col("trade_date").cast(pl.Date), pl.col("ts_code").cast(pl.String)]
+        ).filter(pl.col("trade_date") <= eff_as_of)
+        _assert_unique_keys(le_cut, ("trade_date", "ts_code"), "limit_events")
+
     _assert_unique_keys(cs_cut, ("trade_date", "ts_code"), "daily_cross_section")
     _assert_unique_keys(pf_cut, ("trade_date", "ts_code"), "price_features_by_sym")
     guard.check("inputs_truncated_and_validated")
 
-    # 在物理列裁剪后的白名单子集上提取事件
+    # 在物理列裁剪后的白名单子集上提取事件，并完整保留三态与时点证据统计
     filtered_non_research_events = 0
+    filtered_late_events = 0
+    filtered_unverified_evidence_events = 0
+    cand_cnt = 0
+    rej_cnt = 0
+    unk_cnt = 0
+    unk_reasons: dict[str, int] = {}
+
     if source_mode == "events_df":
         assert events_df is not None
         if not {"trade_date", "ts_code"}.issubset(events_df.columns):
             raise ValueError("events_df 必须包含 trade_date 与 ts_code 列")
-        ev_w = events_df.select(
+        ev_w = events_df.with_columns(
             [pl.col("trade_date").cast(pl.Date), pl.col("ts_code").cast(pl.String)]
         ).filter(pl.col("trade_date").is_not_null() & pl.col("ts_code").is_not_null())
         if start_date is not None:
@@ -1064,9 +1174,25 @@ def compute_stock_signal_stats(
                 f"events_df 包含非 SSE 官方交易日：{[d.isoformat() for d in sorted(bad_d)[:5]]}"
             )
         raw_event_count = ev_w.height
-        dedup_df = ev_w.unique().sort(["trade_date", "ts_code"])
+        dedup_df = ev_w.unique(subset=["trade_date", "ts_code"], keep="first").sort(
+            ["trade_date", "ts_code"]
+        )
         duplicate_event_count = raw_event_count - dedup_df.height
-        if require_research_universe and not dedup_df.is_empty():
+
+        (
+            verified_df,
+            filtered_late_events,
+            filtered_unverified_evidence_events,
+            contract,
+        ) = verify_external_events_pit(
+            dedup_df,
+            key_col="ts_code",
+            decision_at=contract.decision_at,
+            sessions=sessions,
+            contract=contract,
+            strict_pit=strict_pit,
+        )
+        if require_research_universe and not verified_df.is_empty():
             if not {"is_research_universe", "bar_state"}.issubset(cs_cut.columns):
                 raise ValueError(
                     "require_research_universe=True 时 daily_cross_section 必须包含 is_research_universe 与 bar_state 列"
@@ -1078,12 +1204,20 @@ def compute_stock_signal_stats(
                 .fill_null(False)
                 & (pl.col("bar_state").cast(pl.String) == "ACTUAL").fill_null(False)
             ).select(["trade_date", "ts_code"])
-            triggered_df = dedup_df.join(
+            triggered_df = verified_df.join(
                 valid_ru_keys, on=["trade_date", "ts_code"], how="semi"
             ).sort(["trade_date", "ts_code"])
-            filtered_non_research_events = dedup_df.height - triggered_df.height
+            filtered_non_research_events = verified_df.height - triggered_df.height
         else:
-            triggered_df = dedup_df
+            triggered_df = verified_df
+
+        cand_cnt = dedup_df.height
+        unk_cnt = filtered_unverified_evidence_events
+        rej_cnt = filtered_late_events + filtered_non_research_events
+        if filtered_unverified_evidence_events > 0:
+            unk_reasons["EXTERNAL_EVENT_EVIDENCE_MISSING"] = (
+                filtered_unverified_evidence_events
+            )
     else:
         win_cs = cs_cut.filter(
             pl.col("trade_date").is_in(sessions) & (pl.col("trade_date") <= eff_end)
@@ -1104,6 +1238,86 @@ def compute_stock_signal_stats(
                 on=["trade_date", "ts_code"],
                 how="left",
             )
+
+        # 接通完整日限价状态（唯一以 limit_daily_status 为准，缺失行保留 NULL 未知）
+        need_lds_cols = sorted(
+            c
+            for c in contract.validated_fields
+            if c in LIMIT_DAILY_STATUS_AUTHORITATIVE_FIELDS and c not in win_cs.columns
+        )
+        if need_lds_cols:
+            if lds_cut is not None:
+                missing_lds = [c for c in need_lds_cols if c not in lds_cut.columns]
+                if missing_lds:
+                    raise ValueError(
+                        f"limit_daily_status 缺少信号所需列：{missing_lds}"
+                    )
+                if not win_cs.is_empty():
+                    win_cs = win_cs.join(
+                        lds_cut.select(["trade_date", "ts_code", *need_lds_cols]),
+                        on=["trade_date", "ts_code"],
+                        how="left",
+                    )
+                else:
+                    lds_pl_schema = pl.from_arrow(
+                        LAKE_TABLE_SCHEMAS["limit_daily_status"].empty_table()
+                    ).schema
+                    win_cs = win_cs.with_columns(
+                        [
+                            pl.lit(None, dtype=lds_pl_schema[c]).alias(c)
+                            for c in need_lds_cols
+                        ]
+                    )
+            elif limit_daily_status_df is not None:
+                lds_pl_schema = pl.from_arrow(
+                    LAKE_TABLE_SCHEMAS["limit_daily_status"].empty_table()
+                ).schema
+                win_cs = win_cs.with_columns(
+                    [
+                        pl.lit(None, dtype=lds_pl_schema[c]).alias(c)
+                        for c in need_lds_cols
+                    ]
+                )
+            else:
+                raise ValueError(
+                    f"信号请求了限价状态字段 {need_lds_cols}，但未提供 limit_daily_status_df"
+                )
+
+        # 接通稀疏事件专属字段（limit_events，缺失行保留 NULL 稀疏未知，绝不覆盖 limit_daily_status）
+        need_le_cols = sorted(
+            c
+            for c in contract.validated_fields
+            if c in LIMIT_EVENTS_EXCLUSIVE_FIELDS and c not in win_cs.columns
+        )
+        if need_le_cols:
+            if le_cut is not None:
+                missing_le = [c for c in need_le_cols if c not in le_cut.columns]
+                if missing_le:
+                    raise ValueError(f"limit_events 缺少信号所需列：{missing_le}")
+                if not win_cs.is_empty():
+                    win_cs = win_cs.join(
+                        le_cut.select(["trade_date", "ts_code", *need_le_cols]),
+                        on=["trade_date", "ts_code"],
+                        how="left",
+                    )
+                else:
+                    le_pl_schema = pl.from_arrow(
+                        LAKE_TABLE_SCHEMAS["limit_events"].empty_table()
+                    ).schema
+                    win_cs = win_cs.with_columns(
+                        [
+                            pl.lit(None, dtype=le_pl_schema[c]).alias(c)
+                            for c in need_le_cols
+                        ]
+                    )
+            else:
+                le_pl_schema = pl.from_arrow(
+                    LAKE_TABLE_SCHEMAS["limit_events"].empty_table()
+                ).schema
+                win_cs = win_cs.with_columns(
+                    [pl.lit(None, dtype=le_pl_schema[c]).alias(c) for c in need_le_cols]
+                )
+
         if contract.uses_virtual_evening_3d:
             win_cs = ensure_virtual_evening_3d_column(win_cs)
 
@@ -1115,34 +1329,109 @@ def compute_stock_signal_stats(
 
         if source_mode == "template_id":
             assert template_spec is not None
-            triggered_df = evaluate_resonance_template_events(
-                pruned_cs, template_spec, template_params
-            )
-        elif source_mode == "filter_spec":
-            assert filter_spec is not None
-            expr = compile_filter_expr(filter_spec, pruned_cs.schema)
-            if require_research_universe:
-                expr = (
+            if evaluate_resonance_template_events is _DEFAULT_EVAL_TEMPLATE_EVENTS:
+                tpl_res = evaluate_resonance_template_with_tri_state(
+                    pruned_cs, template_spec, template_params
+                )
+                triggered_df = tpl_res.triggered_df
+                cand_cnt = tpl_res.candidate_count
+                rej_cnt = tpl_res.rejected_count
+                unk_cnt = tpl_res.unknown_count
+                unk_reasons = dict(tpl_res.unknown_reasons)
+            else:
+                triggered_df = evaluate_resonance_template_events(
+                    pruned_cs, template_spec, template_params
+                )
+                cand_cnt = pruned_cs.filter(
                     pl.col("is_research_universe")
                     .cast(pl.Boolean)
                     .eq(True)
                     .fill_null(False)
                     & (pl.col("bar_state").cast(pl.String) == "ACTUAL").fill_null(False)
-                    & expr
+                ).height
+                rej_cnt = max(0, cand_cnt - triggered_df.height)
+                unk_cnt = 0
+                unk_reasons = {}
+        elif source_mode == "filter_spec":
+            assert filter_spec is not None
+            if require_research_universe:
+                base_ok = pl.col("is_research_universe").cast(pl.Boolean).eq(
+                    True
+                ).fill_null(False) & (
+                    pl.col("bar_state").cast(pl.String) == "ACTUAL"
+                ).fill_null(False)
+                cand_df = pruned_cs.filter(base_ok)
+            else:
+                cand_df = pruned_cs
+            cand_cnt = cand_df.height
+            if cand_cnt == 0:
+                triggered_df = pl.DataFrame(
+                    schema={"trade_date": pl.Date, "ts_code": pl.String}
                 )
-            triggered_df = (
-                pruned_cs.filter(expr.fill_null(False))
-                .select(["trade_date", "ts_code"])
-                .unique()
-                .sort(["trade_date", "ts_code"])
-            )
-        else:  # custom_predicate
+            else:
+                tri_expr = compile_filter_kleene_expr(filter_spec, cand_df.schema)
+                eval_df = cand_df.with_columns(tri_expr.alias("_tri"))
+                triggered_df = (
+                    eval_df.filter(pl.col("_tri").eq(True).fill_null(False))
+                    .select(["trade_date", "ts_code"])
+                    .unique()
+                    .sort(["trade_date", "ts_code"])
+                )
+                rej_cnt = eval_df.filter(
+                    pl.col("_tri").eq(False).fill_null(False)
+                ).height
+                unk_df = eval_df.filter(pl.col("_tri").is_null())
+                unk_cnt = unk_df.height
+                if unk_cnt > 0:
+                    filter_flds = extract_filter_fields(filter_spec)
+                    if (
+                        "sw_l2_rrg_quadrant" in filter_flds
+                        and "sw_l2_rrg_quadrant" in unk_df.columns
+                    ):
+                        q_u = unk_df.filter(
+                            pl.col("sw_l2_rrg_quadrant").is_null()
+                            | (
+                                pl.col("sw_l2_rrg_quadrant").cast(pl.String)
+                                == RRG_QUADRANT_UNKNOWN
+                            )
+                        ).height
+                        if q_u > 0:
+                            unk_reasons["RRG_WARMUP_NOT_READY"] = q_u
+                        if unk_cnt - q_u > 0:
+                            unk_reasons["INPUT_MISSING_OR_UNKNOWN"] = unk_cnt - q_u
+                    elif filter_flds & {"pe_ttm_pct5y", "pb_pct5y"}:
+                        unk_reasons["VALUATION_WARMUP_NOT_READY"] = unk_cnt
+                    else:
+                        unk_reasons["INPUT_MISSING_OR_UNKNOWN"] = unk_cnt
+        else:  # custom_predicate：按决策日逐日物理切分，严禁跨日读取 T+1
             assert custom_predicate is not None
-            mask_out = custom_predicate(pruned_cs)
-            if isinstance(mask_out, pl.Expr):
-                ce = mask_out.cast(pl.Boolean).fill_null(False)
+            trig_parts: list[pl.DataFrame] = []
+            unique_days = (
+                pruned_cs["trade_date"].unique().sort().to_list()
+                if not pruned_cs.is_empty()
+                else []
+            )
+            for td in unique_days:
+                day_df = pruned_cs.filter(pl.col("trade_date") == td)
+                mask_out = custom_predicate(day_df)
+                if isinstance(mask_out, pl.Expr):
+                    day_eval = day_df.with_columns(
+                        mask_out.cast(pl.Boolean).alias("_tri")
+                    )
+                elif isinstance(mask_out, pl.Series):
+                    if mask_out.len() != day_df.height:
+                        raise ValueError(
+                            f"custom_predicate 返回长度 {mask_out.len()} 与当日行数 {day_df.height} 不一致"
+                        )
+                    day_eval = day_df.with_columns(
+                        mask_out.cast(pl.Boolean).alias("_tri")
+                    )
+                else:
+                    raise TypeError(
+                        f"custom_predicate 必须返回 pl.Expr 或 pl.Series，收到 {type(mask_out)!r}"
+                    )
                 if require_research_universe:
-                    ce = (
+                    day_eval = day_eval.filter(
                         pl.col("is_research_universe")
                         .cast(pl.Boolean)
                         .eq(True)
@@ -1150,41 +1439,26 @@ def compute_stock_signal_stats(
                         & (pl.col("bar_state").cast(pl.String) == "ACTUAL").fill_null(
                             False
                         )
-                        & ce
                     )
-                triggered_df = (
-                    pruned_cs.filter(ce)
-                    .select(["trade_date", "ts_code"])
-                    .unique()
-                    .sort(["trade_date", "ts_code"])
-                )
-            elif isinstance(mask_out, pl.Series):
-                if mask_out.len() != pruned_cs.height:
-                    raise ValueError(
-                        f"custom_predicate 返回长度 {mask_out.len()} 与输入行数 {pruned_cs.height} 不一致"
-                    )
-                cs_bool = mask_out.cast(pl.Boolean).fill_null(False)
-                if require_research_universe:
-                    cs_bool = (
-                        pruned_cs["is_research_universe"]
-                        .cast(pl.Boolean)
-                        .eq(True)
-                        .fill_null(False)
-                        & (
-                            pruned_cs["bar_state"].cast(pl.String) == "ACTUAL"
-                        ).fill_null(False)
-                        & cs_bool
-                    )
-                triggered_df = (
-                    pruned_cs.filter(cs_bool)
-                    .select(["trade_date", "ts_code"])
-                    .unique()
-                    .sort(["trade_date", "ts_code"])
-                )
-            else:
-                raise TypeError(
-                    f"custom_predicate 必须返回 pl.Expr 或 pl.Series，收到 {type(mask_out)!r}"
-                )
+                cand_cnt += day_eval.height
+                day_trig = day_eval.filter(
+                    pl.col("_tri").eq(True).fill_null(False)
+                ).select(["trade_date", "ts_code"])
+                rej_cnt += day_eval.filter(
+                    pl.col("_tri").eq(False).fill_null(False)
+                ).height
+                unk_cnt += day_eval.filter(pl.col("_tri").is_null()).height
+                if not day_trig.is_empty():
+                    trig_parts.append(day_trig)
+            if unk_cnt > 0:
+                unk_reasons["INPUT_MISSING_OR_UNKNOWN"] = unk_cnt
+            triggered_df = (
+                pl.concat(trig_parts, how="vertical")
+                .unique()
+                .sort(["trade_date", "ts_code"])
+                if trig_parts
+                else pl.DataFrame(schema={"trade_date": pl.Date, "ts_code": pl.String})
+            )
         raw_event_count = triggered_df.height
         duplicate_event_count = 0
 
@@ -1199,6 +1473,9 @@ def compute_stock_signal_stats(
     }
 
     if triggered_df.is_empty():
+        empty_state, empty_reason = _resolve_empty_signal_state(
+            cand_cnt, unk_cnt, unk_reasons
+        )
         empty_agg = _aggregate_horizon_cohort(
             [], eff_horizons, path_price_basis="INTRADAY_HL_AND_CLOSE"
         )
@@ -1206,14 +1483,24 @@ def compute_stock_signal_stats(
             {
                 "mode": "SIGNAL_STATS",
                 "event_type": SIGNAL_EVENT_TYPE_STOCK,
-                "state": "LEGALLY_EMPTY",
+                "state": empty_state,
                 "source_mode": source_mode,
                 "template": template_spec.to_metadata() if template_spec else None,
                 "decision_contract": contract.to_metadata(),
                 "window": window_meta,
+                "signal_evaluation": _build_signal_evaluation_dict(
+                    candidate_count=cand_cnt,
+                    triggered_count=0,
+                    rejected_count=rej_cnt,
+                    unknown_count=unk_cnt,
+                    unknown_reasons=unk_reasons,
+                    empty_reason=empty_reason,
+                ),
                 "denominators": {
                     "raw_event_count": raw_event_count,
                     "duplicate_event_count": duplicate_event_count,
+                    "filtered_late_events": filtered_late_events,
+                    "filtered_unverified_evidence_events": filtered_unverified_evidence_events,
                     "filtered_non_research_events": filtered_non_research_events,
                     "itt_total_events": 0,
                     "tradable_events": 0,
@@ -1611,11 +1898,19 @@ def compute_stock_signal_stats(
         {
             "mode": "SIGNAL_STATS",
             "event_type": SIGNAL_EVENT_TYPE_STOCK,
-            "state": "READY",
+            "state": SIGNAL_STATE_READY,
             "source_mode": source_mode,
             "template": template_spec.to_metadata() if template_spec else None,
             "decision_contract": contract.to_metadata(),
             "window": window_meta,
+            "signal_evaluation": _build_signal_evaluation_dict(
+                candidate_count=cand_cnt,
+                triggered_count=len(itt_records),
+                rejected_count=rej_cnt,
+                unknown_count=unk_cnt,
+                unknown_reasons=unk_reasons,
+                empty_reason=None,
+            ),
             "matching_policy": {
                 "log_circ_mv_tolerance": match_log_mv_tol,
                 "min_controls": match_min_controls,
@@ -1632,6 +1927,8 @@ def compute_stock_signal_stats(
             "denominators": {
                 "raw_event_count": raw_event_count,
                 "duplicate_event_count": duplicate_event_count,
+                "filtered_late_events": filtered_late_events,
+                "filtered_unverified_evidence_events": filtered_unverified_evidence_events,
                 "filtered_non_research_events": filtered_non_research_events,
                 "itt_total_events": len(itt_records),
                 "tradable_events": tradability_counts[TRADABILITY_TRADABLE],
@@ -1738,6 +2035,12 @@ def _validate_sector_signal_contract(
     contract = validate_decision_at_fields(
         decision_at, fields, entry_timing=entry_timing
     )
+    if sec_mode != "sector_events_df":
+        validate_entry_field_sources(
+            SIGNAL_EVENT_TYPE_SECTOR_INDEX,
+            contract.validated_fields,
+            contract.decision_at,
+        )
     return lvl, sec_mode, eff_from_q, eff_to_q, contract
 
 
@@ -1755,6 +2058,7 @@ def compute_sector_signal_stats(
     declared_fields: Sequence[str] | None = None,
     decision_at: str = DECISION_AT_EVENING_2110,
     entry_timing: str = ENTRY_TIMING_T1_OPEN,
+    strict_pit: bool = False,
     horizons: Sequence[int] = SIGNAL_STATS_DEFAULT_HORIZONS,
     start_date: date | None = None,
     end_date: date | None = None,
@@ -1822,9 +2126,18 @@ def compute_sector_signal_stats(
                     "effective_as_of_date": None,
                     "horizons": list(eff_horizons),
                 },
+                "signal_evaluation": _build_signal_evaluation_dict(
+                    candidate_count=0,
+                    triggered_count=0,
+                    rejected_count=0,
+                    unknown_count=0,
+                    empty_reason="NO_CANDIDATES",
+                ),
                 "denominators": {
                     "raw_event_count": 0,
                     "duplicate_event_count": 0,
+                    "filtered_late_events": 0,
+                    "filtered_unverified_evidence_events": 0,
                     "itt_total_events": 0,
                     "tradable_subset_status": TRADABILITY_NOT_APPLICABLE,
                     "control_matching_status": MATCH_TIER_NOT_APPLICABLE,
@@ -1852,6 +2165,13 @@ def compute_sector_signal_stats(
     )
 
     duplicate_event_count = 0
+    filtered_late_events = 0
+    filtered_unverified_evidence_events = 0
+    cand_cnt = 0
+    rej_cnt = 0
+    unk_cnt = 0
+    unk_reasons: dict[str, int] = {}
+
     if sec_mode == "sector_events_df":
         assert sector_events_df is not None
         if not {"trade_date", "sector_code"}.issubset(sector_events_df.columns):
@@ -1870,7 +2190,7 @@ def compute_sector_signal_stats(
                 .str.to_uppercase()
                 == lvl
             )
-        ev_w = ev_w.select(["trade_date", "sector_code"]).filter(
+        ev_w = ev_w.filter(
             pl.col("trade_date").is_not_null() & pl.col("sector_code").is_not_null()
         )
         if start_date is not None:
@@ -1880,8 +2200,30 @@ def compute_sector_signal_stats(
         if bad_d:
             raise ValueError(f"sector_events_df 含非 SSE 交易日：{bad_d[:5]}")
         raw_event_count = ev_w.height
-        triggered_sec = ev_w.unique().sort(["trade_date", "sector_code"])
-        duplicate_event_count = raw_event_count - triggered_sec.height
+        dedup_sec = ev_w.unique(
+            subset=["trade_date", "sector_code"], keep="first"
+        ).sort(["trade_date", "sector_code"])
+        duplicate_event_count = raw_event_count - dedup_sec.height
+        (
+            triggered_sec,
+            filtered_late_events,
+            filtered_unverified_evidence_events,
+            contract,
+        ) = verify_external_events_pit(
+            dedup_sec,
+            key_col="sector_code",
+            decision_at=contract.decision_at,
+            sessions=sessions,
+            contract=contract,
+            strict_pit=strict_pit,
+        )
+        cand_cnt = dedup_sec.height
+        unk_cnt = filtered_unverified_evidence_events
+        rej_cnt = filtered_late_events
+        if filtered_unverified_evidence_events > 0:
+            unk_reasons["EXTERNAL_EVENT_EVIDENCE_MISSING"] = (
+                filtered_unverified_evidence_events
+            )
     else:
         win_sec = sec_cut.filter(
             pl.col("trade_date").is_in(sessions) & (pl.col("trade_date") <= eff_end)
@@ -1896,29 +2238,83 @@ def compute_sector_signal_stats(
         if missing_c:
             raise ValueError(f"sector_daily_metrics 缺少必要列：{missing_c}")
         pruned_sec = win_sec.select(keep_cols)
+        cand_cnt = pruned_sec.height
         val_col = pl.col("sector_index_val").cast(pl.Float64)
         val_ok = val_col.is_not_null() & val_col.is_finite() & (val_col > 0.0)
-        if sec_mode == "sector_filter_spec":
-            assert filter_spec is not None
-            cond = val_ok & compile_filter_expr(filter_spec, pruned_sec.schema)
-        else:
-            cond = (
-                val_ok
-                & pl.col("rrg_prev_quadrant")
-                .cast(pl.String)
-                .is_in(list(eff_from_q))
-                .fill_null(False)
-                & pl.col("rrg_quadrant")
-                .cast(pl.String)
-                .is_in(list(eff_to_q))
-                .fill_null(False)
-            )
-        triggered_sec = (
-            pruned_sec.filter(cond.fill_null(False))
-            .select(["trade_date", "sector_code"])
-            .unique()
-            .sort(["trade_date", "sector_code"])
+        val_tri = (
+            pl.when(val_ok).then(pl.lit(True)).otherwise(pl.lit(None, dtype=pl.Boolean))
         )
+        if cand_cnt == 0:
+            triggered_sec = pl.DataFrame(
+                schema={"trade_date": pl.Date, "sector_code": pl.String}
+            )
+        elif sec_mode == "sector_filter_spec":
+            assert filter_spec is not None
+            tri_expr = val_tri & compile_filter_kleene_expr(
+                filter_spec, pruned_sec.schema
+            )
+            eval_sec = pruned_sec.with_columns(
+                [tri_expr.alias("_tri"), (~val_ok).alias("_nav_missing")]
+            )
+            triggered_sec = (
+                eval_sec.filter(pl.col("_tri").eq(True).fill_null(False))
+                .select(["trade_date", "sector_code"])
+                .unique()
+                .sort(["trade_date", "sector_code"])
+            )
+            rej_cnt = eval_sec.filter(pl.col("_tri").eq(False).fill_null(False)).height
+            unk_df = eval_sec.filter(pl.col("_tri").is_null())
+            unk_cnt = unk_df.height
+            if unk_cnt > 0:
+                nav_m = int(unk_df["_nav_missing"].sum())
+                if nav_m > 0:
+                    unk_reasons["SECTOR_NAV_MISSING"] = nav_m
+                if unk_cnt - nav_m > 0:
+                    unk_reasons["INPUT_MISSING_OR_UNKNOWN"] = unk_cnt - nav_m
+        else:
+            prev_q = pl.col("rrg_prev_quadrant").cast(pl.String)
+            cur_q = pl.col("rrg_quadrant").cast(pl.String)
+            rrg_valid = (
+                prev_q.is_not_null()
+                & (prev_q != RRG_QUADRANT_UNKNOWN)
+                & cur_q.is_not_null()
+                & (cur_q != RRG_QUADRANT_UNKNOWN)
+            )
+            # 30-P2-01：严格要求前后象限确实发生切换（prev_q != cur_q）
+            trans_match = (
+                prev_q.is_in(list(eff_from_q))
+                & cur_q.is_in(list(eff_to_q))
+                & (prev_q != cur_q)
+            )
+            rrg_tri = (
+                pl.when(rrg_valid)
+                .then(trans_match)
+                .otherwise(pl.lit(None, dtype=pl.Boolean))
+            )
+            tri_expr = val_tri & rrg_tri
+            eval_sec = pruned_sec.with_columns(
+                [
+                    tri_expr.alias("_tri"),
+                    (~rrg_valid).alias("_rrg_unwarm"),
+                    (~val_ok).alias("_nav_missing"),
+                ]
+            )
+            triggered_sec = (
+                eval_sec.filter(pl.col("_tri").eq(True).fill_null(False))
+                .select(["trade_date", "sector_code"])
+                .unique()
+                .sort(["trade_date", "sector_code"])
+            )
+            rej_cnt = eval_sec.filter(pl.col("_tri").eq(False).fill_null(False)).height
+            unk_df = eval_sec.filter(pl.col("_tri").is_null())
+            unk_cnt = unk_df.height
+            if unk_cnt > 0:
+                rrg_u = int(unk_df["_rrg_unwarm"].sum())
+                if rrg_u > 0:
+                    unk_reasons["RRG_WARMUP_NOT_READY"] = rrg_u
+                nav_u = unk_cnt - rrg_u
+                if nav_u > 0:
+                    unk_reasons["SECTOR_NAV_MISSING"] = nav_u
         raw_event_count = triggered_sec.height
 
     guard.check("sector_events_extracted")
@@ -1960,6 +2356,9 @@ def compute_sector_signal_stats(
     )
 
     if triggered_sec.is_empty():
+        empty_state, empty_reason = _resolve_empty_signal_state(
+            cand_cnt, unk_cnt, unk_reasons
+        )
         empty_agg = _aggregate_horizon_cohort(
             [], eff_horizons, path_price_basis="CLOSE_ONLY"
         )
@@ -1967,16 +2366,26 @@ def compute_sector_signal_stats(
             {
                 "mode": "SIGNAL_STATS",
                 "event_type": SIGNAL_EVENT_TYPE_SECTOR_INDEX,
-                "state": "LEGALLY_EMPTY",
+                "state": empty_state,
                 "source_mode": sec_mode,
                 "sector_level": lvl,
                 "transition_rule": trans_meta,
                 "benchmark_index_code": eff_bench_code,
                 "decision_contract": contract.to_metadata(),
                 "window": window_meta,
+                "signal_evaluation": _build_signal_evaluation_dict(
+                    candidate_count=cand_cnt,
+                    triggered_count=0,
+                    rejected_count=rej_cnt,
+                    unknown_count=unk_cnt,
+                    unknown_reasons=unk_reasons,
+                    empty_reason=empty_reason,
+                ),
                 "denominators": {
                     "raw_event_count": raw_event_count,
                     "duplicate_event_count": duplicate_event_count,
+                    "filtered_late_events": filtered_late_events,
+                    "filtered_unverified_evidence_events": filtered_unverified_evidence_events,
                     "itt_total_events": 0,
                     "tradable_subset_status": TRADABILITY_NOT_APPLICABLE,
                     "control_matching_status": MATCH_TIER_NOT_APPLICABLE,
@@ -2142,16 +2551,26 @@ def compute_sector_signal_stats(
         {
             "mode": "SIGNAL_STATS",
             "event_type": SIGNAL_EVENT_TYPE_SECTOR_INDEX,
-            "state": "READY",
+            "state": SIGNAL_STATE_READY,
             "source_mode": sec_mode,
             "sector_level": lvl,
             "transition_rule": trans_meta,
             "benchmark_index_code": eff_bench_code,
             "decision_contract": contract.to_metadata(),
             "window": window_meta,
+            "signal_evaluation": _build_signal_evaluation_dict(
+                candidate_count=cand_cnt,
+                triggered_count=len(records),
+                rejected_count=rej_cnt,
+                unknown_count=unk_cnt,
+                unknown_reasons=unk_reasons,
+                empty_reason=None,
+            ),
             "denominators": {
                 "raw_event_count": raw_event_count,
                 "duplicate_event_count": duplicate_event_count,
+                "filtered_late_events": filtered_late_events,
+                "filtered_unverified_evidence_events": filtered_unverified_evidence_events,
                 "itt_total_events": len(records),
                 "tradable_subset_status": TRADABILITY_NOT_APPLICABLE,
                 "control_matching_status": MATCH_TIER_NOT_APPLICABLE,
@@ -2168,11 +2587,52 @@ def compute_sector_signal_stats(
 # =============================================================================
 
 
+def _build_projected_select_sql(
+    source_sql: str,
+    columns: Sequence[str],
+    *,
+    where_sql: str = "",
+) -> str:
+    """构造显式列投影 SQL（严禁 SELECT *，杜绝未批准列进入物化批次）。"""
+    if not columns:
+        raise ValueError("SQL 列投影列表不能为空")
+    quoted = ", ".join('"' + c.replace('"', '""') + '"' for c in columns)
+    sql = f"SELECT {quoted} FROM {source_sql}"
+    if where_sql:
+        sql = f"{sql} WHERE {where_sql}"
+    return sql
+
+
+def _execute_projected_query(
+    executor: Any,
+    source_sql: str,
+    *,
+    projected_columns: Sequence[str],
+    optional_columns: Sequence[str] = (),
+    where_sql: str = "",
+    params: Sequence[Any] = (),
+) -> pl.DataFrame:
+    """目录与租约共用的显式列投影执行器（可选列通过 DESCRIBE FROM 元数据探测，零 SELECT *）。"""
+    cols = list(projected_columns)
+    if optional_columns:
+        avail = {
+            str(r[0])
+            for r in executor.execute(f"DESCRIBE FROM {source_sql}").fetchall()
+        }
+        for opt_c in optional_columns:
+            if opt_c in avail and opt_c not in cols:
+                cols.append(opt_c)
+    sql = _build_projected_select_sql(source_sql, cols, where_sql=where_sql)
+    return pl.from_arrow(executor.execute(sql, list(params)).to_arrow_table())
+
+
 def _read_parquet_dir_table(
     con: duckdb.DuckDBPyConnection,
     snapshot_dir: Path,
     table_name: str,
     *,
+    projected_columns: Sequence[str],
+    optional_columns: Sequence[str] = (),
     where_sql: str = "",
     params: Sequence[Any] = (),
 ) -> pl.DataFrame | None:
@@ -2187,25 +2647,37 @@ def _read_parquet_dir_table(
     else:
         return None
 
-    sql = f"SELECT * FROM read_parquet('{glob_str}', hive_partitioning=true)"
-    if where_sql:
-        sql = f"{sql} WHERE {where_sql}"
-    return pl.from_arrow(con.execute(sql, list(params)).to_arrow_table())
+    source_sql = f"read_parquet('{glob_str}', hive_partitioning=true)"
+    return _execute_projected_query(
+        con,
+        source_sql,
+        projected_columns=projected_columns,
+        optional_columns=optional_columns,
+        where_sql=where_sql,
+        params=params,
+    )
 
 
 def _read_leased_table(
     leased: Any,
     table_name: str,
     *,
+    projected_columns: Sequence[str],
+    optional_columns: Sequence[str] = (),
     where_sql: str = "",
     params: Sequence[Any] = (),
 ) -> pl.DataFrame | None:
     if not leased.has_table(table_name):
         return None
-    sql = f"SELECT * FROM {leased.read_parquet_sql(table_name)}"
-    if where_sql:
-        sql = f"{sql} WHERE {where_sql}"
-    return pl.from_arrow(leased.cursor.execute(sql, list(params)).to_arrow_table())
+    source_sql = leased.read_parquet_sql(table_name)
+    return _execute_projected_query(
+        leased.cursor,
+        source_sql,
+        projected_columns=projected_columns,
+        optional_columns=optional_columns,
+        where_sql=where_sql,
+        params=params,
+    )
 
 
 def run_signal_stats_from_snapshot(
@@ -2225,6 +2697,7 @@ def run_signal_stats_from_snapshot(
     benchmark_index_code: str | None = None,
     decision_at: str | None = None,
     entry_timing: str = ENTRY_TIMING_T1_OPEN,
+    strict_pit: bool = False,
     horizons: Sequence[int] = SIGNAL_STATS_DEFAULT_HORIZONS,
     start_date: date | None = None,
     end_date: date | None = None,
@@ -2247,9 +2720,9 @@ def run_signal_stats_from_snapshot(
 
     guard = _DeadlineGuard(timeout_sec)
 
-    # 前置快速校验 decision_at 合同，越界立即失败不浪费磁盘扫描
+    # 前置快速校验 decision_at 合同与入口来源表组合，越界立即失败不浪费磁盘扫描
     if ev_type == SIGNAL_EVENT_TYPE_STOCK:
-        _validate_stock_signal_contract(
+        source_mode, _tpl, contract = _validate_stock_signal_contract(
             template_id=template_id,
             template_params=template_params,
             filter_spec=filter_spec,
@@ -2259,9 +2732,10 @@ def run_signal_stats_from_snapshot(
             decision_at=decision_at,
             entry_timing=entry_timing,
             require_research_universe=require_research_universe,
+            strict_pit=strict_pit,
         )
     else:
-        _validate_sector_signal_contract(
+        _lvl, source_mode, _fq, _tq, contract = _validate_sector_signal_contract(
             sector_level=sector_level,
             from_quadrants=from_quadrants,
             to_quadrants=to_quadrants,
@@ -2272,6 +2746,13 @@ def run_signal_stats_from_snapshot(
             entry_timing=entry_timing,
         )
 
+    projection_plan = build_snapshot_table_projections(
+        ev_type,
+        contract,
+        source_mode=source_mode,
+        needs_benchmark_index=(ev_type == SIGNAL_EVENT_TYPE_SECTOR_INDEX),
+    )
+
     def _execute_with_loader(
         loader: Callable[..., pl.DataFrame | None],
         *,
@@ -2279,7 +2760,20 @@ def run_signal_stats_from_snapshot(
         schema_contract_version: str | None,
     ) -> dict[str, Any]:
         guard.check("snapshot_load_start")
-        trade_cal_df = loader("dims/trade_cal")
+
+        def _load_planned(
+            table_name: str, *, where_sql: str = "", params: Sequence[Any] = ()
+        ) -> pl.DataFrame | None:
+            spec = projection_plan[table_name]
+            return loader(
+                table_name,
+                projected_columns=spec["projected_columns"],
+                optional_columns=spec["optional_columns"],
+                where_sql=where_sql,
+                params=params,
+            )
+
+        trade_cal_df = _load_planned("dims/trade_cal")
         if trade_cal_df is None or trade_cal_df.is_empty():
             raise ValueError("快照缺少 dims/trade_cal，无法执行 SIGNAL_STATS")
 
@@ -2294,12 +2788,12 @@ def run_signal_stats_from_snapshot(
         date_where = " AND ".join(where_parts)
 
         if ev_type == SIGNAL_EVENT_TYPE_SECTOR_INDEX:
-            sec_df = loader(
+            sec_df = _load_planned(
                 "sector_daily_metrics", where_sql=date_where, params=where_params
             )
             if sec_df is None:
                 raise ValueError("快照缺少 sector_daily_metrics 表")
-            idx_df = loader(
+            idx_df = _load_planned(
                 "dims/index_daily", where_sql=date_where, params=where_params
             )
             guard.check("snapshot_sector_loaded")
@@ -2316,6 +2810,7 @@ def run_signal_stats_from_snapshot(
                 declared_fields=declared_fields,
                 decision_at=decision_at or DECISION_AT_EVENING_2110,
                 entry_timing=entry_timing,
+                strict_pit=strict_pit,
                 horizons=horizons,
                 start_date=start_date,
                 end_date=end_date,
@@ -2324,19 +2819,24 @@ def run_signal_stats_from_snapshot(
                 timeout_sec=guard.remaining(),
             )
         else:
-            cs_df = loader(
+            cs_df = _load_planned(
                 "daily_cross_section", where_sql=date_where, params=where_params
             )
-            pf_df = loader(
+            pf_df = _load_planned(
                 "price_features_by_sym", where_sql=date_where, params=where_params
             )
             if cs_df is None or pf_df is None:
                 raise ValueError(
                     "快照缺少 daily_cross_section 或 price_features_by_sym 表"
                 )
-            sb_df = loader("dims/stock_basic")
-            lds_df = loader(
+            sb_df = _load_planned("dims/stock_basic")
+            lds_df = _load_planned(
                 "limit_daily_status", where_sql=date_where, params=where_params
+            )
+            le_df = (
+                _load_planned("limit_events", where_sql=date_where, params=where_params)
+                if "limit_events" in projection_plan
+                else None
             )
             guard.check("snapshot_stock_loaded")
             res = compute_stock_signal_stats(
@@ -2345,6 +2845,7 @@ def run_signal_stats_from_snapshot(
                 price_features_df=pf_df,
                 stock_basic_df=sb_df,
                 limit_daily_status_df=lds_df,
+                limit_events_df=le_df,
                 template_id=template_id,
                 template_params=template_params,
                 filter_spec=filter_spec,
@@ -2353,6 +2854,7 @@ def run_signal_stats_from_snapshot(
                 declared_fields=declared_fields,
                 decision_at=decision_at,
                 entry_timing=entry_timing,
+                strict_pit=strict_pit,
                 horizons=horizons,
                 start_date=start_date,
                 end_date=end_date,
@@ -2368,13 +2870,28 @@ def run_signal_stats_from_snapshot(
 
         res["snapshot_seq"] = snapshot_seq
         res["schema_contract_version"] = schema_contract_version
+        res["snapshot_projection"] = {
+            tbl: {
+                "signal_columns": list(spec["signal_columns"]),
+                "settlement_columns": list(spec["settlement_columns"]),
+                "projected_columns": list(spec["projected_columns"]),
+            }
+            for tbl, spec in projection_plan.items()
+        }
         return sanitize_json_value(res)
 
     if reader is not None:
         with reader.leased_cursor() as leased:
             return _execute_with_loader(
-                lambda tbl, where_sql="", params=(): _read_leased_table(
-                    leased, tbl, where_sql=where_sql, params=params
+                lambda tbl, projected_columns, optional_columns=(), where_sql="", params=(): (
+                    _read_leased_table(
+                        leased,
+                        tbl,
+                        projected_columns=projected_columns,
+                        optional_columns=optional_columns,
+                        where_sql=where_sql,
+                        params=params,
+                    )
                 ),
                 snapshot_seq=int(leased.snapshot_seq),
                 schema_contract_version=leased.schema_contract_version,
@@ -2398,8 +2915,16 @@ def run_signal_stats_from_snapshot(
     con = duckdb.connect(":memory:")
     try:
         return _execute_with_loader(
-            lambda tbl, where_sql="", params=(): _read_parquet_dir_table(
-                con, snap_path, tbl, where_sql=where_sql, params=params
+            lambda tbl, projected_columns, optional_columns=(), where_sql="", params=(): (
+                _read_parquet_dir_table(
+                    con,
+                    snap_path,
+                    tbl,
+                    projected_columns=projected_columns,
+                    optional_columns=optional_columns,
+                    where_sql=where_sql,
+                    params=params,
+                )
             ),
             snapshot_seq=snap_seq,
             schema_contract_version=contract_ver,

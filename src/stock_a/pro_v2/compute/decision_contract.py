@@ -18,8 +18,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+import polars as pl
 
 from stock_a.pro_v2.lake.schemas import (
     DECISION_AT_EOD_1720,
@@ -28,14 +32,26 @@ from stock_a.pro_v2.lake.schemas import (
     ENTRY_TIMING_T1_CLOSE,
     ENTRY_TIMING_T1_OPEN,
     ENTRY_TIMING_T2_OPEN,
+    LAKE_TABLE_SCHEMAS,
     PIT_WAVE_TAG_APPROX,
     PIT_WAVE_TAG_STRICT,
+    PIT_WAVE_TAG_UNVERIFIED,
+    SIGNAL_EVENT_TYPE_SECTOR_INDEX,
+    SIGNAL_EVENT_TYPE_STOCK,
     VALID_DECISION_AT,
     VALID_ENTRY_TIMINGS,
 )
 
+# 北京时间固定时区（UTC+8，无夏令时，零外部 tzdata 依赖）
+CST_TIMEZONE: timezone = timezone(timedelta(hours=8), name="Asia/Shanghai")
+
 # 晚间无 W3 三维现场合成虚拟字段名（供 EVENING_2110 安全使用，禁止读落盘 partial_composite_score）
 VIRTUAL_EVENING_3D_COMPOSITE_FIELD: str = "evening_3d_composite_score"
+VIRTUAL_EVENING_3D_SOURCE_FIELDS: tuple[str, ...] = (
+    "score_momentum",
+    "score_safety",
+    "score_fundamental_group_pct",
+)
 
 DECISION_AT_ORDER: dict[str, int] = {
     DECISION_AT_EOD_1720: 1,
@@ -381,8 +397,20 @@ class DecisionContractValidation:
     entry_price_point: str
     validated_fields: tuple[str, ...]
     uses_virtual_evening_3d: bool
-    pit_wave_tag: str  # STRICT_WAVE_PIT / NON_PIT_WAVE_APPROX
+    pit_wave_tag: (
+        str  # STRICT_WAVE_PIT / NON_PIT_WAVE_APPROX / UNVERIFIED_RESEARCH_PATH
+    )
     approx_trigger_fields: tuple[str, ...]
+    pit_unverified_reason: str | None = None
+
+    def with_pit_override(
+        self, pit_wave_tag: str, reason: str | None = None
+    ) -> DecisionContractValidation:
+        return replace(
+            self,
+            pit_wave_tag=pit_wave_tag,
+            pit_unverified_reason=reason,
+        )
 
     def to_metadata(self) -> dict[str, object]:
         return {
@@ -394,7 +422,420 @@ class DecisionContractValidation:
             "uses_virtual_evening_3d": self.uses_virtual_evening_3d,
             "pit_wave_tag": self.pit_wave_tag,
             "approx_trigger_fields": list(self.approx_trigger_fields),
+            "pit_unverified_reason": self.pit_unverified_reason,
         }
+
+
+# ---------- 各物理来源表字段归属与入口投影合同（直接派生自 LAKE_TABLE_SCHEMAS 单一真相） ----------
+
+_CS_SCHEMA_COLS: frozenset[str] = frozenset(
+    LAKE_TABLE_SCHEMAS["daily_cross_section"].names
+)
+_PF_SCHEMA_COLS: frozenset[str] = frozenset(
+    LAKE_TABLE_SCHEMAS["price_features_by_sym"].names
+)
+_LDS_SCHEMA_COLS: frozenset[str] = frozenset(
+    LAKE_TABLE_SCHEMAS["limit_daily_status"].names
+)
+_LE_SCHEMA_COLS: frozenset[str] = frozenset(LAKE_TABLE_SCHEMAS["limit_events"].names)
+_SEC_SCHEMA_COLS: frozenset[str] = frozenset(
+    LAKE_TABLE_SCHEMAS["sector_daily_metrics"].names
+)
+_THERM_SCHEMA_COLS: frozenset[str] = frozenset(
+    LAKE_TABLE_SCHEMAS["market_thermometer"].names
+)
+_MM_SCHEMA_COLS: frozenset[str] = frozenset(
+    LAKE_TABLE_SCHEMAS["symbol_details/moneyflow_margin"].names
+)
+
+# 完整日限价状态唯一以 limit_daily_status 为准；limit_events 仅提供稀疏事件专属字段
+LIMIT_DAILY_STATUS_AUTHORITATIVE_FIELDS: frozenset[str] = _LDS_SCHEMA_COLS - {
+    "trade_date",
+    "ts_code",
+}
+LIMIT_EVENTS_EXCLUSIVE_FIELDS: frozenset[str] = (
+    _LE_SCHEMA_COLS
+    - _CS_SCHEMA_COLS
+    - LIMIT_DAILY_STATUS_AUTHORITATIVE_FIELDS
+    - {"trade_date", "ts_code"}
+)
+PRICE_FEATURES_EXTRA_FIELDS: frozenset[str] = _PF_SCHEMA_COLS - _CS_SCHEMA_COLS
+
+STOCK_SUPPORTED_SIGNAL_FIELDS: frozenset[str] = (
+    _CS_SCHEMA_COLS
+    | PRICE_FEATURES_EXTRA_FIELDS
+    | LIMIT_DAILY_STATUS_AUTHORITATIVE_FIELDS
+    | LIMIT_EVENTS_EXCLUSIVE_FIELDS
+    | frozenset({VIRTUAL_EVENING_3D_COMPOSITE_FIELD})
+)
+SECTOR_SUPPORTED_SIGNAL_FIELDS: frozenset[str] = _SEC_SCHEMA_COLS
+
+# 后验结算/匹配对照/可交易性所需最小物理列（均属纯 W1 列，不含任何 W4/W3 禁用列）
+STOCK_CS_SETTLEMENT_COLUMNS: tuple[str, ...] = (
+    "trade_date",
+    "ts_code",
+    "is_research_universe",
+    "bar_state",
+    "is_bj",
+    "is_st",
+    "sw_l1_code",
+    "sw_l2_code",
+    "circ_mv",
+)
+STOCK_CS_OPTIONAL_SETTLEMENT_COLUMNS: tuple[str, ...] = ("up_limit",)
+STOCK_PF_SETTLEMENT_COLUMNS: tuple[str, ...] = (
+    "trade_date",
+    "ts_code",
+    "bar_state",
+    "hfq_close",
+    "hfq_high",
+    "hfq_low",
+    "raw_open",
+    "raw_close",
+)
+STOCK_LDS_SETTLEMENT_COLUMNS: tuple[str, ...] = (
+    "trade_date",
+    "ts_code",
+    "limit_regime_status",
+    "is_limit_up",
+)
+SECTOR_SETTLEMENT_COLUMNS: tuple[str, ...] = (
+    "trade_date",
+    "sector_level",
+    "sector_code",
+    "sector_index_val",
+)
+SECTOR_OPTIONAL_SETTLEMENT_COLUMNS: tuple[str, ...] = ("sector_name",)
+
+
+def _describe_field_origin(field_name: str) -> str:
+    """为未接通入口的字段提供清晰的来源表归属说明。"""
+    if field_name in _THERM_SCHEMA_COLS:
+        return "market_thermometer（市场温度计表，未接通个股/行业逐行筛选入口）"
+    if field_name in _MM_SCHEMA_COLS:
+        return "symbol_details/moneyflow_margin（单股明细表，未接通个股截面筛选入口）"
+    if field_name in _SEC_SCHEMA_COLS:
+        return "sector_daily_metrics（行业日指标表，请改走行业事件入口）"
+    if field_name in STOCK_SUPPORTED_SIGNAL_FIELDS:
+        return "个股截面/价格/限价表（请改走个股事件入口）"
+    return "未接通当前入口的来源表"
+
+
+def validate_entry_field_sources(
+    event_type: str,
+    fields: Iterable[str],
+    decision_at: str,
+) -> None:
+    """在扫描快照/执行筛选前，提前拒绝当前入口未接通来源表的字段组合。"""
+    ev = str(event_type or "").strip().upper()
+    cleaned = sorted({str(f).strip() for f in fields if str(f).strip()})
+    if ev == SIGNAL_EVENT_TYPE_STOCK:
+        unsupported = [f for f in cleaned if f not in STOCK_SUPPORTED_SIGNAL_FIELDS]
+        if unsupported:
+            detail = ", ".join(
+                f"{f} -> {_describe_field_origin(f)}" for f in unsupported
+            )
+            raise DecisionAtViolationError(
+                f"个股信号入口未接通以下字段所属来源表，已提前拒绝：{detail}",
+                code="UNSUPPORTED_SIGNAL_FIELD_FOR_STOCK_ENTRY",
+                decision_at=decision_at,
+                violating_fields=tuple(unsupported),
+            )
+        return
+    if ev == SIGNAL_EVENT_TYPE_SECTOR_INDEX:
+        unsupported = [f for f in cleaned if f not in SECTOR_SUPPORTED_SIGNAL_FIELDS]
+        if unsupported:
+            detail = ", ".join(
+                f"{f} -> {_describe_field_origin(f)}" for f in unsupported
+            )
+            raise DecisionAtViolationError(
+                f"行业信号入口未接通以下字段所属来源表，已提前拒绝：{detail}",
+                code="UNSUPPORTED_SIGNAL_FIELD_FOR_SECTOR_ENTRY",
+                decision_at=decision_at,
+                violating_fields=tuple(unsupported),
+            )
+        return
+    raise ValueError(f"不支持的 event_type={event_type!r}")
+
+
+def resolve_decision_cutoff_at(
+    trade_date: date,
+    decision_at: str,
+    sessions: Sequence[date],
+) -> datetime | None:
+    """按北京时间、官方 SSE 交易日历与 decision_at 计算单事件的精确可见截止时刻。
+
+    - EOD_1720 -> T 日 17:20:00+08:00
+    - EVENING_2110 -> T 日 21:10:00+08:00
+    - NEXT_OPEN_0905 -> 官方日历中 T 的下一个开市日 09:05:00+08:00（若日历未覆盖下一开市日则返回 None）
+    """
+    eff = normalize_decision_at(decision_at)
+    if eff == DECISION_AT_EOD_1720:
+        return datetime(
+            trade_date.year,
+            trade_date.month,
+            trade_date.day,
+            17,
+            20,
+            0,
+            tzinfo=CST_TIMEZONE,
+        )
+    if eff == DECISION_AT_EVENING_2110:
+        return datetime(
+            trade_date.year,
+            trade_date.month,
+            trade_date.day,
+            21,
+            10,
+            0,
+            tzinfo=CST_TIMEZONE,
+        )
+    # NEXT_OPEN_0905：取官方交易日历中严格大于 trade_date 的首个开市日
+    next_open: date | None = None
+    for d in sessions:
+        if d > trade_date:
+            next_open = d
+            break
+    if next_open is None:
+        return None
+    return datetime(
+        next_open.year, next_open.month, next_open.day, 9, 5, 0, tzinfo=CST_TIMEZONE
+    )
+
+
+def parse_evidence_timestamp_cst(value: Any) -> datetime | None:
+    """解析外部事件的已证可见时间戳并统一转换为北京时间（UTC+8）。
+
+    强约束（对齐 A07）：
+    - 仅接受显式带时区的 datetime 或带时区偏移（如 +08:00 / Z）的 ISO-8601 字符串；
+    - 仅有日期无时分、naive datetime 或无时区偏移的字符串视为缺明确时区证据，返回 None。
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value.astimezone(CST_TIMEZONE)
+    if isinstance(value, date):
+        return None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        if raw.endswith(("Z", "z")):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return None
+        return dt.astimezone(CST_TIMEZONE)
+    return None
+
+
+def verify_external_events_pit(
+    ev_df: pl.DataFrame,
+    *,
+    key_col: str,
+    decision_at: str,
+    sessions: Sequence[date],
+    contract: DecisionContractValidation,
+    strict_pit: bool,
+) -> tuple[pl.DataFrame, int, int, DecisionContractValidation]:
+    """核验外部事件（个股 events_df / 行业 sector_events_df）的来源与北京时间可见截止证据。"""
+    cols = set(ev_df.columns)
+    has_avail = "available_at" in cols
+    has_vis = "visible_at" in cols
+    time_col = "available_at" if has_avail else ("visible_at" if has_vis else None)
+    src_col = (
+        "evidence_source"
+        if "evidence_source" in cols
+        else ("source_ref" if "source_ref" in cols else None)
+    )
+
+    if time_col is None:
+        if strict_pit:
+            raise DecisionAtViolationError(
+                "严格 PIT 路径要求外部事件表提供带时区的可见时间列（available_at / visible_at）与来源列（evidence_source）",
+                code="EXTERNAL_EVENT_EVIDENCE_REQUIRED",
+                decision_at=decision_at,
+            )
+        return (
+            ev_df.select(["trade_date", key_col]).sort(["trade_date", key_col]),
+            0,
+            0,
+            contract.with_pit_override(
+                PIT_WAVE_TAG_UNVERIFIED,
+                "EXTERNAL_EVENTS_MISSING_TIMING_EVIDENCE",
+            ),
+        )
+
+    if src_col is None and strict_pit:
+        raise DecisionAtViolationError(
+            "严格 PIT 路径要求外部事件表提供来源证据列（evidence_source / source_ref）",
+            code="EXTERNAL_EVENT_SOURCE_EVIDENCE_REQUIRED",
+            decision_at=decision_at,
+        )
+
+    passed_rows: list[tuple[date, str]] = []
+    late_cnt = 0
+    unverified_cnt = 0
+    select_cols = ["trade_date", key_col, time_col]
+    if has_avail and has_vis:
+        select_cols.append("visible_at")
+    if src_col is not None:
+        select_cols.append(src_col)
+
+    for row in ev_df.select(select_cols).iter_rows():
+        td: date = row[0]
+        obj_key = str(row[1])
+        raw_ts = row[2]
+        idx = 3
+        if has_avail and has_vis:
+            raw_vis = row[idx]
+            idx += 1
+            if raw_vis is not None and raw_ts is not None:
+                ts_a = parse_evidence_timestamp_cst(raw_ts)
+                ts_v = parse_evidence_timestamp_cst(raw_vis)
+                if ts_a is None or ts_v is None or ts_a != ts_v:
+                    unverified_cnt += 1
+                    continue
+        raw_src = row[idx] if src_col is not None else None
+        src_ok = isinstance(raw_src, str) and bool(raw_src.strip())
+        ts_cst = parse_evidence_timestamp_cst(raw_ts)
+        cutoff = resolve_decision_cutoff_at(td, decision_at, sessions)
+        if ts_cst is None or cutoff is None or not src_ok:
+            unverified_cnt += 1
+            continue
+        if ts_cst > cutoff:
+            late_cnt += 1
+            continue
+        passed_rows.append((td, obj_key))
+
+    if passed_rows:
+        out_df = (
+            pl.DataFrame(
+                {
+                    "trade_date": [r[0] for r in passed_rows],
+                    key_col: [r[1] for r in passed_rows],
+                }
+            )
+            .with_columns(
+                [pl.col("trade_date").cast(pl.Date), pl.col(key_col).cast(pl.String)]
+            )
+            .sort(["trade_date", key_col])
+        )
+    else:
+        out_df = pl.DataFrame(schema={"trade_date": pl.Date, key_col: pl.String})
+
+    return out_df, late_cnt, unverified_cnt, contract
+
+
+def build_snapshot_table_projections(
+    event_type: str,
+    contract: DecisionContractValidation,
+    *,
+    source_mode: str,
+    needs_benchmark_index: bool = False,
+) -> dict[str, dict[str, tuple[str, ...]]]:
+    """依据白名单与真实来源表生成快照 SQL 投影计划（目录与租约共用同一规则）。
+
+    每张表分别列明 `signal_columns`（信号用列）、`settlement_columns`（后验结算用列）、
+    `optional_columns`（存在则读、缺失不报错）与合并后的 `projected_columns`。
+    """
+    ev = str(event_type or "").strip().upper()
+    plans: dict[str, dict[str, tuple[str, ...]]] = {
+        "dims/trade_cal": {
+            "signal_columns": ("exchange", "trade_date", "is_open"),
+            "settlement_columns": ("exchange", "trade_date", "is_open"),
+            "optional_columns": (),
+            "projected_columns": ("exchange", "trade_date", "is_open"),
+        }
+    }
+
+    if ev == SIGNAL_EVENT_TYPE_SECTOR_INDEX:
+        sig_cols = (
+            set(contract.validated_fields) & _SEC_SCHEMA_COLS
+            if source_mode != "sector_events_df"
+            else set()
+        )
+        sig_cols |= {"trade_date", "sector_level", "sector_code"}
+        settle_cols = set(SECTOR_SETTLEMENT_COLUMNS)
+        opt_cols = set(SECTOR_OPTIONAL_SETTLEMENT_COLUMNS)
+        plans["sector_daily_metrics"] = {
+            "signal_columns": tuple(sorted(sig_cols)),
+            "settlement_columns": tuple(sorted(settle_cols)),
+            "optional_columns": tuple(sorted(opt_cols)),
+            "projected_columns": tuple(sorted(sig_cols | settle_cols)),
+        }
+        if needs_benchmark_index:
+            plans["dims/index_daily"] = {
+                "signal_columns": (),
+                "settlement_columns": ("ts_code", "trade_date", "close"),
+                "optional_columns": (),
+                "projected_columns": ("ts_code", "trade_date", "close"),
+            }
+        return plans
+
+    if ev != SIGNAL_EVENT_TYPE_STOCK:
+        raise ValueError(f"不支持的 event_type={event_type!r}")
+
+    req_fields = set(contract.validated_fields) if source_mode != "events_df" else set()
+    if contract.uses_virtual_evening_3d and source_mode != "events_df":
+        req_fields |= set(VIRTUAL_EVENING_3D_SOURCE_FIELDS)
+
+    cs_sig = (req_fields & _CS_SCHEMA_COLS) | {"trade_date", "ts_code"}
+    cs_settle = set(STOCK_CS_SETTLEMENT_COLUMNS)
+    cs_opt = set(STOCK_CS_OPTIONAL_SETTLEMENT_COLUMNS) - cs_sig
+    plans["daily_cross_section"] = {
+        "signal_columns": tuple(sorted(cs_sig)),
+        "settlement_columns": tuple(
+            sorted(cs_settle | set(STOCK_CS_OPTIONAL_SETTLEMENT_COLUMNS))
+        ),
+        "optional_columns": tuple(sorted(cs_opt)),
+        "projected_columns": tuple(sorted(cs_sig | cs_settle)),
+    }
+
+    pf_sig = req_fields & PRICE_FEATURES_EXTRA_FIELDS
+    pf_settle = set(STOCK_PF_SETTLEMENT_COLUMNS)
+    plans["price_features_by_sym"] = {
+        "signal_columns": tuple(
+            sorted(({"trade_date", "ts_code"} | pf_sig) if pf_sig else set())
+        ),
+        "settlement_columns": tuple(sorted(pf_settle)),
+        "optional_columns": (),
+        "projected_columns": tuple(sorted(pf_sig | pf_settle)),
+    }
+
+    lds_sig = req_fields & LIMIT_DAILY_STATUS_AUTHORITATIVE_FIELDS
+    lds_settle = set(STOCK_LDS_SETTLEMENT_COLUMNS)
+    plans["limit_daily_status"] = {
+        "signal_columns": tuple(
+            sorted(({"trade_date", "ts_code"} | lds_sig) if lds_sig else set())
+        ),
+        "settlement_columns": tuple(sorted(lds_settle)),
+        "optional_columns": (),
+        "projected_columns": tuple(sorted(lds_sig | lds_settle)),
+    }
+
+    le_sig = req_fields & LIMIT_EVENTS_EXCLUSIVE_FIELDS
+    if le_sig:
+        le_proj = tuple(sorted({"trade_date", "ts_code"} | le_sig))
+        plans["limit_events"] = {
+            "signal_columns": le_proj,
+            "settlement_columns": (),
+            "optional_columns": (),
+            "projected_columns": le_proj,
+        }
+
+    plans["dims/stock_basic"] = {
+        "signal_columns": (),
+        "settlement_columns": ("ts_code", "market"),
+        "optional_columns": (),
+        "projected_columns": ("ts_code", "market"),
+    }
+    return plans
 
 
 def is_forbidden_tdx_gn_field(field_name: str) -> bool:
@@ -525,6 +966,7 @@ def get_allowed_fields_for_decision_at(decision_at: str) -> frozenset[str]:
 
 
 __all__ = [
+    "CST_TIMEZONE",
     "DECISION_AT_ALLOWED_FIELDS",
     "DECISION_AT_ORDER",
     "DecisionAtViolationError",
@@ -534,16 +976,28 @@ __all__ = [
     "FORBIDDEN_TDX_GN_EXACT_FIELDS",
     "FORBIDDEN_TDX_GN_PREFIXES",
     "INDEX_1800_FIELDS",
+    "LIMIT_DAILY_STATUS_AUTHORITATIVE_FIELDS",
+    "LIMIT_EVENTS_EXCLUSIVE_FIELDS",
+    "PIT_WAVE_TAG_UNVERIFIED",
+    "PRICE_FEATURES_EXTRA_FIELDS",
+    "SECTOR_SUPPORTED_SIGNAL_FIELDS",
+    "STOCK_SUPPORTED_SIGNAL_FIELDS",
     "VIRTUAL_EVENING_3D_COMPOSITE_FIELD",
+    "VIRTUAL_EVENING_3D_SOURCE_FIELDS",
     "W1_PURE_FIELDS",
     "W2_FLOW_FIELDS",
     "W3_NEXT_OPEN_FIELDS",
     "W4_APPROX_TRIGGER_FIELDS",
     "W4_FUND_CHIPS_FIELDS",
+    "build_snapshot_table_projections",
     "get_allowed_fields_for_decision_at",
     "is_decision_at_at_least",
     "is_forbidden_tdx_gn_field",
     "normalize_decision_at",
     "normalize_entry_timing",
+    "parse_evidence_timestamp_cst",
+    "resolve_decision_cutoff_at",
     "validate_decision_at_fields",
+    "validate_entry_field_sources",
+    "verify_external_events_pit",
 ]
