@@ -1,6 +1,6 @@
 # Stock A｜Tushare Pro 2000 积分全量升级与数据湖重构 技术详细设计（FINAL V3.2）
 
-> **文档状态**：FINAL V3.2（`REVISED_20261225_V3_2_SWARM_AUDIT_CLOSED`｜同步 `PRD FINAL V3.2` 与 `实施计划 V3.2`，全面闭合四路 Swarm 零信任交叉审计全部 9 P0 / 16 P1 / 8 P2 与 20 项 Batch 5 编码模糊条款，落实用户拍板三大推荐口径：`score_price_base` 17:20 纯 W1 锁死、终态 `score_flow / FULL_4D` 主榜统一 W3 09:05 结算且 `EVENING_2110` 物理禁读 W3 字段、`amount_ma20` 严格不含今日；**版本映射**：文档 `V3.2` 对应物理数据湖/PG Schema 契约版本 `'v3.0'`，基线旧版统一标识为 `'v2.7'`｜独立新库 `stock_a_v2`，原生无前缀表）  
+> **文档状态**：FINAL V3.2（`REVISED_20261226_P4_V2.2_REDLINES_CLOSED`｜同步 `PRD FINAL V3.2`、`实施计划 V3.2` 与 Phase 4 专项文档 V2.2，2026-12-26 闭合 E01–E06 剩余红线与自检 S01–S05：对齐 `ASSESSABLE / NO_LIMIT_REGIME` 现役湖枚举、输入版本谱系对账与 10 维波段隔离缓存、切税顺延手算与暂不可卖红股同批次占名额结清、按 `(factor_id, objective_key)` 跨计划 `IN_PROGRESS` 并发锁与影子入池提交原子锁、业务零写与技术租约区分及 `/stocks/screen` 全链波段约束、以及 §5.3 三处统一消费 `CURRENT_SCHEMA_CONTRACT_VERSION` 的跨契约升级衔接｜独立新库 `stock_a_v2`，原生无前缀表）  
 > **适用范围**：`feat/tushare-pro-v2` 独立分支（独立新 PG 库 `stock_a_v2` + 全新 Parquet 湖，100% 不碰 `dev` / `main`、老库 `stock_a` 与生产端口 `28765`）  
 > **技术栈**：Python 3.12+、`tushare`、`polars`、`numba`、`duckdb 1.5.5`、`pyarrow 24.0.0`、PostgreSQL 16（轻量状态与用户资产库）、FastAPI + Vue 3 前端 `frontend/`
 
@@ -17,7 +17,7 @@
   - 读者向 PG `snapshot_leases` 登记 `lease_token UUID` 后**二次复核活动目录可读性与契约版本**，与 GC 互斥锁配合消除读写竞态，确保新旧契约切换期间活动旧租约完整读完原快照；`latest_views.sql` 写失败仅标待刷新不回滚快照。
 - **PostgreSQL 独立新库（`127.0.0.1:5432/stock_a_v2`，原生无前缀表）**：
   - 建连优先 `STOCK_A_V2_PG_DSN`，否则读 `config/private/postgresql.credentials.json` 强制覆写 `dbname="stock_a_v2"` 并强校验 `SELECT current_database() = 'stock_a_v2'`；
-  - 增量前向迁移记录于 `stock.schema_migrations`（已应用 `0001–0004`，本轮新增 `0005_pro_v2_v3_arch_watch_pool.sql`，严禁倒改历史迁移）。
+  - 增量前向迁移记录于 `stock.schema_migrations`（已应用 `0001–0007`，Phase 4 新增 `0008_pro_v2_factor_research_ledger.sql`，严禁倒改历史迁移）。
 - **轻量个人资产备份恢复**：`/api/v2/assets/backup|restore` 仅导出用户不可再生资产（`user_watchlist`、`watch_pool` 含保留历史兼容列与透明退出配置、`watch_notes`），不默认导出可重算的 `watch_daily_track`，排除 Token，**不从老库 `stock_a` 导入数据**。
 
 ### 1.2 模块目录结构与职责分层（V3.2 精炼版）
@@ -55,12 +55,23 @@ src/stock_a/pro_v2/
 │   ├── scoring_engine.py         # 【V3核心】五维轻量量价风控灯 + 17:20锁死基础榜 + W3 09:05全维主榜 + 统一半额未知隔离
 │   ├── kline_structure_annotator.py # 【V3核心】单股K线按需纯函数结构注解(独立于limit，0落盘，QFQ坐标)
 │   ├── watch_pool_engine.py      # 【V3升级】统一观察池生命周期(双层10灯、当前回撤/拆股/停牌5边界、纯日轨投影、内部纠错)
-│   └── backtest_engine.py        # SIGNAL_STATS(日期平权+同态匹配对照+行业净值事件) + PORTFOLIO_SIM(15项裁判) + decision_at
+│   ├── decision_contract.py      # 字段级decision_at五组互斥白名单(237列)、TDX GN排除、verify_external_events_pit与显式投影
+│   ├── signal_templates.py       # 零eval真Kleene三态筛选DSL、晚间三维现场合成与4套现代共振基准模板
+│   └── backtest_engine.py        # 工作项30 SIGNAL_STATS(日期平权+同态匹配对照+行业净值事件+四空态，已近3000行禁再扩容)
 ├── factors/
-│   ├── registry.py               # 声明式因子注册表(字段级decision_at白名单/变更传播/202公开因子按需扩展/行业规模中性化)
-│   └── v4_adapter.py             # AGY_V4与Astra V4统一只读适配器(7项硬证据/零TDX/decision_at绑定)
+│   ├── protocol.py               # 通用原生因子插件协议(FactorSpec/FactorPlugin/FactorContext/FactorPanelResult)
+│   ├── registry.py               # 声明式因子注册表(DAG拓扑排序/环拦截/递归推导decision_at/formula_hash/下游失效)
+│   ├── neutralizer.py            # 行业/规模联合WLS中性化(3反例硬化)+分层条件排序+Top-K风格漂移诊断
+│   ├── engine.py                 # 因子执行引擎、纯因子面板10维波段隔离失效缓存(含decision_at与取用二次核验)、日历对齐与事件导出
+│   └── plugins/
+│       └── core5.py              # 首批基准插件 CORE_5_PRO_V2(5原子+1复合，后续按需原生扩展因子均落此目录)
+├── backtest/
+│   ├── portfolio_sim.py          # 工作项32 PORTFOLIO_SIM(15项可对账裁判、四日权责现金账、三阶段超时释资源)
+│   ├── experiment_store.py       # PG三表分离账本读写(factor_registry_state/holdout_plans/experiments)与9项校验原子晋级
+│   └── research_pipeline.py      # 7步防泄漏研究流水线、预登记留出消费锁与锁单一租约快照push_shadow_watch
+├── cli.py                        # 正式批跑CLI入口(承担5年全量实测/多参数研究批跑，固定快照与结算截止，与10s交互API物理分离)
 ├── scheduler/
-│   ├── pg_state.py               # 增量前向迁移(0001-0005)、PG状态/逐源水印/租约/观察池批写与内部纠错/契约版本
+│   ├── pg_state.py               # 增量前向迁移(0001-0008)、PG状态/逐源水印/租约/观察池批写与内部纠错/契约版本
 │   ├── w0_w1_fetcher.py          # W0_PREOPEN + 先daily后W0_EOD_VERIFY + W1独立应有池采集
 │   ├── w2_w3_w4_fetcher.py       # W2/W3/W4采集 + 北京时间发布截止窗门禁
 │   ├── stock_domain_updater.py   # 8大按股/周频/概念域增量日更(披露指纹去重+周六20%游标+TDX GN)
@@ -176,6 +187,7 @@ src/stock_a/pro_v2/
   - 跨契约升级（`'v2.7'` → `'v3.0'`）时，`snapshot_manager.py` 强制阻断硬链接复用所有 Schema 变更表（`price_features_by_sym / daily_cross_section / sector_daily_metrics / limit_events / limit_daily_status`），必须按 `FULL_PARTITION` 从权威原始层全历史重建并原子发布新快照（同契约不变表如 `dims/*` 与未改动的 `symbol_details/*` 核验 hash 一致后允许复用）；
   - 发布在独立 `_staging` 完成，通过 PG `snapshot_leases` 保证旧活动租约读完原快照、失败则原子回退原 `active_snapshot` 不损坏现役视图；真实历史重刷、清理与发布仍须按 `AGENTS.md` A07 与 G3 获得明确授权。
 - **同契约日更优化分项验收（闭合 `P1-06`）**：在同契约 `UPSERT_DATES` 中，对父快照已发布历史行跳过重复 `sanitize_df`（仅校验增量新行），但脏年仍会读取合并排序写出该年分区；文档与压测严格区分**「免父分区重复清洗」**与**「免整年重写」**两项指标，不混淆宣称。
+- **Phase 4 之后分红四日期严格交割跨契约衔接（E06）**：Phase 4 全程保持现役 `'v3.0'` 26 表 Schema 不变（不破坏现役哈希）；后续在 Phase 4 之后、Stage 3 全量初始化之前单开变更补齐 `symbol_details/dividend` 的 `record_date / pay_date / div_listdate` 三日期时，必须按本节跨契约规则执行——① 在 `schemas.py`、`manifest.json` 与 `active_snapshot` 正式推进至新物理契约版本（如 `'v3.1'`，列明支持严格分红交割的契约集合）；② 跨契约切换时仅对 Schema 变更表（`symbol_details/dividend`）阻断硬链接复用并从原始层重建，其余 `table_schema_hashes` 不变表允许按哈希核验复用；③ 同步按 §5.3 重新通过新版契约 Stage 2 门禁与分红四日期完整度核验，禁止拿旧 `'v3.0'` 门禁凭据放行新版 Stage 3。
 
 ### 3.3 轻量 PG 状态库与 `0005` 观察池统一生命周期前向迁移（闭合 `V3-P0-06 / AUDIT-P0-01,07`）
 在既有 `0001–0004`（含 `0004` 已实现的 `INTEGER` 32 位警报掩码、`chk_watch_pool_exit_consistent` 与 `chk_watch_daily_track_finite_metrics`）基础上，新增 **`migrations_v2/0005_pro_v2_v3_arch_watch_pool.sql`**（严守 A10 不倒改旧迁移，全部新表/列/改约束附原生中文注释）：
@@ -203,6 +215,22 @@ src/stock_a/pro_v2/
 5. **契约版本、`job_runs` 状态扩展与 Stage 2 门禁约束（闭合 `AUDIT-P0-01`）**：
    - `active_snapshot` 新增 `schema_contract_version TEXT`（回填存量 `'v2.7'` 后设为 `NOT NULL` 且**不保留 `'v2.7'` 长期默认**，强制新发布显式传 `'v3.0'`）；
    - `job_runs` 必须执行四项 DDL：① **`DROP CONSTRAINT IF EXISTS job_runs_status_check` 并重建 CHECK 纳入 `'VERIFYING_GATE'`**（`('RUNNING','VERIFYING_GATE','SUCCESS','WAIT_SOURCE_READY','SUSPENDED_QUOTA','FAILED','CANCELLED')`）及更新列中文注释；② 新增 `schema_contract_version TEXT`（**先将存量 `job_runs` 行回填 `'v2.7'` 且不留长期默认**）、`gate_verified BOOLEAN NOT NULL DEFAULT FALSE`、`coverage_start_date DATE`、`coverage_end_date DATE`；③ 新增两条表级一致性护栏——`CHECK (NOT gate_verified OR (status = 'SUCCESS' AND schema_contract_version IS NOT NULL))` 与豁免旧 `'v2.7'` 历史行的 **`CHECK (schema_contract_version = 'v2.7' OR job_kind <> 'STAGE2_SHORT_WINDOW' OR status <> 'SUCCESS' OR (gate_verified = TRUE AND schema_contract_version IS NOT NULL))`**（既保存量库无损升级又不漏 V3 防线）；④ 同步要求 **`jobs/recover` 同时扫描 `status IN ('RUNNING', 'VERIFYING_GATE')`** 防门禁期崩溃锁盘，API 与前端 `OperationsCenter` 白名单同步放行 `'VERIFYING_GATE'`。
+
+### 3.4 Phase 4 前向迁移 `0008`：因子研究三表分离账本与强绑定晋级约束（2026-12-26 勘误 E04/E06 & S01 定稿）
+严禁倒改历史迁移 `0001–0007`；新增 **`migrations_v2/0008_pro_v2_factor_research_ledger.sql`**（全部新表、新列、CHECK 约束与索引 100% 附原生中文注释），将「因子当前版本权威阶段」、「按研究对象与目标绑定的预登记留出协议」与「每次独立试验不可变账本」物理分离，彻底阻断新公式/换参数/换中性化/换波段/新开计划洗白留出窗或合成验收借旧证据偷渡上线：
+1. **新增 `stock.factor_registry_state`（主键 `factor_id`）**：登记稳定 `factor_id`、`factor_name`、`category`、当前生效 7 维配置指纹（`active_version / active_formula_hash / active_params_canonical_json / active_params_hash / active_neutralize_spec_hash / active_upstream_versions_hash / decision_at`）、唯一权威阶段 `current_stage`（`DRAFT / VERIFIED / SHADOW / PRODUCTION / RETIRED`）及强绑定外键 `verified_experiment_id / shadow_experiment_id / production_experiment_id`（均 `REFERENCES stock.factor_experiments(experiment_id)`）与 `promoted_at / promoted_note / updated_at`。硬约束：`CHECK (current_stage <> 'SHADOW' OR shadow_experiment_id IS NOT NULL)`；`CHECK (current_stage <> 'PRODUCTION' OR (shadow_experiment_id IS NOT NULL AND production_experiment_id IS NOT NULL))`。**影子证据更新规则**：若配置发生变化并产生新合格试验，须先在同一事务内按全部校验规则更新 `active_*` 与 `shadow_experiment_id` 并重入影子观察，严禁拿新配置引用旧 `shadow_experiment_id` 或旧 `experiment_id` 直接晋级。
+2. **新增 `stock.factor_holdout_plans`（主键 `plan_id`）**：预登记 `factor_id`、`objective_key`（绑定同一研究对象及目标/股票池口径）、`formula_hash`、`train_end_date`、`validation_start_date`、`validation_end_date`、`oos_settlement_cutoff_date`、`planned_trial_budget`、`consumed_trials`、`holdout_consumed`、`holdout_consumed_experiment_id`（初始 `NULL`，后置外键关联 `stock.factor_experiments(experiment_id)` 防建表循环阻塞）、`status`（`OPEN / IN_PROGRESS / HOLDOUT_CONSUMED / FAILED_UNEXPOSED / EXHAUSTED / VOIDED`）、`started_at`、`created_at`、`updated_at`。
+   - **跨计划已消费与执行中重叠窗同锁双检 + 原子占用（E04 硬规）**：执行预登记与留出评估时，须在同一 PG 事务内按 `(factor_id, objective_key)` 加事务锁（`pg_advisory_xact_lock` + 锁定 `factor_registry_state` 行），同时检查同一 `(factor_id, objective_key)` 下的两类区间——① 全部历史已消费（`holdout_consumed = TRUE` / `status = 'HOLDOUT_CONSUMED'`）留出记录的 `[validation_start_date, validation_end_date]` 与 `oos_settlement_cutoff_date` 区间（**无论原计划改参、改公式还是另建新 `plan_id`，只要目标留出窗口与已消费窗口相同或重叠，系统强制标 `holdout_reuse_flag = TRUE, promotion_eligible = FALSE`**）；② 全部**执行中（`status = 'IN_PROGRESS'`）且与目标留出窗重叠的跨计划窗口**（无论 `plan_id` 是否不同，只要存在重叠的执行中计划即等候或冲突拒斥退出 `HOLDOUT_WINDOW_IN_PROGRESS_CONFLICT`）；并且**「双检无冲突 + 将本计划由 `OPEN / FAILED_UNEXPOSED` 原子更新为 `IN_PROGRESS`」必须在同一事务内提交**，保证计划 A 提交 `IN_PROGRESS` 释放事务锁后、结果尚未产出前，重叠窗口的计划 B 绝无法拿到第二个占用、同一重叠窗绝不产生两条正式通过记录；
+   - **暴露与崩溃恢复三态语义**：若任务在落盘或对外暴露留出期指标前异常失败或进程崩溃，经受控恢复路径确认未落盘/未暴露后回滚或标 `FAILED_UNEXPOSED` 允许同参重试；**一旦留出期指标已写入账本或已向调用方暴露，立即永久置 `HOLDOUT_CONSUMED` 并绑定唯一 `holdout_consumed_experiment_id`**，不可回退重开。
+3. **平滑扩展 `stock.factor_experiments`**：保留 `0002` 既有 `stage` 列仅作**「本次试验发起时的只读阶段快照（非权威当前阶段，权威阶段唯一取自 `factor_registry_state.current_stage`）」**；以 `ADD COLUMN IF NOT EXISTS` 补充 `factor_id`、`objective_key`、`factor_version`、`formula_hash`、`params_canonical_json`、`params_hash`、`neutralize_spec_hash`、`upstream_versions_hash`、`decision_at`、`engine_mode`（`SIGNAL_STATS / PORTFOLIO_SIM / RESEARCH_PIPELINE`）、`pit_wave_tag`、`corporate_action_mode`（`STRICT_DIVIDEND_LEDGER / SIMPLIFIED_EX_DATE_APPROX`）、`sample_origin`（`CHECK (sample_origin IS NULL OR sample_origin IN ('REAL_LAKE', 'SYNTHETIC_TEST'))`）、`snapshot_seq`、`snapshot_id`、`schema_contract_version`、`holdout_plan_id`（`REFERENCES stock.factor_holdout_plans(plan_id)`）、`oos_settlement_cutoff_date`、`trial_seq_in_plan`、`holdout_reuse_flag`、`multiple_testing_trials`、`double_cost_passed`、`leakage_check_passed`、`promotion_eligible`，并新增表级防偷渡护栏 `CHECK (COALESCE(promotion_eligible, FALSE) = FALSE OR (sample_origin = 'REAL_LAKE' AND corporate_action_mode = 'STRICT_DIVIDEND_LEDGER' AND COALESCE(holdout_reuse_flag, TRUE) = FALSE))`。
+4. **API 与 CLI 共用唯一同事务晋级守卫**：`promote(factor_id, experiment_id, confirm_promote=True, promoted_note=...)` 必须在同一 PG 事务内用 `SELECT ... FOR UPDATE` 同时锁定 `factor_registry_state`、`factor_experiments` 及关联 `factor_holdout_plans`，逐条核验以下硬条件（缺一立即回滚拒斥）：
+   - ① 当前状态 `state.current_stage == 'SHADOW'` 且指定 `experiment_id == state.shadow_experiment_id`（必须引用当前生效影子证据，禁止跨过影子期或借非当前影子试验晋级）；
+   - ② 全 **7 维配置指纹**逐位一致：`factor_id / factor_version / formula_hash / params_hash / neutralize_spec_hash / upstream_versions_hash / decision_at`（同版本但中性化、上游版本或波段变更必拒）；
+   - ③ 数据来源硬门禁：`exp.sample_origin == 'REAL_LAKE'`（合成测试永禁晋级，亦严禁冒标 `REAL_LAKE`）；
+   - ④ 严格分红交割与已核验目标契约硬门禁（E06）：`exp.corporate_action_mode == 'STRICT_DIVIDEND_LEDGER'` 且 `exp.snapshot_seq IS NOT NULL` 且 **`exp.schema_contract_version` 属于经登记、具备完整分红四日期且已通过对应门禁核验的严格交割目标契约集合**（不再写死 `'v3.0'`；现役 `'v3.0'` 仅支持 `SIMPLIFIED_EX_DATE_APPROX`，在 E06 契约升级并重过门禁前自动拒斥晋级）；
+   - ⑤ 留出消费硬门禁：`exp.holdout_plan_id IS NOT NULL`、`plan.holdout_consumed IS TRUE`、`plan.holdout_consumed_experiment_id == exp.experiment_id`、`exp.holdout_reuse_flag IS FALSE`、`exp.oos_settlement_cutoff_date IS NOT NULL`、`exp.promotion_eligible IS TRUE`；
+   - ⑥ 核心结果与时间语义硬门禁：`exp.status == 'PASSED'`、`exp.double_cost_passed IS TRUE`、`exp.leakage_check_passed IS TRUE`、`exp.pit_wave_tag != 'UNVERIFIED_RESEARCH_PATH'`；
+   - ⑦ 人工确认硬门禁：`confirm_promote is True` 且 `promoted_note` 非空。
 
 ---
 
@@ -356,12 +384,12 @@ src/stock_a/pro_v2/
 
 ### 5.3 波段截止窗、Stage 3 无长锁断点与 Stage 2 V3 原子门禁（闭合 `V3-P0-09 / AUDIT-P0-01 / P1-12`）
 - 保留 Batch 4 已闭合的 W0/W1 顺序与 `suspend_d` 守卫、W2/W4/W3 北京时间发布截止窗、8 域增量更新器 `stock_domain_updater.py` 与 Stage 3 无长锁分片断点 `stage3_init_pipeline.py`；
-- **Stage 2/3 后置质量门禁原子化与入口防旁路改造**：
-  1. `run_minimal_init / run_stage2_short_window` 在发布快照完成后，**严禁先写 `status='SUCCESS'`**；先以 `status='VERIFYING_GATE'` 提交中间态（依赖 `0005` 扩展的 `job_runs_status_check`），待 `_run_post_init_quality_gate`（下列 V3 6 项门禁）全部通过后，再原子更新为 `status='SUCCESS', gate_verified=TRUE, schema_contract_version='v3.0'` 及 `coverage_start_date / coverage_end_date`；若中途崩溃（由 `jobs/recover` 扫描 `'VERIFYING_GATE'` 回收）或任一项失败，直接落 `FAILED` 且绝不留假 `SUCCESS`；
-  2. **`has_verified_stage2_in_pg(conn)` 下沉至 `stage3_init_pipeline.py` 入口**（彻底消除外部布尔参数 `stage2_verified` 旁路），强制核验存在 **`job_kind='STAGE2_SHORT_WINDOW' AND status='SUCCESS' AND gate_verified=TRUE AND schema_contract_version='v3.0'`** 且绑定有效 `snapshot_seq_after` 与覆盖范围的记录，**拒绝旧 `'v2.7'` `SUCCESS` 充当 V3 放行凭据**（仍叠加 50 股小试、独立审计 `LOCAL_AUDIT_PASS` 与用户显式放行）；
-  3. **V3 6 项后置质量门禁完整清单（`_run_post_init_quality_gate` 逐项硬验，缺一即 `FAILED`）**：
+- **Stage 2/3 后置质量门禁原子化、统一版本来源与入口防旁路改造（E06 三处统一消费 `CURRENT_SCHEMA_CONTRACT_VERSION`，彻底去除硬编码 `'v3.0'`）**：
+  1. `run_minimal_init / run_stage2_short_window` 在发布快照完成后，**严禁先写 `status='SUCCESS'`**；先以 `status='VERIFYING_GATE'` 提交中间态（依赖 `0005` 扩展的 `job_runs_status_check`），待 `_run_post_init_quality_gate`（下列 6 项门禁）全部通过后，再原子更新为 `status='SUCCESS', gate_verified=TRUE`，并记录**实际校验通过的 `schema_contract_version`（等于当前 `CURRENT_SCHEMA_CONTRACT_VERSION`，现役 Phase 4 为 `'v3.0'`，E06 契约升级后推进至新目标版本如 `'v3.1'`）**、`snapshot_seq_after` 及 `coverage_start_date / coverage_end_date`；若中途崩溃（由 `jobs/recover` 扫描 `'VERIFYING_GATE'` 回收）或任一项失败，直接落 `FAILED` 且绝不产生可用 `SUCCESS / gate_verified=TRUE` 凭据；
+  2. **`has_verified_stage2_in_pg(conn)` 下沉至 `stage3_init_pipeline.py` 入口**（彻底消除外部布尔参数 `stage2_verified` 旁路），与第 1 项及门禁 2 消费**同一版本规则**，强制核验存在 **`job_kind='STAGE2_SHORT_WINDOW' AND status='SUCCESS' AND gate_verified=TRUE AND schema_contract_version = CURRENT_SCHEMA_CONTRACT_VERSION AND snapshot_seq_after IS NOT NULL`** 的记录——现役 `'v3.0'` 下拒绝旧 `'v2.7'` `SUCCESS`；**后续 E06 升级分红四日期至新物理契约版本（如 `'v3.1'`）时，同样拒绝旧 `'v3.0'` 凭据放行新版 Stage 3**。新版 Stage 2 门禁通过后、真实 Stage 3 放行前须独立验证三类证据：① 新版完整分红契约通过门禁并生成绑定新版本与有效 `snapshot_seq_after` 的正确凭据；② 旧 `'v3.0'` 凭据不能放行新版 Stage 3 入口；③ 新版版本号标记搭配旧 `manifest.json`、错误 `snapshot_seq` 或缺严格交割必需分红日期列时不能产生可用凭据；先完成三类核验再由用户单独决定执行真实 Stage 3（仍叠加 50 股小试、独立审计 `LOCAL_AUDIT_PASS` 与用户显式放行），五年 CLI 回测与真实晋级仍单列；
+  3. **6 项后置质量门禁完整清单（`_run_post_init_quality_gate` 逐项硬验，缺一即 `FAILED`）**：
      - **门禁 1（原层物理自洽与在市覆盖）**：`daily` OHLC 包络/非负量额/复权因子正有限/应有在市池差集为 0；
-     - **门禁 2（契约版本与 `manifest.json` 完备性）**：活动快照存在 `<snapshot_dir>/manifest.json`、PG 与 manifest 的 `schema_contract_version == 'v3.0'`、26 张正式表注册表与 `table_schema_hashes` 齐全、5 张退役旧表物理不存在；
+     - **门禁 2（契约版本四方对账与 `manifest.json` 完备性）**：严格对账四方一致——预期目标契约版本 `CURRENT_SCHEMA_CONTRACT_VERSION`、PG `active_snapshot.schema_contract_version`、物理 `<snapshot_dir>/manifest.json` 的 `schema_contract_version` 以及经校验的 `snapshot_seq`；核验该契约版本全部正式表注册表与 `table_schema_hashes` 齐全、5 张退役旧表物理不存在；当目标契约属于宣称支持严格分红交割的契约集合时，同步核验 `symbol_details/dividend` 具备严格交割必需分红日期列且数据自洽；
      - **门禁 3（应成熟精确双向键集差集）**：对短窗内已达预热条件的核心域（`price_features_by_sym`、`daily_cross_section` 身份/基础价、`limit_daily_status`、`sector_daily_metrics` 基础指标与五分母），验证 `expected_keys - actual_keys == ∅` 且 `actual_keys - expected_keys == ∅`；
      - **门禁 4（未成熟指标精确状态集）**：短窗（10–20 日）尚未满预热的指标（如 RRG 第 74 日前、`MA250`、5 年估值分位）必须诚实返回 `NULL / UNKNOWN / PARTIAL_WARMUP`，严禁伪造非空值或用短窗冒充 RRG 成熟通过；
      - **门禁 5（双榜分离与位图数学不变量）**：`daily_cross_section` 满足 `FULL_4D` 与 `score_coverage_mask == 0b1111` 充要一致、`ALL_UNKNOWN` 不入主榜、双层风控位图 `(flags & ~valid_mask) == 0` 且零 `NaN/±Inf`；PG 观察池满足 `(alert_flags & ~alert_valid_mask) == 0`；
@@ -372,7 +400,17 @@ src/stock_a/pro_v2/
 
 ## 6. DuckDB 只读 API 精确契约（19 能力族 × 33 具体端点分批总表，闭合 `V3-P1-06 / P1-11 / P2-01..03`）
 
-所有 HTTP 响应（**含 `/api/v2/stock/kline`**）统一走 `build_v2_envelope` 信封，必含 `snapshot_seq`、`schema_contract_version`、`trade_date` 与标准**七态状态枚举**（`READY / PARTIAL_WARMUP / WAIT_SOURCE_READY / LEGALLY_EMPTY / NOT_AVAILABLE_IN_2000_TIER / COORD_SCALE_UNAVAILABLE / UNKNOWN`），前端以 `AbortController` 防切日竞态。基线 `387f101` 已有 **27** 个路由方法声明，连同后续批次补齐的 **6** 个端点共 **33** 个具体 HTTP 端点（归属 **19** 个能力族；观察池历史纠错定性为受控内部 Service/CLI 入口，不另增第 34 个 HTTP 端点）：
+所有 HTTP 响应（**含 `/api/v2/stock/kline`**）统一走 `build_v2_envelope` 信封，必含 `snapshot_seq`、`schema_contract_version`、`trade_date` 与标准**七态状态枚举**（`READY / PARTIAL_WARMUP / WAIT_SOURCE_READY / LEGALLY_EMPTY / NOT_AVAILABLE_IN_2000_TIER / COORD_SCALE_UNAVAILABLE / UNKNOWN`），前端以 `AbortController` 防切日竞态。
+
+- **Phase 4 四条消费路径统一响应状态映射规则（E05，适用于 `GET /factors`、`POST /factors(evaluate)`、`POST /backtest/run`、`POST /stocks/screen` 接因子模式）**：
+  保留现役顶层信封七态不变，业务体强制透出细粒度 `signal_state`（`READY / WARMUP_NOT_READY / INSUFFICIENT_INPUT / LEGALLY_EMPTY`）、`state_reason` 与 `warmup_detail`（`{required_sessions, available_sessions, missing_reasons[]}`），精确映射如下：
+  - 有有效结果：`state="READY"` + `signal_state="READY"`；
+  - 预热窗口不足（如 11 日短窗查 20 日因子）：`state="PARTIAL_WARMUP"` + `signal_state="WARMUP_NOT_READY"`；
+  - 输入全空/关键域缺失：`state="UNKNOWN"`（源未就绪时为 `WAIT_SOURCE_READY`）+ `signal_state="INSUFFICIENT_INPUT"`；
+  - 输入齐备且已满预热但合法零触发：`state="LEGALLY_EMPTY"` + `signal_state="LEGALLY_EMPTY"`。
+  - **典型响应结构示例（11 日短窗调用 `CORE_5_PRO_V2`）**：`{"ok": true, "state": "PARTIAL_WARMUP", "snapshot_seq": 1, "schema_contract_version": "v3.0", "trade_date": "2026-12-24", "signal_state": "WARMUP_NOT_READY", "state_reason": "FACTOR_WARMUP_SESSIONS_INSUFFICIENT", "warmup_detail": {"required_sessions": 20, "available_sessions": 11, "missing_reasons": ["core5_lt_amihud_20:11/20"]}}`。
+
+基线 `387f101` 已有 **27** 个路由方法声明，连同后续批次补齐的 **6** 个端点共 **33** 个具体 HTTP 端点（归属 **19** 个能力族；观察池历史纠错定性为受控内部 Service/CLI 入口，不另增第 34 个 HTTP 端点）：
 
 | 族 | 方法与路径 | 核心参数与 V3.2 合同细则 | 交付批次 |
 | :-: | :--- | :--- | :---: |
@@ -380,7 +418,7 @@ src/stock_a/pro_v2/
 | 2 | `GET /api/v2/status` | `?trade_date=`；日级总态 + `wave_source_status` W0–W4 逐源迟到/失权/合法零 | B1/B4 已落 / B6 对齐 |
 | 3 | `GET /api/v2/stocks/resolve` | `?query=&limit=&trade_date=`；纯码歧义、历史别名、退市 `T` 码、`.BJ` 与指数 | B1 已落 |
 | 4 | `GET /api/v2/market/overview` | `?trade_date=`；温度计 + L2 RRG 有效旧象限切换/共性跃升 Top 15（按 `(sector_level, sector_code)` 去重）+ 已核无重雷综合强榜/突破 Top 30（按 `ts_code` 去重，保留完整 `hit_reasons[]`、确定性排序与总数透明，防静默截断）+ 涨停速览 + 1D 5 键机构 Top 10 + 业绩高增长 Top 30 + 观察池预警 | B2/B3 已落 / B6 升级 |
-| 5 | `POST /api/v2/stocks/screen` | 全维白名单筛选（含 `flow_5d_ratio / flow_20d_ratio / margin_net_buy_ratio`）+ 5 套预设动态重权；默认主榜仅排 `score_tier='FULL_4D'`（W1/晚间未满 4 维切 `score_price_base`），**统一返回 `total_count`**（替换旧 `total`）、`ranking_universe / score_tier / unknown_risk_count` 与稳定分页；`gn_code` 严限 `latest && observed_date == latest` | B2 已落 / B6 升级 |
+| 5 | `POST /api/v2/stocks/screen` | 全维白名单筛选（含 `flow_5d_ratio / flow_20d_ratio / margin_net_buy_ratio` 及 Phase 4 接通的已注册原生因子 `factor_id / factor_min / factor_max / sort_by="factor_value"`）+ 5 套预设动态重权；**全链波段约束（E05 & S04）**：当指定 `decision_at` 或消费受波段约束的原生因子时，约束同步覆盖因子、候选榜单 `ranking_universe`、预设、风控过滤与 `sort_by`——`EOD_1720` 下未显式传 `preset` 且默认 `ranking_mode="AUTO"` 时自动降级 `PRICE_BASE` 并明示 `ranking_universe_downgraded_for_decision_at=true`（严禁默认套用四维 `BALANCED` 或落入 `FULL_4D`），显式传 `FULL_4D`、任意四维预设（`BALANCED / MOMENTUM / FLOW_TREND / VALUE_QUALITY / LOW_RISK`）、`exclude_any_risk_hit=True`、`max_unknown_risk`、`safety_status_filter`、`score_tier_filter`、`sw_l2_rrg_quadrant`、`is_margin_eligible`、`gn_code` 或任何晚波段过滤/排序字段立即 `422` 拒斥（`EVENING_2110` 同步拦截含 W3 字段及 `gn_code`）；遵守上述统一 `state / signal_state` 映射与业务层零写入（维持现役租约保护且退出零残留）；未传 `decision_at / factor_id` 的普通筛选维持原 5 套预设零退化，**统一返回 `total_count`**、`ranking_universe / score_tier / unknown_risk_count` 与稳定分页；`gn_code` 严限 `latest && observed_date == latest` | B2 已落 / B6 升级 / P4 接因子 |
 | 6 | `GET /api/v2/stock/kline` | `?ts_code=&coord=QFQ\|RAW\|HFQ&period=daily\|weekly\|monthly&limit=&trade_date=`（走统一信封含 `schema_contract_version`；`coord=QFQ` 对应语义 `FORWARD_ADJUSTED`，`RAW` 对应 `RAW_UNADJUSTED`）；返 `MA5/10/20/60 + ATR20 + prior_high20` + 独立于 `limit` 的按需 QFQ 结构注解（含 `in_visible_window: bool` 与周月同柱多锚数组）+ `period_status / period_integrity` | B1 已落 / B6 接注解 |
 | 7 | `GET /api/v2/stock/profile` | `?ts_code=&trade_date=`；量价画像、双轨评分与未知计数、资金比拆解、申万 L1/L2/L3 中文名与 L2 RRG 象限/得分、双层 10 灯 + 三正向、**严格保留 `is_st` 三态（`true/false/null`，严禁 `bool(None)` 折为 `false`）**、最新日 TDX GN 与落选原因 | B1–B3 已落 / B6 升级 |
 | 8 | `GET /api/v2/stock/tab` | `?ts_code=&name=fund\|finance\|chips&trade_date=&limit=`；同查看日防穿越，补齐 F-Score 9 分项/SUE/Sloan/`FUND_CHANGE`/融资净买/60 日龙虎榜明细 | B3 已落 / B6 补全 |
@@ -389,8 +427,8 @@ src/stock_a/pro_v2/
 | 11 | `GET/POST /api/v2/watch-pool`、`POST /api/v2/watch-pool/{watch_id}/exit`、`DELETE /api/v2/watch-pool/{watch_id}`、`GET/POST /api/v2/watch-pool/{watch_id}/notes`（共 6 端点） | 按 `trade_date` 纯日轨截断；`POST /api/v2/watch-pool` 支持退出配置列与可选 `request_idempotency_key`；展示双层 10 灯与 `UNEVALUATED`、透明止损/当前回撤配置、分列 `last_actual_trade_date / track_data_date / synced_snapshot_seq / bench_ref_date`；历史纠错走受控内部 Service/CLI 入口（不占 HTTP 端点） | B4 已落 / B5–B6 升级 |
 | 12 | `GET /api/v2/diagnostics/lineage` | `?trade_date=&ts_code=`（`ts_code` 可选）；基于落盘质量证据返回 `{trade_date, schema_contract_version, domain_coverage[], unit_checks[], universe_exclusion_breakdown[], score_tier_counts{}, watch_repair_pending_ranges[]}` | **B6 新增** |
 | 13 | `GET /api/v2/assets/backup` & `POST /api/v2/assets/restore`（2 端点） | 轻量个人资产包导出与事务化冲突校验恢复（含观察池新字段与历史兼容键，排除 `request_idempotency_key` 与 Token） | **P5（工作项 36）** |
-| 14 | `POST /api/v2/backtest/run` | `SIGNAL_STATS`（日期平权 + 同态匹配对照 + 行业净值事件）与 `PORTFOLIO_SIM`（15 项裁判），强制字段级 `decision_at` 合同与 10s 熔断释资源 | **P4（工作项 32）** |
-| 15 | `GET/POST /api/v2/factors`（2 端点） | 因子目录、覆盖度、方向、`factor_experiments` 试验账本、对比与人工确认晋级 | **P4（工作项 31/33）** |
+| 14 | `POST /api/v2/backtest/run` | 交互有界回测入口（硬顶 `timeout_sec <= 10.0`，业务层零写入；查询/计算/重抽三阶段正常返回、超时或异常退出均须保证零残留 `snapshot_leases` 技术租约；5 年全历史终验归正式批跑 CLI）：① `mode="SIGNAL_STATS"` 允许 `source_kind ∈ {"FILTER","TEMPLATE","FACTOR","SECTOR_RRG"}`；② `mode="PORTFOLIO_SIM"`（15 项裁判 + 四日权责现金账）仅允许 `source_kind ∈ {"FILTER","TEMPLATE","FACTOR"}`，**对 `SECTOR_RRG` 立即 `422` 拒斥（`UNSUPPORTED_MODE_SOURCE_COMBINATION`）**；遵守上述统一 `state / signal_state` 映射与字段白名单+事件 PIT 双校验 | **P4（工作项 32/35）** |
+| 15 | `GET/POST /api/v2/factors`（2 端点） | `GET` 业务层零写入（维持现役 `leased_cursor()` 技术租约保护且请求结束零残留）：原生因子插件目录、DAG 依赖、最低 `decision_at`、当前权威阶段、指定日覆盖度（遵守上述统一 `state / signal_state` 映射）、预登记留出计划与 `factor_experiments` 分页账本；`POST` 按 `action` 分派：业务只读 `evaluate`（计算/中性化/Top-K 风格漂移诊断，业务层零写且退出零残留租约）与受控写 `register_plan / run_pipeline / push_shadow_watch`（持单一租约+发布共享锁+行锁原子提交，防快照切换或影子证据变更竞态）`/ promote`（与 CLI 共用 §3.4 唯一同事务晋级闸门）`/ retire` | **P4（工作项 31/33/35）** |
 | 16 | `GET/POST/DELETE /api/v2/watchlist`（3 端点） | 自选股分组 CRUD，与观察池物理隔离 | B4 已落 / B6 接 UI |
 | 17 | `GET /api/v2/initialize/status` & `POST /api/v2/initialize/run`（2 端点） | 初始化模式选择、Stage 2/3 分段门禁（版本绑定、含 `'VERIFYING_GATE'` 展示）与断点续传 | B1/B4 已落 / B6 升级 |
 | 18 | `GET /api/v2/jobs/runs`、`POST /api/v2/jobs/trigger`、`GET /api/v2/jobs/plan`、`POST /api/v2/jobs/cancel`、`POST /api/v2/jobs/recover`（5 端点） | 五波段状态（含 `'VERIFYING_GATE'`）、计划预览、重试、协作取消与跨重启恢复（扫描 `'RUNNING'` 与 `'VERIFYING_GATE'`） | B4 已落 / B6 接 UI |
@@ -458,45 +496,83 @@ src/stock_a/pro_v2/
 
 ---
 
-## 8. 动态因子体系、决策时点合同与 Phase 4 完整可检验规格（闭合 `V3-P0-10 / AUDIT-P0-05 / P1-07,14`）
+## 8. 动态因子体系、决策时点合同与 Phase 4 完整可检验规格（2026-12-26 勘误 E01–E06 定稿｜闭合 `V3-P0-10 / AUDIT-P0-05 / P1-07,14`）
 
-### 8.1 声明式因子注册表与字段级决策时点 `decision_at` 合同（`pro_v2/factors/registry.py`）
-1. **双正交分类**：来源 `category`（`PROPRIETARY / PUBLIC_486 / FUND_CHIP_2000 / V4_PROMOTED / AI_CANDIDATE`）与研究阶段 `stage`（`DRAFT / VERIFIED / SHADOW / PRODUCTION / RETIRED`）严格分列。
-2. **窗口、字段级波段白名单与防泄漏合同（闭合 `V3-P0-10 / AUDIT-P0-05`）**：
-   - 窗口类型覆盖 `TECH_ACTUAL_R1 / CROSS_SESSION_R1 / FISCAL_QUARTER / CALENDAR_DAYS / EVENT_WINDOW / CROSS_SECTION`（移除 `D0_SESSION_R2`），拒绝环依赖并明示必需前置期；
-   - **字段 → 最晚可见波段硬白名单（执行引擎物理校验，越界直接拒绝运行）**：
-     - **`EOD_1720`（T 日 17:20 盘后核心）**：仅允许消费纯 W1 字段（`price_features_by_sym`、`limit_events`、`limit_daily_status`、`sw_l2_rs20_pct`、`score_momentum_w1`、`score_safety_tech`、`score_price_base / score_price_base_rank`、`tech_risk_flags / tech_risk_valid_mask`），**物理禁止读取 18:00 复探 RRG 与全部行业双轨列（`rs_ratio / rs_momentum / rrg_quadrant / sector_price_strength / sector_strength_score / sw_l2_price_strength / sw_l2_rrg_quadrant / sw_l2_rs_ratio / sw_l2_rs_momentum / sw_l2_strength_score`）、温度计及全部 W2/W4/W3 字段**；首个可交易点 `T+1` 开盘；
-     - **`EVENING_2110`（T 日 21:10 晚间深度，不含次晨 W3）**：允许消费 W1 + 18:00 RRG + `thermometer_eod` + W2 主力资金/北向/龙虎/大宗（`flow_5d_ratio / flow_20d_ratio / moneyflow_* / sector_strength_score / score_momentum`）+ W4 财报/筹码/五灯（`score_safety / score_fundamental / score_fundamental_group_pct / risk_flags / risk_valid_mask / positive_flags / positive_valid_mask`），**物理禁止读取所有受次晨 W3 覆写或依赖 W3 的列（`score_flow / composite_score / composite_rank / partial_composite_score / score_tier / score_coverage_mask / is_margin_eligible / thermometer_full / margin*`；晚间无 W3 综合分由回测引擎按三维现场合成）**；首个可交易点 `T+1` 开盘；
-     - **`NEXT_OPEN_0905`（T+1 09:05 盘前全维，含 W3 两融）**：允许消费 W1–W4 全维（含 `score_flow / composite_score / composite_rank / thermometer_full / margin*`）；确认 09:05 早于 09:15 集合竞价时首个可交易点为 `T+1` 开盘（`H=1` 为 `T+1` 开买 → `T+2` 收卖，涨停拒买）；若显式配置顺延至 `T+1` 收盘或 `T+2` 开盘，则 `H=1` 对应精确顺延买卖点（`T+1` 收买→`T+2` 收卖，或 `T+2` 开买→`T+3` 收卖）且按实际买入点 RAW 限价执行涨停拒买；
-     - **4 套基准共振模板 `decision_at` 锁定**：模板 ①（RRG + 放量突破 + 主力资金）、模板 ②（低估值 + F-Score/SUE）、模板 ③（户数连降 + 回购 + 机构席位）仅消费 W1+W2+W4 字段，锁定 **`EVENING_2110`**；模板 ④（五灯全核无雷 + 综合评分主榜 Top N）消费 `composite_score`，锁定 **`NEXT_OPEN_0905`**；
-     - **历史波段时间戳诚实标注**：对历史仅存日级 `ann_date` 而无时分戳的 W4 财报/公告因子，回测元信息默认显式标注 **`NON_PIT_WAVE_APPROX`**（与不做三套永久冻结实录完全相容）；
-   - **细化复权 PIT 标记与变更传播（无损回归 `4a1502c`）**：区分为「当时已冻结」「时间表假设重建」「后验修订」；**父公式或中性化变动沿依赖图自动失效至全部子因子与消费者；入观察池时同步冻结当时触发因子名称与入池理由**；本地 TDX GN 在全部因子与回测路径物理排除。
-3. **行业/规模中性化三项反例硬化（无损回归 `4a1502c`）**：稀疏零膨胀截尾后须复查有效数、方差与秩（退化标 `DEGENERATE_SECTION`）；申万 L1 `n_ind < 5` 并入 `OTHER` 后仍不足则停用，行业未知禁混入；同时控制行业与 `log(circ_mv)` 时须在同行业同权重下分别去均值再回归或一次联合加权回归（**先去行业再回归原规模会重引行业暴露**）；明确 `sqrt(circ_mv)` 权重用途并**校验 WLS 矩阵接口是否对权重自动平方**，验证行业残差加权和与规模加权内积趋零。
+### 8.1 通用原生因子插件体系、双层防泄漏校验与 10 维波段隔离缓存（`pro_v2/factors/`）
+1. **统一原生插件协议（废除旧包适配器 `v4_adapter.py`）**：
+   - 系统确立唯一原生通用插件接口 `FactorPlugin` + 不可变元数据 `FactorSpec`（`factor_id / name_cn / version / formula_hash / category / default_stage / direction / window_type / warmup_sessions / required_fields / depends_on / pit_price_mode / params_schema`）；计算纯函数 `compute(ctx: FactorContext, params)` 仅接收经 `decision_at` 物理裁剪的只读帧，输出强类型 `(trade_date, ts_code, factor_value)`，零导入期磁盘 I/O，无效/预热不足/零方差严格置 `NULL`（禁填 `0` 或 `NaN`）；
+   - 来源 `category`（`PROPRIETARY / PUBLIC_486 / FUND_CHIP_2000 / V4_PROMOTED / AI_CANDIDATE`）与研究阶段 `stage`（`DRAFT / VERIFIED / SHADOW / PRODUCTION / RETIRED`）严格正交，且权威阶段落于 `stock.factor_registry_state` 与每次试验账本分离。
+2. **窗口类型、波段白名单与事件级历史可见性双层分验（E02 硬化）**：
+   - 窗口类型覆盖 `TECH_ACTUAL_R1 / CROSS_SESSION_R1 / FISCAL_QUARTER / CALENDAR_DAYS / EVENT_WINDOW / CROSS_SECTION`（移除 `D0_SESSION_R2`），DAG 拓扑排序硬拦截环依赖并递归推导最低 `decision_at`；
+   - **第一层（字段级波段白名单，复用 `decision_contract.py` 237 列 5 组互斥表，0 `SELECT *`）**：
+     - **`EOD_1720`**：仅允许消费纯 W1 字段（`price_features_by_sym`、`limit_events`、`limit_daily_status`、`sw_l2_rs20_pct`、`score_momentum_w1`、`score_safety_tech`、`score_price_base / score_price_base_rank`、`tech_risk_flags / tech_risk_valid_mask`），**物理禁止读取 18:00 复探 RRG/行业双轨/`sector_index_val`、温度计及全部 W2/W4/W3 字段**；首个可交易点 `T+1` 开盘；
+     - **`EVENING_2110`**：允许消费 W1 + 18:00 RRG + `thermometer_eod` + W2 资金/北向/龙虎/大宗 + W4 财报/筹码/五灯，**物理禁止读取全部受次晨 W3 覆写或依赖 W3 的列（`score_flow / composite_score / composite_rank / partial_composite_score / score_tier / score_coverage_mask / is_margin_eligible / thermometer_full / margin*`）**；
+     - **`NEXT_OPEN_0905`**：允许消费 W1–W4 全维；默认 `T+1` 开盘可交易（`H=1` 为 `T+1` 开买 → `T+2` 收卖），支持显式顺延 `T1_CLOSE / T2_OPEN`；
+     - **4 套基准共振模板**：模板 ①②③ 锁定 `EVENING_2110`，模板 ④ 锁定 `NEXT_OPEN_0905`；
+     - 仅存日级 `ann_date` 的 W4 因子默认标 `NON_PIT_WAVE_APPROX`；本地 TDX GN 全波段物理排除。
+   - **第二层（事件级历史可见性校验与 `available_at` 真实输入版本溯源，E02 最终定稿，沿用 `21f7ce7`）**：
+     - **证据来源、输入版本对账与上游取证职责**：现役 `decision_contract.verify_external_events_pit` 负责核验时间戳与来源文本格式及截止比较，**输入版本匹配由进入 `verify_external_events_pit` 之前的上游取证步骤完成**。上游取证必须逐项对账实际读到的 `(trade_date, required_input_domains, actual_input_version, snapshot_seq, schema_contract_version)`：只有当观测证据明确对应所读快照中的实际必要输入版本，**或**存在可核验版本谱系明确证实该输入自更早快照版本 A 起在后续快照中**未经修订、原样继承**至当前快照时，才允许将其用于严格 PIT 路径；原有「沿依赖取最晚必要时间」继续适用于滚动窗口、当日横截面与全部上游 `depends_on` 因子；
+     - **逐源状态定位与严禁伪造历史分钟证据**：现役 `stock.wave_source_status` 按 `(trade_date, wave_code, source_name)` 原地覆盖更新，`observed_at` 可变且 `published_snapshot_seq` 可能沿用旧值，因此逐源状态**仅可作为取证线索，单独的 `published_snapshot_seq <= snapshot_seq` 比较或非空 `evidence_source` 文本一律不得签发严格 PIT**；明确禁止用 `decision_at` 截止时刻（如硬填 `17:20:00`）、日级 `ann_date` 或当前 `active_snapshot.published_at` 补填历史分钟级 `available_at`；**已知截止后晚到修订版本（例如同一 `T` 日 `17:20:01+08:00` 更正为版本 B，后续快照实际读到 B）严禁拿早版本 A 的时间及满足 `published_snapshot_seq <= snapshot_seq` 的旧序号进入严格路径**；
+     - **证据缺失或谱系未证实的双路径分流（开工无需补采或扩建现役数据湖）**：缺历史分钟证据、仅有日级依据或找不到可核验版本谱系时，按既有规则走非严格近似路径并显式标注 `NON_PIT_WAVE_APPROX`（或 `UNVERIFIED_RESEARCH_PATH`）与原因；严格 PIT 路径（`strict_pit=True`）由上游版本取证与 `decision_contract.verify_external_events_pit` 显式拒绝（拒绝原因对外可区分，如 `INPUT_VERSION_LINEAGE_UNVERIFIED / POST_CUTOFF_REVISION_MISMATCH / LATE_EVENT_AFTER_CUTOFF`）；两条路径的状态、原因与有效分母对外完全可区分。
+3. **纯因子面板 10 维波段隔离缓存与全量/增量等价（E02 硬化）**：
+   - **缓存存放对象与隔离边界**：受控物化缓存至 `pro_v2.lake_root` 仅存放按固定输入契约计算的**纯因子面板**（不缓存未经复核的事件裁决结果），唯一失效键采用 **10 维规范哈希**：`(snapshot_seq, schema_contract_version, decision_at, factor_id, factor_version, formula_hash, params_hash, neutralize_spec_hash, upstream_versions_hash, as_of_date)`；将 `decision_at` 纳入缓存键实现跨波段物理隔离；
+   - **取用二次校验硬规**：任何缓存面板在被取用转为 `SIGNAL_STATS` / `PORTFOLIO_SIM` 事件表前，**必须再次通过字段级白名单、决策截止与事件级 `available_at` 证据校验**；确保同一快照、公式、参数与 `as_of_date` 下先跑晚波段再回跑 `EOD_1720`，缓存命中与冷算产出的入选键集及严格/近似状态 100% 一致，绝不把晚波段结果带回 W1；父公式变动沿依赖图级联失效全部下游；全量、逐日增量、断档补齐、跨年推进与重启重算必须逐股逐日逐列等价（`<= 1e-12` 且 NULL 集合 100% 一致）。
+4. **行业/规模中性化三项反例硬化与风格漂移诊断（`factors/neutralizer.py`）**：
+   - ① 稀疏零膨胀截尾后强制复查有效样本数、方差与设计矩阵秩（退化标 `DEGENERATE_SECTION` 输出全 `NULL`）；
+   - ② 申万 L1 `n_ind < 5` 并入 `OTHER` 后仍 `< 5` 则停用行业虚拟变量并明示原因，`sw_l1_code IS NULL` 严格隔离禁混入；
+   - ③ 同时控制行业与 `log(circ_mv)` 时必须一次联合 WLS（或同行业同权重去均值），**严禁先去行业再回归原规模**；使用 `sqrt(circ_mv)` 权重时校验 WLS 接口不二次平方权重，强断言行业残差加权和与规模加权内积 `< 1e-10`；
+   - ④ 提供**行业/风格分层条件排序选项**与 **Top-K 持仓相对研究总体的市值/成交额/波动率分位漂移诊断**（防止线性正交暗中把头部推向高换手/高波动极端尾部）。
 
-### 8.2 动态因子分期扩展与去重策略
-- **目录分母透明**：Tushare `doc_id=486` 公开正文具名公式 **202 项**（Alpha101 31 / Growth 15 / Liquidity 35 / Momentum 20 / Quality 59 / Reversal 3 / Risk 25 / Size 3 / Value 11），缺公式 **99 项**标 `FORMULA_UNAVAILABLE`；
-- **M6 先交付框架与代表项，202 公开因子按需扩展**：M6 完成声明式框架、代表性核心因子、`AGY_V4 / Astra V4` 适配与回测闭环；`yoy_roe` 与 `delta_roe` 公式不同独立注册不去重（ROA 同理）；按路径标签分批核验（含 `alpha101_25 / alpha101_101` 齐次性核验、`fcf_to_market` 须用 `n_cashflow_act - stot_out_inv_act`、`750–1320` 日长窗需 `1,321` 价点）；仅按需物化在研/生产因子。
+### 8.2 首批基准因子 `CORE_5_PRO_V2` 精确规范与原生按需扩展池（E01 对齐现役枚举）
+1. **`CORE_5_PRO_V2` 版本定位与口径升级（`factor_id="core5_composite"`, `version="2.0.0-pro-v2"`）**：
+   - 定位为系统最基础的暂定可检测基准因子，**明确定为对齐 Pro V2 权威数据契约的全新基准版本**（不宣称与旧版 Astra V3.1 按位等价；旧五年回测结果仅作立项优选依据，Pro V2 覆盖率/名单/收益须在 Pro V2 数据湖独立重新验证）；
+   - **全部 5 原子 + 1 复合插件纯 W1 驱动（`decision_at="EOD_1720"`）**，统一在左连接 `SSE` 官方日历后的时间轴计算，停牌日输出 `NULL`，**任一窗口跨入 `DATA_MISSING` 立即整窗截断置 `NULL`**：
+     - `core5_lt_amihud_20`（`+1`）：复用 Pro V2 落盘 `CROSS_SESSION_R1` 的 `ret1` 与 `raw_amount > 0` 计算 `amihud_t = |ret1| / (raw_amount / 1e8)`；**复牌首日**因 `T-1` 停牌致 `ret1=NULL` 则当日 `amihud_t=NULL`；最近 20 个无 `DATA_MISSING` 障碍 `ACTUAL` 日（**含复牌首日在内按 `ACTUAL` 占位，严禁跳过复牌首日向前补凑**）须 **20/20 全有效**才输出 `log1p(mean_20)`，否则整窗置 `NULL`；
+     - `core5_ai_amt_uniformity`（`+1`）：最近 20 个无 `DATA_MISSING` 障碍 `ACTUAL` 日（停牌跳过、复牌首日有效成交额入窗）`raw_amount > 0` 全有限且 `sum_20 > 0`，输出 `-sum_20(raw_amount^2) / (sum_20(raw_amount))^2`；
+     - `core5_sw_limit_up_count_20`（`-1`）：直接消费现役权威 `limit_daily_status`（沿用生产枚举，不改湖值不添别名）；仅当 `bar_state=='ACTUAL'` 且 **`limit_regime_status=='ASSESSABLE'`** 且 `is_limit_up IS NOT NULL` 时记 `1.0 / 0.0`；**已确认无涨跌幅限制（`NO_LIMIT_REGIME`）、停牌（`SUSPENDED`）、规则未知（`UNKNOWN`）或 `is_limit_up IS NULL` 一律置 `NULL` 严禁填 0**；最近 20 个无 `DATA_MISSING` 障碍 `ACTUAL` 日（**严禁跳过无涨跌幅/未知 `ACTUAL` 日向前补凑**）须 **20/20 全有效**才输出求和，任一日未知或无涨跌幅限制则**整窗失效置 `NULL`**（覆盖报告记录 `incomplete_reason`）；
+     - `core5_ai_informed_overnight_snr`（`+1`）：**严格官方相邻交易日隔夜收益**——仅当 `T` 与官方前一日 `T-1`（SSE 日历）**均为 `ACTUAL`** 且 `hfq_open[T]>0, hfq_close[T-1]>0` 时计算 `ov_t = hfq_open[T] / hfq_close[T-1] - 1`（**复牌首日或前日缺数置 `NULL`，杜绝跨停牌多日算隔夜**）；当日 `is_research_universe==True` 截面去中位数得 `id_ov_t = ov_t - median_cs(ov_t)`；最近 15 个无 `DATA_MISSING` 障碍 `ACTUAL` 日（**含复牌首日在内按 `ACTUAL` 占位，严禁跳过复牌首日向前补凑**）须 **15/15 全有限**且 `std_15(ddof=1) > 1e-12`，输出 `mean_15 / std_15`；
+     - `core5_sw_pv_corr_20`（`+1`）：最近 20 个无 `DATA_MISSING` 障碍 `ACTUAL` 日的 `(hfq_close, raw_vol)` 全有限且各自 `max > min`，输出 `-corr_20` 钳位 `[-1, 1]`（明示 `raw_vol` 跨送转除权跳变为基准版已知特性）；
+     - `core5_composite`（`+1`，`depends_on` 上述 5 项）：当日在 `bar_state=='ACTUAL'`、`is_research_universe==True` 且 5 项均有限非空的共同交集上，乘方向符号后按精确闭区间 **`[0, 100]` 中秩 `100 * (avg_rank - 1) / (N - 1)`**（3 互异值为 `0 / 50 / 100`，`N < 2` 置 `NULL`）再等权平均；缺任一分量置 `NULL`（禁缺维重归一）；有效交集 `< min_section_size`（集中定义于 `thresholds.py`，默认 `30`、最小硬底 `2`，支持显式参数覆盖以便 3 股手算反例验 `0/50/100`）标 `DEGENERATE_SECTION` 输出全 `NULL`。
+2. **按需原生插件扩展池**：
+   - Tushare `doc_id=486` 公开正文具名公式 **202 项**（Alpha101 31 / Growth 15 / Liquidity 35 / Momentum 20 / Quality 59 / Reversal 3 / Risk 25 / Size 3 / Value 11；缺公式 99 项标 `FORMULA_UNAVAILABLE`；`yoy_roe` 与 `delta_roe` 独立注册不去重），以及后续筛选的 Astra / AGY / 自创新维因子，均作为按需扩展池在 Phase 4 底座稳固后逐批以独立插件文件追加至 `pro_v2/factors/plugins/`（不提前编写空壳桩代码）。
 
-### 8.3 通用信号统计、15 项严格回测裁判与 V4 七项硬核验（完整回归 `4a1502c` 细则）
-1. **`SIGNAL_STATS` 匹配对照、双平权与行业净值事件精确规格**：
-   - 支持对任意个股筛选表达式、因子分段、4 套现代多维共振模板以及**行业 RRG 象限切换事件（标的取 `sector_daily_metrics.sector_index_val`，承接 §7.1 行 580 `SECTOR_FOLLOWUP`）**计算 T0 收盘基准后续 `1/3/5/10/20/30` 日收益、MFE/MAE/回撤；保留完整事件与右端删失分母，并同时区分 **ITT 全信号分母** 与 **可交易子集分母**；
-   - **事件平权 vs 日期平权强制双报**：按决策日先求当日均值再对日期等权平均（手算基准反例：某日 100 股各 `+1%`、另一日 1 股 `-10%`，日期平权为 `(+1% + (-10%)) / 2 = -4.5%`）；
-   - **同板/同 ST/同申万/同市值匹配对照合同**：在决策时点 `T` 从当日有效研究总体（剔除当日触发信号本身）筛选候选对照：优先同板别 + **同 `is_st` 同态** + 同申万 L2 + `|ln(circ_mv_c / circ_mv_s)| <= 0.30` 取最近邻至多 5 只等权；同 L2 有效对照 `< 3` 只时降级至同板别 + 同 `is_st` + 同申万 L1 + 规模容差，仍不足时标 `INSUFFICIENT_MATCH` 并记录回退层级，绝不静默拿全市场冒充精确对照。
-2. **`PORTFOLIO_SIM` 15 项裁判硬规则**：
-   - ① 决策日 `T` 与可见时刻 `decision_at` 严格分离（周末补录禁回填周五 17:20，W4/W3 禁冒充 T 日 17:20）；
-   - ② 事件分母守恒（原始/重复/合规/成交/未成交/未卖/成熟/终止）；
-   - ③ `T+1` 开盘 RAW 限价拒买（不看盘中最低价，明示开盘价代理假设）；
-   - ④ 基于此前可知成交额的容量、100 股交易单位/零股规则与费后现金约束（禁拿买入日收盘额算开盘股数）；
-   - ⑤ `H=1` 为 `T+1` 开买 → `T+2` 收卖（`H=5` 为 `T+6`），与 `SIGNAL_STATS` 的 `T+5` 严格分列；
-   - ⑥ 跌停/停牌顺延占用仓位资金，右端未到期单列；
-   - ⑦ 公司行为：数量与费用走 RAW、连续表现用同基 HFQ，逐笔派息不重复计复权，退市 0 残值为压力假设（缺行情/暂停不归零）；
-   - ⑧ `2023-08-28` 按**实际卖出日**切换印花税（`0.1% → 0.05%`）+ 佣金 5 元低消/滑点/双倍成本；
-   - ⑨ 完整组合会计（初始现金/目标权重/最大持仓/开平顺序/净值=现金+持仓市值/**T+2 收盘卖款严禁提前用于 T+2 开盘买**）；
-   - ⑩ 四类基准（同池等权/同板同 ST 同申万同市值匹配对照/申万行业基准/宽指，披露价格指数股息差）；
-   - ⑪ 按**实际结算或标签可知日**切分样本外（防连续跌停与重叠标签跨期泄漏）；
-   - ⑫ 按决策日聚合 + 报告 `H-1` 与更长 HAC 带宽敏感性、日期分块重抽、非重叠相位**（禁拿 `√240` 当实测膨胀倍）**；
-   - ⑬ 1,250 会话/240 周期仅约 5 个不重叠段，诚实允许并输出「证据不足」；
-   - ⑭ 交互单次（10s 超时中止并释放资源）与批量优化队列分离，不挤占日更；
-   - ⑮ 必备逐日手算基准：零费例 1,000 现金买 100×10 → 次日收 11 权益 1,100；开启 5 元最低佣金与 100 股单位时，1,000 拒买、1,005 可买且买后现金 0、收 11 权益 1,100；2023-08-28 后卖出 100×11 扣卖佣 5 与 0.05% 税（0.55）到账 **`1,094.45`**（买佣不重复扣）；开涨停拒买；收跌停顺延至 9；卖前新信号不提前复用资金。
-3. **自动发现/验证/持续优化 7 步防泄漏流程**：显式目标与预算 → 白名单算子、`decision_at` 与未来截断不变性校验 → 逐窗训练防泄漏与重叠事件分组隔离 → 验证期单次留出 + 多重检验校正 + `factor_experiments` 全记录 → 同裁判增量对比（原模型/加一/去一/基准/双倍成本）→ 通过后入影子观察、人工确认晋级 → 按新输入或标签成熟增量触发（无变更不重跑 5 年）。
-4. **`AGY_V4 / Astra V4` 七项独立硬核验**：① 8 指数挂牌/共同会话/6 位纯码防冲突；② `pcfNcfTTM` 用 `n_incr_cash_cash_equ` 统一元单位，与经营净流/汇率影响三组对照；③ 除权日三前收盘（交易所参考/昨真收/昨连续）与总流通换手小数对照；④ 6 表 26 列逐列映射与 2018→2022 初最多 16 完整季的 **21 季不可达诚实降级声明**；⑤ `pub_offset_days` 映射到首个可交易决策点（必测**周五/长假/盘后更正**）；⑥ `ma120/250` 与闭合/局部周月逐日**先比缺值集合再比数值误差**；⑦ Astra 额外日历/复权/`CAP20` 行业代理标探索组标签并物理隔离，严禁入严格组；先同源比策略，再同策略比换源。
+### 8.3 `SIGNAL_STATS`、15 项可对账 `PORTFOLIO_SIM` 与 7 步防泄漏流水线（E03/E04 定稿）
+1. **`SIGNAL_STATS` 匹配对照、双平权、行业净值事件与诚实四空态（工作项 30 已闭合）**：
+   - 支持声明式筛选、因子面板、4 套现代多维共振模板及行业 RRG 象限切换事件（`sector_index_val`，须校验 `prev != cur`）计算 `1/3/5/10/20/30` 日收益与独立有效分母的 MFE/MAE/`MDD_CLOSE`；同时输出事件平权与日期平权（`-4.5%` 基准）、同板同 `is_st` 同申万 L2→L1 规模容差 `0.30` 匹配对照（ALG-36 禁删缺成员重权）、ITT 与可交易子集双分母；
+   - **诚实四空态**（经 §6 统一映射到顶层信封七态）：`READY`、`WARMUP_NOT_READY`（如 11 日短窗运行 20 日预热因子，**严禁混报 `LEGALLY_EMPTY`**）、`INSUFFICIENT_INPUT`（输入全空/缺失）、`LEGALLY_EMPTY`（输入齐备且已满预热但合法零触发）。
+2. **`PORTFOLIO_SIM` 15 项可对账裁判硬规则与四日权责现金账（`backtest/portfolio_sim.py`）**：
+   - ① 决策日 `T`、`decision_at` 白名单与事件级 PIT 证据双层隔离；
+   - ② **三层互斥全分母守恒断言（结清层按入场持仓批次 Position Lot 唯一计数，严禁拆批卖出重复计数）**：
+     - 接入层：`raw_signals == duplicate_signals + filtered_non_research_signals + filtered_pit_invalid_signals + eligible_signals`；
+     - 执行层：`eligible_signals == filled_buys + rejected_already_held + rejected_open_limit_up + rejected_suspended + rejected_unknown_limit_or_price + rejected_max_positions + rejected_insufficient_cash + rejected_lot_or_capacity_zero + not_due_right_edge`；
+     - 结清层（按入场持仓批次计数）：`filled_buys == matured_closed_normal + matured_closed_delayed + forced_delisted_closed + open_unclosed_at_end`（同步单列 `partially_closed_pending_bonus_count` 透明度量）；
+   - ③ `T+1` 开盘 RAW 整数分限价拒买（不看盘中最低价，元信息明示开盘价代理假设）；
+   - ④ 事前已知成交额容量上限（禁看买入日收盘额）、交易单位与费后现金约束：默认 `board_lot_mode="STANDARD_100"`（100 股整数倍买入）；可选 `board_lot_mode="STRICT_EXCHANGE"`（按上交所公开规则近似建模：科创板 `688xxx.SH` 买最低 200 股+1 股递增、余额 `< 200` 股零股须一次性全卖；主板/创业板买 100 股整数倍、`< 100` 股零股须一次性全卖；均明示受日线开/收盘价代理约束）；
+   - ⑤ `H=1` 为 `T+1` 开买 → `T+2` 收卖（`H=5` 为 `T+6`），支持 `T1_CLOSE / T2_OPEN` 显式顺延；
+   - ⑥ **跌停/停牌顺延与暂不可卖送转红股结清（E03 定稿）**：跌停/停牌顺延卖出持续占仓占资；若原可卖股（`tradable_shares`）已按到期卖出，但该入场持仓批次仍有未上市送转红股（`pending_bonus_shares > 0`），剩余红股继续归属同一持仓批次、按每日收盘 `mark_price` 计入总权益、**继续占用 1 个活跃持仓名额**并受 `REJECT_IF_HELD` 约束，严禁提前成交；待 `div_listdate` 开盘前阶段 1b 结转可卖后于 **`div_listdate` 收盘（阶段 3）** 尝试一次性全卖（遇停牌/跌停顺延），最终在样本内全仓清零者整批次归入 **`matured_closed_delayed`**，样本末端仍未卖清者整批次归入 **`open_unclosed_at_end`**（另在 `partially_closed_pending_bonus_count` 单列）；
+   - ⑦ **四账户四日权责现金账与除权日停牌盯市（E03 & S02 定稿）**：账本分离 `available_cash`、`receivable_cash_dividend`（登记日金额确定、无价格敞口、计权益禁买入；股票全卖清后保留至 `pay_date` 释放且不占持仓名额）、`tradable_shares`、`pending_bonus_shares`（仍有价格敞口、计权益禁卖出且占名额直至卖清）；
+     - **`STRICT_DIVIDEND_LEDGER`（唯一具备 `PRODUCTION` 晋级资格）**：需完整 `record_date / ex_date / pay_date / div_listdate`——`record_date` 收盘后按收盘持仓锁定应得权益；每个交易日开盘前先执行 **1a（除权登记）**：若当日为 `ex_date`，将应得现金记入 `receivable_cash_dividend`、应得送转股记入 `pending_bonus_shares`（按唯一分红事件键幂等只记一次，除权日净值连续不跳水；若 `ex_date` 当日停牌则盯市价按除权参考价 `max((prev_close - cash_div_tax) / (1 + stk_div), 0)` 估值并标 `MARKED_ESTIMATE` 防止权益虚增）；再执行 **1b（到期结转）**：将当日到期 `pay_date` 的应收现金转入 `available_cash`、当日到期 `div_listdate` 的待上市红股转入 `tradable_shares`（天然支持 `ex_date == pay_date`、`ex_date == div_listdate` 同日一次入账及两者分别晚到，到期前绝不可使用）；
+     - **`SIMPLIFIED_EX_DATE_APPROX`（兼容现役 `'v3.0'` 派生表 `symbol_details/dividend`）**：明确披露简化交割与晋级限制（**硬锁 `promotion_eligible=False`**），保守按 `prev_sse_session(ex_date)` 推定登记并延迟至 `next_sse_session(ex_date)` 开盘才释放现金与红股（除权日停牌同按除权参考价盯市）；完整四日权责账由合成数据验算；退市 0 残值仅作显式压力开关，缺行情/停牌绝不归零；
+   - ⑧ **动态切税与双倍成本逐项定义**：印花税切日 `2023-08-28`（`0.1% → 0.05%`）读自 `pro-v2-regime-calendar.json` 且严格按**实际卖出日**判定；`cost_multiplier=2.0` 时佣金率、最低佣金（`5.0 → 10.0` 元）与滑点均乘 `2.0`，**法定印花税保持真实制度税率不翻倍**（仅显式 `scale_stamp_duty=True` 时倍增），明细全量披露三项实算成本；买佣不重复扣；
+   - ⑨ **日内四阶段统一顺序与冲突消歧（E03）**：**阶段 1a** 除权登记入应收/待上市户 → **阶段 1b** 当日到期 `pay_date` 现金与 `div_listdate` 红股结转进可用账户 → **阶段 2** 开盘买单撮合（仅用 `available_cash`，**当日收盘卖款严禁预支**；同股重入默认 `REJECT_IF_HELD`；同日多候选按 `(signal_score DESC, factor_rank ASC, ts_code ASC)` 确定性顺序分配，默认 `CONTINUE_NEXT_AFFORDABLE` 亦支持 `STOP_ON_FIRST_SHORTFALL`）→ **阶段 3** 收盘卖单撮合（仅卖 `tradable_shares`，覆盖到期、顺延及当日上市解冻的剩余待上市红股，净回款次日可用）→ **阶段 4** 收盘盯市（停牌标 `MARKED_ESTIMATE`，除权日停牌用除权参考价）；
+   - ⑩ 四类基准同期对账（同池等权 / 复用同态匹配对照 / 申万行业基准 / 宽指并披露价格指数股息差）；
+   - ⑪ **按最终全部结清日执行 OOS Purge/Embargo（E03 定稿）**：每笔持仓的完整收益标签仅在最后一笔剩余股份（含跌停/停牌顺延及原可卖股卖完后滞留的待上市红股）实际卖出清零日方告成熟，未全数结清前标签严禁提前成熟；OOS Purge/Embargo 切分严格以该最终全部结清日（或标签可知日）为准；
+   - ⑫ 决策日聚合 + `H-1` 与 `2*(H-1)` 多带宽 Newey-West HAC t-stat、日期分块 Bootstrap、非重叠相位检验（禁拿 `√240` 当实测膨胀倍）；
+   - ⑬ 1,250 会话对应长周期不重叠段数不足时诚实输出 `INSUFFICIENT_EVIDENCE`；
+   - ⑭ **交互与批跑物理分离**：HTTP 交互强制 10s 超时熔断并在查询/计算/重抽三阶段正常返回、超时或异常退出后均保证零残留游标与 `snapshot_leases` 技术租约；5 年全历史终验与大规模多参研究由正式批跑 `cli.py` 承载（固定快照与结算截止）；
+   - ⑮ **四组必备逐日手算基准 + 暂不可卖红股分步结清反例（E03 & S02 定稿）**：
+     - 算例 A：`1,000` 拒买、`1,005` 买 `100×10`（买后现金 0）→ 2023-08-28 后 `100×11` 卖扣卖佣 `5.0` 与 `0.05%` 税 `0.55` 精准到账 **`1,094.45`**；
+     - 算例 B：**跨切税日 + 卖出顺延（双对照精确核账）**：`2023-08-23` 信号 → `2023-08-24` 开盘买入 → 按 `H=1` 到期卖出日为 `2023-08-25`（收盘卖额 `1,100` 元、卖佣 `5.00` 元、无滑点）：① `08-25` 正常可卖对照税额 **`1.10` 元**、净回款 **`1,093.90` 元**；② `08-25` 收盘跌停顺延至 `2023-08-28` 实际卖出，按实际卖出日税额 **`0.55` 元**、净回款 **`1,094.45` 元**；
+     - 算例 C：**两股争抢最后一笔现金**：验证三键确定性排序、高价股买不起/次高分买得起分流与三层分母精确守恒；
+     - 算例 D：**四日权责逐账户合成核账**：登记日收盘持 `100` 股（价 `10` 元，`available_cash=0`），每股分红 `1.20` 元并送转 `0.10` 股（应收 `120` 元 + 待上市 `10` 股），除权参考价 `8` 元 → 除权日权益 **`(100 + 10) × 8 + 120 = 1,000` 元**；若 `pay_date > ex_date` 且 `div_listdate > ex_date`，除权日开盘 `available_cash=0`（新买单拒买）、`tradable_shares=100`（超卖拒卖），直至各自到达 `pay_date` / `div_listdate` 方结转；另验 `ex_date == pay_date` / `ex_date == div_listdate` 同日只入账一次、`ex_date` 停牌除权参考价估值及股票全卖后在途现金股息不占名额但至 `pay_date` 前禁买；
+     - 反例 E：**原可卖股卖完仍有待上市红股分步结清**：登记日持 `100` 股获配 `10` 股红股，上市前到期仅卖出原 `100` 股，断言 `10` 股按合同留同批次 `pending_bonus_shares` 估值、未成交、继续占名额、标签未提前成熟；到 `div_listdate` 实际卖出或到达样本末端，分别核对成交、权益、名额、成熟日期（=`div_listdate`）、`matured_closed_delayed` / `open_unclosed_at_end` 与未结分母。
+3. **自动发现/验证/持续优化 7 步防泄漏流水线（`backtest/research_pipeline.py`，E04 最终定稿）**：
+   - ① 按 `(factor_id, objective_key)` 预登记留出计划 `stock.factor_holdout_plans`（显式目标、留出窗、结算截止与预算，同锁双检历史已消费窗与执行中重叠跨计划窗）；
+   - ② 白名单 + 上游输入版本谱系对账与事件级 `available_at` 校验 + 自动化未来截断不变性检查（截断误差超 `1e-12` 立即拦阻记 `REJECTED`）；
+   - ③ 逐窗训练 + 最终全部结清日 Purge/Embargo 隔离；
+   - ④ 留出期单次评估（在 `(factor_id, objective_key)` 事务锁内同步校验已消费与 `IN_PROGRESS` 重叠跨计划窗并在同事务原子置 `IN_PROGRESS`，并发提交或跨计划重叠一律等候/冲突拒斥绝不生双通过；失败未暴露指标经恢复标 `FAILED_UNEXPOSED` 允许同参重试；一经暴露/落盘永久锁 `HOLDOUT_CONSUMED`，任何同对象跨计划重叠/换参复用标 `holdout_reuse_flag=TRUE, promotion_eligible=FALSE`）+ 多重检验校正 + 成败全量落账 `stock.factor_experiments`；
+   - ⑤ 同裁判增量消融对比（原模型/加一/去一/四基准/双倍成本）；
+   - ⑥ 验证通过进入 `SHADOW` 并关联 `state.shadow_experiment_id`；影子入池 `push_shadow_watch` **持单一 `leased_cursor()` 同源生成名单与查入池价，并在写 `watch_pool` 事务内以 `pg_advisory_xact_lock_shared(PRO_V2_PUBLISH_LOCK_KEY)` + `active_snapshot FOR SHARE` + `factor_registry_state FOR SHARE` 保护活跃快照与当前 `shadow_experiment_id` 校验直至提交完成**（防并发快照切换或影子证据变更造成错配入池）；晋级 `PRODUCTION` 由 API 与 CLI 共用 §3.4 唯一同事务守卫（核对 7 维配置指纹 + 当前影子证据 + 留出消费 + `REAL_LAKE` + 严格交割已核验目标契约）；
+   - ⑦ 按 `snapshot_seq + 7 维配置指纹` 增量触发（无变更返回 `NO_CHANGE` 不重跑 5 年）。
+4. **历史旧包退场说明与原生改造准入规则**：
+   - 正式废除原旧包适配器 `v4_adapter.py` 与旧包 7 项换源验法；历史 `AGY_V4 / Astra V4` 算法如需引入 Pro V2，一律先梳理权威字段与边界变更并按 `pro_v2/factors/protocol.py` 直接原生实现为标准插件，再通过上述统一的 7 步防泄漏流水线与严格回测验收入库。
