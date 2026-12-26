@@ -190,9 +190,14 @@ def _locked_row(cur: Any, table: str, key: str, value: Any) -> dict[str, Any]:
 
 
 def _ensure_database(cur: Any) -> None:
-    cur.execute("SELECT current_database() AS database")
-    if cur.fetchone()["database"] != "stock_a_v2":
+    cur.execute(
+        "SELECT current_database() AS database, current_setting('transaction_isolation') AS isolation"
+    )
+    connection = cur.fetchone()
+    if connection["database"] != "stock_a_v2":
         raise RuntimeError("因子研究账本只允许连接 stock_a_v2")
+    if connection["isolation"] != "read committed":
+        raise RuntimeError("留出窗事务须在取得锁后看到其他计划已提交的占用")
 
 
 def _scope_lock(cur: Any, factor_id: str, objective: str) -> dict[str, Any]:
@@ -379,7 +384,11 @@ class ExperimentStore:
             if row["status"] not in {"OPEN", "FAILED_UNEXPOSED"}:
                 raise ResearchConflict("HOLDOUT_PLAN_NOT_AVAILABLE")
             retry = row["status"] == "FAILED_UNEXPOSED"
-            if retry and config_hash != row["trial_config_hash"]:
+            identity_hash = canonical_hash(identity.fingerprint)
+            if retry and (
+                config_hash != row["trial_config_hash"]
+                or identity_hash != row["trial_identity_hash"]
+            ):
                 raise ResearchConflict("HOLDOUT_RETRY_CONFIG_MISMATCH")
             seq = row["consumed_trials"] + int(not retry)
             if seq > row["planned_trial_budget"]:
@@ -387,14 +396,17 @@ class ExperimentStore:
             token = uuid4()
             cur.execute(
                 """UPDATE stock.factor_holdout_plans SET status = 'IN_PROGRESS', reservation_token = %s,
-                   consumed_trials = %s, trial_config_hash = %s, started_at = NOW(), updated_at = NOW()
+                   consumed_trials = %s, trial_config_hash = %s, trial_identity_hash = %s,
+                   started_at = NOW(), updated_at = NOW()
                    WHERE plan_id = %s""",
-                (token, seq, config_hash, plan_id),
+                (token, seq, config_hash, identity_hash, plan_id),
             )
             return Reservation(plan_id, seq, token, config_hash, stage, False)
 
     @staticmethod
-    def _require_reservation(plan: dict[str, Any], reservation: Reservation) -> None:
+    def _require_reservation(
+        plan: dict[str, Any], reservation: Reservation, identity: ResearchIdentity
+    ) -> None:
         if (
             plan["status"] != "IN_PROGRESS"
             or plan["reservation_token"] != reservation.token
@@ -402,6 +414,8 @@ class ExperimentStore:
             or plan["consumed_trials"] != reservation.trial_seq
         ):
             raise ResearchConflict("HOLDOUT_RESERVATION_CHANGED")
+        if plan["trial_identity_hash"] != canonical_hash(identity.fingerprint):
+            raise ResearchConflict("HOLDOUT_RESERVATION_IDENTITY_MISMATCH")
 
     def recover_unexposed(
         self,
@@ -414,7 +428,7 @@ class ExperimentStore:
             raise ResearchConflict("HOLDOUT_RECOVERY_REQUIRES_STOPPED_UNEXPOSED_WORKER")
         with self.transaction() as cur:
             _, plan = self._lock_plan(cur, identity, reservation.plan_id)
-            self._require_reservation(plan, reservation)
+            self._require_reservation(plan, reservation, identity)
             cur.execute(
                 """SELECT 1 FROM stock.factor_experiments
                    WHERE holdout_plan_id = %s AND trial_seq_in_plan = %s""",
@@ -435,6 +449,8 @@ class ExperimentStore:
             state, row = self._lock_plan(cur, identity, plan_id)
             if row["status"] != "IN_PROGRESS":
                 raise ResearchConflict("HOLDOUT_RESERVATION_CHANGED")
+            if row["trial_identity_hash"] != canonical_hash(identity.fingerprint):
+                raise ResearchConflict("HOLDOUT_RESERVATION_IDENTITY_MISMATCH")
             return Reservation(
                 plan_id,
                 row["consumed_trials"],
@@ -496,7 +512,7 @@ class ExperimentStore:
                 if not (plan["holdout_consumed"] or reused):
                     raise ResearchConflict("HOLDOUT_REUSE_EVIDENCE_MISSING")
             else:
-                self._require_reservation(plan, reservation)
+                self._require_reservation(plan, reservation, identity)
             eligible = exposed and not reservation.reuse and _quality_eligible(evidence)
             eligible = eligible and _verified_strict_contract(
                 cur, evidence.schema_contract_version
@@ -594,6 +610,7 @@ class ExperimentStore:
             or plan["factor_id"] != identity.factor_id
             or plan["objective_key"] != exp["objective_key"]
             or plan["formula_hash"] != identity.formula_hash
+            or plan["trial_identity_hash"] != canonical_hash(identity.fingerprint)
             or exp["holdout_reuse_flag"] is not False
             or exp["oos_settlement_cutoff_date"] != plan["oos_settlement_cutoff_date"]
             or exp["status"] != _PASS

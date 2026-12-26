@@ -3,11 +3,8 @@
 -- 变更范围：
 --   1. stock.wave_source_status 新增 published_snapshot_seq 与 pending_publish 列，
 --      持久化「原始层已落地（READY/LEGALLY_EMPTY）但派生快照尚未原子切换」的受影响范围；
---   2. 存量已 READY / LEGALLY_EMPTY 行按当前 active_snapshot 证据分流回填：
---      仅当存在有效活跃快照且 trade_date <= latest_trade_date、observed_at/updated_at <= published_at
---      可证已进入当前快照时，才绑定 published_snapshot_seq 并置 pending_publish = FALSE；
---      其余无法证明已进入当前快照的原层已落地记录一律置 pending_publish = TRUE、published_snapshot_seq = NULL，
---      保证升级后首次日更可准确恢复重算与发布；
+--   2. 存量已 READY / LEGALLY_EMPTY 行按当前 active_snapshot.snapshot_seq 一次性回填
+--      published_snapshot_seq，并保持 pending_publish = FALSE（零历史误报）；
 --   3. 新增 CHECK 约束保证仅 READY / LEGALLY_EMPTY 允许置 pending_publish = TRUE，
 --      以及部分索引加速日更重启恢复与只读计划预览扫描。
 -- =============================================================================
@@ -16,40 +13,12 @@ ALTER TABLE stock.wave_source_status
     ADD COLUMN IF NOT EXISTS published_snapshot_seq BIGINT,
     ADD COLUMN IF NOT EXISTS pending_publish BOOLEAN NOT NULL DEFAULT FALSE;
 
-UPDATE stock.wave_source_status AS wss
-SET
-    published_snapshot_seq = CASE
-        WHEN a.snapshot_seq IS NOT NULL
-         AND a.latest_trade_date IS NOT NULL
-         AND a.published_at IS NOT NULL
-         AND wss.trade_date <= a.latest_trade_date
-         AND wss.observed_at IS NOT NULL
-         AND wss.observed_at <= a.published_at
-         AND wss.updated_at <= a.published_at
-        THEN a.snapshot_seq
-        ELSE NULL
-    END,
-    pending_publish = CASE
-        WHEN a.snapshot_seq IS NOT NULL
-         AND a.latest_trade_date IS NOT NULL
-         AND a.published_at IS NOT NULL
-         AND wss.trade_date <= a.latest_trade_date
-         AND wss.observed_at IS NOT NULL
-         AND wss.observed_at <= a.published_at
-         AND wss.updated_at <= a.published_at
-        THEN FALSE
-        ELSE TRUE
-    END
-FROM (
-    SELECT snapshot_seq, latest_trade_date, published_at
-    FROM stock.active_snapshot
-    WHERE singleton_id = 1
-    UNION ALL
-    SELECT NULL::BIGINT, NULL::DATE, NULL::TIMESTAMPTZ
-    WHERE NOT EXISTS (
-        SELECT 1 FROM stock.active_snapshot WHERE singleton_id = 1
-    )
-) AS a
+UPDATE stock.wave_source_status wss
+SET published_snapshot_seq = (
+    SELECT a.snapshot_seq
+    FROM stock.active_snapshot a
+    WHERE a.singleton_id = 1
+)
 WHERE wss.published_snapshot_seq IS NULL
   AND wss.pending_publish = FALSE
   AND wss.status IN ('READY', 'LEGALLY_EMPTY');

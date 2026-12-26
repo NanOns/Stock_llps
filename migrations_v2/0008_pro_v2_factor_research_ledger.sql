@@ -41,6 +41,7 @@ CREATE TABLE stock.factor_holdout_plans (
     status TEXT NOT NULL DEFAULT 'OPEN',
     reservation_token UUID,
     trial_config_hash TEXT,
+    trial_identity_hash TEXT,
     started_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -49,7 +50,7 @@ CREATE TABLE stock.factor_holdout_plans (
     CONSTRAINT ck_holdout_trial_budget CHECK (planned_trial_budget > 0 AND consumed_trials BETWEEN 0 AND planned_trial_budget),
     CONSTRAINT ck_holdout_lifecycle CHECK (status IN ('OPEN','IN_PROGRESS','HOLDOUT_CONSUMED','FAILED_UNEXPOSED','EXHAUSTED','VOIDED')),
     CONSTRAINT ck_holdout_consumed CHECK (holdout_consumed = (status = 'HOLDOUT_CONSUMED') AND holdout_consumed = (holdout_consumed_experiment_id IS NOT NULL)),
-    CONSTRAINT ck_holdout_reservation CHECK ((status = 'IN_PROGRESS') = (reservation_token IS NOT NULL) AND (status NOT IN ('IN_PROGRESS','FAILED_UNEXPOSED','HOLDOUT_CONSUMED') OR (consumed_trials > 0 AND trial_config_hash IS NOT NULL)))
+    CONSTRAINT ck_holdout_reservation CHECK ((status = 'IN_PROGRESS') = (reservation_token IS NOT NULL) AND (status NOT IN ('IN_PROGRESS','FAILED_UNEXPOSED','HOLDOUT_CONSUMED') OR (consumed_trials > 0 AND trial_config_hash IS NOT NULL AND trial_identity_hash IS NOT NULL)))
 );
 
 ALTER TABLE stock.factor_experiments
@@ -138,6 +139,7 @@ COMMENT ON COLUMN stock.factor_holdout_plans.holdout_consumed_experiment_id IS '
 COMMENT ON COLUMN stock.factor_holdout_plans.status IS '留出窗阶段，开放、占用中、已消费、未暴露失败、预算耗尽或作废。';
 COMMENT ON COLUMN stock.factor_holdout_plans.reservation_token IS '当前占用的防陈旧写入令牌，未占用为空。';
 COMMENT ON COLUMN stock.factor_holdout_plans.trial_config_hash IS '本次占用的试验参数及环境指纹，未占用为空。';
+COMMENT ON COLUMN stock.factor_holdout_plans.trial_identity_hash IS '占用时锁定的七维因子配置指纹，供落账、恢复及晋级再次核验。';
 COMMENT ON COLUMN stock.factor_holdout_plans.started_at IS '最近一次占用的起始时间戳，未占用为空。';
 COMMENT ON COLUMN stock.factor_holdout_plans.created_at IS '计划首次登记时间戳。';
 COMMENT ON COLUMN stock.factor_holdout_plans.updated_at IS '计划状态最后更新时间戳。';
