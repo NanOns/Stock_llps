@@ -278,12 +278,75 @@ class ExperimentStore:
         self,
         *,
         config: ProV2Config | None = None,
+        dsn: str | None = None,
         connection: Callable[[], AbstractContextManager[psycopg.Connection[Any]]]
         | None = None,
     ) -> None:
+        self._config = config
+        self._dsn = dsn
+        self._custom_connection = connection is not None
         self._connection = connection or (
-            lambda: connect_v2(config=config, read_only=False)
+            lambda: connect_v2(config=config, dsn=dsn, read_only=False)
         )
+
+    @contextmanager
+    def _read_cursor(self) -> Iterator[Any]:
+        if self._custom_connection:
+            with self._connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+                _ensure_database(cur)
+                yield cur
+        else:
+            with (
+                connect_v2(config=self._config, dsn=self._dsn, read_only=True) as conn,
+                conn.cursor(row_factory=dict_row) as cur,
+            ):
+                _ensure_database(cur)
+                yield cur
+
+    def read_ledger(
+        self,
+        *,
+        factor_id: str | None = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> dict[str, Any]:
+        with self._read_cursor() as cur:
+            cur.execute(
+                """SELECT factor_id, current_stage, active_version, decision_at,
+                          shadow_experiment_id, active_params_canonical_json
+                   FROM stock.factor_registry_state ORDER BY factor_id"""
+            )
+            states = {row["factor_id"]: row for row in cur.fetchall()}
+            condition = "factor_id=%s" if factor_id else "factor_id IS NOT NULL"
+            args = (factor_id,) if factor_id else ()
+            cur.execute(
+                f"SELECT count(*) AS total FROM stock.factor_experiments WHERE {condition}",
+                args,
+            )
+            total = cur.fetchone()["total"]
+            cur.execute(
+                f"""SELECT experiment_id, factor_id, stage, status, sample_origin, holdout_plan_id,
+                           snapshot_seq, decision_at, promotion_eligible, holdout_reuse_flag,
+                           failure_reason, created_at
+                    FROM stock.factor_experiments WHERE {condition}
+                    ORDER BY experiment_id DESC LIMIT %s OFFSET %s""",
+                (*args, page_size, (page - 1) * page_size),
+            )
+            trials = cur.fetchall()
+            cur.execute(
+                f"""SELECT plan_id, factor_id, objective_key, train_end_date, validation_start_date,
+                           validation_end_date, oos_settlement_cutoff_date, planned_trial_budget,
+                           consumed_trials, status, holdout_consumed
+                    FROM stock.factor_holdout_plans WHERE {condition}
+                    ORDER BY plan_id DESC LIMIT %s OFFSET %s""",
+                (*args, page_size, (page - 1) * page_size),
+            )
+            return {
+                "states": states,
+                "experiments": trials,
+                "total_count": total,
+                "holdout_plans": cur.fetchall(),
+            }
 
     @contextmanager
     def transaction(self) -> Iterator[Any]:
@@ -723,3 +786,40 @@ class ExperimentStore:
             ):
                 raise ResearchConflict("SHADOW_EVIDENCE_CHANGED_CONFLICT")
             return state, exp
+
+    def retire(
+        self, factor_id: str, *, identity: ResearchIdentity | None = None
+    ) -> bool:
+        with self.transaction() as cur:
+            if identity is not None:
+                cur.execute(
+                    """
+                    INSERT INTO stock.factor_registry_state (
+                        factor_id, factor_name, category, active_version, active_formula_hash,
+                        active_params_canonical_json, active_params_hash, active_neutralize_spec_hash,
+                        active_upstream_versions_hash, decision_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (factor_id) DO NOTHING
+                    """,
+                    (
+                        identity.factor_id,
+                        identity.factor_name,
+                        identity.category,
+                        identity.version,
+                        identity.formula_hash,
+                        identity.params_json,
+                        identity.params_hash,
+                        identity.neutralize_hash,
+                        identity.upstream_hash,
+                        identity.decision_at,
+                    ),
+                )
+            state = _locked_row(cur, "factor_registry_state", "factor_id", factor_id)
+            if state["current_stage"] == "RETIRED":
+                return False
+            cur.execute(
+                """UPDATE stock.factor_registry_state SET current_stage = 'RETIRED',
+                   updated_at = NOW() WHERE factor_id = %s""",
+                (factor_id,),
+            )
+            return True

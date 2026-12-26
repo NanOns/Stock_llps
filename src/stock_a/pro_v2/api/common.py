@@ -273,6 +273,27 @@ class StocksScreenRequest(BaseModel):
     )
     sort_by: str | None = Field(default=None, description="排序字段")
     sort_dir: str | None = Field(default="desc", description="排序方向 asc/desc")
+    decision_at: str | None = Field(
+        default=None,
+        description="决策时点 EOD_1720/EVENING_2110/NEXT_OPEN_0905（启用全链波段隔离）",
+    )
+    factor_id: str | None = Field(
+        default=None, description="已注册原生因子 ID（如 core5_composite）"
+    )
+    factor_min: float | str | None = Field(default=None, description="因子值下限")
+    factor_max: float | str | None = Field(default=None, description="因子值上限")
+    factor_params: dict[str, Any] | None = Field(
+        default=None, description="因子可选参数覆写"
+    )
+    neutralize: dict[str, Any] | None = Field(
+        default=None, description="因子可选截面中性化配置"
+    )
+    strict_pit: bool | str | None = Field(
+        default=False, description="因子严格波段 PIT 模式"
+    )
+    timeout_sec: float | None = Field(
+        default=None, description="交互因子评估超时上限（<=10s）"
+    )
 
 
 class InitializeRunRequest(BaseModel):

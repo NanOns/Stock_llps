@@ -14,12 +14,16 @@ from stock_a.pro_v2.api.queries import (
     system_queries,
     watch_pool_queries,
 )
+from stock_a.pro_v2.api.routes.factors_backtest import build_factors_backtest_routes
 from stock_a.pro_v2.api.routes.market import build_market_routes
 from stock_a.pro_v2.api.routes.stocks import build_stocks_routes
 from stock_a.pro_v2.api.routes.system import build_system_routes
 from stock_a.pro_v2.api.routes.watch_pool import build_watch_pool_routes
+from stock_a.pro_v2.backtest.experiment_store import ExperimentStore
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
+from stock_a.pro_v2.factors.engine import FactorEngine
 from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader
+from stock_a.pro_v2.lake.schemas import SAMPLE_ORIGIN_REAL_LAKE
 from stock_a.pro_v2.scheduler.wave_orchestrator import WaveOrchestrator
 
 
@@ -33,12 +37,22 @@ class ProV2ApiRouter:
         dsn: str | None = None,
         reader: DuckDBReader | None = None,
         orchestrator: WaveOrchestrator | None = None,
+        factor_engine: FactorEngine | None = None,
+        experiment_store: ExperimentStore | None = None,
+        factor_sample_origin: str = SAMPLE_ORIGIN_REAL_LAKE,
     ) -> None:
         self.config = config or load_pro_v2_config(
             ensure_lake_dirs=True, validate_volume=True
         )
         self.dsn = dsn
         self.reader = reader or DuckDBReader(config=self.config, dsn=self.dsn)
+        self.factor_engine = factor_engine or FactorEngine(
+            lake_root=self.config.lake_root
+        )
+        self.factor_sample_origin = factor_sample_origin
+        self.experiment_store = experiment_store or ExperimentStore(
+            config=self.config, dsn=self.dsn
+        )
         self.orchestrator = orchestrator or WaveOrchestrator(
             config=self.config, dsn=self.dsn
         )
@@ -146,6 +160,7 @@ def build_fastapi_router(
     api.include_router(build_stocks_routes(get_router))
     api.include_router(build_market_routes(get_router))
     api.include_router(build_watch_pool_routes(get_router))
+    api.include_router(build_factors_backtest_routes(get_router))
     return api
 
 

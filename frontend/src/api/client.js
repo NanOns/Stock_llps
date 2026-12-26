@@ -85,3 +85,31 @@ export async function apiDelete(path, params = null, { signal = null } = {}) {
   }
   return data;
 }
+
+/**
+ * 查询已注册原生因子目录、当日覆盖度、留出计划与分页试验账本（GET /api/v2/factors）。
+ */
+export function fetchFactors(params = null, options = {}) {
+  return apiGet("/api/v2/factors", params, options);
+}
+
+/**
+ * 执行显式因子动作：evaluate / register_plan / run_pipeline / push_shadow_watch / promote / retire（POST /api/v2/factors）。
+ */
+export function runFactorAction(payload, options = {}) {
+  return apiPost("/api/v2/factors", payload, options);
+}
+
+/**
+ * 执行有界交互回测：SIGNAL_STATS 或 PORTFOLIO_SIM（POST /api/v2/backtest/run，硬顶 <=10s）。
+ */
+export function runBacktest(payload, options = {}) {
+  return apiPost("/api/v2/backtest/run", payload, options);
+}
+
+/**
+ * 全池截面筛选与分页（POST /api/v2/stocks/screen），支持全链波段 decision_at 与已注册因子 factor_id / factor_min / factor_max / sort_by="factor_value"。
+ */
+export function screenStocks(payload = {}, options = {}) {
+  return apiPost("/api/v2/stocks/screen", payload, options);
+}

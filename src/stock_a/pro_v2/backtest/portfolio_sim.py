@@ -34,6 +34,7 @@ from stock_a.pro_v2.compute.decision_contract import (
 )
 from stock_a.pro_v2.compute.limit_commonality_engine import resolve_board_group
 from stock_a.pro_v2.compute.signal_templates import (
+    compile_filter_kleene_expr,
     ensure_virtual_evening_3d_column,
     evaluate_resonance_template_with_tri_state,
 )
@@ -967,14 +968,20 @@ def _benchmarks(
             cohorts[t0] = pool, controls
         pool, controls = cohorts[t0]
 
-        def stock_return(symbol: str) -> float | None:
+        def stock_return(
+            symbol: str,
+            *,
+            _buy: date = buy,
+            _sell: date = sell,
+            _buy_point: str = position.buy_point,
+        ) -> float | None:
             b, s = (
-                price.get(buy, {}).get(symbol, {}),
-                price.get(sell, {}).get(symbol, {}),
+                price.get(_buy, {}).get(symbol, {}),
+                price.get(_sell, {}).get(symbol, {}),
             )
             if b.get("bar_state") != "ACTUAL" or s.get("bar_state") != "ACTUAL":
                 return None
-            basis = "hfq_open" if position.buy_point == "OPEN" else "hfq_close"
+            basis = "hfq_open" if _buy_point == "OPEN" else "hfq_close"
             return _relative(
                 _decimal(b.get(basis), positive=True),
                 _decimal(s.get("hfq_close"), positive=True),
@@ -1365,6 +1372,7 @@ def evaluate_portfolio_snapshot(
     evidence: InputEvidence | None = None,
     template_id: str | None = None,
     template_params: Mapping[str, Any] | None = None,
+    filter_spec: Mapping[str, Any] | None = None,
     events: pl.DataFrame | None = None,
     declared_fields: Sequence[str] = (),
     decision_end_date: date | None = None,
@@ -1387,6 +1395,7 @@ def evaluate_portfolio_snapshot(
             evidence=evidence,
             template_id=template_id,
             template_params=template_params,
+            filter_spec=filter_spec,
             events=events,
             declared_fields=declared_fields,
             decision_end_date=decision_end_date,
@@ -1414,6 +1423,7 @@ def _evaluate_portfolio_snapshot(
     evidence: InputEvidence | None,
     template_id: str | None,
     template_params: Mapping[str, Any] | None,
+    filter_spec: Mapping[str, Any] | None,
     events: pl.DataFrame | None,
     declared_fields: Sequence[str],
     decision_end_date: date | None,
@@ -1422,7 +1432,10 @@ def _evaluate_portfolio_snapshot(
     guard: _DeadlineGuard,
 ) -> PortfolioResult:
     guard.check("snapshot_start")
-    if sum(val is not None for val in (factor_id, template_id, events)) != 1:
+    if (
+        sum(val is not None for val in (factor_id, template_id, filter_spec, events))
+        != 1
+    ):
         raise ValueError("组合回测须且仅选择一种个股信号来源")
     if sample_origin not in FACTOR_SAMPLE_ORIGINS:
         raise ValueError("组合回测需显式声明快照来源")
@@ -1447,10 +1460,10 @@ def _evaluate_portfolio_snapshot(
         factor_engine.projected_columns(factor_id, options.decision_at)
         template_spec = None
     else:
-        _, template_spec, contract = _validate_stock_signal_contract(
+        source_mode, template_spec, contract = _validate_stock_signal_contract(
             template_id=template_id,
             template_params=template_params,
-            filter_spec=None,
+            filter_spec=filter_spec,
             custom_predicate=None,
             events_df=events,
             declared_fields=declared_fields,
@@ -1549,28 +1562,50 @@ def _evaluate_portfolio_snapshot(
                 strict_pit=options.strict_pit,
             ),
         )
-    elif template_spec is not None:
+    elif template_spec is not None or filter_spec is not None:
         plan = build_snapshot_table_projections(
-            SIGNAL_EVENT_TYPE_STOCK, contract, source_mode="template_id"
+            SIGNAL_EVENT_TYPE_STOCK, contract, source_mode=source_mode
         )
-        fields = plan["daily_cross_section"]["signal_columns"]
-        template_inputs = load(
+        signal_dates = (start_date, decision_end_date or end_date)
+        signal_inputs = load(
             "daily_cross_section",
-            fields,
+            plan["daily_cross_section"]["signal_columns"],
             bounded,
-            (start_date, decision_end_date or end_date),
+            signal_dates,
         )
+        for table in ("price_features_by_sym", "limit_daily_status", "limit_events"):
+            columns = plan.get(table, {}).get("signal_columns", ())
+            needed = set(columns) - set(signal_inputs.columns)
+            if needed:
+                extra = load(table, (*_KEYS, *sorted(needed)), bounded, signal_dates)
+                signal_inputs = signal_inputs.join(
+                    extra, on=_KEYS, how="left", validate="1:1"
+                )
         if contract.uses_virtual_evening_3d:
-            template_inputs = ensure_virtual_evening_3d_column(template_inputs)
-        evaluated = evaluate_resonance_template_with_tri_state(
-            template_inputs, template_spec, template_params
-        )
-        selected = evaluated.triggered_df
-        source_state, _ = _resolve_empty_signal_state(
-            evaluated.candidate_count,
-            evaluated.unknown_count,
-            evaluated.unknown_reasons,
-        )
+            signal_inputs = ensure_virtual_evening_3d_column(signal_inputs)
+        if template_spec is not None:
+            evaluated = evaluate_resonance_template_with_tri_state(
+                signal_inputs, template_spec, template_params
+            )
+            selected = evaluated.triggered_df
+            source_state, _ = _resolve_empty_signal_state(
+                evaluated.candidate_count,
+                evaluated.unknown_count,
+                evaluated.unknown_reasons,
+            )
+        else:
+            candidates = signal_inputs.filter(
+                pl.col("is_research_universe").eq(True)
+                & pl.col("bar_state").eq("ACTUAL")
+            )
+            verdict = compile_filter_kleene_expr(filter_spec, candidates.schema)
+            selected = candidates.filter(verdict).select(_KEYS)
+            unknown = candidates.filter(verdict.is_null()).height
+            source_state, _ = _resolve_empty_signal_state(
+                candidates.height,
+                unknown,
+                {"INPUT_MISSING_OR_UNKNOWN": unknown} if unknown else {},
+            )
         declared_fields = contract.validated_fields
     else:
         assert events is not None

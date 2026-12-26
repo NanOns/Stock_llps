@@ -18,8 +18,13 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from stock_a.pro_v2.api.queries.factor_backtest_queries import Phase4RequestError
 from stock_a.pro_v2.api.router import ProV2ApiRouter, build_fastapi_router
 from stock_a.pro_v2.api.serializers import dumps_strict_json
+from stock_a.pro_v2.backtest.experiment_store import ResearchConflict
+from stock_a.pro_v2.backtest.portfolio_sim import PortfolioSimTimeoutError
+from stock_a.pro_v2.compute.backtest_engine import SignalStatsTimeoutError
+from stock_a.pro_v2.compute.decision_contract import DecisionAtViolationError
 from stock_a.pro_v2.config import (
     ProV2Config,
     load_dev_server_binding,
@@ -217,6 +222,39 @@ def create_pro_v2_app(
     async def _on_value_error(_request: Request, exc: ValueError) -> Response:
         return _json_response(
             400, {"ok": False, "code": "V2_PARAM_INVALID", "message": str(exc)}
+        )
+
+    @api_app.exception_handler(Phase4RequestError)
+    @api_app.exception_handler(DecisionAtViolationError)
+    async def _on_phase4_param(
+        _request: Request, exc: Phase4RequestError | DecisionAtViolationError
+    ) -> Response:
+        status = exc.status if isinstance(exc, Phase4RequestError) else 422
+        return _json_response(
+            status, {"ok": False, "code": exc.code, "message": str(exc)}
+        )
+
+    @api_app.exception_handler(ResearchConflict)
+    async def _on_research_conflict(
+        _request: Request, exc: ResearchConflict
+    ) -> Response:
+        return _json_response(
+            409,
+            {
+                "ok": False,
+                "code": exc.code,
+                "message": str(exc),
+                "reasons": exc.reasons,
+            },
+        )
+
+    @api_app.exception_handler(PortfolioSimTimeoutError)
+    @api_app.exception_handler(SignalStatsTimeoutError)
+    async def _on_backtest_timeout(
+        _request: Request, exc: PortfolioSimTimeoutError | SignalStatsTimeoutError
+    ) -> Response:
+        return _json_response(
+            504, {"ok": False, "code": "BACKTEST_TIMEOUT", "message": str(exc)}
         )
 
     @api_app.exception_handler(KeyError)

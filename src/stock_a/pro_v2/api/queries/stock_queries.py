@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import date
 from typing import Any
+from uuid import uuid4
+
+import polars as pl
 
 from stock_a.pro_v2.api.common import (
     _clean_num,
@@ -14,14 +17,28 @@ from stock_a.pro_v2.api.common import (
     build_pit_name_cte,
     pit_display_name_sql,
 )
+from stock_a.pro_v2.api.queries.factor_backtest_queries import (
+    Phase4RequestError,
+    _http_budget,
+    _neutralize,
+    _require_registered_factor,
+    factor_panel,
+    signal_fields,
+)
 from stock_a.pro_v2.api.serializers import build_v2_envelope
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
 from stock_a.pro_v2.compute.chips_lights_engine import (
     decode_bitmask_summary,
     decode_tech_risk_summary,
 )
+from stock_a.pro_v2.compute.decision_contract import (
+    DECISION_AT_ALLOWED_FIELDS,
+    DecisionAtViolationError,
+    normalize_decision_at,
+)
 from stock_a.pro_v2.compute.thresholds import SCORE_PRESET_WEIGHTS
 from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
+from stock_a.pro_v2.lake.schemas import DECISION_AT_NEXT_OPEN_0905
 
 _COORD_SEMANTIC_MAP: dict[str, str] = {
     "QFQ": "FORWARD_ADJUSTED",
@@ -917,12 +934,36 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
 
 def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
-    """POST /api/v2/stocks/screen：V3.2 全维白名单筛选、5 套预设动态重权与双榜分离（统一返回 total_count）。"""
+    """POST /api/v2/stocks/screen：V3.2 全维白名单筛选、5 套预设动态重权、双榜分离与 S04 波段因子消费。"""
     as_of = _parse_date_param(body.get("trade_date"), "trade_date")
     q = str(body.get("q") or "").strip().upper()
     page = _parse_int_param(body.get("page"), 1, min_value=1, max_value=1000)
     page_size = _parse_int_param(body.get("page_size"), 50, min_value=1, max_value=200)
 
+    raw_factor_id = body.get("factor_id")
+    factor_id = (
+        str(raw_factor_id).strip()
+        if raw_factor_id is not None and str(raw_factor_id).strip()
+        else None
+    )
+    raw_decision_at = body.get("decision_at")
+    decision_at_raw = (
+        str(raw_decision_at).strip()
+        if raw_decision_at is not None and str(raw_decision_at).strip()
+        else None
+    )
+    factor_min = _parse_optional_float(body.get("factor_min"), "factor_min")
+    factor_max = _parse_optional_float(body.get("factor_max"), "factor_max")
+    if factor_min is not None and factor_max is not None and factor_min > factor_max:
+        raise Phase4RequestError(
+            "INVALID_FACTOR_RANGE", "factor_min 不可大于 factor_max"
+        )
+
+    explicit_preset = (
+        "preset" in body
+        and body.get("preset") is not None
+        and str(body.get("preset")).strip() != ""
+    )
     preset = str(body.get("preset") or "BALANCED").strip().upper()
     if preset not in SCORE_PRESET_WEIGHTS:
         raise ValueError(
@@ -996,7 +1037,21 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"非法 sort_dir 参数：{raw_sort_dir!r}（仅允许 asc / desc）")
     sort_dir = raw_sort_dir.upper()
 
+    if factor_id is None and (
+        factor_min is not None
+        or factor_max is not None
+        or sort_by == "factor_value"
+        or body.get("factor_params") is not None
+        or body.get("params") is not None
+        or body.get("neutralize") is not None
+    ):
+        raise Phase4RequestError(
+            "FACTOR_ID_REQUIRED",
+            "使用因子值过滤、因子参数、中性化或按 factor_value 排序时必须显式指定 factor_id",
+        )
+
     allowed_sorts: dict[str, str] = {
+        "factor_value": "fv.factor_value",
         "preset_score": "sc.preset_composite_score",
         "preset_rank": "sc.preset_composite_rank",
         "composite_score": "sc.composite_score",
@@ -1075,6 +1130,100 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         if v_max is not None:
             range_filters.append((fld, "<=", v_max))
 
+    # S04 全链波段约束校验（凡显式传 decision_at 或 factor_id 即生效；未传时保持既有 5 套预设零退化）
+    eff_decision_at: str | None = None
+    allowed_wave_fields: frozenset[str] | None = None
+    if factor_id is not None:
+        _require_registered_factor(ctx.factor_engine, factor_id)
+    if decision_at_raw is not None:
+        try:
+            eff_decision_at = normalize_decision_at(decision_at_raw)
+        except ValueError as exc:
+            raise Phase4RequestError(
+                "DECISION_AT_SCREEN_VIOLATION", str(exc), status=422
+            ) from exc
+    elif factor_id is not None:
+        eff_decision_at = ctx.factor_engine.registry.minimum_decision_at(factor_id)
+
+    if eff_decision_at is not None:
+        allowed_wave_fields = DECISION_AT_ALLOWED_FIELDS[eff_decision_at]
+
+        def _reject_wave(reason: str) -> None:
+            raise Phase4RequestError(
+                "DECISION_AT_SCREEN_VIOLATION",
+                f"决策时点 {eff_decision_at} 拒绝越波段筛选条件：{reason}",
+                status=422,
+            )
+
+        if factor_id is not None:
+            try:
+                ctx.factor_engine.projected_columns(
+                    factor_id, eff_decision_at, neutralize=_neutralize(body)
+                )
+            except DecisionAtViolationError as exc:
+                raise Phase4RequestError(
+                    "DECISION_AT_SCREEN_VIOLATION", str(exc), status=422
+                ) from exc
+
+        if gn_code is not None:
+            _reject_wave("TDX GN 字段 gn_code 在波段/因子筛选路径物理禁用")
+        if eff_decision_at != DECISION_AT_NEXT_OPEN_0905:
+            if ranking_mode == "FULL_4D":
+                _reject_wave("ranking_mode=FULL_4D 依赖 W3 全维主榜")
+            if explicit_preset:
+                _reject_wave(f"四维预设 preset={preset} 依赖晚波段及 W3 维度")
+        if score_tier_filter is not None and "score_tier" not in allowed_wave_fields:
+            _reject_wave("score_tier 依赖 W3 全维分层")
+        if (
+            is_margin_eligible_filter is not None
+            and "is_margin_eligible" not in allowed_wave_fields
+        ):
+            _reject_wave("is_margin_eligible 依赖 W3 两融数据")
+        if (
+            sw_l2_rrg_quadrant is not None
+            and "sw_l2_rrg_quadrant" not in allowed_wave_fields
+        ):
+            _reject_wave("sw_l2_rrg_quadrant 依赖 18:00 指数复探")
+        if (
+            safety_status_filter is not None
+            and "safety_eval_status" not in allowed_wave_fields
+        ):
+            _reject_wave("safety_eval_status 依赖 W4 基本面安全评估")
+        if (
+            max_unknown_risk is not None
+            and "unknown_risk_count" not in allowed_wave_fields
+        ):
+            _reject_wave("max_unknown_risk_count 依赖 W4 风险灯统计")
+        if exclude_any_risk_hit and not {
+            "risk_flags",
+            "risk_valid_mask",
+            "unknown_risk_count",
+        }.issubset(allowed_wave_fields):
+            _reject_wave("exclude_any_risk_hit 依赖 W4 基本面风险灯")
+        if (
+            require_positive_bits is not None
+            and require_positive_bits > 0
+            and not {"positive_flags", "positive_valid_mask"}.issubset(
+                allowed_wave_fields
+            )
+        ):
+            _reject_wave("require_positive_bits 依赖 W4 正向信号灯")
+        for fld, _op, _val in range_filters:
+            if fld not in allowed_wave_fields:
+                _reject_wave(f"范围过滤字段 {fld} 超出 {eff_decision_at} 白名单")
+        if sort_by is not None and sort_by != "factor_value":
+            if sort_by in ("preset_score", "preset_rank"):
+                if eff_decision_at != DECISION_AT_NEXT_OPEN_0905:
+                    _reject_wave(f"排序字段 {sort_by} 依赖 W3 四维预设分")
+            elif sort_by != "ts_code" and sort_by not in allowed_wave_fields:
+                _reject_wave(f"排序字段 {sort_by} 超出 {eff_decision_at} 白名单")
+
+    allow_four_dim_preset = (
+        eff_decision_at is None or eff_decision_at == DECISION_AT_NEXT_OPEN_0905
+    )
+    guard = _http_budget(body) if factor_id is not None else None
+    ranking_universe_downgraded = False
+
     with ctx.reader.leased_cursor() as leased:
         eff_date = as_of or leased.latest_trade_date
         if eff_date is None:
@@ -1131,10 +1280,10 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             "fundamental_applicable_group",
         }.issubset(cs_actual_cols)
 
-        # 当日 score_tier 汇总（用于 AUTO 双榜切换）
+        # 当日 score_tier 汇总（非 W3 波段物理禁读 score_tier，防晚波段篡改泄漏）
         score_tier_summary: dict[str, int] = {}
         price_base_count = 0
-        if has_v3_scores:
+        if has_v3_scores and allow_four_dim_preset:
             for tr in leased.cursor.execute(
                 f"""
                 SELECT COALESCE(CAST(score_tier AS VARCHAR), 'UNSCORED'), COUNT(*)
@@ -1145,6 +1294,7 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 [eff_date],
             ).fetchall():
                 score_tier_summary[str(tr[0])] = int(tr[1])
+        if "score_price_base" in cs_actual_cols:
             price_base_count = int(
                 leased.cursor.execute(
                     f"SELECT COUNT(*) FROM {cs_src} WHERE trade_date = ? AND score_price_base IS NOT NULL",
@@ -1153,8 +1303,19 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             )
         full_4d_count = score_tier_summary.get("FULL_4D", 0)
 
-        # 决定有效榜单范围 ranking_universe
-        if ranking_mode == "AUTO":
+        # 决定有效榜单范围 ranking_universe（S04：EOD_1720 / EVENING_2110 下 AUTO 自动降级为 PRICE_BASE）
+        if not allow_four_dim_preset:
+            if ranking_mode == "AUTO":
+                ranking_universe_downgraded = True
+                if q:
+                    eff_universe = "ALL"
+                elif "score_price_base" in cs_actual_cols:
+                    eff_universe = "PRICE_BASE"
+                else:
+                    eff_universe = "ALL"
+            else:
+                eff_universe = ranking_mode
+        elif ranking_mode == "AUTO":
             if q or score_tier_filter is not None:
                 eff_universe = "ALL"
             elif not has_v3_scores:
@@ -1168,414 +1329,571 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         else:
             eff_universe = ranking_mode if has_v3_scores else "ALL"
 
-        def _col(name: str, cast_sql: str = "DOUBLE") -> str:
-            return f"cs.{name}" if name in cs_actual_cols else f"NULL::{cast_sql}"
+        panel = None
+        factor_view_df: pl.DataFrame | None = None
+        if factor_id is not None:
+            assert guard is not None
+            assert eff_decision_at is not None
+            factor_req = {
+                "decision_at": eff_decision_at,
+                "params": body.get("factor_params")
+                if body.get("factor_params") is not None
+                else body.get("params"),
+                "neutralize": body.get("neutralize"),
+                "strict_pit": body.get("strict_pit"),
+            }
+            panel = factor_panel(ctx, leased, factor_req, factor_id, eff_date, guard)
+            if panel.signal_state != "READY":
+                early_payload = {
+                    "preset": preset if allow_four_dim_preset else None,
+                    "preset_weights": (
+                        {
+                            "momentum": w_m,
+                            "safety": w_s,
+                            "flow": w_f,
+                            "fundamental": w_fd,
+                        }
+                        if allow_four_dim_preset
+                        else None
+                    ),
+                    "ranking_universe": eff_universe,
+                    "ranking_universe_downgraded_for_decision_at": ranking_universe_downgraded,
+                    "decision_at": eff_decision_at,
+                    "factor_id": factor_id,
+                    "pit_wave_tag": panel.pit_wave_tag,
+                    "coverage": dict(panel.coverage),
+                    "low_risk_gate_note": None,
+                    "score_tier_summary": score_tier_summary,
+                    "items": [],
+                    "total_count": 0,
+                    "page": page,
+                    "page_size": page_size,
+                    **signal_fields(ctx.factor_engine, panel.signal_state, panel),
+                }
+                early_resp = build_v2_envelope(
+                    early_payload,
+                    snapshot_seq=leased.snapshot_seq,
+                    trade_date=eff_date,
+                    schema_contract_version=getattr(
+                        leased, "schema_contract_version", None
+                    ),
+                )
+            else:
+                early_resp = None
+                day_events = panel.events.filter(
+                    (pl.col("trade_date") == eff_date)
+                    & pl.col("factor_value").is_not_null()
+                    & pl.col("factor_value").is_finite()
+                )
+                if factor_min is not None:
+                    day_events = day_events.filter(pl.col("factor_value") >= factor_min)
+                if factor_max is not None:
+                    day_events = day_events.filter(pl.col("factor_value") <= factor_max)
+                factor_view_df = day_events.select(
+                    pl.col("ts_code").cast(pl.String),
+                    pl.col("factor_value").cast(pl.Float64),
+                    pl.col("factor_rank").cast(pl.Int64),
+                )
+        else:
+            early_resp = None
 
-        # 预设动态加权与 LOW_RISK 硬门槛（与 scoring_engine.apply_score_preset 100% 数学同构，闭合 R2-P1-20 / R2-P2-13）
-        if has_v3_scores:
-            is_full_sql = (
-                "(COALESCE(CAST(cs.score_coverage_mask AS INTEGER), 0) = 15 "
-                "AND cs.score_momentum IS NOT NULL "
-                "AND cs.score_safety IS NOT NULL "
-                "AND cs.score_flow IS NOT NULL "
-                "AND cs.score_fundamental_group_pct IS NOT NULL)"
+        if (
+            early_resp is None
+            and factor_id is not None
+            and (factor_view_df is None or factor_view_df.height == 0)
+        ):
+            early_resp = build_v2_envelope(
+                {
+                    "preset": preset if allow_four_dim_preset else None,
+                    "preset_weights": (
+                        {
+                            "momentum": w_m,
+                            "safety": w_s,
+                            "flow": w_f,
+                            "fundamental": w_fd,
+                        }
+                        if allow_four_dim_preset
+                        else None
+                    ),
+                    "ranking_universe": eff_universe,
+                    "ranking_universe_downgraded_for_decision_at": ranking_universe_downgraded,
+                    "decision_at": eff_decision_at,
+                    "factor_id": factor_id,
+                    "pit_wave_tag": panel.pit_wave_tag if panel is not None else None,
+                    "coverage": dict(panel.coverage) if panel is not None else {},
+                    "low_risk_gate_note": None,
+                    "score_tier_summary": score_tier_summary,
+                    "items": [],
+                    "total_count": 0,
+                    "page": page,
+                    "page_size": page_size,
+                    **signal_fields(ctx.factor_engine, "LEGALLY_EMPTY", panel),
+                },
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=eff_date,
+                schema_contract_version=getattr(
+                    leased, "schema_contract_version", None
+                ),
             )
-            if preset == "LOW_RISK":
-                app_mask_sql = (
-                    "CASE WHEN CAST(cs.fundamental_applicable_group AS VARCHAR) = 'FINANCIAL' "
+
+        if early_resp is None:
+
+            def _col(name: str, cast_sql: str = "DOUBLE") -> str:
+                if allowed_wave_fields is not None and name not in allowed_wave_fields:
+                    return f"NULL::{cast_sql}"
+                return f"cs.{name}" if name in cs_actual_cols else f"NULL::{cast_sql}"
+
+            # 预设动态加权与 LOW_RISK 硬门槛（与 scoring_engine.apply_score_preset 100% 数学同构，闭合 R2-P1-20 / R2-P2-13）
+            if has_v3_scores and allow_four_dim_preset:
+                is_full_sql = (
+                    "(COALESCE(CAST(cs.score_coverage_mask AS INTEGER), 0) = 15 "
+                    "AND cs.score_momentum IS NOT NULL "
+                    "AND cs.score_safety IS NOT NULL "
+                    "AND cs.score_flow IS NOT NULL "
+                    "AND cs.score_fundamental_group_pct IS NOT NULL)"
+                )
+                if preset == "LOW_RISK":
+                    app_mask_sql = (
+                        "CASE WHEN CAST(cs.fundamental_applicable_group AS VARCHAR) = 'FINANCIAL' "
+                        "THEN 15 ELSE 31 END"
+                    )
+                    low_risk_ok_sql = (
+                        f"(cs.is_research_universe = TRUE "
+                        f"AND cs.is_st = FALSE "
+                        f"AND COALESCE(CAST(cs.unknown_risk_count AS INTEGER), 99) = 0 "
+                        f"AND ((COALESCE(CAST(cs.risk_flags AS INTEGER), 0) "
+                        f"& COALESCE(CAST(cs.risk_valid_mask AS INTEGER), 0) "
+                        f"& ({app_mask_sql})) = 0))"
+                    )
+                    preset_elig_sql = f"({is_full_sql} AND {low_risk_ok_sql})"
+                else:
+                    preset_elig_sql = is_full_sql
+                # R2-P2-13：未达硬门槛者 preset_composite_score 与 preset_composite_rank 双置空
+                preset_score_sql = (
+                    f"CASE WHEN {preset_elig_sql} THEN "
+                    f"({w_m} * cs.score_momentum + {w_s} * cs.score_safety "
+                    f"+ {w_f} * cs.score_flow + {w_fd} * cs.score_fundamental_group_pct) "
+                    f"ELSE NULL END"
+                )
+                preset_rank_sql = (
+                    f"CASE WHEN {preset_elig_sql} THEN "
+                    f"ROW_NUMBER() OVER ("
+                    f"PARTITION BY CASE WHEN {preset_elig_sql} THEN 1 ELSE 0 END "
+                    f"ORDER BY ({preset_score_sql}) DESC NULLS LAST, "
+                    f"cs.score_price_base DESC NULLS LAST, "
+                    f"cs.rps20 DESC NULLS LAST, cs.ts_code ASC"
+                    f") ELSE NULL END"
+                )
+            else:
+                preset_score_sql = "NULL::DOUBLE"
+                preset_rank_sql = "NULL::INTEGER"
+
+            nc_cte_scr, nc_params_scr, is_latest_scr = build_pit_name_cte(
+                leased, eff_date
+            )
+            scr_name_sql = pit_display_name_sql(
+                "cs.ts_code", "sb.name", is_latest_date=is_latest_scr
+            )
+            base_cte = f"""
+                WITH {nc_cte_scr},
+                sc AS (
+                    SELECT
+                        cs.ts_code,
+                        {scr_name_sql} AS name,
+                        cs.bar_state,
+                        cs.is_research_universe,
+                        cs.is_bj,
+                        cs.is_st,
+                        cs.sw_l1_code,
+                        cs.sw_l2_code,
+                        cs.sw_l3_code,
+                        cs.raw_close,
+                        cs.pct_chg,
+                        cs.raw_amount,
+                        cs.turnover_rate,
+                        cs.turnover_pct60,
+                        cs.total_mv,
+                        cs.circ_mv,
+                        cs.pe_ttm,
+                        cs.pe_ttm_pct5y,
+                        cs.pb,
+                        cs.pb_pct5y,
+                        cs.dv_ttm,
+                        cs.dv_ttm_pct5y,
+                        cs.rps5,
+                        cs.rps20,
+                        cs.rps20_chg1,
+                        cs.rps60,
+                        cs.rps120,
+                        cs.ma_bull,
+                        cs.exclusion_reason,
+                        {_col("f_score", "INTEGER")} AS f_score,
+                        {_col("sue")} AS sue,
+                        {_col("sloan_accrual")} AS sloan_accrual,
+                        {_col("moneyflow_net_yuan")} AS moneyflow_net_yuan,
+                        {_col("moneyflow_net_ratio")} AS moneyflow_net_ratio,
+                        {_col("risk_flags", "INTEGER")} AS risk_flags,
+                        {_col("risk_valid_mask", "INTEGER")} AS risk_valid_mask,
+                        {_col("positive_flags", "INTEGER")} AS positive_flags,
+                        {_col("positive_valid_mask", "INTEGER")} AS positive_valid_mask,
+                        {_col("bias20_atr")} AS bias20_atr,
+                        {_col("ma20_slope_atr")} AS ma20_slope_atr,
+                        {_col("amount_ratio20")} AS amount_ratio20,
+                        {_col("clv")} AS clv,
+                        {_col("pos60")} AS pos60,
+                        {_col("dist_to_high20")} AS dist_to_high20,
+                        {_col("flow_5d_ratio")} AS flow_5d_ratio,
+                        {_col("flow_20d_ratio")} AS flow_20d_ratio,
+                        {_col("margin_net_buy_ratio")} AS margin_net_buy_ratio,
+                        {_col("is_margin_eligible", "BOOLEAN")} AS is_margin_eligible,
+                        {_col("sw_l2_rrg_quadrant", "VARCHAR")} AS sw_l2_rrg_quadrant,
+                        {_col("sw_l2_strength_score")} AS sw_l2_strength_score,
+                        {_col("tech_risk_flags", "INTEGER")} AS tech_risk_flags,
+                        {_col("tech_risk_valid_mask", "INTEGER")} AS tech_risk_valid_mask,
+                        {_col("score_momentum_w1")} AS score_momentum_w1,
+                        {_col("score_momentum")} AS score_momentum,
+                        {_col("score_safety_tech")} AS score_safety_tech,
+                        {_col("score_safety")} AS score_safety,
+                        {_col("unknown_risk_count", "INTEGER")} AS unknown_risk_count,
+                        {_col("safety_eval_status", "VARCHAR")} AS safety_eval_status,
+                        {_col("score_flow")} AS score_flow,
+                        {_col("score_fundamental")} AS score_fundamental,
+                        {_col("fundamental_applicable_group", "VARCHAR")} AS fundamental_applicable_group,
+                        {_col("score_fundamental_group_pct")} AS score_fundamental_group_pct,
+                        {_col("score_price_base")} AS score_price_base,
+                        {_col("score_price_base_rank", "INTEGER")} AS score_price_base_rank,
+                        {_col("composite_score")} AS composite_score,
+                        {_col("partial_composite_score")} AS partial_composite_score,
+                        {_col("score_tier", "VARCHAR")} AS score_tier,
+                        {_col("score_coverage_mask", "INTEGER")} AS score_coverage_mask,
+                        {_col("composite_rank", "INTEGER")} AS composite_rank,
+                        {preset_score_sql} AS preset_composite_score,
+                        {preset_rank_sql} AS preset_composite_rank
+                    FROM {cs_src} cs
+                    LEFT JOIN {sb_src} sb ON cs.ts_code = sb.ts_code
+                    LEFT JOIN nc ON CAST(cs.ts_code AS VARCHAR) = CAST(nc.ts_code AS VARCHAR)
+                    WHERE cs.trade_date = ?
+                )
+            """
+            cte_params: list[Any] = [*nc_params_scr, eff_date]
+
+            where_parts: list[str] = ["1 = 1"]
+            where_params: list[Any] = []
+
+            if eff_universe == "FULL_4D":
+                where_parts.append("sc.preset_composite_rank IS NOT NULL")
+            elif eff_universe == "PRICE_BASE":
+                where_parts.append("sc.score_price_base IS NOT NULL")
+
+            # R2-P1-20：LOW_RISK 预设在 FULL_4D / PRICE_BASE / ALL 全模式强制过滤 ST、退市/非研究股与已检出基本面重雷股
+            if (
+                allow_four_dim_preset
+                and preset == "LOW_RISK"
+                and eff_universe != "FULL_4D"
+            ):
+                lr_sc_app_mask = (
+                    "CASE WHEN CAST(sc.fundamental_applicable_group AS VARCHAR) = 'FINANCIAL' "
+                    "THEN 15 ELSE 31 END"
+                    if has_v3_scores
+                    else "31"
+                )
+                where_parts.append("sc.is_research_universe = TRUE")
+                where_parts.append("sc.is_st = FALSE")
+                where_parts.append(
+                    f"((COALESCE(CAST(sc.risk_flags AS INTEGER), 0) "
+                    f"& COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) "
+                    f"& ({lr_sc_app_mask})) = 0)"
+                )
+
+            if only_universe:
+                where_parts.append("sc.is_research_universe = TRUE")
+            if exclude_st:
+                # 严格剔除 ST 与 ST 未知股（绝不放行 is_st IS NULL）
+                where_parts.append("sc.is_st = FALSE")
+            if only_ma_bull:
+                where_parts.append("sc.ma_bull = TRUE")
+            if q:
+                where_parts.append(
+                    "(UPPER(sc.ts_code) LIKE ? OR UPPER(sc.name) LIKE ?)"
+                )
+                where_params.extend([f"%{q}%", f"%{q}%"])
+            if sw_l1_code:
+                where_parts.append("CAST(sc.sw_l1_code AS VARCHAR) = ?")
+                where_params.append(sw_l1_code)
+            if sw_l2_code:
+                where_parts.append("CAST(sc.sw_l2_code AS VARCHAR) = ?")
+                where_params.append(sw_l2_code)
+            if sw_l3_code:
+                where_parts.append("CAST(sc.sw_l3_code AS VARCHAR) = ?")
+                where_params.append(sw_l3_code)
+            if sw_l2_rrg_quadrant:
+                where_parts.append("CAST(sc.sw_l2_rrg_quadrant AS VARCHAR) = ?")
+                where_params.append(sw_l2_rrg_quadrant)
+            if score_tier_filter:
+                where_parts.append("CAST(sc.score_tier AS VARCHAR) = ?")
+                where_params.append(score_tier_filter)
+            if safety_status_filter:
+                where_parts.append("CAST(sc.safety_eval_status AS VARCHAR) = ?")
+                where_params.append(safety_status_filter)
+            if max_unknown_risk is not None:
+                where_parts.append(
+                    "sc.unknown_risk_count IS NOT NULL AND sc.unknown_risk_count <= ?"
+                )
+                where_params.append(max_unknown_risk)
+            if is_margin_eligible_filter is not None:
+                where_parts.append("sc.is_margin_eligible = ?")
+                where_params.append(is_margin_eligible_filter)
+            if exclude_any_risk_hit:
+                sc_app_mask_sql = (
+                    "CASE WHEN CAST(sc.fundamental_applicable_group AS VARCHAR) = 'FINANCIAL' "
                     "THEN 15 ELSE 31 END"
                 )
-                low_risk_ok_sql = (
-                    f"(cs.is_research_universe = TRUE "
-                    f"AND cs.is_st = FALSE "
-                    f"AND COALESCE(CAST(cs.unknown_risk_count AS INTEGER), 99) = 0 "
-                    f"AND ((COALESCE(CAST(cs.risk_flags AS INTEGER), 0) "
-                    f"& COALESCE(CAST(cs.risk_valid_mask AS INTEGER), 0) "
-                    f"& ({app_mask_sql})) = 0))"
-                )
-                preset_elig_sql = f"({is_full_sql} AND {low_risk_ok_sql})"
-            else:
-                preset_elig_sql = is_full_sql
-            # R2-P2-13：未达硬门槛者 preset_composite_score 与 preset_composite_rank 双置空
-            preset_score_sql = (
-                f"CASE WHEN {preset_elig_sql} THEN "
-                f"({w_m} * cs.score_momentum + {w_s} * cs.score_safety "
-                f"+ {w_f} * cs.score_flow + {w_fd} * cs.score_fundamental_group_pct) "
-                f"ELSE NULL END"
-            )
-            preset_rank_sql = (
-                f"CASE WHEN {preset_elig_sql} THEN "
-                f"ROW_NUMBER() OVER ("
-                f"PARTITION BY CASE WHEN {preset_elig_sql} THEN 1 ELSE 0 END "
-                f"ORDER BY ({preset_score_sql}) DESC NULLS LAST, "
-                f"cs.score_price_base DESC NULLS LAST, "
-                f"cs.rps20 DESC NULLS LAST, cs.ts_code ASC"
-                f") ELSE NULL END"
-            )
-        else:
-            preset_score_sql = "NULL::DOUBLE"
-            preset_rank_sql = "NULL::INTEGER"
-
-        nc_cte_scr, nc_params_scr, is_latest_scr = build_pit_name_cte(leased, eff_date)
-        scr_name_sql = pit_display_name_sql(
-            "cs.ts_code", "sb.name", is_latest_date=is_latest_scr
-        )
-        base_cte = f"""
-            WITH {nc_cte_scr},
-            sc AS (
-                SELECT
-                    cs.ts_code,
-                    {scr_name_sql} AS name,
-                    cs.bar_state,
-                    cs.is_research_universe,
-                    cs.is_bj,
-                    cs.is_st,
-                    cs.sw_l1_code,
-                    cs.sw_l2_code,
-                    cs.sw_l3_code,
-                    cs.raw_close,
-                    cs.pct_chg,
-                    cs.raw_amount,
-                    cs.turnover_rate,
-                    cs.turnover_pct60,
-                    cs.total_mv,
-                    cs.circ_mv,
-                    cs.pe_ttm,
-                    cs.pe_ttm_pct5y,
-                    cs.pb,
-                    cs.pb_pct5y,
-                    cs.dv_ttm,
-                    cs.dv_ttm_pct5y,
-                    cs.rps5,
-                    cs.rps20,
-                    cs.rps20_chg1,
-                    cs.rps60,
-                    cs.rps120,
-                    cs.ma_bull,
-                    cs.exclusion_reason,
-                    cs.f_score,
-                    cs.sue,
-                    cs.sloan_accrual,
-                    cs.moneyflow_net_yuan,
-                    cs.moneyflow_net_ratio,
-                    cs.risk_flags,
-                    cs.risk_valid_mask,
-                    cs.positive_flags,
-                    cs.positive_valid_mask,
-                    {_col("bias20_atr")} AS bias20_atr,
-                    {_col("ma20_slope_atr")} AS ma20_slope_atr,
-                    {_col("amount_ratio20")} AS amount_ratio20,
-                    {_col("clv")} AS clv,
-                    {_col("pos60")} AS pos60,
-                    {_col("dist_to_high20")} AS dist_to_high20,
-                    {_col("flow_5d_ratio")} AS flow_5d_ratio,
-                    {_col("flow_20d_ratio")} AS flow_20d_ratio,
-                    {_col("margin_net_buy_ratio")} AS margin_net_buy_ratio,
-                    {_col("is_margin_eligible", "BOOLEAN")} AS is_margin_eligible,
-                    {_col("sw_l2_rrg_quadrant", "VARCHAR")} AS sw_l2_rrg_quadrant,
-                    {_col("sw_l2_strength_score")} AS sw_l2_strength_score,
-                    {_col("tech_risk_flags", "INTEGER")} AS tech_risk_flags,
-                    {_col("tech_risk_valid_mask", "INTEGER")} AS tech_risk_valid_mask,
-                    {_col("score_momentum_w1")} AS score_momentum_w1,
-                    {_col("score_momentum")} AS score_momentum,
-                    {_col("score_safety_tech")} AS score_safety_tech,
-                    {_col("score_safety")} AS score_safety,
-                    {_col("unknown_risk_count", "INTEGER")} AS unknown_risk_count,
-                    {_col("safety_eval_status", "VARCHAR")} AS safety_eval_status,
-                    {_col("score_flow")} AS score_flow,
-                    {_col("score_fundamental")} AS score_fundamental,
-                    {_col("fundamental_applicable_group", "VARCHAR")} AS fundamental_applicable_group,
-                    {_col("score_fundamental_group_pct")} AS score_fundamental_group_pct,
-                    {_col("score_price_base")} AS score_price_base,
-                    {_col("score_price_base_rank", "INTEGER")} AS score_price_base_rank,
-                    {_col("composite_score")} AS composite_score,
-                    {_col("partial_composite_score")} AS partial_composite_score,
-                    {_col("score_tier", "VARCHAR")} AS score_tier,
-                    {_col("score_coverage_mask", "INTEGER")} AS score_coverage_mask,
-                    {_col("composite_rank", "INTEGER")} AS composite_rank,
-                    {preset_score_sql} AS preset_composite_score,
-                    {preset_rank_sql} AS preset_composite_rank
-                FROM {cs_src} cs
-                LEFT JOIN {sb_src} sb ON cs.ts_code = sb.ts_code
-                LEFT JOIN nc ON CAST(cs.ts_code AS VARCHAR) = CAST(nc.ts_code AS VARCHAR)
-                WHERE cs.trade_date = ?
-            )
-        """
-        cte_params: list[Any] = [*nc_params_scr, eff_date]
-
-        where_parts: list[str] = ["1 = 1"]
-        where_params: list[Any] = []
-
-        if eff_universe == "FULL_4D":
-            where_parts.append("sc.preset_composite_rank IS NOT NULL")
-        elif eff_universe == "PRICE_BASE":
-            where_parts.append("sc.score_price_base IS NOT NULL")
-
-        # R2-P1-20：LOW_RISK 预设在 FULL_4D / PRICE_BASE / ALL 全模式强制过滤 ST、退市/非研究股与已检出基本面重雷股
-        if preset == "LOW_RISK" and eff_universe != "FULL_4D":
-            lr_sc_app_mask = (
-                "CASE WHEN CAST(sc.fundamental_applicable_group AS VARCHAR) = 'FINANCIAL' "
-                "THEN 15 ELSE 31 END"
-                if has_v3_scores
-                else "31"
-            )
-            where_parts.append("sc.is_research_universe = TRUE")
-            where_parts.append("sc.is_st = FALSE")
-            where_parts.append(
-                f"((COALESCE(CAST(sc.risk_flags AS INTEGER), 0) "
-                f"& COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) "
-                f"& ({lr_sc_app_mask})) = 0)"
-            )
-
-        if only_universe:
-            where_parts.append("sc.is_research_universe = TRUE")
-        if exclude_st:
-            # 严格剔除 ST 与 ST 未知股（绝不放行 is_st IS NULL）
-            where_parts.append("sc.is_st = FALSE")
-        if only_ma_bull:
-            where_parts.append("sc.ma_bull = TRUE")
-        if q:
-            where_parts.append("(UPPER(sc.ts_code) LIKE ? OR UPPER(sc.name) LIKE ?)")
-            where_params.extend([f"%{q}%", f"%{q}%"])
-        if sw_l1_code:
-            where_parts.append("CAST(sc.sw_l1_code AS VARCHAR) = ?")
-            where_params.append(sw_l1_code)
-        if sw_l2_code:
-            where_parts.append("CAST(sc.sw_l2_code AS VARCHAR) = ?")
-            where_params.append(sw_l2_code)
-        if sw_l3_code:
-            where_parts.append("CAST(sc.sw_l3_code AS VARCHAR) = ?")
-            where_params.append(sw_l3_code)
-        if sw_l2_rrg_quadrant:
-            where_parts.append("CAST(sc.sw_l2_rrg_quadrant AS VARCHAR) = ?")
-            where_params.append(sw_l2_rrg_quadrant)
-        if score_tier_filter:
-            where_parts.append("CAST(sc.score_tier AS VARCHAR) = ?")
-            where_params.append(score_tier_filter)
-        if safety_status_filter:
-            where_parts.append("CAST(sc.safety_eval_status AS VARCHAR) = ?")
-            where_params.append(safety_status_filter)
-        if max_unknown_risk is not None:
-            where_parts.append(
-                "sc.unknown_risk_count IS NOT NULL AND sc.unknown_risk_count <= ?"
-            )
-            where_params.append(max_unknown_risk)
-        if is_margin_eligible_filter is not None:
-            where_parts.append("sc.is_margin_eligible = ?")
-            where_params.append(is_margin_eligible_filter)
-        if exclude_any_risk_hit:
-            # 严格按 fundamental_applicable_group 区分金融(0x0F)/非金融(0x1F)适用灯，
-            # 且严禁将未知(UNKNOWN / valid_mask 缺失)冒充“无红灯”假安全放行。
-            sc_app_mask_sql = (
-                "CASE WHEN CAST(sc.fundamental_applicable_group AS VARCHAR) = 'FINANCIAL' "
-                "THEN 15 ELSE 31 END"
-            )
-            if has_v3_scores:
+                if has_v3_scores:
+                    where_parts.append(
+                        f"(COALESCE(CAST(sc.unknown_risk_count AS INTEGER), 99) = 0 "
+                        f"AND ((COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) & ({sc_app_mask_sql})) = ({sc_app_mask_sql})) "
+                        f"AND ((COALESCE(CAST(sc.risk_flags AS INTEGER), 0) "
+                        f"& COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) & ({sc_app_mask_sql})) = 0) "
+                        f"AND ((COALESCE(CAST(sc.tech_risk_valid_mask AS INTEGER), 0) & 31) = 31) "
+                        f"AND ((COALESCE(CAST(sc.tech_risk_flags AS INTEGER), 0) "
+                        f"& COALESCE(CAST(sc.tech_risk_valid_mask AS INTEGER), 0) & 31) = 0))"
+                    )
+                else:
+                    where_parts.append(
+                        "(((COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) & 31) = 31) "
+                        "AND ((COALESCE(CAST(sc.risk_flags AS INTEGER), 0) "
+                        "& COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) & 31) = 0))"
+                    )
+            if require_positive_bits is not None and require_positive_bits > 0:
                 where_parts.append(
-                    f"(COALESCE(CAST(sc.unknown_risk_count AS INTEGER), 99) = 0 "
-                    f"AND ((COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) & ({sc_app_mask_sql})) = ({sc_app_mask_sql})) "
-                    f"AND ((COALESCE(CAST(sc.risk_flags AS INTEGER), 0) "
-                    f"& COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) & ({sc_app_mask_sql})) = 0) "
-                    f"AND ((COALESCE(CAST(sc.tech_risk_valid_mask AS INTEGER), 0) & 31) = 31) "
-                    f"AND ((COALESCE(CAST(sc.tech_risk_flags AS INTEGER), 0) "
-                    f"& COALESCE(CAST(sc.tech_risk_valid_mask AS INTEGER), 0) & 31) = 0))"
+                    "((COALESCE(CAST(sc.positive_flags AS INTEGER), 0) "
+                    "& COALESCE(CAST(sc.positive_valid_mask AS INTEGER), 0) & ?) = ?)"
                 )
+                where_params.extend([require_positive_bits, require_positive_bits])
+
+            for fld, op, val in range_filters:
+                where_parts.append(f"sc.{fld} IS NOT NULL AND sc.{fld} {op} ?")
+                where_params.append(val)
+
+            where_sql = " AND ".join(where_parts)
+
+            # 默认稳定排序规则（消费因子默认按 factor_value DESC 排序）
+            if sort_by is None:
+                if factor_id is not None:
+                    order_sql = (
+                        "fv.factor_value DESC NULLS LAST, "
+                        "sc.score_price_base DESC NULLS LAST, "
+                        "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
+                    )
+                elif eff_universe == "FULL_4D":
+                    order_sql = (
+                        "sc.preset_composite_rank ASC NULLS LAST, "
+                        "sc.preset_composite_score DESC NULLS LAST, "
+                        "sc.score_price_base DESC NULLS LAST, "
+                        "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
+                    )
+                elif eff_universe == "PRICE_BASE":
+                    order_sql = (
+                        "sc.score_price_base_rank ASC NULLS LAST, "
+                        "sc.score_price_base DESC NULLS LAST, "
+                        "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
+                    )
+                elif has_v3_scores and allow_four_dim_preset and full_4d_count > 0:
+                    order_sql = (
+                        "sc.preset_composite_rank ASC NULLS LAST, "
+                        "sc.score_price_base DESC NULLS LAST, "
+                        "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
+                    )
+                elif has_v3_scores and price_base_count > 0:
+                    order_sql = (
+                        "sc.score_price_base DESC NULLS LAST, "
+                        "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
+                    )
+                else:
+                    order_sql = "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
             else:
-                where_parts.append(
-                    "(((COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) & 31) = 31) "
-                    "AND ((COALESCE(CAST(sc.risk_flags AS INTEGER), 0) "
-                    "& COALESCE(CAST(sc.risk_valid_mask AS INTEGER), 0) & 31) = 0))"
-                )
-        if require_positive_bits is not None and require_positive_bits > 0:
-            where_parts.append(
-                "((COALESCE(CAST(sc.positive_flags AS INTEGER), 0) "
-                "& COALESCE(CAST(sc.positive_valid_mask AS INTEGER), 0) & ?) = ?)"
-            )
-            where_params.extend([require_positive_bits, require_positive_bits])
-
-        for fld, op, val in range_filters:
-            where_parts.append(f"sc.{fld} IS NOT NULL AND sc.{fld} {op} ?")
-            where_params.append(val)
-
-        where_sql = " AND ".join(where_parts)
-
-        # 默认稳定排序规则
-        if sort_by is None:
-            if eff_universe == "FULL_4D":
+                order_col = allowed_sorts[sort_by]
                 order_sql = (
-                    "sc.preset_composite_rank ASC NULLS LAST, "
-                    "sc.preset_composite_score DESC NULLS LAST, "
-                    "sc.score_price_base DESC NULLS LAST, "
-                    "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
+                    f"{order_col} {sort_dir} NULLS LAST, "
+                    f"sc.score_price_base DESC NULLS LAST, sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
                 )
-            elif eff_universe == "PRICE_BASE":
-                order_sql = (
-                    "sc.score_price_base_rank ASC NULLS LAST, "
-                    "sc.score_price_base DESC NULLS LAST, "
-                    "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
-                )
-            elif has_v3_scores and full_4d_count > 0:
-                order_sql = (
-                    "sc.preset_composite_rank ASC NULLS LAST, "
-                    "sc.score_price_base DESC NULLS LAST, "
-                    "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
-                )
-            elif has_v3_scores and price_base_count > 0:
-                order_sql = (
-                    "sc.score_price_base DESC NULLS LAST, "
-                    "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
-                )
-            else:
-                order_sql = "sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
-        else:
-            order_col = allowed_sorts[sort_by]
-            order_sql = (
-                f"{order_col} {sort_dir} NULLS LAST, "
-                f"sc.score_price_base DESC NULLS LAST, sc.rps20 DESC NULLS LAST, sc.ts_code ASC"
-            )
 
-        total_count = int(
-            leased.cursor.execute(
-                f"{base_cte} SELECT COUNT(*) FROM sc {gn_join_sql} WHERE {where_sql}",
-                [*cte_params, *gn_params, *where_params],
-            ).fetchone()[0]
-        )
-        offset = (page - 1) * page_size
-        rows = leased.cursor.execute(
-            f"""
-            {base_cte}
-            SELECT
-                sc.ts_code, sc.name, sc.bar_state, sc.is_research_universe,
-                sc.is_bj, sc.is_st, sc.sw_l1_code, sc.sw_l2_code, sc.sw_l3_code,
-                sc.raw_close, sc.pct_chg, sc.raw_amount,
-                sc.turnover_rate, sc.turnover_pct60, sc.total_mv, sc.circ_mv,
-                sc.pe_ttm, sc.pe_ttm_pct5y, sc.pb, sc.pb_pct5y, sc.dv_ttm, sc.dv_ttm_pct5y,
-                sc.rps5, sc.rps20, sc.rps20_chg1, sc.rps60, sc.rps120,
-                sc.ma_bull, sc.exclusion_reason,
-                sc.f_score, sc.sue, sc.sloan_accrual,
-                sc.moneyflow_net_yuan, sc.moneyflow_net_ratio,
-                sc.flow_5d_ratio, sc.flow_20d_ratio,
-                sc.margin_net_buy_ratio, sc.is_margin_eligible,
-                sc.bias20_atr, sc.ma20_slope_atr, sc.amount_ratio20,
-                sc.clv, sc.pos60, sc.dist_to_high20,
-                sc.sw_l2_rrg_quadrant, sc.sw_l2_strength_score,
-                sc.risk_flags, sc.risk_valid_mask,
-                sc.positive_flags, sc.positive_valid_mask,
-                sc.tech_risk_flags, sc.tech_risk_valid_mask,
-                sc.score_momentum_w1, sc.score_momentum,
-                sc.score_safety_tech, sc.score_safety,
-                sc.unknown_risk_count, sc.safety_eval_status,
-                sc.score_flow, sc.score_fundamental,
-                sc.fundamental_applicable_group, sc.score_fundamental_group_pct,
-                sc.score_price_base, sc.score_price_base_rank,
-                sc.composite_score, sc.partial_composite_score,
-                sc.score_tier, sc.score_coverage_mask, sc.composite_rank,
-                sc.preset_composite_score, sc.preset_composite_rank
-            FROM sc
-            {gn_join_sql}
-            WHERE {where_sql}
-            ORDER BY {order_sql}
-            LIMIT ? OFFSET ?
-            """,
-            [*cte_params, *gn_params, *where_params, page_size, offset],
-        ).fetchall()
+            factor_view_name: str | None = None
+            factor_join_sql = ""
+            factor_select_sql = ""
+            if factor_view_df is not None:
+                factor_view_name = f"_screen_factor_{uuid4().hex[:12]}"
+                leased.cursor.register(factor_view_name, factor_view_df)
+                factor_join_sql = (
+                    f"JOIN {factor_view_name} fv "
+                    f"ON CAST(sc.ts_code AS VARCHAR) = CAST(fv.ts_code AS VARCHAR)"
+                )
+                factor_select_sql = ", fv.factor_value, fv.factor_rank"
 
-        sw_codes_needed: list[str | None] = []
-        for r in rows:
-            sw_codes_needed.append(_opt_str(r[7]))
-        sw_names = _lookup_sw_names(leased, sw_codes_needed)
+            try:
+                if guard is not None:
+                    guard.check("screen_query")
+                total_count = int(
+                    leased.cursor.execute(
+                        f"{base_cte} SELECT COUNT(*) FROM sc {factor_join_sql} {gn_join_sql} WHERE {where_sql}",
+                        [*cte_params, *gn_params, *where_params],
+                    ).fetchone()[0]
+                )
+                if guard is not None:
+                    guard.check("screen_rows")
+                offset = (page - 1) * page_size
+                rows = leased.cursor.execute(
+                    f"""
+                    {base_cte}
+                    SELECT
+                        sc.ts_code, sc.name, sc.bar_state, sc.is_research_universe,
+                        sc.is_bj, sc.is_st, sc.sw_l1_code, sc.sw_l2_code, sc.sw_l3_code,
+                        sc.raw_close, sc.pct_chg, sc.raw_amount,
+                        sc.turnover_rate, sc.turnover_pct60, sc.total_mv, sc.circ_mv,
+                        sc.pe_ttm, sc.pe_ttm_pct5y, sc.pb, sc.pb_pct5y, sc.dv_ttm, sc.dv_ttm_pct5y,
+                        sc.rps5, sc.rps20, sc.rps20_chg1, sc.rps60, sc.rps120,
+                        sc.ma_bull, sc.exclusion_reason,
+                        sc.f_score, sc.sue, sc.sloan_accrual,
+                        sc.moneyflow_net_yuan, sc.moneyflow_net_ratio,
+                        sc.flow_5d_ratio, sc.flow_20d_ratio,
+                        sc.margin_net_buy_ratio, sc.is_margin_eligible,
+                        sc.bias20_atr, sc.ma20_slope_atr, sc.amount_ratio20,
+                        sc.clv, sc.pos60, sc.dist_to_high20,
+                        sc.sw_l2_rrg_quadrant, sc.sw_l2_strength_score,
+                        sc.risk_flags, sc.risk_valid_mask,
+                        sc.positive_flags, sc.positive_valid_mask,
+                        sc.tech_risk_flags, sc.tech_risk_valid_mask,
+                        sc.score_momentum_w1, sc.score_momentum,
+                        sc.score_safety_tech, sc.score_safety,
+                        sc.unknown_risk_count, sc.safety_eval_status,
+                        sc.score_flow, sc.score_fundamental,
+                        sc.fundamental_applicable_group, sc.score_fundamental_group_pct,
+                        sc.score_price_base, sc.score_price_base_rank,
+                        sc.composite_score, sc.partial_composite_score,
+                        sc.score_tier, sc.score_coverage_mask, sc.composite_rank,
+                        sc.preset_composite_score, sc.preset_composite_rank
+                        {factor_select_sql}
+                    FROM sc
+                    {factor_join_sql}
+                    {gn_join_sql}
+                    WHERE {where_sql}
+                    ORDER BY {order_sql}
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*cte_params, *gn_params, *where_params, page_size, offset],
+                ).fetchall()
+            finally:
+                if factor_view_name is not None:
+                    leased.cursor.unregister(factor_view_name)
 
-        items = [
-            {
-                "ts_code": str(r[0]),
-                "code": _pure_code(str(r[0])),
-                "name": str(r[1]),
-                "bar_state": str(r[2]),
-                "is_research_universe": _opt_bool(r[3]),
-                "is_bj": bool(r[4]),
-                "is_st": _opt_bool(r[5]),
-                "sw_l1_code": _opt_str(r[6]),
-                "sw_l2_code": _opt_str(r[7]),
-                "sw_l2_name": sw_names.get(str(r[7])) if r[7] else None,
-                "sw_l3_code": _opt_str(r[8]),
-                "raw_close": _clean_num(r[9]),
-                "pct_chg": _clean_num(r[10]),
-                "raw_amount": _clean_num(r[11]),
-                "turnover_rate": _clean_num(r[12]),
-                "turnover_pct60": _clean_num(r[13]),
-                "total_mv": _clean_num(r[14]),
-                "circ_mv": _clean_num(r[15]),
-                "pe_ttm": _clean_num(r[16]),
-                "pe_ttm_pct5y": _clean_num(r[17]),
-                "pb": _clean_num(r[18]),
-                "pb_pct5y": _clean_num(r[19]),
-                "dv_ttm": _clean_num(r[20]),
-                "dv_ttm_pct5y": _clean_num(r[21]),
-                "rps5": _clean_num(r[22]),
-                "rps20": _clean_num(r[23]),
-                "rps20_chg1": _clean_num(r[24]),
-                "rps60": _clean_num(r[25]),
-                "rps120": _clean_num(r[26]),
-                "ma_bull": _opt_bool(r[27]),
-                "exclusion_reason": str(r[28] or ""),
-                "f_score": _opt_int(r[29]),
-                "sue": _clean_num(r[30]),
-                "sloan_accrual": _clean_num(r[31]),
-                "moneyflow_net_yuan": _clean_num(r[32]),
-                "moneyflow_net_ratio": _clean_num(r[33]),
-                "flow_5d_ratio": _clean_num(r[34]),
-                "flow_20d_ratio": _clean_num(r[35]),
-                "margin_net_buy_ratio": _clean_num(r[36]),
-                "is_margin_eligible": _opt_bool(r[37]),
-                "bias20_atr": _clean_num(r[38]),
-                "ma20_slope_atr": _clean_num(r[39]),
-                "amount_ratio20": _clean_num(r[40]),
-                "clv": _clean_num(r[41]),
-                "pos60": _clean_num(r[42]),
-                "dist_to_high20": _clean_num(r[43]),
-                "sw_l2_rrg_quadrant": _opt_str(r[44]),
-                "sw_l2_strength_score": _clean_num(r[45]),
-                "risk_flags": _opt_int(r[46]) or 0,
-                "risk_valid_mask": _opt_int(r[47]) or 0,
-                "positive_flags": _opt_int(r[48]) or 0,
-                "positive_valid_mask": _opt_int(r[49]) or 0,
-                "tech_risk_flags": _opt_int(r[50]) or 0,
-                "tech_risk_valid_mask": _opt_int(r[51]) or 0,
-                "score_momentum_w1": _clean_num(r[52]),
-                "score_momentum": _clean_num(r[53]),
-                "score_safety_tech": _clean_num(r[54]),
-                "score_safety": _clean_num(r[55]),
-                "unknown_risk_count": _opt_int(r[56]),
-                "safety_eval_status": _opt_str(r[57]),
-                "score_flow": _clean_num(r[58]),
-                "score_fundamental": _clean_num(r[59]),
-                "fundamental_applicable_group": _opt_str(r[60]),
-                "score_fundamental_group_pct": _clean_num(r[61]),
-                "score_price_base": _clean_num(r[62]),
-                "score_price_base_rank": _opt_int(r[63]),
-                "composite_score": _clean_num(r[64]),
-                "partial_composite_score": _clean_num(r[65]),
-                "score_tier": _opt_str(r[66]),
-                "score_coverage_mask": _opt_int(r[67]),
-                "composite_rank": _opt_int(r[68]),
-                "preset_composite_score": _clean_num(r[69]),
-                "preset_composite_rank": _opt_int(r[70]),
-            }
-            for r in rows
-        ]
-        return build_v2_envelope(
-            {
-                "preset": preset,
-                "preset_weights": {
-                    "momentum": w_m,
-                    "safety": w_s,
-                    "flow": w_f,
-                    "fundamental": w_fd,
-                },
+            sw_codes_needed: list[str | None] = []
+            for r in rows:
+                sw_codes_needed.append(_opt_str(r[7]))
+            sw_names = _lookup_sw_names(leased, sw_codes_needed)
+
+            items = []
+            for r in rows:
+                item: dict[str, Any] = {
+                    "ts_code": str(r[0]),
+                    "code": _pure_code(str(r[0])),
+                    "name": str(r[1]),
+                    "bar_state": str(r[2]),
+                    "is_research_universe": _opt_bool(r[3]),
+                    "is_bj": bool(r[4]),
+                    "is_st": _opt_bool(r[5]),
+                    "sw_l1_code": _opt_str(r[6]),
+                    "sw_l2_code": _opt_str(r[7]),
+                    "sw_l2_name": sw_names.get(str(r[7])) if r[7] else None,
+                    "sw_l3_code": _opt_str(r[8]),
+                    "raw_close": _clean_num(r[9]),
+                    "pct_chg": _clean_num(r[10]),
+                    "raw_amount": _clean_num(r[11]),
+                    "turnover_rate": _clean_num(r[12]),
+                    "turnover_pct60": _clean_num(r[13]),
+                    "total_mv": _clean_num(r[14]),
+                    "circ_mv": _clean_num(r[15]),
+                    "pe_ttm": _clean_num(r[16]),
+                    "pe_ttm_pct5y": _clean_num(r[17]),
+                    "pb": _clean_num(r[18]),
+                    "pb_pct5y": _clean_num(r[19]),
+                    "dv_ttm": _clean_num(r[20]),
+                    "dv_ttm_pct5y": _clean_num(r[21]),
+                    "rps5": _clean_num(r[22]),
+                    "rps20": _clean_num(r[23]),
+                    "rps20_chg1": _clean_num(r[24]),
+                    "rps60": _clean_num(r[25]),
+                    "rps120": _clean_num(r[26]),
+                    "ma_bull": _opt_bool(r[27]),
+                    "exclusion_reason": str(r[28] or ""),
+                    "f_score": _opt_int(r[29]),
+                    "sue": _clean_num(r[30]),
+                    "sloan_accrual": _clean_num(r[31]),
+                    "moneyflow_net_yuan": _clean_num(r[32]),
+                    "moneyflow_net_ratio": _clean_num(r[33]),
+                    "flow_5d_ratio": _clean_num(r[34]),
+                    "flow_20d_ratio": _clean_num(r[35]),
+                    "margin_net_buy_ratio": _clean_num(r[36]),
+                    "is_margin_eligible": _opt_bool(r[37]),
+                    "bias20_atr": _clean_num(r[38]),
+                    "ma20_slope_atr": _clean_num(r[39]),
+                    "amount_ratio20": _clean_num(r[40]),
+                    "clv": _clean_num(r[41]),
+                    "pos60": _clean_num(r[42]),
+                    "dist_to_high20": _clean_num(r[43]),
+                    "sw_l2_rrg_quadrant": _opt_str(r[44]),
+                    "sw_l2_strength_score": _clean_num(r[45]),
+                    "risk_flags": _opt_int(r[46]) or 0,
+                    "risk_valid_mask": _opt_int(r[47]) or 0,
+                    "positive_flags": _opt_int(r[48]) or 0,
+                    "positive_valid_mask": _opt_int(r[49]) or 0,
+                    "tech_risk_flags": _opt_int(r[50]) or 0,
+                    "tech_risk_valid_mask": _opt_int(r[51]) or 0,
+                    "score_momentum_w1": _clean_num(r[52]),
+                    "score_momentum": _clean_num(r[53]),
+                    "score_safety_tech": _clean_num(r[54]),
+                    "score_safety": _clean_num(r[55]),
+                    "unknown_risk_count": _opt_int(r[56]),
+                    "safety_eval_status": _opt_str(r[57]),
+                    "score_flow": _clean_num(r[58]),
+                    "score_fundamental": _clean_num(r[59]),
+                    "fundamental_applicable_group": _opt_str(r[60]),
+                    "score_fundamental_group_pct": _clean_num(r[61]),
+                    "score_price_base": _clean_num(r[62]),
+                    "score_price_base_rank": _opt_int(r[63]),
+                    "composite_score": _clean_num(r[64]),
+                    "partial_composite_score": _clean_num(r[65]),
+                    "score_tier": _opt_str(r[66]),
+                    "score_coverage_mask": _opt_int(r[67]),
+                    "composite_rank": _opt_int(r[68]),
+                    "preset_composite_score": _clean_num(r[69]),
+                    "preset_composite_rank": _opt_int(r[70]),
+                }
+                if factor_id is not None:
+                    item["factor_id"] = factor_id
+                    item["factor_value"] = _clean_num(r[71])
+                    item["factor_rank"] = _opt_int(r[72])
+                items.append(item)
+
+            payload: dict[str, Any] = {
+                "preset": preset if allow_four_dim_preset else None,
+                "preset_weights": (
+                    {
+                        "momentum": w_m,
+                        "safety": w_s,
+                        "flow": w_f,
+                        "fundamental": w_fd,
+                    }
+                    if allow_four_dim_preset
+                    else None
+                ),
                 "ranking_universe": eff_universe,
                 "low_risk_gate_note": (
                     "当前处于降级/全池视图，已强制过滤 ST、退市及已检出基本面重雷股；存在未知风险灯或四维未齐标的其预设分与排名均已双置空"
-                    if (preset == "LOW_RISK" and eff_universe != "FULL_4D")
+                    if (
+                        allow_four_dim_preset
+                        and preset == "LOW_RISK"
+                        and eff_universe != "FULL_4D"
+                    )
                     else None
                 ),
                 "score_tier_summary": score_tier_summary,
@@ -1583,8 +1901,28 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 "total_count": total_count,
                 "page": page,
                 "page_size": page_size,
-            },
-            snapshot_seq=leased.snapshot_seq,
-            trade_date=eff_date,
-            schema_contract_version=getattr(leased, "schema_contract_version", None),
-        )
+            }
+            if eff_decision_at is not None:
+                payload["decision_at"] = eff_decision_at
+                payload["ranking_universe_downgraded_for_decision_at"] = (
+                    ranking_universe_downgraded
+                )
+            if factor_id is not None:
+                eff_sig_state = "READY" if total_count > 0 else "LEGALLY_EMPTY"
+                payload["factor_id"] = factor_id
+                payload["pit_wave_tag"] = (
+                    panel.pit_wave_tag if panel is not None else None
+                )
+                payload["coverage"] = dict(panel.coverage) if panel is not None else {}
+                payload.update(signal_fields(ctx.factor_engine, eff_sig_state, panel))
+            early_resp = build_v2_envelope(
+                payload,
+                snapshot_seq=leased.snapshot_seq,
+                trade_date=eff_date,
+                schema_contract_version=getattr(
+                    leased, "schema_contract_version", None
+                ),
+            )
+    if guard is not None:
+        guard.check("screen_release")
+    return early_resp
