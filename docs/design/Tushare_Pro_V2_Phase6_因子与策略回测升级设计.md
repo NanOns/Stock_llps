@@ -101,6 +101,6 @@ flowchart TB
 | :-: | :--- | :--- | :--- | :-: |
 | **Batch Q1** | 数据底座 + 机构级绩效引擎 + 异步任务框架 | `0010` 迁移、`performance.py`、`async_runner.py`、`research_jobs` 路由与查询、旧 `PORTFOLIO_SIM` 接入绩效 | 独立手算净值与风险指标精度 `< 1e-9`；异步取消/异常退出后 `snapshot_leases` 零残留；Phase 4 全套既有回归 100% 通过 | `DONE` |
 | **Batch Q2** | 30 个内置原生因子库 + 安全公式 DSL & 多因子合成器 | 4 组 24 个原生因子插件、`custom_dsl.py`、`composite_builder.py`、`/api/v2/factors/custom` CRUD | 极简 2 股 × 3 日独立手算预期；恶意公式/未来滞后/TDX GN/越界波段 100% 编译拦截；滚动 ICIR 防泄漏验证；选股台排序接通 | `DONE` |
-| **Batch Q3** | 单因子全周期体检 & 多因子相关性引擎 | `factors/analyzer.py` + 接入 `FACTOR_ANALYSIS` / `FACTOR_CORRELATION` 异步任务 | 3 股 × 5 日手算验 RankIC/分层净值/多空/单调性/换手；右侧 `NOT_DUE` 与不可买剔除；未来收益篡改零泄漏 | `IN_PROGRESS` |
-| **Batch Q4** | 五段式实战策略回测引擎 V2 + 方案库与 A/B 对比 | `strategy_engine.py`、`/api/v2/strategies` CRUD、`/api/v2/research/jobs/compare`、个人资产备份兼容扩展 | A 股 T+1 禁当日止损；缓冲带降换手；移动止盈不看未来；单行业上限；跌停顺延；EOD 温度计择时拦截；三层分母守恒 | `PENDING` |
+| **Batch Q3** | 单因子全周期体检 & 多因子相关性引擎 | `factors/analyzer.py` + 接入 `FACTOR_ANALYSIS` / `FACTOR_CORRELATION` 异步任务 | 3 股 × 5 日手算验 RankIC/分层净值/多空/单调性/换手；右侧 `NOT_DUE` 与不可买剔除；未来收益篡改零泄漏 | `DONE` |
+| **Batch Q4** | 五段式实战策略回测引擎 V2 + 方案库与 A/B 对比 | `strategy_engine.py`、`/api/v2/strategies` CRUD、`/api/v2/research/jobs/compare`、个人资产备份兼容扩展 | A 股 T+1 禁当日止损；缓冲带降换手；移动止盈不看未来；单行业上限；跌停顺延；EOD 温度计择时拦截；三层分母守恒 | `IN_PROGRESS` |
 | **Batch Q5** | 专业量化工作台 UI 重做 + K 线买卖点复盘 + 浏览器验收 | `TradingKlineChart.vue` `tradeMarkers`、`FactorLabWorkspace.vue` 与 `components/quant/*`、`api/client.js` | `npm run build` + `prettier` 全过；1920×1080 内置浏览器端到端真机跑通全流程 | `PENDING` |

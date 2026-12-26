@@ -32,20 +32,35 @@ from stock_a.pro_v2.api.serializers import build_v2_envelope, sanitize_json_valu
 from stock_a.pro_v2.backtest.async_runner import ResearchJobContext
 from stock_a.pro_v2.backtest.performance import compare_equity_curves
 from stock_a.pro_v2.backtest.portfolio_sim import evaluate_portfolio_snapshot
-from stock_a.pro_v2.compute.backtest_engine import run_signal_stats_from_snapshot
+from stock_a.pro_v2.compute.backtest_engine import (
+    _extract_sse_open_sessions,
+    _read_leased_table,
+    run_signal_stats_from_snapshot,
+)
+from stock_a.pro_v2.compute.decision_contract import DECISION_AT_ORDER
 from stock_a.pro_v2.compute.thresholds import (
     ASYNC_RESEARCH_MAX_COMPARE_JOBS,
+    FACTOR_MIN_SECTION_SIZE,
     PORTFOLIO_DOUBLE_COST_MULTIPLIER,
 )
+from stock_a.pro_v2.factors.analyzer import (
+    analyze_factor_panel,
+    compute_factor_correlation,
+)
+from stock_a.pro_v2.factors.neutralizer import NeutralizeSpec
 from stock_a.pro_v2.factors.protocol import PANEL_KEYS
 from stock_a.pro_v2.lake.schemas import (
     DECISION_AT_EOD_1720,
     DECISION_AT_EVENING_2110,
+    ENTRY_TIMING_T1_OPEN,
     RESEARCH_JOB_STATUS_SUCCEEDED,
+    RESEARCH_JOB_TYPE_FACTOR_ANALYSIS,
+    RESEARCH_JOB_TYPE_FACTOR_CORRELATION,
     RESEARCH_JOB_TYPE_PORTFOLIO_SIM,
     RESEARCH_JOB_TYPE_SIGNAL_STATS,
     SIGNAL_EVENT_TYPE_SECTOR_INDEX,
     SIGNAL_EVENT_TYPE_STOCK,
+    create_empty_polars_df,
 )
 
 
@@ -367,6 +382,332 @@ def make_signal_stats_handler(ctx: Any):
     return _handler
 
 
+def _load_analyzer_market_tables(
+    snap: Any, start: date, as_of: date
+) -> tuple[tuple[date, ...], pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    def _read(
+        table: str, cols: tuple[str, ...], where: str, params: tuple[Any, ...]
+    ) -> pl.DataFrame:
+        df = _read_leased_table(
+            snap, table, projected_columns=cols, where_sql=where, params=params
+        )
+        return df if df is not None else create_empty_polars_df(table).select(cols)
+
+    cal = _read(
+        "dims/trade_cal",
+        ("exchange", "is_open", "trade_date"),
+        "exchange = ?",
+        ("SSE",),
+    )
+    sessions = _extract_sse_open_sessions(cal)
+    bounded = "trade_date BETWEEN ? AND ?"
+    dates = (start, as_of)
+    prices = _read(
+        "price_features_by_sym",
+        (
+            "trade_date",
+            "ts_code",
+            "bar_state",
+            "raw_open",
+            "raw_close",
+            "hfq_open",
+            "hfq_close",
+            "raw_amount",
+        ),
+        bounded,
+        dates,
+    )
+    limits = _read(
+        "limit_daily_status",
+        ("trade_date", "ts_code", "limit_regime_status", "is_limit_up"),
+        bounded,
+        dates,
+    )
+    section = _read(
+        "daily_cross_section",
+        (
+            "trade_date",
+            "ts_code",
+            "is_research_universe",
+            "up_limit",
+            "sw_l1_code",
+            "circ_mv",
+            "raw_amount",
+            "volatility20",
+        ),
+        bounded,
+        dates,
+    )
+    return sessions, prices, limits, section
+
+
+def make_factor_analysis_handler(ctx: Any):
+    """构造单因子全周期 Alphalens 级体检异步处理器（支持中性化前后对比）。"""
+
+    def _handler(job_ctx: ResearchJobContext) -> tuple[dict[str, Any], dict[str, Any]]:
+        body = dict(job_ctx.request)
+        snap = job_ctx.snapshot
+        engine = _engine(ctx)
+        factor_id = _nonempty(body, "factor_id")
+        _require_registered_factor(engine, factor_id)
+
+        end = _resolve_snapshot_date(snap, body.get("end_date"), "end_date")
+        start = _parse_date_param(body.get("start_date"), "start_date", required=True)
+        assert start is not None
+        as_of = _resolve_snapshot_date(
+            snap, body.get("as_of_date") or end, "as_of_date"
+        )
+        if not start <= end <= as_of:
+            raise ValueError("体检日期须满足起始日 ≤ 信号截止日 ≤ 结算截止日")
+        job_ctx.bind_dates(start, end, as_of)
+
+        spec = engine.registry.order(factor_id)[-1].spec
+        min_wave = engine.registry.minimum_decision_at(factor_id)
+        wave = _wave(body, min_wave)
+        strict = _parse_bool_param(body.get("strict_pit"), False)
+        horizons_raw = body.get("horizons") or [1, 3, 5, 10, 20]
+        horizons = [int(h) for h in horizons_raw]
+        primary_h = (
+            int(body["primary_horizon"])
+            if body.get("primary_horizon") is not None
+            else None
+        )
+        quantiles = int(body.get("quantiles", 5))
+        entry_timing = str(body.get("entry_timing") or ENTRY_TIMING_T1_OPEN)
+        top_k = int(body.get("top_k", 30))
+        min_sec = int(body.get("min_section_size", FACTOR_MIN_SECTION_SIZE))
+        compare_neutralized = _parse_bool_param(body.get("compare_neutralized"), False)
+        neutralize = _neutralize(body)
+
+        job_ctx.report_progress(20, f"正在计算全区间因子面板：{factor_id}")
+        panel_res = engine.evaluate_snapshot(
+            snap,
+            factor_id,
+            as_of_date=end,
+            sample_origin=_origin(ctx),
+            decision_at=wave,
+            params=_map(body.get("params"), "params"),
+            neutralize=neutralize,
+            top_k=None,
+            strict_pit=strict,
+            cache=True,
+        )
+        job_ctx.check_alive()
+
+        job_ctx.report_progress(45, "正在加载官方日历、前向收益与涨跌停行情")
+        sessions, prices, limits, section = _load_analyzer_market_tables(
+            snap, start, as_of
+        )
+        job_ctx.check_alive()
+
+        job_ctx.report_progress(65, "正在执行多持有期 IC/RankIC、分层回测与换手诊断")
+        report = analyze_factor_panel(
+            factor_panel=panel_res.panel,
+            prices=prices,
+            limits=limits,
+            section=section,
+            sessions=sessions,
+            start_date=start,
+            end_date=end,
+            as_of_date=as_of,
+            direction=spec.direction,
+            horizons=horizons,
+            primary_horizon=primary_h,
+            quantiles=quantiles,
+            entry_timing=entry_timing,
+            top_k=top_k,
+            min_section_size=min_sec,
+        )
+        report.pop("_primary_rank_ic_by_date", None)
+        job_ctx.check_alive()
+
+        neutralized_comparison: dict[str, Any] | None = None
+        if compare_neutralized and neutralize is None:
+            job_ctx.report_progress(82, "正在运行行业+市值 WLS 中性化对照体检")
+            neut_spec = NeutralizeSpec(
+                industry=True, size=True, min_section_size=max(2, min_sec)
+            )
+            neut_panel = engine.evaluate_snapshot(
+                snap,
+                factor_id,
+                as_of_date=end,
+                sample_origin=_origin(ctx),
+                decision_at=wave,
+                params=_map(body.get("params"), "params"),
+                neutralize=neut_spec,
+                top_k=None,
+                strict_pit=strict,
+                cache=True,
+            )
+            neut_report = analyze_factor_panel(
+                factor_panel=neut_panel.panel,
+                prices=prices,
+                limits=limits,
+                section=section,
+                sessions=sessions,
+                start_date=start,
+                end_date=end,
+                as_of_date=as_of,
+                direction=spec.direction,
+                horizons=horizons,
+                primary_horizon=report["primary_horizon"],
+                quantiles=quantiles,
+                entry_timing=entry_timing,
+                top_k=top_k,
+                min_section_size=min_sec,
+            )
+            neutralized_comparison = {
+                "raw_summary": report["summary"],
+                "neutralized_summary": neut_report["summary"],
+                "neutralized_ic_decay": neut_report["ic_decay"],
+                "neutralized_primary_quantile": neut_report["primary_quantile"],
+            }
+
+        payload = sanitize_json_value(
+            {
+                "factor_id": factor_id,
+                "factor_name": spec.name_cn,
+                "direction": spec.direction,
+                "decision_at": wave,
+                "pit_wave_tag": panel_res.pit_wave_tag,
+                "neutralized": neutralize is not None,
+                "report": report,
+                "neutralized_comparison": neutralized_comparison,
+                **signal_fields(engine, panel_res.signal_state, panel_res),
+            }
+        )
+        summary = sanitize_json_value(
+            {
+                "factor_id": factor_id,
+                "factor_name": spec.name_cn,
+                "signal_state": payload["signal_state"],
+                "pit_wave_tag": panel_res.pit_wave_tag,
+                **report["summary"],
+            }
+        )
+        return summary, payload
+
+    return _handler
+
+
+def make_factor_correlation_handler(ctx: Any):
+    """构造多因子截面秩相关与 RankIC 相关性矩阵异步处理器。"""
+
+    def _handler(job_ctx: ResearchJobContext) -> tuple[dict[str, Any], dict[str, Any]]:
+        body = dict(job_ctx.request)
+        snap = job_ctx.snapshot
+        engine = _engine(ctx)
+        raw_ids = body.get("factor_ids")
+        if not isinstance(raw_ids, list) or not (2 <= len(raw_ids) <= 20):
+            raise ValueError("factor_ids 须为包含 2 至 20 个因子 ID 的列表")
+        fids = [str(x).strip() for x in raw_ids]
+        if len(set(fids)) != len(fids):
+            raise ValueError("factor_ids 不能包含重复因子")
+        for fid in fids:
+            _require_registered_factor(engine, fid)
+
+        end = _resolve_snapshot_date(snap, body.get("end_date"), "end_date")
+        start = _parse_date_param(body.get("start_date"), "start_date", required=True)
+        assert start is not None
+        as_of = _resolve_snapshot_date(
+            snap, body.get("as_of_date") or end, "as_of_date"
+        )
+        if not start <= end <= as_of:
+            raise ValueError("日期区间须满足 start_date <= end_date <= as_of_date")
+        job_ctx.bind_dates(start, end, as_of)
+
+        highest_wave = max(
+            (engine.registry.minimum_decision_at(fid) for fid in fids),
+            key=DECISION_AT_ORDER.__getitem__,
+        )
+        wave = _wave(body, highest_wave)
+        strict = _parse_bool_param(body.get("strict_pit"), False)
+        include_ic_corr = _parse_bool_param(body.get("include_ic_corr"), True)
+        horizon = int(body.get("horizon", 5))
+        min_sec = int(body.get("min_section_size", FACTOR_MIN_SECTION_SIZE))
+
+        sessions, prices, limits, section = _load_analyzer_market_tables(
+            snap, start, as_of
+        )
+        panels: dict[str, pl.DataFrame] = {}
+        directions: dict[str, int] = {}
+        names: dict[str, str] = {}
+        ic_series_map: dict[str, dict[str, float]] = {}
+
+        total_f = len(fids)
+        for idx, fid in enumerate(fids):
+            job_ctx.check_alive()
+            pct = 15 + int(65 * (idx / total_f))
+            job_ctx.report_progress(
+                pct, f"正在计算因子面板 ({idx + 1}/{total_f})：{fid}"
+            )
+            spec = engine.registry.order(fid)[-1].spec
+            res = engine.evaluate_snapshot(
+                snap,
+                fid,
+                as_of_date=end,
+                sample_origin=_origin(ctx),
+                decision_at=wave,
+                strict_pit=strict,
+                cache=True,
+            )
+            panels[fid] = res.panel
+            directions[fid] = spec.direction
+            names[fid] = spec.name_cn
+            if include_ic_corr:
+                a_res = analyze_factor_panel(
+                    factor_panel=res.panel,
+                    prices=prices,
+                    limits=limits,
+                    section=section,
+                    sessions=sessions,
+                    start_date=start,
+                    end_date=end,
+                    as_of_date=as_of,
+                    direction=spec.direction,
+                    horizons=(horizon,),
+                    primary_horizon=horizon,
+                    quantiles=3,
+                    top_k=10,
+                    min_section_size=min_sec,
+                )
+                ic_series_map[fid] = a_res.get("_primary_rank_ic_by_date", {})
+
+        job_ctx.report_progress(88, "正在聚合截面秩相关与 IC 相关性矩阵")
+        corr = compute_factor_correlation(
+            factor_panels=panels,
+            factor_directions=directions,
+            factor_names=names,
+            section=section,
+            start_date=start,
+            end_date=end,
+            ic_series_by_factor=ic_series_map if include_ic_corr else None,
+            min_section_size=min_sec,
+        )
+        payload = sanitize_json_value(
+            {
+                "decision_at": wave,
+                "horizon": horizon,
+                "include_ic_corr": include_ic_corr,
+                "correlation": corr,
+            }
+        )
+        summary = sanitize_json_value(
+            {
+                "factor_count": total_f,
+                "high_corr_pair_count": len(corr["high_corr_pairs"]),
+                "max_abs_rank_corr": (
+                    abs(corr["high_corr_pairs"][0]["rank_corr"])
+                    if corr["high_corr_pairs"]
+                    else None
+                ),
+            }
+        )
+        return summary, payload
+
+    return _handler
+
+
 def register_default_research_handlers(ctx: Any) -> None:
     """将当前阶段已就绪的异步任务处理器注册到上下文 runner。"""
     runner = ctx.research_runner
@@ -375,6 +716,12 @@ def register_default_research_handlers(ctx: Any) -> None:
     )
     runner.register_handler(
         RESEARCH_JOB_TYPE_SIGNAL_STATS, make_signal_stats_handler(ctx)
+    )
+    runner.register_handler(
+        RESEARCH_JOB_TYPE_FACTOR_ANALYSIS, make_factor_analysis_handler(ctx)
+    )
+    runner.register_handler(
+        RESEARCH_JOB_TYPE_FACTOR_CORRELATION, make_factor_correlation_handler(ctx)
     )
 
 
@@ -404,6 +751,14 @@ def post_research_job(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             raise Phase4RequestError(
                 "UNSUPPORTED_MODE_SOURCE_COMBINATION", "该回测模式不支持所选信号来源"
             )
+    elif job_type == RESEARCH_JOB_TYPE_FACTOR_ANALYSIS:
+        _require_registered_factor(_engine(ctx), _nonempty(req, "factor_id"))
+    elif job_type == RESEARCH_JOB_TYPE_FACTOR_CORRELATION:
+        raw_ids = req.get("factor_ids")
+        if not isinstance(raw_ids, list) or not (2 <= len(raw_ids) <= 20):
+            raise ValueError("factor_ids 须为包含 2 至 20 个因子 ID 的列表")
+        for fid in raw_ids:
+            _require_registered_factor(_engine(ctx), str(fid).strip())
     raw_title = body.get("title")
     title = (
         str(raw_title).strip()
