@@ -28,16 +28,6 @@
 !/src/**/*.css
 !/src/**/*.html
 !/src/**/*.json
-!/web/
-!/web/**/
-!/web/**/*.js
-!/web/**/*.jsx
-!/web/**/*.ts
-!/web/**/*.tsx
-!/web/**/*.css
-!/web/**/*.html
-!/web/**/*.json
-!/web/**/*.svg
 !/frontend/
 !/frontend/**/
 !/frontend/**/*.vue
@@ -55,9 +45,6 @@
 !/config/**/*.toml
 !/config/**/*.yaml
 !/config/**/*.yml
-!/migrations/
-!/migrations/**/
-!/migrations/**/*.sql
 !/migrations_v2/
 !/migrations_v2/**/
 !/migrations_v2/**/*.sql

@@ -23,15 +23,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-baostock = ["baostock==0.9.3"]
 dev = ["pytest>=8.0", "httpx>=0.27"]
 
 [project.scripts]
-stock-a = "stock_a.application.cli:main"
+stock-a = "stock_a.pro_v2.cli:main"
 
 [tool.flit.module]
 name = "stock_a"
 directory = "src"
-
-[tool.flit.external-data]
-directory = "web"

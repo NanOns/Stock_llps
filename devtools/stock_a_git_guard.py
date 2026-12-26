@@ -37,10 +37,18 @@ ROOT_FILES = {
 }
 EXTENSIONS = {
     "src": {".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json"},
-    "web": {".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json", ".svg"},
-    "frontend": {".vue", ".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json", ".svg"},
+    "frontend": {
+        ".vue",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".css",
+        ".html",
+        ".json",
+        ".svg",
+    },
     "config": {".json", ".toml", ".yaml", ".yml"},
-    "migrations": {".sql"},
     "migrations_v2": {".sql"},
     "resources": {
         ".svg",
@@ -263,34 +271,7 @@ FILE_IO_CALLS = {
     "check_call",
     "system",
 }
-ALLOWED_SOURCE_PATHS = {
-    "src/stock_a/application/runtime_config.py": {
-        "G:/codex work/Stock A",
-        "G:/codex_tmp",
-        "G:/Postgres/data",
-        "G:/Postgres/data/pg_wal",
-        "G:/Postgres/log",
-        "G:/Postgres/backups",
-    },
-    "src/stock_a/storage/postgres/binding.py": {
-        "G:/codex work/Stock A",
-        "G:/codex_tmp",
-        "G:/codex work/Stock A/config/runtime.defaults.json",
-    },
-    "src/stock_a/storage/postgres/identity.py": {
-        "G:/codex work/Stock A/config/private/postgresql.credentials.json",
-        "G:/codex work/Stock A/config/private",
-        "G:/",
-    },
-    # LEGACY_RETIRED：旧TDX价格模块尚未物理移除时的受控临时根登记，退役清理时同步移除。
-    "src/stock_a/storage/postgres/source_raw.py": {"G:/codex_tmp"},
-    "src/stock_a/sources/tdx/vipdata.py": {
-        "G:/codex_tmp",
-        "G:/codex_tmp/stock_a_vipdata",
-    },
-    "src/stock_a/application/cli_commands/parser.py": {"G:/codex_tmp"},
-    "src/stock_a/service/static_assets.py": {"G:/codex work/Stock A"},
-}
+ALLOWED_SOURCE_PATHS: dict[str, set[str]] = {}
 CONFIG_PATH_FIELDS = {
     "paths.workspace_root": "G:/codex work/Stock A",
     "paths.delivery_root": "G:/codex work/Stock A 交付",
@@ -299,11 +280,6 @@ CONFIG_PATH_FIELDS = {
     "paths.private_configuration_root": "G:/codex work/Stock A/config/private",
     "paths.temporary_root": "G:/codex_tmp",
     "paths.configuration_root": "G:/codex work/Stock A/config",
-    "postgresql.data_directory": "G:/Postgres/data",
-    "postgresql.wal_directory": "G:/Postgres/data/pg_wal",
-    "postgresql.log_directory": "G:/Postgres/log",
-    "postgresql.manual_export_and_backup_directory": "G:/Postgres/backups",
-    "source_policy.configured_tdx_source_roots.0": "D:/new_tdx",
     "configuration_policy.root": "G:/codex work/Stock A/config",
     "pro_v2.lake_root": "G:/Stock_A_Data/lake",
     "pro_v2.work_root": "G:/Stock_A_Data/work_tmp",
@@ -651,9 +627,9 @@ def _sql_content_errors(path: str, text: str) -> list[str]:
 
 
 def business_content_errors(path: str, raw: bytes) -> list[str]:
-    """检查现役源码/配置/迁移中的固定样例及外部旁路文件引用。"""
+    """检查现役源码/配置/迁移/前端中的固定样例、外部链接及外部旁路文件引用。"""
     if (
-        path.startswith(("migrations/", "migrations_v2/"))
+        path.startswith("migrations_v2/")
         and PurePosixPath(path).suffix.casefold() == ".sql"
     ):
         try:
@@ -661,18 +637,29 @@ def business_content_errors(path: str, raw: bytes) -> list[str]:
         except UnicodeError:
             return ["迁移SQL不是有效UTF-8"]
         return _sql_content_errors(path, text)
-    if not path.startswith(("src/", "web/", "config/")):
+    if path.startswith("frontend/src/") or path == "frontend/index.html":
+        if PurePosixPath(path).suffix.casefold() not in EXTENSIONS["frontend"]:
+            return []
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeError:
+            return ["前端文本不是有效UTF-8"]
+        errors = list(_external_path_errors(path, text))
+        if re.search(
+            r"""(?is)(?:fetch|XMLHttpRequest|FileReader|sendBeacon)\s*\([^)]*?\.(?:jsonl|ndjson|csv|tsv|parquet|sqlite|sqlite3|db|duckdb|feather|arrow|xlsx|xls|pkl|pickle)\b""",
+            text,
+        ):
+            errors.append("页面API路径引用每日旁路文件格式")
+        for match in WEB_EXTERNAL_URL.finditer(text):
+            url = match.group(0).rstrip(".,;:)]}")
+            if url not in ALLOWED_WEB_XML_NAMESPACES:
+                errors.append(f"页面包含外部HTTP(S)链接：{url}")
+        return sorted(set(errors))
+    if not path.startswith(("src/", "config/")):
         return []
     if PurePosixPath(path).suffix.casefold() not in BUSINESS_SUFFIXES:
         return []
-    if (
-        path.startswith("src/stock_a/research/calendars/cn_equity_sessions_")
-        or path == "config/contracts/pro-v2-regime-calendar.json"
-    ):
-        # 仅对正式交易所日历与V2制度变更日历合同允许固定日期事实。
-        date_exempt = True
-    else:
-        date_exempt = False
+    date_exempt = path == "config/contracts/pro-v2-regime-calendar.json"
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeError:
@@ -696,17 +683,6 @@ def business_content_errors(path: str, raw: bytes) -> list[str]:
         errors.extend(_json_path_errors(path, text))
     if path.endswith((".py", ".pyi")):
         errors.extend(_file_io_path_errors(path, text))
-    elif path.startswith("web/"):
-        errors.extend(_external_path_errors(path, text))
-        if re.search(
-            r"""(?is)(?:fetch|XMLHttpRequest|FileReader|sendBeacon)\s*\([^)]*?\.(?:jsonl|ndjson|csv|tsv|parquet|sqlite|sqlite3|db|duckdb|feather|arrow|xlsx|xls|pkl|pickle)\b""",
-            text,
-        ):
-            errors.append("页面API路径引用每日旁路文件格式")
-        for match in WEB_EXTERNAL_URL.finditer(text):
-            url = match.group(0).rstrip(".,;:)]}")
-            if url not in ALLOWED_WEB_XML_NAMESPACES:
-                errors.append(f"页面包含外部HTTP(S)链接：{url}")
     return sorted(set(errors))
 
 
@@ -836,24 +812,15 @@ def check_records(
                     path = "config/" + entry["path"]
                     if (
                         path_error(path)
-                        or (
-                            entry["role"]
-                            not in {
-                                "BUSINESS_RUNTIME_CONFIGURATION",
-                                "BUSINESS_PIPELINE_DESIGN_CONTRACT",
-                                "BUSINESS_PIPELINE_DESIGN_CONTRACT_MODULE",
-                                "BUSINESS_PARAMETER_CONTRACT",
-                                "BUSINESS_SOURCE_CONTRACT",
-                                "BUSINESS_CONFIGURATION_SCHEMA",
-                                "PRICE_PROFILE_SEMANTICS_CONTRACT",
-                                "PRICE_PROFILE_SEMANTICS_MODULE",
-                            }
-                            and not (
-                                path == "config/research-auto/antigravity.template.json"
-                                and entry["role"] == "RESEARCH_AUTO_TEMPLATE"
-                                and entry.get("contract") == "STOCK-A-RESEARCH-AUTO/R1"
-                            )
-                        )
+                        or entry["role"]
+                        not in {
+                            "BUSINESS_RUNTIME_CONFIGURATION",
+                            "BUSINESS_PIPELINE_DESIGN_CONTRACT",
+                            "BUSINESS_PIPELINE_DESIGN_CONTRACT_MODULE",
+                            "BUSINESS_PARAMETER_CONTRACT",
+                            "BUSINESS_SOURCE_CONTRACT",
+                            "BUSINESS_CONFIGURATION_SCHEMA",
+                        }
                         or not entry.get("contract")
                         or not entry.get("consumer")
                     ):
@@ -932,7 +899,7 @@ def check_records(
 
 def check_business_root(root_path: str, errors: set[str]) -> None:
     root = os.path.abspath(root_path)
-    for family in ("src", "web", "config", "migrations", "migrations_v2"):
+    for family in ("src", "frontend", "config", "migrations_v2"):
         base = os.path.join(root, family)
         if not os.path.isdir(base):
             continue

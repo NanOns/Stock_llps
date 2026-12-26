@@ -51,7 +51,11 @@ from stock_a.pro_v2.compute.decision_contract import (
     DecisionAtViolationError,
     normalize_decision_at,
 )
-from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
+from stock_a.pro_v2.config import (
+    ProV2Config,
+    load_dev_server_binding,
+    load_pro_v2_config,
+)
 from stock_a.pro_v2.factors.engine import FactorEngine
 from stock_a.pro_v2.factors.neutralizer import NeutralizeSpec
 from stock_a.pro_v2.factors.protocol import PANEL_KEYS
@@ -586,17 +590,112 @@ def _cmd_retire(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _cmd_doctor(args: argparse.Namespace) -> dict[str, Any]:
+    """零 PG/网络 I/O 的配置、合同、迁移目录与前端产物结构诊断。"""
+    cfg = load_pro_v2_config(
+        ensure_lake_dirs=False,
+        validate_volume=(args.lake_root is None),
+    )
+    if args.lake_root:
+        cfg = replace(cfg, lake_root=Path(args.lake_root).resolve())
+    dev_host, dev_port = load_dev_server_binding()
+    mig_dir = cfg.workspace_root / "migrations_v2"
+    mig_files = (
+        sorted(p.name for p in mig_dir.glob("*.sql")) if mig_dir.is_dir() else []
+    )
+    dist_index = cfg.workspace_root / "frontend" / "dist" / "index.html"
+    return {
+        "ok": True,
+        "command": "doctor",
+        "workspace_root": str(cfg.workspace_root),
+        "config_root": str(cfg.config_root),
+        "lake_root": str(cfg.lake_root),
+        "work_root": str(cfg.work_root),
+        "dev_server": {"host": dev_host, "port": dev_port},
+        "postgresql": {
+            "host": cfg.postgresql.host,
+            "port": cfg.postgresql.port,
+            "database": cfg.postgresql.database,
+            "business_schema": cfg.postgresql.business_schema,
+            "business_login": cfg.postgresql.business_login,
+        },
+        "migrations_v2": {
+            "directory_exists": mig_dir.is_dir(),
+            "count": len(mig_files),
+            "latest": mig_files[-1] if mig_files else None,
+        },
+        "frontend_dist_ready": dist_index.is_file(),
+        "primary_index_code": cfg.primary_index_code,
+        "core_index_count": len(cfg.core_index_codes),
+        "formal_research_start": cfg.regime_calendar.formal_research_start,
+    }
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    """启动本地 FastAPI/Uvicorn 研究终端服务（仅限配置绑定的 127.0.0.1:28766）。"""
+    if args.output:
+        raise Phase4RequestError(
+            "CLI_SERVE_PARAM_UNSUPPORTED", "serve 子命令不支持 --output 参数"
+        )
+    if args.lake_root:
+        raise Phase4RequestError(
+            "CLI_SERVE_PARAM_UNSUPPORTED",
+            "serve 子命令不支持 --lake-root 临时覆盖，请统一使用正式运行配置",
+        )
+    if args.reload and args.dsn:
+        raise Phase4RequestError(
+            "CLI_SERVE_PARAM_UNSUPPORTED",
+            "serve --reload 热更新模式不支持同时传 --dsn（请改用环境变量 STOCK_A_V2_PG_DSN）",
+        )
+    from stock_a.pro_v2.api.server import run_pro_v2_server
+
+    return run_pro_v2_server(
+        host=args.host,
+        port=args.port,
+        dsn=args.dsn or None,
+        ensure_migrations=not args.skip_migrations,
+        reload=bool(args.reload),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m stock_a.pro_v2.cli",
+        prog="stock-a",
         description=(
-            "Stock A Pro V2 正式批跑命令行（离线因子计算、大样本回测、七步防泄漏研究流水线与唯一晋级闸门）"
+            "Stock A Pro V2 唯一正式命令行入口（本地服务启动、结构诊断、离线因子计算、大样本回测、七步防泄漏研究流水线与唯一晋级闸门）"
         ),
     )
     parser.add_argument("--dsn", default=None, help="可选 PostgreSQL stock_a_v2 连接串")
     parser.add_argument("--lake-root", default=None, help="可选数据湖根目录覆盖")
     parser.add_argument("--output", default=None, help="可选结果 JSON 输出路径")
-    sub = parser.add_subparsers(dest="command", required=True, help="批跑子命令")
+    sub = parser.add_subparsers(dest="command", required=True, help="子命令")
+
+    p_doc = sub.add_parser(
+        "doctor", help="检查配置、同卷约束、迁移目录与前端构建状态（不连库不联网）"
+    )
+    p_doc.set_defaults(handler=_cmd_doctor)
+
+    p_srv = sub.add_parser(
+        "serve", help="启动本地 FastAPI/Uvicorn 研究终端服务（127.0.0.1:28766）"
+    )
+    p_srv.add_argument(
+        "--host", default=None, help="绑定地址（须与运行配置一致，默认 127.0.0.1）"
+    )
+    p_srv.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="绑定端口（须与运行配置一致，默认 28766）",
+    )
+    p_srv.add_argument(
+        "--skip-migrations", action="store_true", help="跳过启动时增量迁移检查"
+    )
+    p_srv.add_argument(
+        "--reload",
+        action="store_true",
+        help="开启开发期热更新（监听 src/stock_a/pro_v2/）",
+    )
+    p_srv.set_defaults(handler=_cmd_serve)
 
     p_fac = sub.add_parser("factors", help="列出原生因子目录或离线计算指定因子")
     p_fac.add_argument(
@@ -796,6 +895,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             + "\n"
         )
         return EXIT_ERROR
+
+    if isinstance(payload, int) and not isinstance(payload, bool):
+        return payload
 
     text = _json_text(payload)
     if args.output:
