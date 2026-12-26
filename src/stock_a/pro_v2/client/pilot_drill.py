@@ -36,6 +36,10 @@ from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader, _escape_sql_path
 from stock_a.pro_v2.lake.schemas import (
     CURRENT_SCHEMA_CONTRACT_VERSION,
     LAKE_TABLE_SCHEMAS,
+    SAFETY_EVAL_ALL_VERIFIED,
+    SCORE_TIER_FULL_4D,
+    VALID_SAFETY_EVAL_STATUSES,
+    VALID_SCORE_TIERS,
     compute_all_table_schema_hashes,
     compute_arrow_schema_hash,
 )
@@ -242,109 +246,224 @@ def verify_tushare_physical_consistency(
         )
         if c in daily_df.columns
     ]
-    for r in daily_df.select(cols).to_dicts():
-        o = r.get(open_c)
-        h = r.get(high_c)
-        lo = r.get(low_c)
-        cl = r.get(close_c)
-        pc = r.get(pre_c)
-        v = r.get(vol_c)
-        a = r.get(amt_c)
-        pchg = r.get("pct_chg")
-        if cl is None or lo is None or h is None:
-            continue
-        of = float(o) if o is not None else float(cl)
-        hf, lof, clf = float(h), float(lo), float(cl)
-        checked += 1
+    # R3-P1-10：全程 Polars 列式向量计算（严禁对 825 万行整表 .to_dicts() 引发 OOM）
+    num_df = daily_df.select(
+        [
+            pl.col("ts_code").cast(pl.String).alias("_ts"),
+            pl.col("trade_date").cast(pl.String).alias("_td"),
+            (
+                pl.col(open_c).cast(pl.Float64)
+                if open_c in daily_df.columns
+                else pl.lit(None, dtype=pl.Float64)
+            ).alias("_o"),
+            (
+                pl.col(high_c).cast(pl.Float64)
+                if high_c in daily_df.columns
+                else pl.lit(None, dtype=pl.Float64)
+            ).alias("_h"),
+            (
+                pl.col(low_c).cast(pl.Float64)
+                if low_c in daily_df.columns
+                else pl.lit(None, dtype=pl.Float64)
+            ).alias("_l"),
+            (
+                pl.col(close_c).cast(pl.Float64)
+                if close_c in daily_df.columns
+                else pl.lit(None, dtype=pl.Float64)
+            ).alias("_c"),
+            (
+                pl.col(pre_c).cast(pl.Float64)
+                if pre_c in daily_df.columns
+                else pl.lit(None, dtype=pl.Float64)
+            ).alias("_pc"),
+            (
+                pl.col(vol_c).cast(pl.Float64)
+                if vol_c in daily_df.columns
+                else pl.lit(None, dtype=pl.Float64)
+            ).alias("_v"),
+            (
+                pl.col(amt_c).cast(pl.Float64)
+                if amt_c in daily_df.columns
+                else pl.lit(None, dtype=pl.Float64)
+            ).alias("_a"),
+            (
+                pl.col("pct_chg").cast(pl.Float64)
+                if "pct_chg" in daily_df.columns
+                else pl.lit(None, dtype=pl.Float64)
+            ).alias("_pct"),
+        ]
+    ).filter(
+        pl.col("_c").is_not_null()
+        & pl.col("_l").is_not_null()
+        & pl.col("_h").is_not_null()
+    )
+    checked = int(num_df.height)
+    if checked == 0:
+        return {
+            "ok": False,
+            "checked_rows": 0,
+            "vwap_violations": 0,
+            "pct_chg_violations": 0,
+            "ohlc_order_violations": 0,
+            "samples": [],
+        }
 
-        if not (
-            all(math.isfinite(x) for x in (of, hf, lof, clf))
-            and lof > 0
-            and hf >= lof
-            and lof <= clf <= hf
-            and lof <= of <= hf
-        ):
-            order_bad += 1
-            if len(samples) < sample_limit:
+    num_df = num_df.with_columns(pl.coalesce([pl.col("_o"), pl.col("_c")]).alias("_oe"))
+    order_bad_expr = ~(
+        pl.col("_oe").is_finite()
+        & pl.col("_h").is_finite()
+        & pl.col("_l").is_finite()
+        & pl.col("_c").is_finite()
+        & (pl.col("_l") > 0.0)
+        & (pl.col("_h") >= pl.col("_l"))
+        & (pl.col("_l") <= pl.col("_c"))
+        & (pl.col("_c") <= pl.col("_h"))
+        & (pl.col("_l") <= pl.col("_oe"))
+        & (pl.col("_oe") <= pl.col("_h"))
+    )
+    vwap_expr = pl.col("_a") / pl.col("_v")
+    vwap_bad_expr = (
+        pl.col("_v").is_not_null()
+        & pl.col("_a").is_not_null()
+        & (
+            ~pl.col("_v").is_finite()
+            | ~pl.col("_a").is_finite()
+            | (pl.col("_v") < 0.0)
+            | (pl.col("_a") < 0.0)
+            | ((pl.col("_v") == 0.0) & (pl.col("_a") > 0.0))
+            | (
+                (pl.col("_v") > 0.0)
+                & ~(
+                    vwap_expr.is_finite()
+                    & pl.col("_l").is_finite()
+                    & pl.col("_h").is_finite()
+                    & (vwap_expr >= pl.col("_l") * (1.0 - vwap_rel_tol))
+                    & (vwap_expr <= pl.col("_h") * (1.0 + vwap_rel_tol))
+                )
+            )
+        )
+    )
+    calc_pct_expr = pl.col("_c") / pl.col("_pc") - 1.0
+    pct_bad_expr = (
+        pl.col("_pc").is_not_null()
+        & pl.col("_pct").is_not_null()
+        & (
+            ~pl.col("_pc").is_finite()
+            | ~pl.col("_pct").is_finite()
+            | ~pl.col("_c").is_finite()
+            | (pl.col("_pc") <= 0.0)
+            | ((calc_pct_expr - pl.col("_pct")).abs() > pct_abs_tol)
+        )
+    )
+
+    counts = num_df.select(
+        order_bad_expr.sum().alias("order_bad"),
+        vwap_bad_expr.sum().alias("vwap_bad"),
+        pct_bad_expr.sum().alias("pct_bad"),
+    ).row(0)
+    order_bad = int(counts[0] or 0)
+    vwap_bad = int(counts[1] or 0)
+    pct_bad = int(counts[2] or 0)
+
+    samples: list[dict[str, Any]] = []
+    if sample_limit > 0:
+        if order_bad > 0 and len(samples) < sample_limit:
+            rem = sample_limit - len(samples)
+            for row in (
+                num_df.filter(order_bad_expr)
+                .select(["_ts", "_td"])
+                .head(rem)
+                .iter_rows(named=True)
+            ):
                 samples.append(
                     {
                         "kind": "OHLC_ORDER",
-                        "ts_code": r.get("ts_code"),
-                        "trade_date": str(r.get("trade_date")),
+                        "ts_code": row["_ts"],
+                        "trade_date": row["_td"],
                     }
                 )
-
-        if v is not None and a is not None:
-            vf, af = float(v), float(a)
-            if (
-                not (math.isfinite(vf) and math.isfinite(af))
-                or vf < 0
-                or af < 0
-                or (vf == 0 and af > 0)
+        if vwap_bad > 0 and len(samples) < sample_limit:
+            rem = sample_limit - len(samples)
+            for row in (
+                num_df.filter(vwap_bad_expr)
+                .select(["_ts", "_td", "_v", "_a", "_l", "_h"])
+                .head(rem)
+                .iter_rows(named=True)
             ):
-                vwap_bad += 1
-                if len(samples) < sample_limit:
+                vf, af = row["_v"], row["_a"]
+                if (
+                    vf is not None
+                    and af is not None
+                    and math.isfinite(vf)
+                    and vf > 0.0
+                    and math.isfinite(af)
+                ):
+                    vwap = af / vf
                     samples.append(
                         {
                             "kind": "VWAP_UNIT",
-                            "ts_code": r.get("ts_code"),
-                            "trade_date": str(r.get("trade_date")),
+                            "ts_code": row["_ts"],
+                            "trade_date": row["_td"],
+                            "vwap": round(vwap, 4) if math.isfinite(vwap) else None,
+                            "low": row["_l"]
+                            if (row["_l"] is not None and math.isfinite(row["_l"]))
+                            else None,
+                            "high": row["_h"]
+                            if (row["_h"] is not None and math.isfinite(row["_h"]))
+                            else None,
+                        }
+                    )
+                else:
+                    samples.append(
+                        {
+                            "kind": "VWAP_UNIT",
+                            "ts_code": row["_ts"],
+                            "trade_date": row["_td"],
                             "vol": vf,
                             "amount": af,
                         }
                     )
-            elif vf > 0:
-                vwap = af / vf
-                if not (
-                    math.isfinite(vwap)
-                    and math.isfinite(lof)
-                    and math.isfinite(hf)
-                    and lof * (1.0 - vwap_rel_tol) <= vwap <= hf * (1.0 + vwap_rel_tol)
-                ):
-                    vwap_bad += 1
-                    if len(samples) < sample_limit:
-                        samples.append(
-                            {
-                                "kind": "VWAP_UNIT",
-                                "ts_code": r.get("ts_code"),
-                                "trade_date": str(r.get("trade_date")),
-                                "vwap": round(vwap, 4) if math.isfinite(vwap) else None,
-                                "low": lof if math.isfinite(lof) else None,
-                                "high": hf if math.isfinite(hf) else None,
-                            }
-                        )
-
-        if pc is not None and pchg is not None:
-            pcf, pchgf = float(pc), float(pchg)
-            if (
-                not (math.isfinite(pcf) and math.isfinite(pchgf) and math.isfinite(clf))
-                or pcf <= 0
+        if pct_bad > 0 and len(samples) < sample_limit:
+            rem = sample_limit - len(samples)
+            for row in (
+                num_df.filter(pct_bad_expr)
+                .select(["_ts", "_td", "_pc", "_c", "_pct"])
+                .head(rem)
+                .iter_rows(named=True)
             ):
-                pct_bad += 1
-                if len(samples) < sample_limit:
+                pcf, clf, pctf = row["_pc"], row["_c"], row["_pct"]
+                if (
+                    pcf is not None
+                    and clf is not None
+                    and pctf is not None
+                    and math.isfinite(pcf)
+                    and math.isfinite(clf)
+                    and math.isfinite(pctf)
+                    and pcf > 0.0
+                ):
                     samples.append(
                         {
                             "kind": "PCT_CHG",
-                            "ts_code": r.get("ts_code"),
-                            "trade_date": str(r.get("trade_date")),
-                            "pre_close": pcf if math.isfinite(pcf) else None,
-                            "pct_chg": pchgf if math.isfinite(pchgf) else None,
+                            "ts_code": row["_ts"],
+                            "trade_date": row["_td"],
+                            "calc": round(clf / pcf - 1.0, 6),
+                            "reported": round(pctf, 6),
                         }
                     )
-            else:
-                calc_pct = clf / pcf - 1.0
-                if abs(calc_pct - pchgf) > pct_abs_tol:
-                    pct_bad += 1
-                    if len(samples) < sample_limit:
-                        samples.append(
-                            {
-                                "kind": "PCT_CHG",
-                                "ts_code": r.get("ts_code"),
-                                "trade_date": str(r.get("trade_date")),
-                                "calc": round(calc_pct, 6),
-                                "reported": round(pchgf, 6),
-                            }
-                        )
+                else:
+                    samples.append(
+                        {
+                            "kind": "PCT_CHG",
+                            "ts_code": row["_ts"],
+                            "trade_date": row["_td"],
+                            "pre_close": pcf
+                            if (pcf is not None and math.isfinite(pcf))
+                            else None,
+                            "pct_chg": pctf
+                            if (pctf is not None and math.isfinite(pctf))
+                            else None,
+                        }
+                    )
 
     return {
         "ok": checked > 0 and vwap_bad == 0 and pct_bad == 0 and order_bad == 0,
@@ -540,39 +659,48 @@ def _run_post_init_quality_gate(
         )
     adj_dir = config.raw_root / "adj_factor"
     adj_invalid_cnt = 0
-    if adj_dir.is_dir():
-        adj_files = sorted(adj_dir.glob("year=*/part.parquet"))
-        if adj_files:
-            adj_df = pl.concat(
-                [pl.read_parquet(p) for p in adj_files], how="diagonal_relaxed"
+    adj_missing_required = False
+    adj_files = sorted(adj_dir.glob("year=*/part.parquet")) if adj_dir.is_dir() else []
+    if not daily_df.is_empty() and not adj_files:
+        adj_missing_required = True
+        gate_failures.append("[G1] 原层 daily 非空但缺失 raw/adj_factor")
+    elif adj_files:
+        adj_df = pl.concat(
+            [pl.read_parquet(p) for p in adj_files], how="diagonal_relaxed"
+        )
+        if "trade_date" in adj_df.columns:
+            adj_df = adj_df.filter(
+                (pl.col("trade_date") >= start_date)
+                & (pl.col("trade_date") <= end_date)
             )
-            if "trade_date" in adj_df.columns:
-                adj_df = adj_df.filter(
-                    (pl.col("trade_date") >= start_date)
-                    & (pl.col("trade_date") <= end_date)
-                )
-            if "adj_factor" in adj_df.columns and not adj_df.is_empty():
-                adj_invalid_cnt = int(
-                    adj_df.filter(
-                        pl.col("adj_factor").is_null()
-                        | ~pl.col("adj_factor").cast(pl.Float64).is_finite()
-                        | (pl.col("adj_factor").cast(pl.Float64) <= 0.0)
-                    ).height
-                )
+        if not daily_df.is_empty() and adj_df.is_empty():
+            adj_missing_required = True
+            gate_failures.append("[G1] 原层 daily 非空但窗口内 adj_factor 为空")
+        elif "adj_factor" in adj_df.columns and not adj_df.is_empty():
+            adj_invalid_cnt = int(
+                adj_df.filter(
+                    pl.col("adj_factor").is_null()
+                    | ~pl.col("adj_factor").cast(pl.Float64).is_finite()
+                    | (pl.col("adj_factor").cast(pl.Float64) <= 0.0)
+                ).height
+            )
     if adj_invalid_cnt > 0:
         gate_failures.append(
             f"[G1] 原层 adj_factor 存在 {adj_invalid_cnt} 条非正或非有限记录"
         )
 
-    # R2-P0-11 [G1]：核对 daily + suspend_d vs raw/stock_basic 应有在市池差集
+    # R2-P0-11 & R3-P1-10 [G1]：核对 daily + suspend_d vs raw/stock_basic 应有在市池差集（含必备 trade_cal 与幽灵成交代码）
     g1_missing_listed_cnt = 0
     g1_extra_unlisted_cnt = 0
     g1_listed_checked_days = 0
     raw_sb_path = config.raw_root / "stock_basic.parquet"
     raw_cal_path = config.raw_root / "trade_cal.parquet"
+    cal_missing_required = not daily_df.is_empty() and not raw_cal_path.is_file()
     if not daily_df.is_empty() and not raw_sb_path.is_file():
         gate_failures.append("[G1] 原层 daily 非空但缺失 raw/stock_basic.parquet")
-    elif raw_sb_path.is_file() and raw_cal_path.is_file():
+    if cal_missing_required:
+        gate_failures.append("[G1] 原层 daily 非空但缺失 raw/trade_cal.parquet")
+    if raw_sb_path.is_file() and raw_cal_path.is_file():
         raw_sb_df = pl.read_parquet(raw_sb_path)
         raw_cal_df = pl.read_parquet(raw_cal_path)
         open_days_g1: list[date] = []
@@ -620,7 +748,8 @@ def _run_post_init_quality_gate(
                     daily_traded_codes=traded_codes,
                 )
                 g1_missing_listed_cnt += len(exp_listed - (traded_codes | susp_codes))
-                g1_extra_unlisted_cnt += len(traded_codes - all_sb_codes)
+                # R3-P1-10：同时抓出不在当日应有在市集合的幽灵成交代码（含未上市/已退市及名录外代码）
+                g1_extra_unlisted_cnt += len(traded_codes - exp_listed)
                 g1_listed_checked_days += 1
             if g1_missing_listed_cnt > 0 or g1_extra_unlisted_cnt > 0:
                 gate_failures.append(
@@ -631,6 +760,8 @@ def _run_post_init_quality_gate(
     gate_details["gate1_physical"] = {
         "ok": (
             phys["ok"]
+            and not adj_missing_required
+            and not cal_missing_required
             and adj_invalid_cnt == 0
             and g1_missing_listed_cnt == 0
             and g1_extra_unlisted_cnt == 0
@@ -1079,7 +1210,12 @@ def _run_post_init_quality_gate(
                                     NULLIF(TRIM(CAST(sw_l3_code AS VARCHAR)), '') AS sw_l3_code
                                 FROM {cs_src}
                                 WHERE trade_date BETWEEN ? AND ?
-                                  AND COALESCE(is_research_universe, FALSE) = TRUE
+                                  AND COALESCE(is_bj, FALSE) = FALSE
+                                  AND CAST(ts_code AS VARCHAR) NOT LIKE '%.BJ'
+                                  AND CAST(ts_code AS VARCHAR) NOT LIKE '900%'
+                                  AND CAST(ts_code AS VARCHAR) NOT LIKE '200%'
+                                  AND COALESCE(is_delisting_period, FALSE) = FALSE
+                                  AND (COALESCE(is_research_universe, FALSE) = TRUE OR is_delisting_period IS NULL)
                                   AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
                             ),
                             sw_clean AS (
@@ -1268,25 +1404,31 @@ def _run_post_init_quality_gate(
                     "partial_composite_score",
                 )
             )
+            valid_safety_sql = ", ".join(
+                f"'{v}'" for v in sorted(VALID_SAFETY_EVAL_STATUSES)
+            )
+            valid_tier_sql = ", ".join(f"'{v}'" for v in sorted(VALID_SCORE_TIERS))
             # 27 = 0b11011：剥离 W1 st_warning(bit2=4)，仅看 4 盏 W4 排雷灯(bit0/1/3/4)
             inv_row = leased.cursor.execute(
                 f"""
                 SELECT
-                    SUM(CASE WHEN (COALESCE(CAST(score_tier AS VARCHAR), '') = 'FULL_4D') <> (COALESCE(score_coverage_mask, 0) = 15) THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN (COALESCE(CAST(score_tier AS VARCHAR), '') = '{SCORE_TIER_FULL_4D}') <> (COALESCE(score_coverage_mask, 0) = 15) THEN 1 ELSE 0 END),
                     SUM(CASE WHEN COALESCE(CAST(safety_eval_status AS VARCHAR), '') = 'ALL_UNKNOWN' AND (score_safety IS NOT NULL OR composite_score IS NOT NULL) THEN 1 ELSE 0 END),
                     SUM(CASE WHEN (COALESCE(tech_risk_flags, 0) & (~COALESCE(tech_risk_valid_mask, 0) & 255)) <> 0 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN (COALESCE(risk_flags, 0) & (~COALESCE(risk_valid_mask, 0) & 255)) <> 0 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN {score_nan_expr} THEN 1 ELSE 0 END),
                     SUM(CASE WHEN (COALESCE(risk_valid_mask, 0) & 27) = 0
                                   AND (
-                                      COALESCE(CAST(safety_eval_status AS VARCHAR), '') IN ('PARTIAL_COVERAGE', 'FULL_COVERAGE')
+                                      COALESCE(CAST(safety_eval_status AS VARCHAR), '') = '{SAFETY_EVAL_ALL_VERIFIED}'
                                       OR score_safety IS NOT NULL
                                       OR (COALESCE(score_coverage_mask, 0) & 2) <> 0
-                                      OR COALESCE(CAST(score_tier AS VARCHAR), '') = 'FULL_4D'
+                                      OR COALESCE(CAST(score_tier AS VARCHAR), '') = '{SCORE_TIER_FULL_4D}'
                                   ) THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN COALESCE(CAST(score_tier AS VARCHAR), '') = 'FULL_4D'
+                    SUM(CASE WHEN COALESCE(CAST(score_tier AS VARCHAR), '') = '{SCORE_TIER_FULL_4D}'
                                   AND (composite_score IS NULL OR score_safety IS NULL OR score_flow IS NULL) THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN COALESCE(tech_risk_valid_mask, 0) = 0 AND score_safety_tech IS NOT NULL THEN 1 ELSE 0 END)
+                    SUM(CASE WHEN COALESCE(tech_risk_valid_mask, 0) = 0 AND score_safety_tech IS NOT NULL THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN (safety_eval_status IS NOT NULL AND CAST(safety_eval_status AS VARCHAR) NOT IN ({valid_safety_sql}))
+                                  OR (score_tier IS NOT NULL AND CAST(score_tier AS VARCHAR) NOT IN ({valid_tier_sql})) THEN 1 ELSE 0 END)
                 FROM {cs_src}
                 WHERE trade_date BETWEEN ? AND ?
                 """,
@@ -1301,6 +1443,7 @@ def _run_post_init_quality_gate(
                 v_w4_base_only,
                 v_full4d_null,
                 v_tech_null,
+                v_invalid_enum,
             ) = [int(x or 0) for x in inv_row]
 
             v_unfetched_stock_mask = 0
@@ -1331,7 +1474,7 @@ def _run_post_init_quality_gate(
                             WHERE trade_date BETWEEN ? AND ?
                               AND (
                                   (COALESCE(risk_valid_mask, 0) & ?) <> 0
-                                  OR COALESCE(CAST(safety_eval_status AS VARCHAR), '') = 'FULL_COVERAGE'
+                                  OR COALESCE(CAST(safety_eval_status AS VARCHAR), '') = '{SAFETY_EVAL_ALL_VERIFIED}'
                               )
                             """,
                             [start_date, end_date, unfetched_bits],
@@ -1348,6 +1491,7 @@ def _run_post_init_quality_gate(
                 + v_w4_base_only
                 + v_full4d_null
                 + v_tech_null
+                + v_invalid_enum
                 + v_unfetched_stock_mask
                 + watch_pool_dirty_bits
             )
@@ -1356,7 +1500,8 @@ def _run_post_init_quality_gate(
                     f"[G5] 双榜/位图/W4诚实性不变量违规（tier_mask={v_tier}, all_unk={v_allunk}, "
                     f"tech_bit={v_tbit}, fund_bit={v_fbit}, nan_inf={v_nan}, "
                     f"w4_base_only={v_w4_base_only}, full4d_null={v_full4d_null}, "
-                    f"tech_zero_nonnull={v_tech_null}, unfetched_stock_mask={v_unfetched_stock_mask}）"
+                    f"tech_zero_nonnull={v_tech_null}, invalid_enum={v_invalid_enum}, "
+                    f"unfetched_stock_mask={v_unfetched_stock_mask}）"
                 )
 
         # 门禁 6（及门禁 4 RRG 侧）：行业五分母守恒 + L3 11 列恒 NULL + 短窗 RRG 诚实态
@@ -1497,15 +1642,20 @@ def run_pilot_50_drill(
         catchup_status = c_res.status
         catchup_dates = [d.isoformat() for d in c_res.processed_dates]
 
+    # R3-P0-03：无后续补日时直接复用 stage3_init_pipeline 在 _staging 原子校验产出的门禁报告，避免双遍扫描
     t_r0 = time.perf_counter()
-    gate = _run_post_init_quality_gate(
-        config=cfg,
-        dsn=dsn,
-        start_date=init_start,
-        end_date=catchup_end or init_end,
-        include_extended_waves=include_extended_waves,
-        require_downstream_nonempty=False,
-    )
+    if catchup_end is None and init_res.quality_gate is not None:
+        gate = init_res.quality_gate
+    else:
+        gate = _run_post_init_quality_gate(
+            config=cfg,
+            dsn=dsn,
+            start_date=init_start,
+            end_date=catchup_end or init_end,
+            include_extended_waves=include_extended_waves,
+            require_downstream_nonempty=False,
+            ts_codes_subset=ts_codes,
+        )
     readback_ms = int((time.perf_counter() - t_r0) * 1000)
 
     raw_bytes = _dir_size_bytes(cfg.raw_root)

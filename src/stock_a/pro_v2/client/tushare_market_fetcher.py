@@ -1192,11 +1192,11 @@ class TushareMarketFetcher:
             .fill_null("")
             .str.strip_chars()
         )
-        # 先识别非 3 日的其他多日榜（如 2D/5D/10D/13D/23D/30D/十三日，排除 3月13日 类自然日期），兼容 Polars 无 look-around 正则
+        # 先识别非 3 日的其他连续多日榜（如 2D/4D/5D/10D/13D），排除自然日期与“前五个交易日”等背景描述
         is_other_multi = reason_str.str.contains(
             r"连续\s*(?:[24-9]|[1-9][0-9]+|[二两四五六七八九十百]+)\s*个?\s*(?:交易日|日|天)"
-            r"|(?:^|[^0-9月\-/])(?:[24-9]|[1-9][0-9]+)\s*个?\s*(?:交易日|日|天)"
-            r"|[二两四五六七八九十百]+\s*(?:[一二三四五六七八九])?\s*个?\s*(?:交易日|日|天)"
+            r"|(?:^|[^0-9月\-/前])(?:[24-9]|[1-9][0-9]+)\s*个?\s*(?:交易日|日|天)"
+            r"|(?:^|[^前])(?:[二两四五六七八九十百]+\s*(?:[一二三四五六七八九])?\s*个?\s*(?:交易日|日|天))"
         )
         is_3d_exact = reason_str.str.contains(
             r"连续\s*(?:三个|3个?)\s*交易日|连续\s*(?:三|3)\s*[日天]"
@@ -1208,7 +1208,7 @@ class TushareMarketFetcher:
             [
                 pl.when(is_empty_reason)
                 .then(pl.lit("UNKNOWN"))
-                .when(is_3d_exact & ~is_other_multi)
+                .when(is_3d_exact)
                 .then(pl.lit("3D"))
                 .when(is_other_multi)
                 .then(pl.lit("MULTI_DAY"))

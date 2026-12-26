@@ -621,10 +621,11 @@ def compute_kline_structure_annotations(
 
         broken = False
         saw_missing = False
+        tol_o = max(1e-9 * abs(o_i), 1e-12)
         for j in range(i + 1, n):
             if _has_missing_in_span(j - 1, j):
                 saw_missing = True
-            if closes[j] < o_i:
+            if closes[j] < o_i - tol_o:
                 broken = True
                 break
         if broken:

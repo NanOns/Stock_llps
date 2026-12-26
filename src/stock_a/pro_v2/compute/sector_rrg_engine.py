@@ -1195,6 +1195,7 @@ def aggregate_sector_daily_base(
             "ts_code",
             "bar_state",
             "is_research_universe",
+            "is_delisting_period",
             "is_bj",
             "pct_chg",
             "raw_amount",
@@ -1220,7 +1221,22 @@ def aggregate_sector_daily_base(
     )
     if "is_bj" in cs_base.columns:
         cs_base = cs_base.filter(pl.col("is_bj").fill_null(False) == False)  # noqa: E712
-    if "is_research_universe" in cs_base.columns:
+    # R3-P1-01：与 limit_commonality_engine 统一口径——排除 .BJ、PRE/POST_DELISTING、已证退市整理期及 B 股等非研究证券，
+    # 同时保留 is_delisting_period IS NULL 的正式 A 股进入行业五分母
+    if "is_delisting_period" in cs_base.columns:
+        cs_base = cs_base.filter(
+            pl.col("is_delisting_period").fill_null(False) == False  # noqa: E712
+        )
+        if "is_research_universe" in cs_base.columns:
+            cs_base = cs_base.filter(
+                (pl.col("is_research_universe") == True)  # noqa: E712
+                | (
+                    pl.col("is_delisting_period").is_null()
+                    & ~pl.col("ts_code").str.starts_with("900")
+                    & ~pl.col("ts_code").str.starts_with("200")
+                )
+            )
+    elif "is_research_universe" in cs_base.columns:
         cs_base = cs_base.filter(pl.col("is_research_universe") == True)  # noqa: E712
     if cs_base.is_empty():
         return pl.DataFrame(schema=_SECTOR_BASE_SCHEMA)

@@ -7,6 +7,7 @@ import { fmtAmt, fmtNum as fmt } from "../utils/format.js";
 const store = useTerminalStore();
 
 const props = defineProps({
+  tsCode: { type: String, default: "" },
   bars: { type: Array, default: () => [] },
   structureAnnotations: { type: Object, default: null },
   klineStatus: { type: String, default: "READY" },
@@ -285,6 +286,61 @@ function applyData(resetRange = true) {
   }
   anchorPriceLines = [];
   const sa = props.structureAnnotations;
+  const markers = [];
+  if (
+    props.coord === "QFQ" &&
+    showAnnotations.value &&
+    sa &&
+    sa.status === "READY"
+  ) {
+    const validTimes = new Set(candles.map((c) => c.time));
+    const mapToBarTime = (anchorDate) => {
+      if (!anchorDate) return null;
+      if (validTimes.has(anchorDate)) return anchorDate;
+      if (sa.period_projections && props.period !== "daily") {
+        for (const [bDate, projList] of Object.entries(sa.period_projections)) {
+          if (
+            validTimes.has(bDate) &&
+            Array.isArray(projList) &&
+            projList.some((it) => it?.anchor_date === anchorDate)
+          ) {
+            return bDate;
+          }
+        }
+      }
+      return null;
+    };
+    for (const sh of sa.swing_highs || []) {
+      const bt = mapToBarTime(sh.anchor_date);
+      if (bt) {
+        markers.push({
+          time: bt,
+          position: "aboveBar",
+          color: "#f59e0b",
+          shape: "arrowDown",
+          text: `顶${sh.price != null ? Number(sh.price).toFixed(2) : ""}`,
+        });
+      }
+    }
+    for (const sl of sa.swing_lows || []) {
+      const bt = mapToBarTime(sl.anchor_date);
+      if (bt) {
+        markers.push({
+          time: bt,
+          position: "belowBar",
+          color: "#10b981",
+          shape: "arrowUp",
+          text: `底${sl.price != null ? Number(sl.price).toFixed(2) : ""}`,
+        });
+      }
+    }
+    markers.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
+  }
+  try {
+    candleSeries.setMarkers(markers);
+  } catch (_) {
+    // lightweight-charts 版本兼容兜底
+  }
   if (
     props.coord === "QFQ" &&
     showAnnotations.value &&
@@ -349,14 +405,25 @@ function applyVisibleRange(barsCount) {
 }
 
 let lastPeriod = props.period;
+let lastTsCode = props.tsCode;
 watch(
   () => props.bars,
   () => {
     const periodChanged = lastPeriod !== props.period;
+    const symChanged = lastTsCode !== props.tsCode;
     lastPeriod = props.period;
-    applyData(periodChanged || renderedCount === 0);
+    lastTsCode = props.tsCode;
+    applyData(periodChanged || symChanged || renderedCount === 0);
   },
   { deep: false },
+);
+watch(
+  () => props.tsCode,
+  () => {
+    if (chart && renderedCount > 0) {
+      chart.timeScale().fitContent();
+    }
+  },
 );
 watch(
   () => props.period,
@@ -486,6 +553,15 @@ onBeforeUnmount(() => {
         <span>低 <b class="c-down">{{ fmt(hoverBar.low) }}</b></span>
         <span>收 <b>{{ fmt(hoverBar.close) }}</b></span>
         <span>额 <b>{{ fmtAmt(hoverBar.amount) }}</b></span>
+        <span
+          v-if="
+            period !== 'daily' &&
+            structureAnnotations?.period_projections?.[hoverBar.trade_date]?.length
+          "
+          class="hud-badge mono"
+        >
+          锚点 {{ structureAnnotations.period_projections[hoverBar.trade_date].map((a) => `${a.kind}:${a.anchor_date}`).join(" / ") }}
+        </span>
       </div>
     </div>
 

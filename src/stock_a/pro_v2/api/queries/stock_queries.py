@@ -189,6 +189,7 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
         candidates = [
             {
+                "entity_type": "STOCK",
                 "ts_code": str(r[0]),
                 "code": _pure_code(str(r[0])),
                 "symbol": str(r[1] or _pure_code(str(r[0]))),
@@ -209,6 +210,74 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             }
             for r in rows
         ]
+        # R3-P1-20：合并核心指数目录（market-reference-indices.json）以支持按代码/名称搜索核心基准指数
+        if len(candidates) < limit:
+            try:
+                from stock_a.pro_v2.config import _load_market_reference_indices_json
+
+                idx_doc = _load_market_reference_indices_json(ctx.config.config_root)
+                existing_codes = {c["ts_code"].upper() for c in candidates}
+                idx_close_map: dict[str, tuple[float | None, float | None]] = {}
+                if leased.has_table("dims/index_daily") and eff_date is not None:
+                    idx_src = leased.read_parquet_sql("dims/index_daily")
+                    idx_cols = {
+                        str(c[0])
+                        for c in leased.cursor.execute(
+                            f"DESCRIBE SELECT * FROM {idx_src}"
+                        ).fetchall()
+                    }
+                    pct_expr = "pct_chg" if "pct_chg" in idx_cols else "NULL::DOUBLE"
+                    for ir in leased.cursor.execute(
+                        f"SELECT CAST(ts_code AS VARCHAR), close, {pct_expr} FROM {idx_src} WHERE trade_date = ?",
+                        [eff_date],
+                    ).fetchall():
+                        idx_close_map[str(ir[0]).upper()] = (
+                            _clean_num(ir[1]),
+                            _clean_num(ir[2]),
+                        )
+                for idx_item in idx_doc.get("indices", []):
+                    ic = str(
+                        idx_item.get("ts_code") or idx_item.get("source_symbol") or ""
+                    ).strip()
+                    iname = str(idx_item.get("name") or ic).strip()
+                    if not ic or ic.upper() in existing_codes:
+                        continue
+                    ipure = _pure_code(ic)
+                    if (
+                        q_upper in ic.upper()
+                        or q_upper in ipure.upper()
+                        or q_upper in iname.upper()
+                    ):
+                        ic_close, ic_pct = idx_close_map.get(ic.upper(), (None, None))
+                        candidates.append(
+                            {
+                                "entity_type": "INDEX",
+                                "ts_code": ic,
+                                "code": ipure,
+                                "symbol": ipure,
+                                "source_symbol": ic,
+                                "name": iname,
+                                "market": "INDEX",
+                                "exchange": ic.split(".")[-1] if "." in ic else "",
+                                "list_status": "L",
+                                "is_bj": False,
+                                "is_research_universe": False,
+                                "formal_research_eligible": False,
+                                "bar_state": "ACTUAL"
+                                if ic_close is not None
+                                else "UNKNOWN",
+                                "target_bar_present": ic_close is not None,
+                                "is_st": False,
+                                "raw_close": ic_close,
+                                "pct_chg": ic_pct,
+                                "exclusion_reason": "REFERENCE_INDEX",
+                            }
+                        )
+                        existing_codes.add(ic.upper())
+                        if len(candidates) >= limit:
+                            break
+            except Exception:
+                pass
         exact_pure_matches = [c for c in candidates if c["code"].upper() == q_upper]
         return build_v2_envelope(
             {
@@ -567,7 +636,8 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 "bar_state": bar_st,
                 "is_research_universe": is_uni,
                 "is_bj": bool(cs_map["is_bj"]),
-                "is_st": cs_is_st,
+                # R3-P1-24：profile.is_st 与 basic.is_st 统一使用 eff_is_st PIT 三态
+                "is_st": eff_is_st,
                 "is_delisting_period": eff_delist,
                 "sw_l1_code": sw_l1,
                 "sw_l1_name": sw_names.get(sw_l1) if sw_l1 else None,
@@ -675,6 +745,29 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         technical = None
         if pf_map is not None:
             adj = _clean_num(pf_map["adj_factor"])
+            # R3-P1-24：停牌/退市当日缺 adj_factor 时复用 DuckDBReader._resolve_qfq_anchor，与 /stock/kline 口径完全对齐
+            if (adj is None or adj <= 0) and eff_date is not None:
+                try:
+                    cal_src_a = leased.read_parquet_sql("dims/trade_cal")
+                    sb_src_a = leased.read_parquet_sql("dims/stock_basic")
+                    div_src_a = (
+                        leased.read_parquet_sql("symbol_details/dividend")
+                        if leased.has_table("symbol_details/dividend")
+                        else None
+                    )
+                    anc_adj, _anc_mode = ctx.reader._resolve_qfq_anchor(
+                        leased.cursor,
+                        pf_src,
+                        cal_src_a,
+                        sb_src_a,
+                        div_src_a,
+                        code=ts_code,
+                        as_of_date=eff_date,
+                    )
+                    if anc_adj is not None and anc_adj > 0:
+                        adj = anc_adj
+                except Exception:
+                    pass
             scale = (1.0 / adj) if (adj and adj > 0) else None
 
             def _qfq(col: str) -> float | None:
@@ -802,11 +895,11 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         if raw_sort_by is not None and str(raw_sort_by).strip()
         else None
     )
-    sort_dir = (
-        "ASC"
-        if str(body.get("sort_dir") or "desc").strip().lower() == "asc"
-        else "DESC"
-    )
+    raw_sort_dir = str(body.get("sort_dir") or "desc").strip().lower()
+    # R3-P2-12：严格白名单校验 sort_dir，拒绝非法排序方向字符串
+    if raw_sort_dir not in ("asc", "desc"):
+        raise ValueError(f"非法 sort_dir 参数：{raw_sort_dir!r}（仅允许 asc / desc）")
+    sort_dir = raw_sort_dir.upper()
 
     allowed_sorts: dict[str, str] = {
         "preset_score": "sc.preset_composite_score",
@@ -831,6 +924,7 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         "pb": "sc.pb",
         "pb_pct5y": "sc.pb_pct5y",
         "dv_ttm": "sc.dv_ttm",
+        "dv_ttm_pct5y": "sc.dv_ttm_pct5y",
         "total_mv": "sc.total_mv",
         "circ_mv": "sc.circ_mv",
         "f_score": "sc.f_score",
@@ -862,6 +956,7 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         "pb",
         "pb_pct5y",
         "dv_ttm",
+        "dv_ttm_pct5y",
         "total_mv",
         "circ_mv",
         "f_score",
@@ -1061,6 +1156,7 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                     cs.pb,
                     cs.pb_pct5y,
                     cs.dv_ttm,
+                    cs.dv_ttm_pct5y,
                     cs.rps5,
                     cs.rps20,
                     cs.rps20_chg1,
@@ -1264,7 +1360,7 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 sc.is_bj, sc.is_st, sc.sw_l1_code, sc.sw_l2_code, sc.sw_l3_code,
                 sc.raw_close, sc.pct_chg, sc.raw_amount,
                 sc.turnover_rate, sc.turnover_pct60, sc.total_mv, sc.circ_mv,
-                sc.pe_ttm, sc.pe_ttm_pct5y, sc.pb, sc.pb_pct5y, sc.dv_ttm,
+                sc.pe_ttm, sc.pe_ttm_pct5y, sc.pb, sc.pb_pct5y, sc.dv_ttm, sc.dv_ttm_pct5y,
                 sc.rps5, sc.rps20, sc.rps20_chg1, sc.rps60, sc.rps120,
                 sc.ma_bull, sc.exclusion_reason,
                 sc.f_score, sc.sue, sc.sloan_accrual,
@@ -1325,55 +1421,56 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 "pb": _clean_num(r[18]),
                 "pb_pct5y": _clean_num(r[19]),
                 "dv_ttm": _clean_num(r[20]),
-                "rps5": _clean_num(r[21]),
-                "rps20": _clean_num(r[22]),
-                "rps20_chg1": _clean_num(r[23]),
-                "rps60": _clean_num(r[24]),
-                "rps120": _clean_num(r[25]),
-                "ma_bull": _opt_bool(r[26]),
-                "exclusion_reason": str(r[27] or ""),
-                "f_score": _opt_int(r[28]),
-                "sue": _clean_num(r[29]),
-                "sloan_accrual": _clean_num(r[30]),
-                "moneyflow_net_yuan": _clean_num(r[31]),
-                "moneyflow_net_ratio": _clean_num(r[32]),
-                "flow_5d_ratio": _clean_num(r[33]),
-                "flow_20d_ratio": _clean_num(r[34]),
-                "margin_net_buy_ratio": _clean_num(r[35]),
-                "is_margin_eligible": _opt_bool(r[36]),
-                "bias20_atr": _clean_num(r[37]),
-                "ma20_slope_atr": _clean_num(r[38]),
-                "amount_ratio20": _clean_num(r[39]),
-                "clv": _clean_num(r[40]),
-                "pos60": _clean_num(r[41]),
-                "dist_to_high20": _clean_num(r[42]),
-                "sw_l2_rrg_quadrant": _opt_str(r[43]),
-                "sw_l2_strength_score": _clean_num(r[44]),
-                "risk_flags": _opt_int(r[45]) or 0,
-                "risk_valid_mask": _opt_int(r[46]) or 0,
-                "positive_flags": _opt_int(r[47]) or 0,
-                "positive_valid_mask": _opt_int(r[48]) or 0,
-                "tech_risk_flags": _opt_int(r[49]) or 0,
-                "tech_risk_valid_mask": _opt_int(r[50]) or 0,
-                "score_momentum_w1": _clean_num(r[51]),
-                "score_momentum": _clean_num(r[52]),
-                "score_safety_tech": _clean_num(r[53]),
-                "score_safety": _clean_num(r[54]),
-                "unknown_risk_count": _opt_int(r[55]),
-                "safety_eval_status": _opt_str(r[56]),
-                "score_flow": _clean_num(r[57]),
-                "score_fundamental": _clean_num(r[58]),
-                "fundamental_applicable_group": _opt_str(r[59]),
-                "score_fundamental_group_pct": _clean_num(r[60]),
-                "score_price_base": _clean_num(r[61]),
-                "score_price_base_rank": _opt_int(r[62]),
-                "composite_score": _clean_num(r[63]),
-                "partial_composite_score": _clean_num(r[64]),
-                "score_tier": _opt_str(r[65]),
-                "score_coverage_mask": _opt_int(r[66]),
-                "composite_rank": _opt_int(r[67]),
-                "preset_composite_score": _clean_num(r[68]),
-                "preset_composite_rank": _opt_int(r[69]),
+                "dv_ttm_pct5y": _clean_num(r[21]),
+                "rps5": _clean_num(r[22]),
+                "rps20": _clean_num(r[23]),
+                "rps20_chg1": _clean_num(r[24]),
+                "rps60": _clean_num(r[25]),
+                "rps120": _clean_num(r[26]),
+                "ma_bull": _opt_bool(r[27]),
+                "exclusion_reason": str(r[28] or ""),
+                "f_score": _opt_int(r[29]),
+                "sue": _clean_num(r[30]),
+                "sloan_accrual": _clean_num(r[31]),
+                "moneyflow_net_yuan": _clean_num(r[32]),
+                "moneyflow_net_ratio": _clean_num(r[33]),
+                "flow_5d_ratio": _clean_num(r[34]),
+                "flow_20d_ratio": _clean_num(r[35]),
+                "margin_net_buy_ratio": _clean_num(r[36]),
+                "is_margin_eligible": _opt_bool(r[37]),
+                "bias20_atr": _clean_num(r[38]),
+                "ma20_slope_atr": _clean_num(r[39]),
+                "amount_ratio20": _clean_num(r[40]),
+                "clv": _clean_num(r[41]),
+                "pos60": _clean_num(r[42]),
+                "dist_to_high20": _clean_num(r[43]),
+                "sw_l2_rrg_quadrant": _opt_str(r[44]),
+                "sw_l2_strength_score": _clean_num(r[45]),
+                "risk_flags": _opt_int(r[46]) or 0,
+                "risk_valid_mask": _opt_int(r[47]) or 0,
+                "positive_flags": _opt_int(r[48]) or 0,
+                "positive_valid_mask": _opt_int(r[49]) or 0,
+                "tech_risk_flags": _opt_int(r[50]) or 0,
+                "tech_risk_valid_mask": _opt_int(r[51]) or 0,
+                "score_momentum_w1": _clean_num(r[52]),
+                "score_momentum": _clean_num(r[53]),
+                "score_safety_tech": _clean_num(r[54]),
+                "score_safety": _clean_num(r[55]),
+                "unknown_risk_count": _opt_int(r[56]),
+                "safety_eval_status": _opt_str(r[57]),
+                "score_flow": _clean_num(r[58]),
+                "score_fundamental": _clean_num(r[59]),
+                "fundamental_applicable_group": _opt_str(r[60]),
+                "score_fundamental_group_pct": _clean_num(r[61]),
+                "score_price_base": _clean_num(r[62]),
+                "score_price_base_rank": _opt_int(r[63]),
+                "composite_score": _clean_num(r[64]),
+                "partial_composite_score": _clean_num(r[65]),
+                "score_tier": _opt_str(r[66]),
+                "score_coverage_mask": _opt_int(r[67]),
+                "composite_rank": _opt_int(r[68]),
+                "preset_composite_score": _clean_num(r[69]),
+                "preset_composite_rank": _opt_int(r[70]),
             }
             for r in rows
         ]

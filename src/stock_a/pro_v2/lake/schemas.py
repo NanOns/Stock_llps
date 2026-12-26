@@ -19,6 +19,48 @@ from stock_a.pro_v2.config import get_default_regime_calendar
 CURRENT_SCHEMA_CONTRACT_VERSION: str = "v3.0"
 LEGACY_SCHEMA_CONTRACT_VERSION: str = "v2.7"
 
+# ---------- 全仓唯一权威枚举常量表（严禁在计算引擎、门禁 SQL 与 API 中手写魔法字符串） ----------
+STREAK_STATUS_EXACT: str = "EXACT"
+STREAK_STATUS_LOWER_BOUND: str = "LOWER_BOUND_ONLY"
+STREAK_STATUS_NA_RESET: str = "NA_RESET"
+STREAK_STATUS_UNKNOWN: str = "UNKNOWN"
+VALID_STREAK_STATUSES: frozenset[str] = frozenset(
+    {
+        STREAK_STATUS_EXACT,
+        STREAK_STATUS_LOWER_BOUND,
+        STREAK_STATUS_NA_RESET,
+        STREAK_STATUS_UNKNOWN,
+    }
+)
+
+SAFETY_EVAL_ALL_VERIFIED: str = "ALL_VERIFIED"
+SAFETY_EVAL_PARTIAL_UNKNOWN: str = "PARTIAL_UNKNOWN"
+SAFETY_EVAL_ALL_UNKNOWN: str = "ALL_UNKNOWN"
+VALID_SAFETY_EVAL_STATUSES: frozenset[str] = frozenset(
+    {
+        SAFETY_EVAL_ALL_VERIFIED,
+        SAFETY_EVAL_PARTIAL_UNKNOWN,
+        SAFETY_EVAL_ALL_UNKNOWN,
+    }
+)
+
+SCORE_TIER_FULL_4D: str = "FULL_4D"
+SCORE_TIER_PARTIAL_COVERAGE: str = "PARTIAL_COVERAGE"
+SCORE_TIER_BASE_ONLY: str = "BASE_ONLY"
+VALID_SCORE_TIERS: frozenset[str] = frozenset(
+    {
+        SCORE_TIER_FULL_4D,
+        SCORE_TIER_PARTIAL_COVERAGE,
+        SCORE_TIER_BASE_ONLY,
+    }
+)
+
+WARMUP_STATUS_FULL_WINDOW: str = "FULL_WINDOW"
+WARMUP_STATUS_PARTIAL_WARMUP: str = "PARTIAL_WARMUP"
+WARMUP_STATUS_NOT_READY: str = "NOT_READY"
+
+ELIGIBILITY_QUALIFIED: str = "QUALIFIED_RESEARCH_UNIVERSE"
+
 
 def get_open_end_date_sentinel() -> date:
     """延迟读取制度日历中的开放结束日哨兵（严格禁止模块导入期读盘）。"""
@@ -926,6 +968,14 @@ TABLE_UNIQUE_KEYS: dict[str, tuple[str, ...]] = {
     "dims/trade_cal": ("exchange", "trade_date"),
     "dims/index_daily": ("ts_code", "trade_date"),
     "dims/stock_basic": ("ts_code",),
+    "dims/security_alias_map": (
+        "canonical_security_id",
+        "ts_code",
+        "alias_code",
+        "alias_name",
+        "effective_start",
+        "relation_kind",
+    ),
     "dims/namechange": ("ts_code", "start_date", "ann_date"),
     "dims/sw_industry_classify": ("index_code",),
     "dims/sw_industry_members": ("ts_code", "in_date"),
@@ -1190,6 +1240,27 @@ def sanitize_df(
         )
         if bad_states:
             raise ValueError(f"表 {table_name} 含非法 bar_state 枚举值：{bad_states}")
+    # R3-P2-05：写前强校验核心状态枚举（允许 NULL；非 NULL 必须在权威集合内）
+    for enum_col, valid_set in (
+        ("streak_status", VALID_STREAK_STATUSES),
+        ("safety_eval_status", VALID_SAFETY_EVAL_STATUSES),
+        ("score_tier", VALID_SCORE_TIERS),
+    ):
+        if enum_col in schema_names:
+            bad_vals = (
+                result.select(pl.col(enum_col).cast(pl.String))
+                .filter(
+                    pl.col(enum_col).is_not_null()
+                    & ~pl.col(enum_col).is_in(list(valid_set))
+                )
+                .to_series()
+                .unique()
+                .to_list()
+            )
+            if bad_vals:
+                raise ValueError(
+                    f"表 {table_name} 含非法 {enum_col} 枚举值：{bad_vals}"
+                )
     if check_unique_keys:
         u_keys = TABLE_UNIQUE_KEYS.get(table_name)
         if u_keys and all(k in result.columns for k in u_keys):

@@ -122,6 +122,11 @@ export const useTerminalStore = defineStore("terminal", () => {
     tradeDate.value = dateStr;
     // 切换研究日时自动对齐 as_of_date，确保默认严格防未来泄露
     asOfDate.value = dateStr;
+    // R3-P1-28：切日先置加载态并清空旧日波段健康矩阵，防报错时跨日串台
+    dayStatus.value = "LOADING";
+    missingWaves.value = [];
+    waves.value = [];
+    sources.value = [];
 
     statusController = new AbortController();
     try {
@@ -140,7 +145,7 @@ export const useTerminalStore = defineStore("terminal", () => {
         schemaContractVersion.value = st.schema_contract_version;
       }
       if (st?.snapshot_seq) {
-        snapshotSeq.value = Number(st.snapshot_seq);
+        reconcileSnapshotSeq(st.snapshot_seq);
       }
       if (diag) {
         missingSourceCount.value = Number(diag.missing_source_count || 0);
@@ -148,6 +153,9 @@ export const useTerminalStore = defineStore("terminal", () => {
     } catch (err) {
       if (err?.name === "AbortError") return;
       dayStatus.value = "ERROR";
+      missingWaves.value = [];
+      waves.value = [];
+      sources.value = [];
     }
   }
 

@@ -68,6 +68,25 @@ async function loadWatchlist() {
   }
 }
 
+function resetModalForm() {
+  form.ts_code = "";
+  form.group_name = selectedGroup.value || "默认自选";
+  form.sort_order = 0;
+  form.user_note = "";
+}
+
+function openCreateModal() {
+  resetModalForm();
+  modalOpen.value = true;
+}
+
+function onGroupChange() {
+  // R3-P2-16：切换分组时重置表单默认值并清空旧列表防止分组失步
+  items.value = [];
+  resetModalForm();
+  loadWatchlist();
+}
+
 async function handleUpsert() {
   if (!form.ts_code.trim()) {
     message.warning("请输入股票代码，如 000001.SZ");
@@ -83,8 +102,7 @@ async function handleUpsert() {
     });
     message.success("已保存至自选股分组（与观察池物理隔离）");
     modalOpen.value = false;
-    form.ts_code = "";
-    form.user_note = "";
+    resetModalForm();
     await loadWatchlist();
   } catch (err) {
     message.error(err?.message || "保存自选失败");
@@ -190,10 +208,10 @@ onBeforeUnmount(() => abortCtrl?.abort());
           :options="groupOptions"
           size="small"
           style="width: 150px"
-          @update:value="loadWatchlist"
+          @update:value="onGroupChange"
         />
         <NButton size="small" @click="loadWatchlist">刷新</NButton>
-        <NButton size="small" type="primary" @click="modalOpen = true">+ 添加自选</NButton>
+        <NButton size="small" type="primary" @click="openCreateModal">+ 添加自选</NButton>
       </NSpace>
     </div>
 

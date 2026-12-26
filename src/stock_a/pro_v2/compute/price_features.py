@@ -25,6 +25,7 @@ from stock_a.pro_v2.compute._numba_price_core import (
     compute_dual_pipeline_batch_nb,
     compute_dual_pipeline_sparse_nb,
 )
+from stock_a.pro_v2.lake.schemas import sanitize_df
 
 try:
     from numba import njit
@@ -181,8 +182,6 @@ def _trim_and_cumsum_combined_nb(
 
     return eff_starts, active_mask, mc_out
 
-
-from stock_a.pro_v2.lake.schemas import sanitize_df
 
 # 增量续接默认历史预热 ACTUAL 根数（覆盖 MA250 + 前 20 窗余量）
 DEFAULT_INCREMENTAL_WARMUP_SESSIONS = 260

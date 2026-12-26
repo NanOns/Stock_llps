@@ -1239,6 +1239,7 @@ def backfill_m4_pit_lights_and_factors(
         )
         is_first_day = True
 
+        carry_force_sue_recompute = False
         # 跨年衔接前态（Stage D 传入 fin_carry_state 时，免除每年元旦无意义全市场重算 5,500 股）
         if (
             fin_carry_state is not None
@@ -1257,6 +1258,11 @@ def backfill_m4_pit_lights_and_factors(
             carry_cf: dict[str, int] = fin_carry_state.get("cf_code_by_sym", {})
             carry_in: set[str] = fin_carry_state.get("prev_in_syms", set())
             carry_ru: set[str] = fin_carry_state.get("prev_ru_syms", set())
+            # R3-P1-04：检测跨年元旦假期已退市/离池的股票（不在本年 sym_to_sid 中），首日强制重算 SUE 缩尾
+            if any(s not in sym_to_sid for s in carry_ru) or any(
+                s not in sym_to_sid for s in carry_in
+            ):
+                carry_force_sue_recompute = True
             for sym_c in carry_in:
                 sid_c = sym_to_sid.get(sym_c)
                 if sid_c is None:
@@ -1324,6 +1330,8 @@ def backfill_m4_pit_lights_and_factors(
             research_changed = (not is_first_day) and (
                 not np.array_equal(cur_ru_mask, prev_ru_mask)
             )
+            if d_i == 0 and carry_force_sue_recompute:
+                research_changed = True
 
             # 3) 仅对脏股直接基于预索引增量计算单股权威 F-Score / SUE / Sloan 与现金流异常灯
             if dirty_sids_set:

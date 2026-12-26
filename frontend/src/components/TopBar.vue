@@ -36,6 +36,11 @@ const isStatusGreen = computed(() => {
   );
 });
 
+const isStatusError = computed(() =>
+  ["ERROR", "FAILED", "CANCELLED"].includes(store.dayStatus) ||
+  store.runningJobStatus === "FAILED",
+);
+
 const statusLabel = computed(() => {
   if (!store.initialized) return "待初始化";
   if (store.runningJobStatus === "VERIFYING_GATE") {
@@ -215,7 +220,7 @@ onBeforeUnmount(() => {
               />
             </div>
           </template>
-          <span>全局剔除 ST 开关：作用于涨停复盘双 ST 覆盖与共性期望重算口径（不影响研究池总体保留 ST）</span>
+          <span>作用域提示：全局「剔 ST」开关仅作用于涨停复盘与选股台过滤（不影响研究池总体保留 ST）</span>
         </NTooltip>
 
         <div class="date-capsule">
@@ -286,12 +291,12 @@ onBeforeUnmount(() => {
         <span
           id="date-status-badge"
           class="chip"
-          :class="isStatusGreen ? 'chip-ok' : 'chip-warn'"
+          :class="isStatusGreen ? 'chip-ok' : isStatusError ? 'chip-down' : 'chip-warn'"
           :title="`独立新库：${store.database} | 契约：${store.schemaContractVersion || '未知'} | 快照 seq=${store.snapshotSeq} | 日态=${store.dayStatus}${store.runningJobStatus ? ` | 任务=${store.runningJobStatus}` : ''}`"
         >
           <span
             class="pulse-dot"
-            :class="isStatusGreen ? 'ok' : 'warn'"
+            :class="isStatusGreen ? 'ok' : isStatusError ? 'err' : 'warn'"
           ></span>
           {{ statusLabel }}
         </span>

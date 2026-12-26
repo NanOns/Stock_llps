@@ -311,6 +311,7 @@ class BackfillRunner:
         conn: psycopg.Connection[Any] | None = None,
         cancel_event: threading.Event | None = None,
         merge_every_chunks: int = 6,
+        has_chunk_error_fn: Callable[[date, date], bool] | None = None,
     ) -> DomainRunStats:
         """无长锁按日期分片拉取并经 _inbox 两级刷盘归并至 raw/（消除 18,656 次年分区写放大，P0-26/P1-38）。
 
@@ -457,6 +458,43 @@ class BackfillRunner:
 
                 if chunk_df is None:
                     chunk_df = pl.DataFrame()
+                # R3-P1-13：若分片内存在单日失败，先落好日数据但绝不将残缺月分片标记 MERGED（强标 FAILED 防重启续传跳过）
+                if has_chunk_error_fn is not None and has_chunk_error_fn(
+                    c_start, c_end
+                ):
+                    if pending_inbox:
+                        self._flush_pending_inbox(
+                            pg_conn,
+                            domain=domain,
+                            batch_window_id=batch_window_id,
+                            pending_shards=pending_inbox,
+                            replace_scope=replace_scope,
+                            api_name=api_name,
+                        )
+                        stats.merge_count += 1
+                        pending_inbox.clear()
+                    if not chunk_df.is_empty():
+                        with publish_lock_guard(pg_conn):
+                            self.snapshot_manager.merge_df_into_raw(
+                                pg_conn,
+                                domain,
+                                chunk_df,
+                                api_name=api_name,
+                                replace_scope=replace_scope,
+                            )
+                            pg_conn.commit()
+                        stats.rows += chunk_df.height
+                    upsert_backfill_checkpoint(
+                        pg_conn,
+                        domain=domain,
+                        batch_window_id=batch_window_id,
+                        shard_key=shard_key,
+                        status="FAILED",
+                        row_count=chunk_df.height,
+                        error_message=f"分片内存在单日失败（域 {domain}: {c_start}..{c_end}），禁止标记 MERGED，等待续跑补齐",
+                    )
+                    pg_conn.commit()
+                    continue
                 inbox_abs, inbox_rel = self._inbox_path(
                     domain, batch_window_id, shard_key
                 )
@@ -1080,6 +1118,16 @@ class BackfillRunner:
                 self.snapshot_manager.merge_df_into_raw(conn, "trade_cal", trade_cal_df)
             _record("trade_cal", trade_cal_df, int((time.monotonic() - t0) * 1000))
 
+            # R3-P0-12：补齐合同 #32 hk_tradecal 官方港股交易日历采集落盘
+            if hasattr(self.market_fetcher, "fetch_hk_trade_cal"):
+                t0 = time.monotonic()
+                hk_cal_df = self.market_fetcher.fetch_hk_trade_cal(start_date, end_date)
+                with publish_lock_guard(conn):
+                    self.snapshot_manager.merge_df_into_raw(
+                        conn, "hk_trade_cal", hk_cal_df, api_name="hk_tradecal"
+                    )
+                _record("hk_tradecal", hk_cal_df, int((time.monotonic() - t0) * 1000))
+
             t0 = time.monotonic()
             stock_basic_df = self.market_fetcher.fetch_stock_basic()
             with publish_lock_guard(conn):
@@ -1215,9 +1263,11 @@ class BackfillRunner:
                 self.snapshot_manager.merge_df_into_raw(conn, "margin", margin_df)
             _record("margin", margin_df, int((time.monotonic() - t0) * 1000))
 
-            # 取最近 N 个开放交易日拉取全市场龙虎榜、龙虎机构与大宗交易（同时覆盖按日整日替换协议）
+            # R3-P0-12：严格截断 trade_date <= end_date，禁止使用超前 40 天未来日历拉取榜单或污染 GN observed_date
             open_days = (
-                trade_cal_df.filter(pl.col("is_open") == 1)["trade_date"]
+                trade_cal_df.filter(
+                    (pl.col("is_open") == 1) & (pl.col("trade_date") <= end_date)
+                )["trade_date"]
                 .sort()
                 .to_list()
             )

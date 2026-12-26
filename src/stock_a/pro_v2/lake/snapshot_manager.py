@@ -134,7 +134,17 @@ def resolve_snapshot_contract_version(
                 f"快照契约版本分裂：PG={pg_version} 与 manifest.json={m_ver} 不一致（{snapshot_root}）"
             )
         return m_ver
-    return str(pg_version) if pg_version else LEGACY_SCHEMA_CONTRACT_VERSION
+    # R3-P1-07：缺失 manifest.json 时严禁轻信 pg_version 冒充 v3.0，一律保守降级为 v2.7
+    if pg_version and str(pg_version) != LEGACY_SCHEMA_CONTRACT_VERSION:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "快照目录缺失 manifest.json（PG 标记为 %s），保守降级按 %s 识别：%s",
+            pg_version,
+            LEGACY_SCHEMA_CONTRACT_VERSION,
+            snapshot_root,
+        )
+    return LEGACY_SCHEMA_CONTRACT_VERSION
 
 
 def _list_parent_table_files(parent_root: Path, table_name: str) -> list[Path]:
@@ -372,7 +382,7 @@ class SnapshotManager:
                         continue
                     if replace_scope == "symbol_day":
                         merged = self._replace_symbol_days_with_existing(
-                            target, clean_part
+                            target, clean_part, extra_clear_days=y_clears
                         )
                     else:
                         merged = self._replace_days_with_existing(
@@ -389,7 +399,9 @@ class SnapshotManager:
                             atomic_write_parquet(kept, target)
                             written.append(target)
                         continue
-                    merged = self._merge_with_existing(target, clean_part, dedup_keys)
+                    merged = self._merge_with_existing(
+                        target, clean_part, dedup_keys, extra_clear_days=y_clears
+                    )
                 if not merged.is_empty() and "trade_date" in merged.columns:
                     raw_sort = (
                         ["trade_date", "ts_code"]
@@ -516,10 +528,22 @@ class SnapshotManager:
 
     @staticmethod
     def _merge_with_existing(
-        target: Path, incoming: pl.DataFrame, dedup_keys: list[str]
+        target: Path,
+        incoming: pl.DataFrame,
+        dedup_keys: list[str],
+        *,
+        extra_clear_days: Sequence[date] = (),
     ) -> pl.DataFrame:
         if target.is_file():
             old_df = pl.read_parquet(target)
+            if (
+                extra_clear_days
+                and "trade_date" in old_df.columns
+                and not old_df.is_empty()
+            ):
+                old_df = old_df.filter(
+                    ~pl.col("trade_date").is_in(list(extra_clear_days))
+                )
             combined = (
                 pl.concat([old_df, incoming], how="diagonal_relaxed")
                 if not old_df.is_empty()
@@ -559,14 +583,21 @@ class SnapshotManager:
 
     @staticmethod
     def _replace_symbol_days_with_existing(
-        target: Path, incoming: pl.DataFrame
+        target: Path,
+        incoming: pl.DataFrame,
+        *,
+        extra_clear_days: Sequence[date] = (),
     ) -> pl.DataFrame:
-        """按 (ts_code, trade_date) 精准替换单股当日记录，严防按股拉取清空同日全市场数据。"""
+        """按 (ts_code, trade_date) 精准替换单股当日记录，严防按股拉取清空同日全市场数据；同时支持显式 clear_dates。"""
         if not target.is_file():
             return incoming
         old_df = pl.read_parquet(target)
         if old_df.is_empty():
             return incoming
+        if extra_clear_days and "trade_date" in old_df.columns:
+            old_df = old_df.filter(~pl.col("trade_date").is_in(list(extra_clear_days)))
+            if old_df.is_empty():
+                return incoming
         key_df = incoming.select(["ts_code", "trade_date"]).unique()
         if key_df.is_empty():
             return old_df
@@ -1558,19 +1589,19 @@ class SnapshotManager:
         )
 
     def cleanup_orphan_dirs(self, conn: psycopg.Connection[Any]) -> dict[str, int]:
-        """启动/发布后在发布锁内安全清理遗留的 _staging/ 与 _trash/ 孤儿目录（域 2 P2-02：保护 VERIFYING_GATE 候选目录）。"""
+        """启动/发布后在发布锁内安全清理遗留的 _staging/ 与 _trash/ 孤儿目录（R3-P1-05：保护 RUNNING 与 VERIFYING_GATE 候选目录并防越界）。"""
         assert_lock_alive(conn)
-        has_verifying_gate = False
+        has_active_job = False
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT EXISTS (SELECT 1 FROM stock.job_runs WHERE status = 'VERIFYING_GATE')"
+                    "SELECT EXISTS (SELECT 1 FROM stock.job_runs WHERE status IN ('RUNNING', 'VERIFYING_GATE'))"
                 )
                 row = cur.fetchone()
-                has_verifying_gate = bool(row and row[0])
+                has_active_job = bool(row and row[0])
         except psycopg.Error:
-            # 无法确认是否正有门禁校验任务时，保守跳过 _staging 清理防误删
-            has_verifying_gate = True
+            # 无法确认是否正有活跃任务时，保守跳过 _staging 清理防误删
+            has_active_job = True
 
         removed_staging = 0
         removed_trash = 0
@@ -1578,12 +1609,19 @@ class SnapshotManager:
             (self.config.staging_root, "staging"),
             (self.config.trash_root, "trash"),
         ):
-            if counter_name == "staging" and has_verifying_gate:
+            if counter_name == "staging" and has_active_job:
                 continue
             if not root_dir.is_dir():
                 continue
+            root_res = root_dir.resolve()
             for entry in list(root_dir.iterdir()):
                 try:
+                    if entry.is_symlink() or (
+                        hasattr(entry, "is_junction") and entry.is_junction()
+                    ):
+                        continue
+                    if not entry.resolve().is_relative_to(root_res):
+                        continue
                     if entry.is_dir():
                         shutil.rmtree(entry)
                     else:
@@ -1597,21 +1635,21 @@ class SnapshotManager:
         return {
             "staging_removed": removed_staging,
             "trash_removed": removed_trash,
-            "staging_skipped_verifying_gate": int(has_verifying_gate),
+            "staging_skipped_verifying_gate": int(has_active_job),
         }
 
     def cleanup_orphan_stream_work_dirs(
         self,
         conn: psycopg.Connection[Any],
     ) -> int:
-        """在持有发布独占锁且无门禁校验任务时，回收崩溃/SIGKILL 遗留的 `_stream_init_*` 临时目录（域2 P1-3）。"""
+        """在持有发布独占锁且无活跃/门禁校验任务时，回收崩溃/SIGKILL 遗留的 `_stream_init_*` 临时目录。"""
         assert_lock_alive(conn)
         if not self.config.staging_root.is_dir():
             return 0
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT EXISTS (SELECT 1 FROM stock.job_runs WHERE status = 'VERIFYING_GATE')"
+                    "SELECT EXISTS (SELECT 1 FROM stock.job_runs WHERE status IN ('RUNNING', 'VERIFYING_GATE'))"
                 )
                 row = cur.fetchone()
                 if row and row[0]:
@@ -1624,6 +1662,7 @@ class SnapshotManager:
         for entry in list(self.config.staging_root.iterdir()):
             if (
                 entry.is_symlink()
+                or (hasattr(entry, "is_junction") and entry.is_junction())
                 or not entry.is_dir()
                 or not entry.name.startswith("_stream_init_")
             ):

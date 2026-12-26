@@ -27,12 +27,50 @@ from stock_a.pro_v2.lake.schemas import (
 
 NUM_HASH_BUCKETS = 16
 
-# P0-22：Tushare stk_holdertrade 默认仅返回 11 列（不含 begin_date/close_date），
-# 必须显式传 fields 才能拉回交易起止日期以支撑区间进展公告去重。
+# P0-22 & R3-P1-09：显式 fields 白名单常量（杜绝宽表冗余列拉取与上游加列漂移）
 STK_HOLDERTRADE_FIELDS: str = (
     "ts_code,ann_date,holder_name,holder_type,in_de,change_vol,"
     "change_ratio,after_share,after_ratio,avg_price,total_share,"
     "begin_date,close_date"
+)
+INCOME_FIELDS: str = (
+    "ts_code,ann_date,f_ann_date,end_date,report_type,update_flag,"
+    "basic_eps,diluted_eps,total_revenue,revenue,oper_cost,n_income,n_income_attr_p"
+)
+BALANCESHEET_FIELDS: str = (
+    "ts_code,ann_date,f_ann_date,end_date,report_type,update_flag,"
+    "total_assets,total_liab,total_hldr_eqy_exc_min_int,total_cur_assets,"
+    "total_cur_liab,total_share"
+)
+CASHFLOW_FIELDS: str = (
+    "ts_code,ann_date,f_ann_date,end_date,report_type,update_flag,"
+    "free_cashflow,n_cashflow_act,n_cashflow_inv_act,stot_out_inv_act,"
+    "n_cash_flows_fnc_act,n_incr_cash_cash_equ,c_cash_equ_end_period"
+)
+FORECAST_FIELDS: str = (
+    "ts_code,ann_date,end_date,first_ann_date,update_flag,type,"
+    "p_change_min,p_change_max,net_profit_min,net_profit_max,last_parent_net,"
+    "summary,change_reason"
+)
+EXPRESS_FIELDS: str = (
+    "ts_code,ann_date,end_date,update_flag,revenue,operate_profit,total_profit,"
+    "n_income,total_assets,total_hldr_eqy_exc_min_int,diluted_eps,diluted_roe,"
+    "yoy_net_profit,yoy_dedu_np,bps"
+)
+REPURCHASE_FIELDS: str = (
+    "ts_code,ann_date,end_date,proc,exp_date,vol,amount,high_limit,low_limit"
+)
+_FIN_STATEMENT_FIELDS_BY_API: dict[str, str] = {
+    "income": INCOME_FIELDS,
+    "balancesheet": BALANCESHEET_FIELDS,
+    "cashflow": CASHFLOW_FIELDS,
+}
+FINA_INDICATOR_FIELDS: str = ",".join(
+    sorted(
+        set(TUSHARE_31_UNIT_SPECS["fina_indicator"].dedup_keys)
+        | set(TUSHARE_31_UNIT_SPECS["fina_indicator"].scale_factors.keys())
+        | set(TUSHARE_31_UNIT_SPECS["fina_indicator"].force_float_cols)
+    )
 )
 
 FUNDAMENTAL_RAW_DOMAINS: dict[str, str] = {
@@ -124,6 +162,7 @@ class TushareFinChipFetcher:
             api_name,
             s_dt,
             e_dt,
+            fields=_FIN_STATEMENT_FIELDS_BY_API.get(api_name),
             extra_params={
                 "ts_code": normalize_ts_code(ts_code),
                 "report_type": report_type,
@@ -197,6 +236,7 @@ class TushareFinChipFetcher:
                 "fina_indicator",
                 w_start,
                 w_end,
+                fields=FINA_INDICATOR_FIELDS,
                 extra_params={"ts_code": code},
                 row_limit=limit,
             )
@@ -257,7 +297,9 @@ class TushareFinChipFetcher:
         """拉取业绩预告（百分数->小数，万元->元）。"""
         if ann_date is not None:
             df = self.client.query_paginated_safe(
-                "forecast", params={"ann_date": format_ts_date(ann_date)}
+                "forecast",
+                fields=FORECAST_FIELDS,
+                params={"ann_date": format_ts_date(ann_date)},
             )
         elif ts_code is not None:
             s_dt = start_date or self.config.regime_calendar.fundamentals_start
@@ -266,6 +308,7 @@ class TushareFinChipFetcher:
                 "forecast",
                 s_dt,
                 e_dt,
+                fields=FORECAST_FIELDS,
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         elif start_date is not None and end_date is not None:
@@ -280,7 +323,9 @@ class TushareFinChipFetcher:
             cur_d = start_date
             while cur_d <= end_date:
                 part = self.client.query_paginated_safe(
-                    "forecast", params={"ann_date": format_ts_date(cur_d)}
+                    "forecast",
+                    fields=FORECAST_FIELDS,
+                    params={"ann_date": format_ts_date(cur_d)},
                 )
                 if not part.is_empty():
                     parts.append(part)
@@ -310,7 +355,9 @@ class TushareFinChipFetcher:
         """拉取业绩快报（按 ann_date 或 ts_code；无 ts_code 区间扫描按自然日逐日拉取 ann_date；yoy_net_profit 原值保留元金额绝不 /100）。"""
         if ann_date is not None:
             df = self.client.query_paginated_safe(
-                "express", params={"ann_date": format_ts_date(ann_date)}
+                "express",
+                fields=EXPRESS_FIELDS,
+                params={"ann_date": format_ts_date(ann_date)},
             )
         elif ts_code is not None:
             s_dt = start_date or self.config.regime_calendar.fundamentals_start
@@ -319,6 +366,7 @@ class TushareFinChipFetcher:
                 "express",
                 s_dt,
                 e_dt,
+                fields=EXPRESS_FIELDS,
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         elif start_date is not None and end_date is not None:
@@ -333,7 +381,9 @@ class TushareFinChipFetcher:
             cur_d = start_date
             while cur_d <= end_date:
                 part = self.client.query_paginated_safe(
-                    "express", params={"ann_date": format_ts_date(cur_d)}
+                    "express",
+                    fields=EXPRESS_FIELDS,
+                    params={"ann_date": format_ts_date(cur_d)},
                 )
                 if not part.is_empty():
                     parts.append(part)
@@ -455,6 +505,7 @@ class TushareFinChipFetcher:
                 "repurchase",
                 s_dt,
                 e_dt,
+                fields=REPURCHASE_FIELDS,
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         else:
@@ -463,7 +514,7 @@ class TushareFinChipFetcher:
             while cursor <= e_dt:
                 chunk_end = min(e_dt, cursor + timedelta(days=90))
                 part = self.client.query_date_range_safe(
-                    "repurchase", cursor, chunk_end
+                    "repurchase", cursor, chunk_end, fields=REPURCHASE_FIELDS
                 )
                 if not part.is_empty():
                     frames.append(part)

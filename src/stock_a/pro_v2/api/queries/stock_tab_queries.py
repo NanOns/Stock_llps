@@ -837,7 +837,8 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     ORDER BY end_date DESC
                     LIMIT ?
                     """,
-                    [ts_code, eff_date, min(limit, 40)],
+                    # R3-P0-09：复算与展示分页解耦，固定读取至少 24 期供 F-Score/SUE/Sloan 权威复算，响应再按 limit 截断
+                    [ts_code, eff_date, max(min(limit, 40), 24)],
                 ).fetchall():
                     # 严禁将 daily_cross_section 的 as_of_factors 无条件回填到 periods[0] 行，
                     # 亦严禁在循环 periods 时用更早历史报告期的 row_f/row_sue/row_sloan 跨期回填 as_of_factors（闭合 8D 域1 P2-02）
@@ -1104,7 +1105,7 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     "f_score_detail": f_score_detail,
                     "sue_detail": sue_detail,
                     "sloan_detail": sloan_detail,
-                    "fundamentals_pit": periods,
+                    "fundamentals_pit": periods[:limit],
                     "fund_change": fund_change,
                     "forecast_express": fc_rows,
                     "dividends": div_rows,
@@ -1133,9 +1134,9 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     ORDER BY ann_date DESC, holder_num DESC NULLS LAST
                 ) = 1
                 ORDER BY end_date DESC
-                LIMIT 20
+                LIMIT ?
                 """,
-                [ts_code, eff_date],
+                [ts_code, eff_date, min(max(limit, 1), 40)],
             ).fetchall():
                 hn_rows.append(
                     {
@@ -1201,9 +1202,10 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     ORDER BY hold_amount DESC NULLS LAST, holder_name ASC
                 ) <= 10
                 ORDER BY end_date DESC, hold_amount DESC NULLS LAST, holder_name ASC
-                LIMIT 20
+                LIMIT ?
                 """,
-                [ts_code, eff_date],
+                # R3-P1-24：按入参 limit（每期最多 10 行）控制返回行数并保留完整期次
+                [ts_code, eff_date, min(max(limit, 10), 120)],
             ).fetchall():
                 top10_rows.append(
                     {
@@ -1236,10 +1238,10 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                        {b_expr} AS begin_date, {c_expr} AS close_date, {p_expr} AS avg_price
                 FROM {ht_src}
                 WHERE ts_code = ? AND ann_date <= ?
-                ORDER BY ann_date DESC
-                LIMIT 30
+                ORDER BY ann_date DESC, COALESCE(CAST(holder_name AS VARCHAR), '') ASC, COALESCE(CAST(in_de AS VARCHAR), '') ASC, change_vol DESC NULLS LAST
+                LIMIT ?
                 """,
-                [ts_code, eff_date],
+                [ts_code, eff_date, min(max(limit, 1), 100)],
             ).fetchall():
                 ht_rows.append(
                     {
@@ -1265,9 +1267,9 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 FROM {pl_src}
                 WHERE ts_code = ? AND end_date <= ?
                 ORDER BY end_date DESC
-                LIMIT 20
+                LIMIT ?
                 """,
-                [ts_code, eff_date],
+                [ts_code, eff_date, min(max(limit, 1), 60)],
             ).fetchall():
                 pl_rows.append(
                     {
@@ -1289,10 +1291,10 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 SELECT ann_date, end_date, proc, vol, amount, high_limit, low_limit
                 FROM {rp_src}
                 WHERE ts_code = ? AND ann_date <= ?
-                ORDER BY ann_date DESC
-                LIMIT 20
+                ORDER BY ann_date DESC, COALESCE(CAST(end_date AS VARCHAR), '') DESC, COALESCE(CAST(proc AS VARCHAR), '') ASC
+                LIMIT ?
                 """,
-                [ts_code, eff_date],
+                [ts_code, eff_date, min(max(limit, 1), 60)],
             ).fetchall():
                 rp_rows.append(
                     {
@@ -1315,9 +1317,9 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 FROM {bt_src}
                 WHERE ts_code = ? AND trade_date <= ?
                 ORDER BY trade_date DESC, row_seq ASC
-                LIMIT 30
+                LIMIT ?
                 """,
-                [ts_code, eff_date],
+                [ts_code, eff_date, min(max(limit, 1), 100)],
             ).fetchall():
                 bt_rows.append(
                     {

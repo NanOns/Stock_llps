@@ -376,6 +376,10 @@ code,
   background: var(--warn);
   box-shadow: 0 0 10px var(--warn);
 }
+.pulse-dot.err {
+  background: var(--down);
+  box-shadow: 0 0 10px var(--down);
+}
 
 /* 现代柔和表格（无生硬网格线） */
 .m-table {

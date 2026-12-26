@@ -28,8 +28,18 @@ from stock_a.pro_v2.compute.thresholds import (
     OVERVIEW_MAX_INST_TOP,
     OVERVIEW_MAX_RADAR_SECTORS,
     OVERVIEW_MAX_RADAR_STOCKS,
+    OVERVIEW_SECTOR_FALLBACK_MIN_RS20,
+    OVERVIEW_SECTOR_MAINLINE_MIN_SCORE,
+    OVERVIEW_SECTOR_SURGE_MIN_LIFT,
+    OVERVIEW_SECTOR_SURGE_MIN_LU_COUNT,
+    SECTOR_TOP1_CONC_PENALTY_START,
 )
 from stock_a.pro_v2.lake.duckdb_reader import LakeUninitializedError
+from stock_a.pro_v2.lake.schemas import (
+    SAFETY_EVAL_ALL_VERIFIED,
+    SCORE_TIER_FULL_4D,
+    STREAK_STATUS_LOWER_BOUND,
+)
 from stock_a.pro_v2.scheduler.pg_state import connect_v2
 
 
@@ -111,7 +121,6 @@ def _query_watch_pool_alerts_for_date(
                     CASE wt.track_signal_status WHEN 'STOP_TRIGGERED' THEN 0 ELSE 1 END ASC,
                     wp.ts_code ASC,
                     wp.watch_id ASC
-                LIMIT 60
                 """,
                 (eff_date, eff_date, eff_date),
             )
@@ -281,7 +290,8 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                        {_sc("rs_momentum")},
                        {_sc("sector_price_strength")},
                        {_sc("sector_strength_score")},
-                       {_sc("moneyflow_net_ratio")}
+                       {_sc("moneyflow_net_ratio")},
+                       {_sc("top1_amount_concentration")}
                 FROM {sec_src}
                 WHERE trade_date = ? AND CAST(sector_level AS VARCHAR) = 'L2'
                 """,
@@ -299,6 +309,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 p_str = _clean_num(s[17])
                 f_str = _clean_num(s[18])
                 rs20 = _clean_num(s[6])
+                top1_conc = _clean_num(s[20])
 
                 reasons: list[str] = []
                 # 严格要求有效旧象限切换（排除首亮 UNKNOWN 误报，TDD §4.2）
@@ -307,11 +318,23 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     "IMPROVING",
                 ):
                     reasons.append(f"RRG_TURN:{q_prev}->{q_cur}")
-                if lift is not None and lift >= 2.0 and lu_cnt >= 2:
+                # R3-P1-18 & R3-P2-10：补齐 top1_amount_concentration <= 0.50 防独狼硬过滤，阈值收口至 thresholds.py
+                if (
+                    lift is not None
+                    and lift >= OVERVIEW_SECTOR_SURGE_MIN_LIFT
+                    and lu_cnt >= OVERVIEW_SECTOR_SURGE_MIN_LU_COUNT
+                    and top1_conc is not None
+                    and top1_conc <= SECTOR_TOP1_CONC_PENALTY_START
+                ):
                     reasons.append("COMMONALITY_SURGE")
                 main_score = f_str if f_str is not None else p_str
-                if (main_score is not None and main_score >= 70.0) or (
-                    main_score is None and rs20 is not None and rs20 >= 80.0
+                if (
+                    main_score is not None
+                    and main_score >= OVERVIEW_SECTOR_MAINLINE_MIN_SCORE
+                ) or (
+                    main_score is None
+                    and rs20 is not None
+                    and rs20 >= OVERVIEW_SECTOR_FALLBACK_MIN_RS20
                 ):
                     reasons.append("MAINLINE_STRONG")
                 if not reasons:
@@ -446,37 +469,48 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 if "fundamental_applicable_group" in cs_cols
                 else "31"
             )
+            # R3-P0-08：首页风控三态严格收口——is_st IS FALSE、适用基本面灯全已核零命中、五维量价灯全已核零命中
             fund_zero_sql = (
-                f"((COALESCE(CAST(cs.risk_flags AS INTEGER), 0) "
-                f"& COALESCE(CAST(cs.risk_valid_mask AS INTEGER), 0) & ({app_mask_sql})) = 0)"
+                f"(((COALESCE(CAST(cs.risk_valid_mask AS INTEGER), 0) & ({app_mask_sql})) = ({app_mask_sql})) "
+                f"AND ((COALESCE(CAST(cs.risk_flags AS INTEGER), 0) "
+                f"& COALESCE(CAST(cs.risk_valid_mask AS INTEGER), 0) & ({app_mask_sql})) = 0))"
             )
-            not_st_sql = "(cs.is_st IS NULL OR cs.is_st = FALSE)"
-            # 严禁将 5 维量价灯全未知(tech_risk_valid_mask == 0)当成“无风险”假放行
+            not_st_sql = "(cs.is_st = FALSE)"
             tech_zero_sql = (
-                "((COALESCE(CAST(cs.tech_risk_valid_mask AS INTEGER), 0) & 31) > 0 "
+                "(((COALESCE(CAST(cs.tech_risk_valid_mask AS INTEGER), 0) & 31) = 31) "
                 "AND ((COALESCE(CAST(cs.tech_risk_flags AS INTEGER), 0) "
                 "& COALESCE(CAST(cs.tech_risk_valid_mask AS INTEGER), 0) & 31) = 0))"
                 if "tech_risk_flags" in cs_cols and "tech_risk_valid_mask" in cs_cols
+                else "FALSE"
+            )
+            verified_sql = (
+                f"(CAST(cs.safety_eval_status AS VARCHAR) = '{SAFETY_EVAL_ALL_VERIFIED}' "
+                f"AND COALESCE(CAST(cs.unknown_risk_count AS INTEGER), 99) = 0)"
+                if ("safety_eval_status" in cs_cols and "unknown_risk_count" in cs_cols)
                 else "FALSE"
             )
 
             cond_parts: list[str] = []
             if use_full:
                 cond_parts.append(
-                    f"(CAST(cs.score_tier AS VARCHAR) = 'FULL_4D' "
-                    f"AND COALESCE(CAST(cs.unknown_risk_count AS INTEGER), 99) = 0 "
-                    f"AND {fund_zero_sql} AND cs.composite_rank IS NOT NULL)"
+                    f"(CAST(cs.score_tier AS VARCHAR) = '{SCORE_TIER_FULL_4D}' "
+                    f"AND {verified_sql} AND {tech_zero_sql} "
+                    f"AND {fund_zero_sql} AND {not_st_sql} AND cs.composite_rank IS NOT NULL)"
                 )
             elif has_v3:
-                # W1/W2 基础榜同样必须通过已核量价无雷(非全未知)、已核基本面无雷与非 ST 校验
                 cond_parts.append(
                     f"(cs.score_price_base IS NOT NULL AND {tech_zero_sql} "
                     f"AND {fund_zero_sql} AND {not_st_sql})"
                 )
             if "dist_to_high20" in cs_cols and "amount_ratio20" in cs_cols:
+                breakout_guard = (
+                    f"{verified_sql} AND {tech_zero_sql} AND {fund_zero_sql} AND {not_st_sql}"
+                    if use_full
+                    else f"{tech_zero_sql} AND {fund_zero_sql} AND {not_st_sql}"
+                )
                 cond_parts.append(
                     f"(cs.ma_bull = TRUE AND cs.dist_to_high20 >= {OVERVIEW_BREAKOUT_20D_MIN_DIST_HIGH20} "
-                    f"AND cs.amount_ratio20 >= {OVERVIEW_BREAKOUT_20D_MIN_AMR20} AND {fund_zero_sql} AND {not_st_sql})"
+                    f"AND cs.amount_ratio20 >= {OVERVIEW_BREAKOUT_20D_MIN_AMR20} AND {breakout_guard})"
                 )
             elif not cond_parts:
                 cond_parts.append(
@@ -541,9 +575,15 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 tv = int(r[20] or 0)
                 app_m = 0x0F if _opt_str(r[21]) == "FINANCIAL" else 0x1F
                 is_st_val = _opt_bool(r[22])
-                fund_clear = ((rf & rv & app_m) == 0) and (is_st_val is not True)
-                tech_clear = ((tv & 0x1F) > 0) and ((tf & tv & 0x1F) == 0)
+                eval_st_val = _opt_str(r[13])
                 fund_risk_evaluated = (rv & app_m) == app_m
+                fund_clear = (
+                    fund_risk_evaluated
+                    and ((rf & rv & app_m) == 0)
+                    and (is_st_val is False)
+                )
+                tech_clear = ((tv & 0x1F) == 0x1F) and ((tf & tv & 0x1F) == 0)
+                full_verified = eval_st_val == SAFETY_EVAL_ALL_VERIFIED and unk_cnt == 0
 
                 reasons: list[str] = []
                 w_prio = 2
@@ -558,8 +598,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
                 if (
                     use_full
-                    and tier == "FULL_4D"
-                    and unk_cnt == 0
+                    and tier == SCORE_TIER_FULL_4D
+                    and full_verified
+                    and tech_clear
                     and fund_clear
                     and comp_rank is not None
                 ):
@@ -579,7 +620,9 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     and dist_h20 >= OVERVIEW_BREAKOUT_20D_MIN_DIST_HIGH20
                     and amr20 is not None
                     and amr20 >= OVERVIEW_BREAKOUT_20D_MIN_AMR20
+                    and tech_clear
                     and fund_clear
+                    and ((not use_full) or full_verified)
                 ):
                     reasons.append("BREAKOUT_20D")
 
@@ -717,7 +760,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 max_sd = int(top_st_rows[0][2])
                 limit_up_summary["max_streak_days"] = max_sd
                 limit_up_summary["max_streak_is_lower_bound"] = any(
-                    int(x[2]) == max_sd and str(x[3] or "") == "LOWER_BOUND_ONLY"
+                    int(x[2]) == max_sd and str(x[3] or "") == STREAK_STATUS_LOWER_BOUND
                     for x in top_st_rows
                 )
                 limit_up_summary["top_streak_stocks"] = [
@@ -1706,10 +1749,12 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     }
                 )
 
-        # PIT 成分股下钻（严禁裸显 HFQ 价，展示真实 raw_close 与严格 is_st 三态）
+        # R3-P0-11：申万 PIT 成分股下钻改为以 dims/sw_industry_members 左闭右开主表 LEFT JOIN daily_cross_section，
+        # 完整保留冲突股与缺行股并标注 member_status，严格守恒 member_count
         members: list[dict[str, Any]] = []
         if sector_code and cs_src is not None and sb_src is not None:
             sw_col = {"L1": "sw_l1_code", "L2": "sw_l2_code", "L3": "sw_l3_code"}[level]
+            code_col_mem = {"L1": "l1_code", "L2": "l2_code", "L3": "l3_code"}[level]
             cs_cols = {
                 str(c[0])
                 for c in leased.cursor.execute(
@@ -1721,50 +1766,156 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 return f"cs.{col}" if col in cs_cols else f"NULL::{cast_t} AS {col}"
 
             nc_sql_mem, nc_p = _build_pit_namechange_cte(leased, eff_date)
-            nc_cte = f"WITH {nc_sql_mem}"
-            mem_rows = leased.cursor.execute(
-                f"""
-                {nc_cte}
-                SELECT cs.ts_code, COALESCE(nc.eff_name, sb.name, cs.ts_code) AS name,
-                       cs.bar_state, cs.is_research_universe, cs.is_st,
-                       cs.raw_close, cs.pct_chg, cs.raw_amount, cs.rps20,
-                       cs.moneyflow_net_ratio,
-                       {_mc("score_price_base")},
-                       {_mc("composite_score")},
-                       {_mc("score_tier", "VARCHAR")},
-                       {_mc("unknown_risk_count", "INTEGER")}
-                FROM {cs_src} cs
-                LEFT JOIN {sb_src} sb ON sb.ts_code = cs.ts_code
-                LEFT JOIN nc ON nc.ts_code = cs.ts_code
-                WHERE cs.trade_date = ? AND CAST(cs.{sw_col} AS VARCHAR) = ?
-                ORDER BY
-                    {_mc("composite_score").split(" AS ")[0]} DESC NULLS LAST,
-                    {_mc("score_price_base").split(" AS ")[0]} DESC NULLS LAST,
-                    cs.rps20 DESC NULLS LAST,
-                    cs.ts_code ASC
-                """,
-                [*nc_p, eff_date, sector_code],
-            ).fetchall()
-            members = [
-                {
-                    "ts_code": str(m[0]),
-                    "code": _pure_code(str(m[0])),
-                    "name": str(m[1] or m[0]),
-                    "bar_state": str(m[2] or "UNKNOWN"),
-                    "is_research_universe": _opt_bool(m[3]),
-                    "is_st": _opt_bool(m[4]),
-                    "raw_close": _clean_num(m[5]),
-                    "pct_chg": _clean_num(m[6]),
-                    "raw_amount": _clean_num(m[7]),
-                    "rps20": _clean_num(m[8]),
-                    "moneyflow_net_ratio": _clean_num(m[9]),
-                    "score_price_base": _clean_num(m[10]),
-                    "composite_score": _clean_num(m[11]),
-                    "score_tier": _opt_str(m[12]),
-                    "unknown_risk_count": _opt_int(m[13]),
-                }
-                for m in mem_rows
-            ]
+            if leased.has_table("dims/sw_industry_members"):
+                mem_src = leased.read_parquet_sql("dims/sw_industry_members")
+                mem_rows = leased.cursor.execute(
+                    f"""
+                    WITH {nc_sql_mem},
+                    active_mem AS (
+                        SELECT DISTINCT
+                               CAST(ts_code AS VARCHAR) AS ts_code,
+                               CAST({code_col_mem} AS VARCHAR) AS sec_code
+                        FROM {mem_src}
+                        WHERE in_date <= ?
+                          AND (out_date IS NULL OR ? < out_date)
+                          AND {code_col_mem} IS NOT NULL
+                          AND CAST(ts_code AS VARCHAR) NOT LIKE '%.BJ'
+                    ),
+                    conflict_syms AS (
+                        SELECT ts_code
+                        FROM active_mem
+                        GROUP BY ts_code
+                        HAVING COUNT(DISTINCT sec_code) >= 2
+                    ),
+                    target_mem AS (
+                        SELECT DISTINCT am.ts_code, (cf.ts_code IS NOT NULL) AS is_conflict
+                        FROM active_mem am
+                        LEFT JOIN conflict_syms cf ON cf.ts_code = am.ts_code
+                        WHERE am.sec_code = ?
+                    ),
+                    cs_day AS (
+                        SELECT *
+                        FROM {cs_src}
+                        WHERE trade_date = ?
+                    )
+                    SELECT tm.ts_code, COALESCE(nc.eff_name, sb.name, tm.ts_code) AS name,
+                           cs.bar_state, cs.is_research_universe, cs.is_st,
+                           cs.raw_close, cs.pct_chg, cs.raw_amount, cs.rps20,
+                           cs.moneyflow_net_ratio,
+                           {_mc("score_price_base")},
+                           {_mc("composite_score")},
+                           {_mc("score_tier", "VARCHAR")},
+                           {_mc("unknown_risk_count", "INTEGER")},
+                           CASE
+                               WHEN tm.is_conflict THEN 'SW_CONFLICT'
+                               WHEN cs.ts_code IS NULL OR CAST(cs.bar_state AS VARCHAR) IN ('DATA_MISSING', 'UNKNOWN') OR cs.bar_state IS NULL THEN 'DATA_MISSING'
+                               WHEN CAST(cs.bar_state AS VARCHAR) = 'SUSPENDED' THEN 'SUSPENDED'
+                               ELSE 'NORMAL'
+                           END AS member_status,
+                           sb.list_date, sb.delist_date,
+                           COALESCE(cs.is_delisting_period, FALSE) AS is_delisting_period
+                    FROM target_mem tm
+                    LEFT JOIN cs_day cs ON CAST(cs.ts_code AS VARCHAR) = tm.ts_code
+                    LEFT JOIN {sb_src} sb ON CAST(sb.ts_code AS VARCHAR) = tm.ts_code
+                    LEFT JOIN nc ON nc.ts_code = tm.ts_code
+                    WHERE (sb.list_date IS NULL OR sb.list_date <= ?)
+                      AND (sb.delist_date IS NULL OR sb.delist_date >= ?)
+                      AND (cs.ts_code IS NULL OR (
+                          CAST(cs.bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
+                          AND COALESCE(cs.is_bj, FALSE) = FALSE
+                          AND COALESCE(cs.is_delisting_period, FALSE) = FALSE
+                      ))
+                    ORDER BY
+                        {_mc("composite_score").split(" AS ")[0]} DESC NULLS LAST,
+                        {_mc("score_price_base").split(" AS ")[0]} DESC NULLS LAST,
+                        cs.rps20 DESC NULLS LAST,
+                        tm.ts_code ASC
+                    """,
+                    [
+                        *nc_p,
+                        eff_date,
+                        eff_date,
+                        sector_code,
+                        eff_date,
+                        eff_date,
+                        eff_date,
+                    ],
+                ).fetchall()
+                members = [
+                    {
+                        "ts_code": str(m[0]),
+                        "code": _pure_code(str(m[0])),
+                        "name": str(m[1] or m[0]),
+                        "bar_state": str(m[2] or "DATA_MISSING"),
+                        "is_research_universe": _opt_bool(m[3]),
+                        "is_st": _opt_bool(m[4]),
+                        "raw_close": _clean_num(m[5]),
+                        "pct_chg": _clean_num(m[6]),
+                        "raw_amount": _clean_num(m[7]),
+                        "rps20": _clean_num(m[8]),
+                        "moneyflow_net_ratio": _clean_num(m[9]),
+                        "score_price_base": _clean_num(m[10]),
+                        "composite_score": _clean_num(m[11]),
+                        "score_tier": _opt_str(m[12]),
+                        "unknown_risk_count": _opt_int(m[13]),
+                        "member_status": str(m[14]),
+                    }
+                    for m in mem_rows
+                ]
+            else:
+                nc_cte = f"WITH {nc_sql_mem}"
+                mem_rows = leased.cursor.execute(
+                    f"""
+                    {nc_cte}
+                    SELECT cs.ts_code, COALESCE(nc.eff_name, sb.name, cs.ts_code) AS name,
+                           cs.bar_state, cs.is_research_universe, cs.is_st,
+                           cs.raw_close, cs.pct_chg, cs.raw_amount, cs.rps20,
+                           cs.moneyflow_net_ratio,
+                           {_mc("score_price_base")},
+                           {_mc("composite_score")},
+                           {_mc("score_tier", "VARCHAR")},
+                           {_mc("unknown_risk_count", "INTEGER")}
+                    FROM {cs_src} cs
+                    LEFT JOIN {sb_src} sb ON sb.ts_code = cs.ts_code
+                    LEFT JOIN nc ON nc.ts_code = cs.ts_code
+                    WHERE cs.trade_date = ? AND CAST(cs.{sw_col} AS VARCHAR) = ?
+                    ORDER BY
+                        {_mc("composite_score").split(" AS ")[0]} DESC NULLS LAST,
+                        {_mc("score_price_base").split(" AS ")[0]} DESC NULLS LAST,
+                        cs.rps20 DESC NULLS LAST,
+                        cs.ts_code ASC
+                    """,
+                    [*nc_p, eff_date, sector_code],
+                ).fetchall()
+                members = [
+                    {
+                        "ts_code": str(m[0]),
+                        "code": _pure_code(str(m[0])),
+                        "name": str(m[1] or m[0]),
+                        "bar_state": str(m[2] or "UNKNOWN"),
+                        "is_research_universe": _opt_bool(m[3]),
+                        "is_st": _opt_bool(m[4]),
+                        "raw_close": _clean_num(m[5]),
+                        "pct_chg": _clean_num(m[6]),
+                        "raw_amount": _clean_num(m[7]),
+                        "rps20": _clean_num(m[8]),
+                        "moneyflow_net_ratio": _clean_num(m[9]),
+                        "score_price_base": _clean_num(m[10]),
+                        "composite_score": _clean_num(m[11]),
+                        "score_tier": _opt_str(m[12]),
+                        "unknown_risk_count": _opt_int(m[13]),
+                        "member_status": (
+                            "SUSPENDED"
+                            if str(m[2] or "") == "SUSPENDED"
+                            else (
+                                "DATA_MISSING"
+                                if str(m[2] or "") in ("DATA_MISSING", "UNKNOWN", "")
+                                else "NORMAL"
+                            )
+                        ),
+                    }
+                    for m in mem_rows
+                ]
 
         # 按个股反查所属申万 PIT 行业与 L2 RRG
         stock_sectors: dict[str, Any] | None = None

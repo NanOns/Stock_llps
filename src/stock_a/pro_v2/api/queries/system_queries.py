@@ -498,6 +498,8 @@ def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
     }
     if sync:
         res = ctx.orchestrator.run_minimal_init(**kwargs)
+        with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
+            active_after = get_active_snapshot(conn)
         return build_v2_envelope(
             {
                 "job_run_id": res.job_run_id,
@@ -511,7 +513,9 @@ def post_initialize_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             },
             snapshot_seq=res.snapshot_seq or 0,
             trade_date=res.processed_dates[-1] if res.processed_dates else end_d,
-            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+            schema_contract_version=(
+                active_after.schema_contract_version if active_after else None
+            ),
         )
     async_res = ctx.orchestrator.start_async(mode="INITIALIZE", kwargs=kwargs)
     with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
@@ -542,12 +546,36 @@ def get_jobs_runs(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
 
 
 def post_jobs_trigger(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
+    today_bj = today_shanghai()
     end_d = (
         _parse_date_param(
             body.get("target_end_date") or body.get("end_date"), "target_end_date"
         )
-        or today_shanghai()
+        or today_bj
     )
+    # R3-P0-07：入口强制校验 target_end_date <= 北京时间今日 + >120 日 G3 双门禁
+    if end_d > today_bj:
+        raise ValueError(
+            f"FUTURE_DATE_NOT_ALLOWED: target_end_date ({end_d.isoformat()}) "
+            f"超过当前北京时间日期 ({today_bj.isoformat()})，拒绝采集未来日期"
+        )
+    user_confirmed_g3 = _parse_bool_param(body.get("user_confirmed_g3"), False)
+    stage2_verified = _parse_bool_param(body.get("stage2_verified"), False)
+    with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn_chk:
+        active_chk = get_active_snapshot(conn_chk)
+        if (
+            active_chk is not None
+            and active_chk.latest_trade_date is not None
+            and end_d > active_chk.latest_trade_date
+            and (end_d - active_chk.latest_trade_date).days > 120
+        ):
+            from stock_a.pro_v2.client.pilot_drill import has_verified_stage2_in_pg
+
+            if (not user_confirmed_g3) or (not has_verified_stage2_in_pg(conn_chk)):
+                raise ValueError(
+                    f"G3_CONFIRMATION_REQUIRED: 补日跨度 {(end_d - active_chk.latest_trade_date).days} 自然日 (>120)，"
+                    "必须先通过 Stage 2 V3.0 门禁并在请求体显式传入 user_confirmed_g3=true"
+                )
     raw_codes = body.get("ts_codes")
     ts_codes = (
         [str(c).strip() for c in raw_codes if str(c).strip()]
@@ -560,6 +588,8 @@ def post_jobs_trigger(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         "target_end_date": end_d,
         "ts_codes": ts_codes,
         "include_extended_waves": include_extended_waves,
+        "user_confirmed_g3": user_confirmed_g3,
+        "stage2_verified": stage2_verified,
     }
     if (
         "include_stock_domains" in body
@@ -577,6 +607,8 @@ def post_jobs_trigger(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
         )
     if sync:
         res = ctx.orchestrator.run_daily_catchup(**kwargs)
+        with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
+            active_after = get_active_snapshot(conn)
         return build_v2_envelope(
             {
                 "job_run_id": res.job_run_id,
@@ -589,7 +621,9 @@ def post_jobs_trigger(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             },
             snapshot_seq=res.snapshot_seq or 0,
             trade_date=res.processed_dates[-1] if res.processed_dates else end_d,
-            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+            schema_contract_version=(
+                active_after.schema_contract_version if active_after else None
+            ),
         )
     async_res = ctx.orchestrator.start_async(mode="DAILY_CATCHUP", kwargs=kwargs)
     with connect_v2(config=ctx.config, dsn=ctx.dsn, read_only=True) as conn:
@@ -833,6 +867,7 @@ def get_diagnostics_lineage(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                            last_synced_snapshot_seq, entry_hfq_close
                     FROM stock.watch_pool
                     WHERE watch_status = 'ACTIVE'
+                      AND entry_date <= %s
                       AND (
                           last_synced_snapshot_seq IS NULL
                           OR last_synced_snapshot_seq < %s
@@ -841,7 +876,7 @@ def get_diagnostics_lineage(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     ORDER BY entry_date ASC, watch_id ASC
                     LIMIT 50
                     """,
-                    (leased.snapshot_seq,),
+                    (eff_date, leased.snapshot_seq),
                 )
                 for wid, sym, ed, wst, seq_v, ehfq in cur.fetchall():
                     reasons: list[str] = []

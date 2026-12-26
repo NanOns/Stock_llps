@@ -533,6 +533,11 @@ class TokenBucketRateLimiter:
                 result = fn()
                 self.record_success()
                 return result
+            except json.JSONDecodeError as error:
+                # R3-P1-08：requests/json.JSONDecodeError 是 ValueError 子类，网关返回 502 HTML 页须按瞬时网络错重试
+                raise TushareClientError(
+                    RateLimitState.TRANSIENT_ERROR, api_name, f"JSON 解码失败：{error}"
+                ) from error
             except (TusharePermissionError, *_NON_RETRYABLE_PROGRAMMING_ERRORS):
                 raise
             except TushareDailyQuotaError as error:

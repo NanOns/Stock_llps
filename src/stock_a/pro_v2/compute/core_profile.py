@@ -32,7 +32,7 @@ from stock_a.pro_v2.compute.rolling_percentiles import (
     compute_valuation_pct5y_df,
 )
 from stock_a.pro_v2.compute.thresholds import CORE_REL_MARKET_MAX_MISSING_RATIO
-from stock_a.pro_v2.lake.schemas import sanitize_df
+from stock_a.pro_v2.lake.schemas import ELIGIBILITY_QUALIFIED, sanitize_df
 
 # 正式研究 A 股代码正则（沪深主板/创业板含302xxx等30[0-9]/科创板 + 5/6 位退市整理码 T\d{5,6}，按后缀隔离防指数/B股混入）
 A_SHARE_CODE_REGEX = (
@@ -83,7 +83,7 @@ def _build_exclusion_reason_expr() -> pl.Expr:
         .then(pl.lit("INSUFFICIENT_HISTORY_WARMUP"))
         .when(pl.col("rps20").is_null())
         .then(pl.lit("RPS20_UNAVAILABLE"))
-        .otherwise(pl.lit("QUALIFIED_RESEARCH_UNIVERSE"))
+        .otherwise(pl.lit(ELIGIBILITY_QUALIFIED))
         .alias("exclusion_reason")
     )
 
@@ -182,13 +182,14 @@ def _attach_namechange_pit(
         df.join(nc_matched, on=["ts_code", "trade_date"], how="left")
         .with_columns(
             [
+                # R3-P1-02：namechange 未匹配到有效 PIT 区间时 fail-closed 保持 None（UNKNOWN），严禁静默降级为 False
                 pl.when(pl.col("_nc_matched").is_null())
-                .then(pl.lit(False))
+                .then(pl.lit(None, dtype=pl.Boolean))
                 .otherwise(pl.col("is_st"))
                 .alias("is_st"),
                 (
                     pl.when(pl.col("_nc_matched").is_null())
-                    .then(pl.lit(False))
+                    .then(pl.lit(None, dtype=pl.Boolean))
                     .otherwise(pl.col("is_delisting_period"))
                     if has_delist_effective
                     else pl.lit(None, dtype=pl.Boolean)

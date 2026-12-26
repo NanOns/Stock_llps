@@ -789,19 +789,51 @@ def fetch_w2_for_date(
                             }
                         )
                         continue
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W2",
-                    source_name=src_name,
-                    status="READY",
-                    expected_count=(
-                        len(eff_listed - eff_susp)
-                        if (src_name == "moneyflow" and eff_listed)
-                        else df.height
-                    ),
-                    actual_count=df.height,
+                # R3-P0-05：当目标日尚未到达法定北京时间发布截止窗时，保留半截数据供预览但绝不焊死 READY
+                past_cutoff_nonempty, cutoff_dt_nonempty = is_past_release_cutoff(
+                    src_name, trade_date, now_dt=now_dt
                 )
+                if not past_cutoff_nonempty:
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W2",
+                        source_name=src_name,
+                        status="WAIT_SOURCE_READY",
+                        expected_count=(
+                            len(eff_listed - eff_susp)
+                            if (src_name == "moneyflow" and eff_listed)
+                            else df.height
+                        ),
+                        actual_count=df.height,
+                        missing_summary=(
+                            f"{src_name} 尚未到达北京时间发布截止窗"
+                            f"（{cutoff_dt_nonempty.strftime('%Y-%m-%d %H:%M')}），暂留预览数据待截止后复拉补全"
+                        ),
+                        next_probe_at=cutoff_dt_nonempty.astimezone(timezone.utc),
+                    )
+                    missing.append(
+                        {
+                            "trade_date": trade_date.isoformat(),
+                            "wave_code": "W2",
+                            "source_name": src_name,
+                            "status": "WAIT_SOURCE_READY",
+                        }
+                    )
+                else:
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W2",
+                        source_name=src_name,
+                        status="READY",
+                        expected_count=(
+                            len(eff_listed - eff_susp)
+                            if (src_name == "moneyflow" and eff_listed)
+                            else df.height
+                        ),
+                        actual_count=df.height,
+                    )
             elif empty_is_legal:
                 past_cutoff, cutoff_dt = is_past_release_cutoff(
                     src_name, trade_date, now_dt=now_dt
@@ -1161,15 +1193,43 @@ def fetch_w4_for_date_range(
                         changed_symbols_by_source_out.setdefault(
                             src_name, set()
                         ).update(syms)
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W4",
-                    source_name=src_name,
-                    status="READY",
-                    expected_count=df.height,
-                    actual_count=df.height,
+                # R3-P0-05：W4 公告源在法定截止窗（21:00）前即便拉到周末/早间非空公告，也须标 WAIT_SOURCE_READY 防永久漏采晚间正式公告
+                past_cutoff_nonempty, cutoff_dt_nonempty = is_past_release_cutoff(
+                    src_name, ann_end_date, now_dt=now_dt
                 )
+                if not past_cutoff_nonempty:
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W4",
+                        source_name=src_name,
+                        status="WAIT_SOURCE_READY",
+                        expected_count=df.height,
+                        actual_count=df.height,
+                        missing_summary=(
+                            f"{src_name} 尚未到达北京时间发布截止窗"
+                            f"（{cutoff_dt_nonempty.strftime('%Y-%m-%d %H:%M')}），暂留预览公告待截止后复拉补全"
+                        ),
+                        next_probe_at=cutoff_dt_nonempty.astimezone(timezone.utc),
+                    )
+                    missing.append(
+                        {
+                            "trade_date": trade_date.isoformat(),
+                            "wave_code": "W4",
+                            "source_name": src_name,
+                            "status": "WAIT_SOURCE_READY",
+                        }
+                    )
+                else:
+                    upsert_wave_source_status(
+                        conn,
+                        trade_date=trade_date,
+                        wave_code="W4",
+                        source_name=src_name,
+                        status="READY",
+                        expected_count=df.height,
+                        actual_count=df.height,
+                    )
             else:
                 past_cutoff, cutoff_dt = is_past_release_cutoff(
                     src_name, ann_end_date, now_dt=now_dt

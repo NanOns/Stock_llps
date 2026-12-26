@@ -1547,6 +1547,9 @@ def run_staged_init_pipeline(
                         conn=conn,
                         cancel_event=orch._cancel_event,
                         merge_every_chunks=12,
+                        has_chunk_error_fn=lambda cs, ce, _d=domain: any(
+                            dk == _d and cs <= dd <= ce for dk, dd in per_day_errors
+                        ),
                     )
                 # 兼容仅实现按股接口的测试用精简 BackfillRunner 桩：仍按无长锁分片采集 + 短锁合入 raw/
                 st_fb = DomainRunStats(domain=domain, status="RUNNING")
@@ -2522,7 +2525,13 @@ def run_staged_init_pipeline(
 
             cov_start_d = compute_open_dates[0] if compute_open_dates else start_date
             cov_end_d = latest_td
-            is_stage2_gated = effective_job_kind == "STAGE2_SHORT_WINDOW"
+            # R3-P0-03：所有正式初始化任务（Stage 2/Stage 3/普通初始化/50股演练）统一强制经 _staging -> VERIFYING_GATE -> 6 项质量门禁
+            is_init_gated = effective_job_kind in {
+                "STAGE2_SHORT_WINDOW",
+                "STAGE3_FULL_HISTORY",
+                "INIT_FULL_LOAD",
+                "PILOT_50_DRILL",
+            }
 
             from stock_a.pro_v2.lake.schemas import CURRENT_SCHEMA_CONTRACT_VERSION
             from stock_a.pro_v2.scheduler.pg_state import mark_job_run_verifying_gate
@@ -2645,8 +2654,59 @@ def run_staged_init_pipeline(
 
             gate_res_out: dict[str, Any] | None = None
             try:
-                if is_stage2_gated and not missing_records:
-                    # ---------- R2-P0-10：Stage 2 原子门禁前移至 _staging 校验，全过才切 active_snapshot 与提交水印 ----------
+                if is_init_gated and missing_records:
+                    # R3-P0-03：正式初始化存在未补齐缺源时严禁直切 active_snapshot，保留 raw/ 待补并落 FAILED/WAIT_SOURCE_READY
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    final_status = (
+                        "FAILED"
+                        if effective_job_kind == "STAGE2_SHORT_WINDOW"
+                        else "WAIT_SOURCE_READY"
+                    )
+                    miss_brief = ", ".join(
+                        sorted(
+                            {
+                                f"{m.get('wave_code', '')}:{m.get('source_name', '')}"
+                                for m in missing_records
+                            }
+                        )[:8]
+                    )
+                    summary = (
+                        f"初始化({effective_job_kind})存在 {len(missing_records)} 项核心缺源（{miss_brief}），"
+                        f"已拦截直切 active_snapshot（请补源后重试）"
+                    )
+                    finish_job_run(
+                        conn,
+                        job_run_id=job_id,
+                        status=final_status,
+                        elapsed_ms=elapsed_ms,
+                        snapshot_seq_after=None,
+                        summary_text=summary,
+                        error_code="INIT_MISSING_REQUIRED_SOURCES",
+                        error_message=summary[:450],
+                        gate_verified=False,
+                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                        coverage_start_date=cov_start_d,
+                        coverage_end_date=cov_end_d,
+                    )
+                    conn.commit()
+                    return OrchestratorRunResult(
+                        job_run_id=job_id,
+                        job_kind=effective_job_kind,
+                        status=final_status,
+                        processed_dates=tuple(compute_open_dates),
+                        snapshot_seq=None,
+                        snapshot_dir=None,
+                        missing_sources=tuple(missing_records),
+                        elapsed_ms=elapsed_ms,
+                        summary=summary,
+                        quality_gate={
+                            "ok": False,
+                            "gate_failures": [summary],
+                            "physical_consistency": {"ok": False, "checked_rows": 0},
+                        },
+                    )
+                if is_init_gated and not missing_records:
+                    # ---------- R2-P0-10 & R3-P0-03：全量初始化原子门禁前移至 _staging 校验，全过才切 active_snapshot 与提交水印 ----------
                     staged_snap = orch.snapshot_manager.stage_snapshot(
                         conn,
                         table_payloads=payloads,
@@ -2662,7 +2722,7 @@ def run_staged_init_pipeline(
                             job_run_id=job_id,
                             snapshot_seq_after=None,
                             summary_text=(
-                                f"Stage 2 候选快照 {staged_snap.snapshot_name} 已暂存于 _staging，"
+                                f"初始化({effective_job_kind})候选快照 {staged_snap.snapshot_name} 已暂存于 _staging，"
                                 f"正在执行 V3.0 六项原子质量门禁校验（active_snapshot 未切换）"
                             ),
                             coverage_start_date=cov_start_d,
@@ -2680,7 +2740,9 @@ def run_staged_init_pipeline(
                             start_date=start_date,
                             end_date=compute_end,
                             include_extended_waves=include_extended_waves,
-                            require_downstream_nonempty=True,
+                            require_downstream_nonempty=(
+                                effective_job_kind != "PILOT_50_DRILL"
+                            ),
                             staging_snapshot_dir=staged_snap.staging_dir,
                             staging_snapshot_seq=staged_snap.next_seq,
                             expected_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
@@ -2694,7 +2756,7 @@ def run_staged_init_pipeline(
                             orch.snapshot_manager.abort_staged_snapshot(staged_snap)
                             final_status = "FAILED"
                             fail_msg = "; ".join(gate_res["gate_failures"])[:450]
-                            summary = f"Stage 2 六项质量门禁未通过（已拦截切入 active_snapshot 并清理 _staging）：{fail_msg}"
+                            summary = f"初始化({effective_job_kind})六项质量门禁未通过（已拦截切入 active_snapshot 并清理 _staging）：{fail_msg}"
                             finish_job_run(
                                 conn,
                                 job_run_id=job_id,
@@ -2726,7 +2788,7 @@ def run_staged_init_pipeline(
                         # 全部 6 项门禁通过：秒级短锁内单事务原子切入 active_snapshot + 写水印 + 写 SUCCESS(gate_verified=TRUE)
                         final_status = "SUCCESS"
                         summary = (
-                            f"Stage 2 全池短窗六项质量门禁全部通过：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
+                            f"初始化({effective_job_kind})六项质量门禁全部通过：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
                             f"{stock_basic_df.height} 只证券，快照 seq={staged_snap.next_seq} (v3.0)"
                         )
 

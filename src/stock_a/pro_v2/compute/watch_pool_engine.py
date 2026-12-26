@@ -470,34 +470,50 @@ def project_watch_record_as_of(
     )
 
     if latest_track is not None and not price_pending and display_hfq is None:
-        if last_actual is not None:
-            display_hfq = last_actual["hfq_close"]
-            display_cum_ret = last_actual["cum_return_hfq"]
-            display_excess = last_actual["excess_return_hs300"]
-            if display_max_gain is None:
-                display_max_gain = last_actual.get("max_gain_hfq")
-            if display_cur_dd is None:
-                display_cur_dd = last_actual.get("current_drawdown_hfq")
-            if display_max_dd is None:
-                display_max_dd = last_actual.get("max_drawdown_hfq")
-            price_carry_forward = True
-            price_basis_date = last_actual["trade_date"].isoformat()
-            bench_ref_date = price_basis_date
-            price_status_note = f"停牌沿用上日（{price_basis_date}）"
+        # R3-P1-03：严分 SUSPENDED（允许沿用上日）与 DATA_MISSING/未知（保持缺失，严禁伪装停牌）
+        latest_bs = str(latest_track.get("bar_state") or "").strip().upper()
+        if latest_bs == "SUSPENDED":
+            if last_actual is not None:
+                display_hfq = last_actual["hfq_close"]
+                display_cum_ret = last_actual["cum_return_hfq"]
+                display_excess = last_actual["excess_return_hs300"]
+                if display_max_gain is None:
+                    display_max_gain = last_actual.get("max_gain_hfq")
+                if display_cur_dd is None:
+                    display_cur_dd = last_actual.get("current_drawdown_hfq")
+                if display_max_dd is None:
+                    display_max_dd = last_actual.get("max_drawdown_hfq")
+                price_carry_forward = True
+                price_basis_date = last_actual["trade_date"].isoformat()
+                bench_ref_date = price_basis_date
+                price_status_note = f"停牌沿用上日（{price_basis_date}）"
+            else:
+                display_hfq = entry_hfq
+                display_cum_ret = 0.0
+                display_excess = 0.0
+                display_max_gain = 0.0
+                display_cur_dd = 0.0
+                display_max_dd = 0.0
+                price_carry_forward = True
+                price_basis_date = entry_date.isoformat()
+                bench_ref_date = entry_date.isoformat()
+                price_status_note = f"停牌沿用上日（{price_basis_date}）"
         else:
-            display_hfq = entry_hfq
-            display_cum_ret = 0.0
-            display_excess = 0.0
-            display_max_gain = 0.0
-            display_cur_dd = 0.0
-            display_max_dd = 0.0
-            price_carry_forward = True
-            price_basis_date = entry_date.isoformat()
-            bench_ref_date = entry_date.isoformat()
-            price_status_note = f"停牌沿用上日（{price_basis_date}）"
+            display_cum_ret = None
+            display_excess = None
+            display_max_gain = None
+            display_cur_dd = None
+            display_max_dd = None
+            price_carry_forward = False
+            price_status_note = f"行情缺失待补（{latest_bs or 'DATA_MISSING'}）"
 
     obs_metrics = {
         "price_pending": price_pending,
+        "bar_state": (
+            str(latest_track.get("bar_state") or "UNKNOWN").upper()
+            if latest_track is not None
+            else None
+        ),
         "anchor_basis": "T0_CLOSE_HFQ" if not price_pending else "PENDING_QUOTE",
         "holding_sessions": latest_track["holding_sessions"] if latest_track else 0,
         "latest_track_date": track_data_date,

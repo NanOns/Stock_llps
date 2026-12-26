@@ -966,37 +966,9 @@ def can_inherit_parent_fin_zero_change(
         "pit_ann_date",
         "ex_date",
     )
-    has_any_fin_src = False
-    for dom in ("income", "balancesheet", "cashflow", "fina_indicator", "dividend"):
-        single_p = raw_root / f"{dom}.parquet"
-        dom_dir = raw_root / dom
-        files = (
-            [single_p]
-            if single_p.is_file()
-            else (
-                sorted(dom_dir.glob("year=*/part.parquet")) if dom_dir.is_dir() else []
-            )
-        )
-        if not files:
-            continue
-        if dom != "dividend":
-            has_any_fin_src = True
-        for fp in files:
-            lf = pl.scan_parquet(fp, hive_partitioning=False)
-            avail = set(lf.collect_schema().names())
-            dcols = [c for c in fin_date_cols if c in avail]
-            if not dcols:
-                continue
-            cond = None
-            for dc in dcols:
-                dc_e = pl.col(dc).cast(pl.Date, strict=False)
-                c_hit = (dc_e > prev_d) & (dc_e <= max_d)
-                cond = c_hit if cond is None else (cond | c_hit)
-            if cond is not None:
-                hit_df = lf.select(dcols).filter(cond).limit(1).collect()
-                if hit_df.height > 0:
-                    return False
-    return has_any_fin_src
+    # R3-P1-16：按用户最高权威决定（简单稳妥确定性优先于脆弱优化快路），保守关闭零变更继承快路
+    _ = (raw_root, target_cs_df, parent_prev_fin_df, fin_date_cols)
+    return False
 
 
 def materialize_m4_domain(
@@ -1186,28 +1158,36 @@ def materialize_m4_domain(
                     raw_root, target_cross_section_df, parent_prev_fin_df
                 )
 
-    # 检测父快照 symbol_details/fundamentals_pit 是否存在同契约 Schema 演进漂移（如旧 15 列 -> 新 26 列），
-    # 若漂移则阻断财报零变更早退，自动从 raw/ 全量重建物化最新列集合（闭合 8D 域2 P1-01）
-    fin_parent_schema_evolved = False
+    # R3-P1-12：遍历全部 8 张 W4 M4 详情表统一检测同契约 Schema 演进漂移，任一漂移即强制该表整表重建
+    evolved_m4_tables: set[str] = set()
     if parent_snapshot_dir is not None:
-        fp_parent_p = (
-            parent_snapshot_dir / "symbol_details" / "fundamentals_pit.parquet"
+        import pyarrow.parquet as pq
+
+        from stock_a.pro_v2.lake.schemas import (
+            compute_arrow_schema_hash,
+            compute_table_schema_hash,
         )
-        if fp_parent_p.is_file():
+
+        for tbl_chk in M4_FULL_HISTORY_DETAIL_TABLES:
+            p_single = parent_snapshot_dir / f"{tbl_chk}.parquet"
+            p_dir = parent_snapshot_dir / tbl_chk
+            chk_file: Path | None = None
+            if p_single.is_file():
+                chk_file = p_single
+            elif p_dir.is_dir():
+                parts = sorted(p_dir.glob("year=*/part.parquet"))
+                if parts:
+                    chk_file = parts[0]
+            if chk_file is None:
+                continue
             try:
-                import pyarrow.parquet as pq
-
-                from stock_a.pro_v2.lake.schemas import (
-                    compute_arrow_schema_hash,
-                    compute_table_schema_hash,
-                )
-
                 if compute_arrow_schema_hash(
-                    pq.read_schema(fp_parent_p)
-                ) != compute_table_schema_hash("symbol_details/fundamentals_pit"):
-                    fin_parent_schema_evolved = True
+                    pq.read_schema(chk_file)
+                ) != compute_table_schema_hash(tbl_chk):
+                    evolved_m4_tables.add(tbl_chk)
             except OSError:
-                fin_parent_schema_evolved = False
+                continue
+    fin_parent_schema_evolved = "symbol_details/fundamentals_pit" in evolved_m4_tables
 
     if fin_zero_change_ok and not fin_parent_schema_evolved:
         income_df = pl.DataFrame()
@@ -1530,7 +1510,9 @@ def materialize_m4_domain(
     div_mode, div_syms = _resolve_w4_table_plan(
         "symbol_details/dividend", (dividend_df,)
     )
-    if div_mode != "skip":
+    if div_mode != "skip" or "symbol_details/dividend" in evolved_m4_tables:
+        if "symbol_details/dividend" in evolved_m4_tables:
+            div_mode, div_syms = "full", None
         emit_partial_div = div_mode == "partial" and bool(div_syms)
         div_proj = _build_dividend_projection(
             _scope_raw_for(dividend_df, div_syms), as_of_date=as_of_date
@@ -1539,14 +1521,21 @@ def materialize_m4_domain(
             div_proj = _merge_w4_detail_incremental(
                 "symbol_details/dividend", div_proj, div_syms
             )
-        if not div_proj.is_empty() or emit_empty_hist or emit_partial_div:
+        if (
+            not div_proj.is_empty()
+            or emit_empty_hist
+            or emit_partial_div
+            or "symbol_details/dividend" in evolved_m4_tables
+        ):
             payloads["symbol_details/dividend"] = div_proj
 
     # 6.3 symbol_details/forecast_express
     fe_mode, fe_syms = _resolve_w4_table_plan(
         "symbol_details/forecast_express", (forecast_df, express_df)
     )
-    if fe_mode != "skip":
+    if fe_mode != "skip" or "symbol_details/forecast_express" in evolved_m4_tables:
+        if "symbol_details/forecast_express" in evolved_m4_tables:
+            fe_mode, fe_syms = "full", None
         emit_partial_fe = fe_mode == "partial" and bool(fe_syms)
         fe_rows = build_forecast_express_history_panel(
             _scope_raw_for(forecast_df, fe_syms),
@@ -1565,7 +1554,12 @@ def materialize_m4_domain(
             fe_proj = _merge_w4_detail_incremental(
                 "symbol_details/forecast_express", fe_proj, fe_syms
             )
-        if not fe_proj.is_empty() or emit_empty_hist or emit_partial_fe:
+        if (
+            not fe_proj.is_empty()
+            or emit_empty_hist
+            or emit_partial_fe
+            or "symbol_details/forecast_express" in evolved_m4_tables
+        ):
             payloads["symbol_details/forecast_express"] = fe_proj
 
     # 6.4–6.8 holdernumber / holdertrade / pledge / repurchase / top10
@@ -1577,6 +1571,8 @@ def materialize_m4_domain(
         ("symbol_details/top10", top10_df, "ann_date"),
     ):
         tbl_mode, tbl_syms = _resolve_w4_table_plan(tbl, (raw_df_i,))
+        if tbl in evolved_m4_tables:
+            tbl_mode, tbl_syms = "full", None
         if tbl_mode == "skip":
             continue
         emit_partial_tbl = tbl_mode == "partial" and bool(tbl_syms)
@@ -1588,7 +1584,12 @@ def materialize_m4_domain(
         )
         if emit_partial_tbl and tbl_syms:
             proj = _merge_w4_detail_incremental(tbl, proj, tbl_syms)
-        if not proj.is_empty() or emit_empty_hist or emit_partial_tbl:
+        if (
+            not proj.is_empty()
+            or emit_empty_hist
+            or emit_partial_tbl
+            or tbl in evolved_m4_tables
+        ):
             payloads[tbl] = proj
 
     # 7. 回填 target_cross_section_df（严格按每个 trade_date 当日 PIT 评估 + 废 coalesce）

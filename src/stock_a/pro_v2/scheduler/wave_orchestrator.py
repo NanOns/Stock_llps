@@ -230,9 +230,13 @@ def expand_backfill_propagation_dates(
             if d_miss in pos_map or d_miss <= as_of_date:
                 m4_dates.add(d_miss)
 
-    repair_range: tuple[date, date] | None = None
-    if hist_touched:
-        repair_range = (min(hist_touched), max(hist_touched))
+    # R3-P0-06c：待纠错队列完整涵盖因补缺向后滚动重算的全部历史交易日（排除当日 as_of_date）
+    repair_hist_dates = sorted(d for d in (w1_dates | m4_dates) if d < as_of_date)
+    if not repair_hist_dates and hist_touched:
+        repair_hist_dates = sorted(hist_touched)
+    repair_range: tuple[date, date] | None = (
+        (repair_hist_dates[0], repair_hist_dates[-1]) if repair_hist_dates else None
+    )
 
     return BackfillPropagationPlan(
         w1_core_recompute_dates=tuple(sorted(w1_dates)),
@@ -1085,8 +1089,11 @@ class WaveOrchestrator:
         include_stock_domains: bool | None = None,
         daily_stock_batch_size: int = 50,
         now_dt: datetime | None = None,
+        user_confirmed_g3: bool = False,
+        stage2_verified: bool = False,
     ) -> OrchestratorRunResult:
         """一键补日：补齐断档连续新日（含跨年）、五波段历史单源缺口、W2/W4 截止窗重探与 8 域按股/周六游标增量。"""
+        from stock_a.pro_v2.client.rate_limiter import today_shanghai
         from stock_a.pro_v2.scheduler.stock_domain_updater import (
             CURSOR_BATCH_WINDOW_ID,
             CURSOR_DOMAIN,
@@ -1106,6 +1113,14 @@ class WaveOrchestrator:
             fetch_w4_for_date_range,
         )
 
+        # R3-P0-07：调度入口强校验 target_end_date <= 北京时间今日（禁未来日期采集）
+        today_bj = now_dt.date() if now_dt is not None else today_shanghai()
+        if target_end_date > today_bj:
+            raise ValueError(
+                f"FUTURE_DATE_NOT_ALLOWED: target_end_date ({target_end_date.isoformat()}) "
+                f"超过当前北京时间日期 ({today_bj.isoformat()})，拒绝执行未来日期采集"
+            )
+
         self._cancel_event.clear()
         t0 = time.perf_counter()
         norm_codes = (
@@ -1121,15 +1136,36 @@ class WaveOrchestrator:
 
         with connect_v2(config=self.config, dsn=self.dsn, read_only=False) as conn:
             job_id: int | None = None
+            lock_ctx = publish_lock_guard(conn)
+            lock_held = False
             try:
-                with publish_lock_guard(conn):
-                    self.recover_interrupted_jobs(conn)
-                    active = get_active_snapshot(conn)
-                    if active is None or active.latest_trade_date is None:
-                        raise RuntimeError(
-                            "数据湖尚未初始化，请先执行初始化后再运行一键补日"
-                        )
+                lock_ctx.__enter__()
+                lock_held = True
+                self.recover_interrupted_jobs(conn)
+                active = get_active_snapshot(conn)
+                if active is None or active.latest_trade_date is None:
+                    raise RuntimeError(
+                        "数据湖尚未初始化，请先执行初始化后再运行一键补日"
+                    )
+                # R3-P0-07：待补跨度 >120 自然日时强制要求 Stage 2 gate_verified 与 user_confirmed_g3 双重授权
+                if (
+                    target_end_date > active.latest_trade_date
+                    and (target_end_date - active.latest_trade_date).days > 120
+                ):
+                    from stock_a.pro_v2.client.pilot_drill import (
+                        has_verified_stage2_in_pg,
+                    )
 
+                    if user_confirmed_g3 is not True or not has_verified_stage2_in_pg(
+                        conn
+                    ):
+                        raise PermissionError(
+                            f"G3_CONFIRMATION_REQUIRED: 补日跨度 {(target_end_date - active.latest_trade_date).days} 自然日 (>120)，"
+                            "须先通过 Stage 2 V3.0 门禁并显式传入 user_confirmed_g3=True"
+                        )
+                    _ = stage2_verified
+
+                if True:
                     job_id = create_job_run(
                         conn,
                         job_kind="DAILY_CATCHUP",
@@ -1224,6 +1260,7 @@ class WaveOrchestrator:
                             )
                     sw_cls_refreshed = pl.DataFrame()
                     sw_mem_refreshed = pl.DataFrame()
+                    sw_mem_changed = False
                     if (
                         norm_codes is None
                         and (raw_root / "sw_industry_classify.parquet").is_file()
@@ -1268,6 +1305,10 @@ class WaveOrchestrator:
                                             sw_mem_new,
                                             api_name="index_member_all",
                                             replace_scope="full_table",
+                                        )
+                                        sw_mem_changed = (
+                                            old_sw_mem.is_empty()
+                                            or not sw_mem_new.equals(old_sw_mem)
                                         )
                                         sw_mem_refreshed = sw_mem_new
                                         self._record_dim_source_status(
@@ -1657,6 +1698,7 @@ class WaveOrchestrator:
 
                         # 3.5) P0-25：8 大按股/周频/披露日历/TDX GN 增量更新 + 周六 20% 游标轮询
                         stock_inc_updated_any = False
+                        stock_inc_earliest_eff_date: date | None = None
                         stock_inc_changed_syms: set[str] = set()
                         stock_inc_changed_by_dom: dict[str, set[str]] = {}
                         tdx_gn_df = pl.DataFrame()
@@ -1677,6 +1719,14 @@ class WaveOrchestrator:
                                 )
                             )
                             still_missing.extend(stock_inc_miss)
+                            raw_eff_d = stock_inc_meta.get("earliest_effective_date")
+                            if isinstance(raw_eff_d, str) and raw_eff_d.strip():
+                                try:
+                                    stock_inc_earliest_eff_date = date.fromisoformat(
+                                        raw_eff_d.strip()
+                                    )
+                                except ValueError:
+                                    stock_inc_earliest_eff_date = None
                             stock_inc_changed_syms.update(
                                 str(c)
                                 for c in (stock_inc_meta.get("updated_symbols") or ())
@@ -1785,7 +1835,62 @@ class WaveOrchestrator:
                             else valid_dirty_targets[-1]
                         )
 
-                        # 单源补缺滚动窗口传播规划（TDD §5.2，闭合 P1-37a / AUDIT-P0-09）
+                        # R3-P2-08：精确识别本轮真正补齐成功的历史缺口，全失败且无新日/按股/申万变化时不发布空快照
+                        still_missing_by_date: dict[date, set[str]] = {}
+                        for sm_item in still_missing:
+                            sm_dt_raw = sm_item.get("trade_date")
+                            sm_src = str(sm_item.get("source_name") or "")
+                            sm_dt = (
+                                date.fromisoformat(sm_dt_raw)
+                                if isinstance(sm_dt_raw, str)
+                                else (
+                                    sm_dt_raw if isinstance(sm_dt_raw, date) else None
+                                )
+                            )
+                            if sm_dt is not None and sm_src:
+                                still_missing_by_date.setdefault(sm_dt, set()).add(
+                                    sm_src
+                                )
+                        resolved_missing_by_date: dict[date, set[str]] = {}
+                        for d_m, srcs_m in missing_by_date.items():
+                            done_srcs = srcs_m - still_missing_by_date.get(d_m, set())
+                            if done_srcs:
+                                resolved_missing_by_date[d_m] = done_srcs
+
+                        if (
+                            not new_dates
+                            and not stock_inc_updated_any
+                            and not sw_mem_changed
+                            and not resolved_missing_by_date
+                            and missing_by_date
+                        ):
+                            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                            summary = (
+                                f"历史单源补缺重试均未成功（仍缺 {len(still_missing)} 项），"
+                                f"已跳过无效重算与空快照发布（保留 seq={active.snapshot_seq}）"
+                            )
+                            finish_job_run(
+                                conn,
+                                job_run_id=job_id,
+                                status="WAIT_SOURCE_READY",
+                                elapsed_ms=elapsed_ms,
+                                snapshot_seq_after=active.snapshot_seq,
+                                summary_text=summary,
+                            )
+                            conn.commit()
+                            return OrchestratorRunResult(
+                                job_run_id=job_id,
+                                job_kind="DAILY_CATCHUP",
+                                status="WAIT_SOURCE_READY",
+                                processed_dates=(),
+                                snapshot_seq=active.snapshot_seq,
+                                snapshot_dir=active.active_snapshot_dir,
+                                missing_sources=tuple(still_missing),
+                                elapsed_ms=elapsed_ms,
+                                summary=summary,
+                            )
+
+                        # 单源补缺滚动窗口传播规划（TDD §5.2，闭合 P1-37a / AUDIT-P0-09 / R3-P0-06a,b,c / R3-P2-08）
                         cal_all_to_end = self._extract_open_dates(
                             cal_df,
                             min(valid_dirty_targets[0], active.latest_trade_date)
@@ -1793,18 +1898,56 @@ class WaveOrchestrator:
                             compute_end_date,
                         )
                         prop_plan = expand_backfill_propagation_dates(
-                            missing_sources_by_date=missing_by_date,
+                            missing_sources_by_date=resolved_missing_by_date,
                             new_dates=[d for d in new_dates if d <= compute_end_date],
                             open_dates=cal_all_to_end,
                             as_of_date=compute_end_date,
                         )
+                        w4_eff_dates: set[date] = set()
+                        if (
+                            stock_inc_earliest_eff_date is not None
+                            and stock_inc_earliest_eff_date < compute_end_date
+                            and cal_all_to_end
+                        ):
+                            eff_floor = max(
+                                cal_all_to_end[0], stock_inc_earliest_eff_date
+                            )
+                            w4_eff_dates = {
+                                d
+                                for d in cal_all_to_end
+                                if eff_floor <= d <= compute_end_date
+                            }
                         recompute_m4_dates = sorted(
                             set(prop_plan.m4_score_recompute_dates)
+                            | w4_eff_dates
                             | ({compute_end_date} if stock_inc_updated_any else set())
                         )
                         if not recompute_m4_dates:
                             recompute_m4_dates = list(valid_dirty_targets)
                         recompute_w1_dates = sorted(prop_plan.w1_core_recompute_dates)
+                        # R3-P0-06b：申万成员表实质变化时显式触发行业/RRG 与 W1 受影响区间重算
+                        if sw_mem_changed and cal_all_to_end:
+                            sw_recalc_start = max(
+                                cal_all_to_end[0],
+                                active.latest_trade_date,
+                            )
+                            sw_span = {
+                                d
+                                for d in cal_all_to_end
+                                if sw_recalc_start <= d <= compute_end_date
+                            }
+                            if sw_span:
+                                recompute_w1_dates = sorted(
+                                    set(recompute_w1_dates) | sw_span
+                                )
+                                recompute_m4_dates = sorted(
+                                    set(recompute_m4_dates) | sw_span
+                                )
+                        # R3-P1-11：raw 合并已完成，提交并释放 PG 排他发布锁，纯计算段完全无锁执行（不阻塞全站只读 API）
+                        conn.commit()
+                        if lock_held:
+                            lock_ctx.__exit__(None, None, None)
+                            lock_held = False
                         parent_snap_dir = (
                             self.config.snapshots_root / active.active_snapshot_dir
                         )
@@ -1936,21 +2079,22 @@ class WaveOrchestrator:
                         # 若仅触发 W2/W4/W3 单源补缺（无新日且未补 W1 核心源）：直读父快照 Step 1–3，仅跑 Step 4–5！
                         if not recompute_w1_dates and parent_snap_dir.is_dir():
                             m4_earliest = recompute_m4_dates[0]
+                            # R3-P2-09：扩大 daily_basic/daily 回查窗口至 365 日，保障长停牌/早公告减持股比例换算
                             daily_m4 = _read_raw_yearly(
                                 raw_root,
                                 "daily",
-                                start_date=m4_earliest - timedelta(days=120),
+                                start_date=m4_earliest - timedelta(days=365),
                                 end_date=compute_end_date,
                             )
                             basic_m4 = _read_raw_yearly(
                                 raw_root,
                                 "daily_basic",
-                                start_date=m4_earliest - timedelta(days=120),
+                                start_date=m4_earliest - timedelta(days=365),
                                 end_date=compute_end_date,
                             )
                             cal_open_for_m4 = self._extract_open_dates(
                                 cal_df,
-                                m4_earliest - timedelta(days=120),
+                                m4_earliest - timedelta(days=365),
                                 compute_end_date,
                             )
                             (
@@ -2565,6 +2709,19 @@ class WaveOrchestrator:
                             if norm_codes is None
                             else []
                         )
+                        # R3-P1-11：纯计算完毕，重新获取短时排他发布锁并复核活跃快照序号未被并发改写
+                        if not lock_held:
+                            lock_ctx = publish_lock_guard(conn)
+                            lock_ctx.__enter__()
+                            lock_held = True
+                        cur_active_chk = get_active_snapshot(conn)
+                        if (
+                            cur_active_chk is None
+                            or cur_active_chk.snapshot_seq != active.snapshot_seq
+                        ):
+                            raise RuntimeError(
+                                "SNAPSHOT_CONFLICT_RETRY_REQUIRED: 补日计算期间活跃快照已被并发更新，请重试"
+                            )
                         pub = self.snapshot_manager.publish_snapshot(
                             conn,
                             table_payloads=catchup_payloads,
@@ -2652,6 +2809,9 @@ class WaveOrchestrator:
                         sync_as_of = active.latest_trade_date
 
                 # P0-28：无论是否有新日，释锁后均同步观察池日轨（覆盖盘后/历史入池与无新日早退）
+                if lock_held:
+                    lock_ctx.__exit__(None, None, None)
+                    lock_held = False
                 return self._sync_watch_pool_after_publish(
                     conn, result_obj=result_obj, as_of_date=sync_as_of
                 )
@@ -2670,6 +2830,11 @@ class WaveOrchestrator:
                         )
                         conn.commit()
                 raise
+            finally:
+                if lock_held:
+                    with suppress(Exception):
+                        lock_ctx.__exit__(None, None, None)
+                    lock_held = False
 
     def start_async(
         self,

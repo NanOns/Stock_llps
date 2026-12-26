@@ -1459,7 +1459,7 @@ def build_limit_events_and_coverage(
             (
                 pl.col("is_delisting_period").cast(pl.Boolean)
                 if has_delist_col
-                else pl.lit(False, dtype=pl.Boolean).alias("is_delisting_period")
+                else pl.lit(None, dtype=pl.Boolean).alias("is_delisting_period")
             ),
             (
                 pl.col("sw_l2_code").cast(pl.String)
@@ -1476,7 +1476,7 @@ def build_limit_events_and_coverage(
         work = work.join(cs_sub, on=["ts_code", "trade_date"], how="left")
         work = work.with_columns(
             pl.when(pl.col("_has_cs_row").is_null())
-            .then(pl.lit(False))
+            .then(pl.lit(None, dtype=pl.Boolean))
             .otherwise(pl.col("is_delisting_period"))
             .alias("is_delisting_period")
         ).drop("_has_cs_row")
@@ -1484,7 +1484,7 @@ def build_limit_events_and_coverage(
         work = work.with_columns(
             [
                 pl.lit(None, dtype=pl.Boolean).alias("is_st"),
-                pl.lit(False, dtype=pl.Boolean).alias("is_delisting_period"),
+                pl.lit(None, dtype=pl.Boolean).alias("is_delisting_period"),
                 pl.lit(None, dtype=pl.String).alias("sw_l2_code"),
             ]
         )

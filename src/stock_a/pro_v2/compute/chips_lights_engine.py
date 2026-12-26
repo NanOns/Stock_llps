@@ -1097,15 +1097,21 @@ def decode_watch_alert_summary(
     *,
     alert_flags: int | None,
     alert_valid_mask: int | None,
+    sw_l1_code: str | None = None,
+    is_bj: bool = False,
 ) -> list[dict[str, Any]]:
-    """从观察池双层 10 灯位图（bits 0-4 基本面 + bits 8-12 量价）还原四态警示明细。"""
+    """从观察池双层 10 灯位图（bits 0-4 基本面 + bits 8-12 量价）还原五态警示明细（区分 NOT_APPLICABLE 与 UNKNOWN）。"""
     af = int(alert_flags or 0)
     avm = int(alert_valid_mask or 0)
+    is_financial = str(sw_l1_code or "").strip() in SW_FINANCIAL_L1_CODES
     out: list[dict[str, Any]] = []
     for spec in RISK_BIT_SPEC:
         bit_mask = spec.mask
         if (avm & bit_mask) == 0:
-            st = "UNKNOWN"
+            if is_bj or (spec.key == "cashflow_anomaly" and is_financial):
+                st = "NOT_APPLICABLE"
+            else:
+                st = "UNKNOWN"
         else:
             st = "HIT" if (af & bit_mask) else "CLEAR"
         out.append(

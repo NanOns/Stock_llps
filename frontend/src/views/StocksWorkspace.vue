@@ -30,6 +30,7 @@ const listLoading = ref(false);
 const items = ref([]);
 const totalCount = ref(0);
 const rankingUniverse = ref("ALL");
+const lowRiskGateNote = ref("");
 
 const detailLoading = ref(false);
 const klineLoading = ref(false);
@@ -59,7 +60,12 @@ const isInWatchlist = computed(() =>
 const isQualified = computed(() => {
   const p = profileData.value?.profile;
   if (!p) return false;
-  return p.score_tier === "FULL_4D" || (p.exclusion_reason || "").includes("通过");
+  // R3-P1-25：严格对齐后端权威英文枚举，严禁用中文字串猜测
+  return (
+    p.is_research_universe === true ||
+    p.exclusion_reason === "QUALIFIED_RESEARCH_UNIVERSE" ||
+    p.score_tier === "FULL_4D"
+  );
 });
 
 async function refreshWatchlistSet() {
@@ -144,6 +150,7 @@ async function loadList() {
     items.value = Array.isArray(res?.items) ? res.items : [];
     totalCount.value = Number(res?.total_count ?? res?.total ?? items.value.length);
     rankingUniverse.value = res?.ranking_universe || "ALL";
+    lowRiskGateNote.value = res?.low_risk_gate_note || "";
     let symbolChanged = false;
     if (!store.selectedSymbol && items.value.length > 0) {
       store.selectedSymbol = items.value[0].ts_code;
@@ -345,6 +352,14 @@ onBeforeUnmount(() => {
         <NCheckbox v-model:checked="onlyUniverse" size="small">沪深池</NCheckbox>
         <NCheckbox v-model:checked="excludeRiskHit" size="small">零红灯(全已核)</NCheckbox>
       </div>
+      <div
+        v-if="lowRiskGateNote"
+        id="v2-low-risk-gate-note"
+        class="c-muted"
+        style="font-size: 11px; line-height: 1.35; padding: 2px 4px"
+      >
+        {{ lowRiskGateNote }}
+      </div>
 
       <div class="sf-list">
         <div v-if="listLoading && !items.length" class="sf-empty">加载全池截面…</div>
@@ -516,6 +531,7 @@ onBeforeUnmount(() => {
         <TradingKlineChart
           v-model:coord="coord"
           v-model:period="period"
+          :ts-code="store.selectedSymbol || ''"
           :bars="klineBars"
           :structure-annotations="klineAnnotations"
           :kline-status="klineStatus"

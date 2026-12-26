@@ -395,22 +395,54 @@ def fetch_and_record_w0_w1_for_date(
                         actual_count=s_df.height,
                     )
                 else:
-                    orch.snapshot_manager.merge_df_into_raw(
-                        conn,
-                        "suspend_d",
-                        pl.DataFrame(),
-                        clear_dates=[trade_date],
+                    # R3-P2-07：盘中 daily 尚未出数/失败/无成交时若拉到空 suspend_d，严禁清空旧记录或焊死 LEGALLY_EMPTY
+                    # 注意：Step 2 执行时 Step 2.5 尚未评估 daily_ok，须依据 Step 1 的 daily_fetch_error 与 daily_traded_codes 判定
+                    prev_daily_st = (prev_states.get(("W1", "daily")) or ("", 0))[0]
+                    daily_has_trades = (
+                        daily_fetch_error is None
+                        and bool(daily_traded_codes)
+                        and (
+                            "daily" in target_sources
+                            or prev_daily_st in {"", "READY", "WAIT_SOURCE_READY"}
+                        )
                     )
-                    effective_suspended_codes = set()
-                    upsert_wave_source_status(
-                        conn,
-                        trade_date=trade_date,
-                        wave_code="W0_EOD_VERIFY",
-                        source_name="suspend_d",
-                        status="LEGALLY_EMPTY",
-                        expected_count=0,
-                        actual_count=0,
-                    )
+                    if not daily_has_trades:
+                        suspend_ready = False
+                        upsert_wave_source_status(
+                            conn,
+                            trade_date=trade_date,
+                            wave_code="W0_EOD_VERIFY",
+                            source_name="suspend_d",
+                            status="WAIT_SOURCE_READY",
+                            expected_count=0,
+                            actual_count=0,
+                            missing_summary="daily 尚未就绪或无成交记录，暂不将空 suspend_d 判为合法空日",
+                        )
+                        missing.append(
+                            {
+                                "trade_date": trade_date.isoformat(),
+                                "wave_code": "W0_EOD_VERIFY",
+                                "source_name": "suspend_d",
+                                "status": "WAIT_SOURCE_READY",
+                            }
+                        )
+                    else:
+                        orch.snapshot_manager.merge_df_into_raw(
+                            conn,
+                            "suspend_d",
+                            pl.DataFrame(),
+                            clear_dates=[trade_date],
+                        )
+                        effective_suspended_codes = set()
+                        upsert_wave_source_status(
+                            conn,
+                            trade_date=trade_date,
+                            wave_code="W0_EOD_VERIFY",
+                            source_name="suspend_d",
+                            status="LEGALLY_EMPTY",
+                            expected_count=0,
+                            actual_count=0,
+                        )
             except Exception as err:
                 suspend_ready = False
                 upsert_wave_source_status(

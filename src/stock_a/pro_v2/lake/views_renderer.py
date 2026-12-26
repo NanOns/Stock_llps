@@ -112,7 +112,7 @@ def render_latest_views_sql(snapshots_root: Path, snapshot_dir: str) -> str:
             pattern = f"{base}/{table_name}/year=*/part.parquet"
             lines.append(
                 f"CREATE OR REPLACE VIEW {view_name} AS "
-                f"SELECT * FROM read_parquet('{pattern}', hive_partitioning=false, union_by_name=true);"
+                f"SELECT * FROM read_parquet({_sql_quote(pattern)}, hive_partitioning=false, union_by_name=true);"
             )
         else:
             file_obj = snap_path / f"{table_name}.parquet"
@@ -123,7 +123,7 @@ def render_latest_views_sql(snapshots_root: Path, snapshot_dir: str) -> str:
             file_path = f"{base}/{table_name}.parquet"
             lines.append(
                 f"CREATE OR REPLACE VIEW {view_name} AS "
-                f"SELECT * FROM read_parquet('{file_path}');"
+                f"SELECT * FROM read_parquet({_sql_quote(file_path)});"
             )
         actual_cols = _resolve_actual_columns(
             table_name, matched_files, list(LAKE_TABLE_SCHEMAS[table_name].names)

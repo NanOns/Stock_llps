@@ -348,6 +348,7 @@ async function fetchLimitBoard() {
   }
 }
 
+// R3-P2-17：合并监听并保证切换 pageSize 时重置 page=1，消除双发请求与越界空页
 watch(
   () => [
     store.initialized,
@@ -356,14 +357,18 @@ watch(
     store.snapshotVersion,
     store.excludeSt,
     sectorLevel.value,
+    pageSize.value,
   ],
   () => {
-    page.value = 1;
+    if (page.value !== 1) {
+      page.value = 1;
+      return;
+    }
     fetchLimitBoard();
   },
   { immediate: true },
 );
-watch([horizon, page, pageSize], () => fetchLimitBoard());
+watch([horizon, page], () => fetchLimitBoard());
 
 onBeforeUnmount(() => {
   ctrlRef?.abort();

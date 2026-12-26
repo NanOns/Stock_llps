@@ -265,15 +265,40 @@ def refresh_disclosure_date_for_catchup(
 
         if not merged.is_empty():
             orch.snapshot_manager.merge_df_into_raw(conn, "disclosure_date", merged)
-            upsert_wave_source_status(
-                conn,
-                trade_date=target_date,
-                wave_code="W4",
-                source_name="disclosure_date",
-                status="READY",
-                expected_count=merged.height,
-                actual_count=merged.height,
+            # R3-P0-05：截止窗前拉到非空披露日历仍标 WAIT_SOURCE_READY 待截止后补全
+            past_cutoff_ne, cutoff_dt_ne = is_past_release_cutoff(
+                "disclosure_date", target_date, now_dt=now_dt
             )
+            if not past_cutoff_ne:
+                upsert_wave_source_status(
+                    conn,
+                    trade_date=target_date,
+                    wave_code="W4",
+                    source_name="disclosure_date",
+                    status="WAIT_SOURCE_READY",
+                    expected_count=merged.height,
+                    actual_count=merged.height,
+                    missing_summary=f"disclosure_date 尚未到达发布截止窗（{cutoff_dt_ne.strftime('%Y-%m-%d %H:%M')}），待截止后复拉",
+                    next_probe_at=cutoff_dt_ne.astimezone(timezone.utc),
+                )
+                missing.append(
+                    {
+                        "trade_date": target_date.isoformat(),
+                        "wave_code": "W4",
+                        "source_name": "disclosure_date",
+                        "status": "WAIT_SOURCE_READY",
+                    }
+                )
+            else:
+                upsert_wave_source_status(
+                    conn,
+                    trade_date=target_date,
+                    wave_code="W4",
+                    source_name="disclosure_date",
+                    status="READY",
+                    expected_count=merged.height,
+                    actual_count=merged.height,
+                )
         else:
             past_cutoff, cutoff_dt = is_past_release_cutoff(
                 "disclosure_date", target_date, now_dt=now_dt
@@ -388,7 +413,12 @@ def register_pledge_stat_readiness_from_raw(
     window_end: date,
     polled_full_pool: bool = False,
 ) -> None:
-    """读取 raw/chips/pledge_stat 在窗口内实采周截止日，按非北交口径登记 wave_source_status（闭合 P0-21/P0-25）。"""
+    """读取 raw/chips/pledge_stat 在窗口内实采周截止日，按非北交口径登记 wave_source_status。
+
+    R3-P0-04 根治：局部日更轮询（polled_full_pool=False）严禁将 PG 中已经 READY 的历史周报日倒灌降级为
+    WAIT_SOURCE_READY 或在空表时覆写 LEGALLY_EMPTY；仅在全池轮询完成（polled_full_pool=True）或实际覆盖
+    达到全部非北交股时标记 READY。
+    """
     from stock_a.pro_v2.scheduler import wave_orchestrator as _wo_mod
 
     non_bj_expected, counts_by_date, fully_ready_dates = (
@@ -400,8 +430,32 @@ def register_pledge_stat_readiness_from_raw(
             polled_full_pool=polled_full_pool,
         )
     )
+    existing_ready_dates: set[date] = set()
+    if not polled_full_pool:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT trade_date
+                    FROM stock.wave_source_status
+                    WHERE wave_code = 'W4'
+                      AND source_name = 'pledge_stat'
+                      AND status = 'READY'
+                      AND trade_date BETWEEN %s AND %s
+                    """,
+                    (window_start, window_end),
+                )
+                existing_ready_dates = {
+                    r[0] for r in cur.fetchall() if isinstance(r[0], date)
+                }
+        except Exception:
+            existing_ready_dates = set()
+
     if counts_by_date:
         for p_dt in sorted(counts_by_date):
+            if not polled_full_pool and p_dt in existing_ready_dates:
+                # 保护既有 READY 历史周报日不被局部 50 股/20% 轮询倒灌降级，引发 365 日全重算雪崩
+                continue
             actual_cnt = counts_by_date[p_dt]
             full_covered = p_dt in fully_ready_dates
             _wo_mod.upsert_wave_source_status(
@@ -418,7 +472,7 @@ def register_pledge_stat_readiness_from_raw(
                     else f"pledge_stat 周报覆盖 {actual_cnt}/{non_bj_expected} 只非北交股，待后续轮询补齐"
                 ),
             )
-    else:
+    elif polled_full_pool:
         _wo_mod.upsert_wave_source_status(
             conn,
             trade_date=window_end,
@@ -428,6 +482,17 @@ def register_pledge_stat_readiness_from_raw(
             expected_count=non_bj_expected,
             actual_count=0,
             missing_summary=f"{window_start.isoformat()}..{window_end.isoformat()} 无质押统计周报记录",
+        )
+    elif window_end not in existing_ready_dates:
+        _wo_mod.upsert_wave_source_status(
+            conn,
+            trade_date=window_end,
+            wave_code="W4",
+            source_name="pledge_stat",
+            status="WAIT_SOURCE_READY",
+            expected_count=non_bj_expected,
+            actual_count=0,
+            missing_summary=f"局部质押轮询未覆盖全池（{window_start.isoformat()}..{window_end.isoformat()} 暂未发现记录）",
         )
 
 
@@ -456,6 +521,7 @@ def run_daily_stock_domains_incremental(
     missing: list[dict[str, Any]] = []
     updated_symbols_set: set[str] = set()
     updated_symbols_by_domain: dict[str, set[str]] = {}
+    earliest_effective_date: date | None = None
     meta: dict[str, Any] = {
         "weekly_rotation_triggered": False,
         "priority_disclosed_count": 0,
@@ -613,37 +679,51 @@ def run_daily_stock_domains_incremental(
         )
 
         rot_codes, next_offset = _slice_circular(pool_codes, cur_offset, batch_sz)
-        # 合并优先新披露股（质押域不需要披露日驱动，仅走游标轮询）
+        # R3-P1-14：优先股与常规轮询游标分离顺序（先连续推进轮询股，再处理新披露优先股，防优先股报错错推游标）
         if dom == "pledge_stat":
             target_batch = rot_codes
+            priority_only_codes: list[str] = []
         else:
-            seen_c: set[str] = set()
-            target_batch = []
-            for c in sorted(fresh_priority_codes.keys()) + rot_codes:
-                if c not in seen_c:
-                    seen_c.add(c)
-                    target_batch.append(c)
+            rot_set_tmp = set(rot_codes)
+            priority_only_codes = [
+                c for c in sorted(fresh_priority_codes.keys()) if c not in rot_set_tmp
+            ]
+            target_batch = list(rot_codes) + priority_only_codes
 
         frames: list[pl.DataFrame] = []
         completed_rot = 0
         completed_priority: list[str] = []
         pulled_codes: list[str] = []
-        rot_set = set(rot_codes)
+        rot_failed = False
         dom_failed: Exception | None = None
         dom_cancelled = False
         try:
-            for c in target_batch:
+            for c in rot_codes:
                 if cancel_event is not None and cancel_event.is_set():
                     dom_cancelled = True
                     meta["cancelled"] = True
                     break
-                part = call_fn(c)
+                try:
+                    part = call_fn(c)
+                except Exception:
+                    rot_failed = True
+                    raise
                 if part is not None and not part.is_empty():
                     frames.append(part)
                 pulled_codes.append(c)
-                if c in rot_set:
-                    completed_rot += 1
+                completed_rot += 1
                 if c in fresh_priority_codes:
+                    completed_priority.append(c)
+            if not dom_cancelled and not rot_failed:
+                for c in priority_only_codes:
+                    if cancel_event is not None and cancel_event.is_set():
+                        dom_cancelled = True
+                        meta["cancelled"] = True
+                        break
+                    part = call_fn(c)
+                    if part is not None and not part.is_empty():
+                        frames.append(part)
+                    pulled_codes.append(c)
                     completed_priority.append(c)
         except TushareDailyQuotaError as q_err:
             quota_hit = True
@@ -692,6 +772,22 @@ def run_daily_stock_domains_incremental(
             merged_df = _concat_frames(frames)
             if not merged_df.is_empty():
                 orch.snapshot_manager.merge_df_into_raw(conn, dom, merged_df)
+                # R3-P0-06a：记录按股域补入的最早生效日（pit_ann_date/ann_date/end_date），驱动向后有界传播重算
+                for eff_col in ("pit_ann_date", "f_ann_date", "ann_date", "end_date"):
+                    if eff_col in merged_df.columns:
+                        d_min_v = (
+                            merged_df[eff_col]
+                            .cast(pl.Date, strict=False)
+                            .drop_nulls()
+                            .min()
+                        )
+                        if isinstance(d_min_v, date):
+                            if (
+                                earliest_effective_date is None
+                                or d_min_v < earliest_effective_date
+                            ):
+                                earliest_effective_date = d_min_v
+                            break
                 if "ts_code" in merged_df.columns:
                     dom_updated_syms.update(
                         str(c)
@@ -727,14 +823,18 @@ def run_daily_stock_domains_incremental(
             dom_cancelled = True
             meta["cancelled"] = True
 
-        # 推进游标：仅推进实际完成的轮询步数，保证中断续跑零遗漏
-        if completed_rot > 0:
+        # R3-P1-14：仅推进实际连续完成的轮询步数；失败或取消时绝不写 last_daily_run_date=target_date，避免同日重试被静默跳过
+        if completed_rot > 0 or (dom_failed is None and not dom_cancelled):
             adv_offset = (cur_offset + completed_rot) % len(pool_codes)
             _save_cursor_state(
                 conn,
                 dom,
                 next_offset=adv_offset,
-                last_daily_run_date=target_date,
+                last_daily_run_date=(
+                    target_date
+                    if (dom_failed is None and not dom_cancelled)
+                    else last_daily_d
+                ),
                 last_weekly_rotation_date=(
                     target_date
                     if (
@@ -777,6 +877,11 @@ def run_daily_stock_domains_incremental(
     meta["updated_symbols_by_domain"] = {
         dom: sorted(syms) for dom, syms in updated_symbols_by_domain.items() if syms
     }
+    meta["earliest_effective_date"] = (
+        earliest_effective_date.isoformat()
+        if earliest_effective_date is not None
+        else None
+    )
     # R2-P1-21：按股域增量更新完毕后同步按公告域+按股域统一口径刷新当日 W4 水印
     sync_w4_wave_watermark(
         conn,

@@ -145,14 +145,27 @@ async function handleCreate() {
       request_idempotency_key: makeIdemKey(),
       exit_on_ma20_break: Boolean(createForm.exit_on_ma20_break),
     };
-    if (createForm.stop_loss_pct != null && createForm.stop_loss_pct < 0) {
-      body.stop_loss_pct = Number(createForm.stop_loss_pct);
+    // R3-P1-29：严格校验止损与回撤退出阈值（非法值直接阻断报错，严禁静默置 null 提交）
+    if (createForm.stop_loss_pct != null && createForm.stop_loss_pct !== "") {
+      const sl = Number(createForm.stop_loss_pct);
+      if (!Number.isFinite(sl) || sl >= 0 || sl <= -1) {
+        message.warning("止损阈值必须为负数小数且介于 (-1, 0)，例如 -0.08");
+        submitting.value = false;
+        return;
+      }
+      body.stop_loss_pct = sl;
     }
     if (
       createForm.max_drawdown_exit_pct != null &&
-      createForm.max_drawdown_exit_pct < 0
+      createForm.max_drawdown_exit_pct !== ""
     ) {
-      body.max_drawdown_exit_pct = Number(createForm.max_drawdown_exit_pct);
+      const mdd = Number(createForm.max_drawdown_exit_pct);
+      if (!Number.isFinite(mdd) || mdd >= 0 || mdd <= -1) {
+        message.warning("最大回撤退出阈值必须为负数小数且介于 (-1, 0)，例如 -0.10");
+        submitting.value = false;
+        return;
+      }
+      body.max_drawdown_exit_pct = mdd;
     }
     if (createForm.max_hold_sessions != null && createForm.max_hold_sessions > 0) {
       body.max_hold_sessions = Math.floor(Number(createForm.max_hold_sessions));
@@ -505,6 +518,9 @@ onBeforeUnmount(() => {
     <!-- 加入观察池弹窗 -->
     <NModal v-model:show="createOpen" preset="card" title="加入观察池（V3.2）" style="width: 480px">
       <NSpace vertical>
+        <div class="muted">
+          入池生效交易日：<b class="mono">{{ store.tradeDate || "最新日" }}</b>（冻结该日收盘基准价与理由）
+        </div>
         <NInput v-model:value="createForm.ts_code" placeholder="股票代码，如 000001.SZ" />
         <NSelect v-model:value="createForm.entry_source" :options="sourceOptions" />
         <NSelect v-model:value="createForm.strategy_track" :options="trackOptions" />
@@ -559,7 +575,7 @@ onBeforeUnmount(() => {
     <NModal v-model:show="exitOpen" preset="card" title="策略退出归档" style="width: 440px">
       <NSpace vertical>
         <div class="muted">
-          退出归档会保留完整历史与观察轨迹（历史回看退出日前仍显示为观察中）。
+          退出生效交易日：<b class="mono">{{ store.tradeDate || "最新日" }}</b>（若为历史日期，后续日轨将被截断不再展示；保留完整退出前轨迹）。
         </div>
         <NInput
           v-model:value="exitReason"

@@ -759,6 +759,7 @@ def finish_job_run(
 ) -> None:
     """完结指定任务运行审计记录（原子写入终态、门禁认证与契约版本）。"""
     eff_gate = bool(gate_verified) if gate_verified is not None else False
+    # R3-P1-17：原子状态守卫，仅允许从 RUNNING / VERIFYING_GATE 迁入终态，防止僵尸线程覆写已被回收的 FAILED 任务
     sql = (
         "UPDATE stock.job_runs SET "
         "status = %s, finished_at = NOW(), elapsed_ms = %s, "
@@ -767,7 +768,8 @@ def finish_job_run(
         "schema_contract_version = COALESCE(%s, schema_contract_version), "
         "coverage_start_date = COALESCE(%s, coverage_start_date), "
         "coverage_end_date = COALESCE(%s, coverage_end_date) "
-        "WHERE job_run_id = %s"
+        "WHERE job_run_id = %s AND status IN ('RUNNING', 'VERIFYING_GATE') "
+        "RETURNING job_run_id"
     )
     with conn.cursor() as cur:
         cur.execute(
@@ -785,6 +787,11 @@ def finish_job_run(
                 coverage_end_date,
                 int(job_run_id),
             ),
+        )
+        updated = cur.fetchone()
+    if updated is None:
+        raise RuntimeError(
+            f"任务状态冲突：job_run_id={job_run_id} 不处于 RUNNING/VERIFYING_GATE，拒绝覆写为 {status}"
         )
 
 

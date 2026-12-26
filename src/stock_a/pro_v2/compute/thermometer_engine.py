@@ -57,7 +57,13 @@ from stock_a.pro_v2.config import (
     get_primary_market_index_code,
     get_style_scissor_index_codes,
 )
-from stock_a.pro_v2.lake.schemas import create_empty_polars_df
+from stock_a.pro_v2.lake.schemas import (
+    STREAK_STATUS_LOWER_BOUND,
+    WARMUP_STATUS_FULL_WINDOW,
+    WARMUP_STATUS_NOT_READY,
+    WARMUP_STATUS_PARTIAL_WARMUP,
+    create_empty_polars_df,
+)
 
 _PRESSURE_HIGH_FRAC = Fraction(
     THERMOMETER_PRESSURE_HIGH_NUM, THERMOMETER_PRESSURE_HIGH_DEN
@@ -504,7 +510,8 @@ def _compute_daily_market_aggregates(
                 else pl.lit(False)
             )
             is_lb = (
-                pl.col("streak_status").cast(pl.String).fill_null("") == "LOWER_BOUND"
+                pl.col("streak_status").cast(pl.String).fill_null("")
+                == STREAK_STATUS_LOWER_BOUND
                 if "streak_status" in le_df.columns
                 else pl.lit(False)
             )
@@ -1032,9 +1039,13 @@ def compute_market_thermometer_series(
         )
         sample_n = min(adv_valid_n, amt_valid_n, trend_valid_n, scissor_valid_n)
         warmup_st = (
-            "FULL_WINDOW"
+            WARMUP_STATUS_FULL_WINDOW
             if sample_n >= window
-            else ("PARTIAL_WARMUP" if sample_n >= min_periods else "NOT_READY")
+            else (
+                WARMUP_STATUS_PARTIAL_WARMUP
+                if sample_n >= min_periods
+                else WARMUP_STATUS_NOT_READY
+            )
         )
         cur_row: dict[str, Any] = {
             "trade_date": td,

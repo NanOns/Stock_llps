@@ -793,44 +793,58 @@ def run_step4_and_step5_from_parent(
     t_min = ordered_targets[0]
     t_max = ordered_targets[-1]
 
-    # 滚动 20 日资金比与 90 日公告/大宗窗仅需 120 自然日前缀（域2 P1-1：严禁因温度计全重算整表加载 825 万行宽表！）
-    read_start = t_min - timedelta(days=120)
-    pf_df = _read_snapshot_table_for_dates(
-        parent_snapshot_dir,
-        "price_features_by_sym",
-        start_date=read_start,
-        end_date=as_of_date,
-    )
-    cs_hist = _read_snapshot_table_for_dates(
-        parent_snapshot_dir,
-        "daily_cross_section",
-        start_date=read_start,
-        end_date=as_of_date,
-    )
-    lds_df = _read_snapshot_table_for_dates(
-        parent_snapshot_dir,
-        "limit_daily_status",
-        start_date=read_start,
-        end_date=as_of_date,
-    )
+    # R3-P1-15：当目标日跨度 >180 天（如补早年单日 margin/hsgt）时，按不连续区间分窗读并去重合并，严禁整段加载 5 年 5 张宽表！
+    def _read_table_for_target_windows(tbl_name: str) -> pl.DataFrame:
+        if (t_max - t_min).days <= 180 or len(ordered_targets) > 120:
+            return _read_snapshot_table_for_dates(
+                parent_snapshot_dir,
+                tbl_name,
+                start_date=t_min - timedelta(days=120),
+                end_date=as_of_date,
+            )
+        # 合并相距 <=120 天的目标日为连续读窗（确保每目标日均有完整 120 日前窗）
+        windows: list[tuple[date, date]] = []
+        for d_cur in ordered_targets:
+            ws = d_cur - timedelta(days=120)
+            we = d_cur
+            if windows and ws <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], we))
+            else:
+                windows.append((ws, we))
+        parts: list[pl.DataFrame] = []
+        for ws, we in windows:
+            p = _read_snapshot_table_for_dates(
+                parent_snapshot_dir, tbl_name, start_date=ws, end_date=we
+            )
+            if not p.is_empty():
+                parts.append(p)
+        if not parts:
+            return create_empty_polars_df(tbl_name)
+        merged_p = pl.concat(parts, how="diagonal_relaxed")
+        u_keys = [
+            k
+            for k in (
+                "trade_date",
+                "ts_code",
+                "board_group",
+                "sector_level",
+                "sector_code",
+            )
+            if k in merged_p.columns
+        ]
+        return merged_p.unique(subset=u_keys, keep="last") if u_keys else merged_p
+
+    pf_df = _read_table_for_target_windows("price_features_by_sym")
+    cs_hist = _read_table_for_target_windows("daily_cross_section")
+    lds_df = _read_table_for_target_windows("limit_daily_status")
     sec_df = _read_snapshot_table_for_dates(
         parent_snapshot_dir,
         "sector_daily_metrics",
         start_date=t_min,
         end_date=t_max,
     ).filter(pl.col("trade_date").is_in(ordered_targets))
-    le_df = _read_snapshot_table_for_dates(
-        parent_snapshot_dir,
-        "limit_events",
-        start_date=read_start,
-        end_date=as_of_date,
-    )
-    lc_df = _read_snapshot_table_for_dates(
-        parent_snapshot_dir,
-        "limit_board_coverage_day",
-        start_date=read_start,
-        end_date=as_of_date,
-    )
+    le_df = _read_table_for_target_windows("limit_events")
+    lc_df = _read_table_for_target_windows("limit_board_coverage_day")
 
     cs_target = cs_hist.filter(pl.col("trade_date").is_in(ordered_targets))
     eff_warmup = t_min - timedelta(days=60)

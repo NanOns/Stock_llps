@@ -45,6 +45,16 @@ const initCodes = ref("");
 const initFetchSw = ref(true);
 const initExtendedWaves = ref(true);
 const initStockDomains = ref(true);
+const userConfirmedG3 = ref(false);
+
+const initSpanDays = computed(() => {
+  if (!initStart.value || !initEnd.value) return 0;
+  const s = Date.parse(`${initStart.value}T00:00:00Z`);
+  const e = Date.parse(`${initEnd.value}T00:00:00Z`);
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e < s) return 0;
+  return Math.round((e - s) / 86400000);
+});
+const needsG3Confirm = computed(() => initSpanDays.value > 120);
 
 const dailyEnd = ref(isoOffset(0));
 const dailyExtendedWaves = ref(true);
@@ -287,6 +297,13 @@ async function recoverInterruptedJobs() {
 }
 
 async function runInit() {
+  // R3-P1-26：跨度 >120 自然日强校验 G3 二次确认，避免 Web UI 永远提交 400
+  if (needsG3Confirm.value && !userConfirmedG3.value) {
+    const warnMsg = `初始化跨度 ${initSpanDays.value} 天 (>120 天)，请先勾选 Stage 3 G3 显式风险确认后再提交`;
+    feedback.value = warnMsg;
+    message.warning(warnMsg);
+    return;
+  }
   busy.value = true;
   feedback.value = "正在提交初始化任务…";
   try {
@@ -301,6 +318,8 @@ async function runInit() {
       fetch_sw_industry: initFetchSw.value,
       include_extended_waves: initExtendedWaves.value,
       include_stock_domains: initStockDomains.value,
+      user_confirmed_g3: needsG3Confirm.value ? userConfirmedG3.value : false,
+      stage2_verified: Boolean(initStatusData.value?.stage2_verified),
       sync: false,
     });
     feedback.value = resp?.message || "初始化任务已启动";
@@ -336,8 +355,9 @@ async function runDaily() {
 }
 
 watch(
-  () => [store.tradeDate, store.snapshotSeq],
+  () => [store.tradeDate, store.snapshotSeq, store.snapshotVersion],
   () => {
+    refreshAll();
     if (diagData.value?.initialized && store.tradeDate) {
       loadLineage();
     }
@@ -400,11 +420,34 @@ onBeforeUnmount(() => {
           <div v-if="planData" class="plan-box num">
             <div class="plan-head">
               <b>干跑计划预览</b>
-              <NTag size="tiny" :type="planData.can_run ? 'info' : 'success'" round>
-                {{ planData.can_run ? "有待补项" : "已全部最新" }}
+              <NTag
+                size="tiny"
+                :type="
+                  planData.reason === 'UNINITIALIZED' || planData.initialized === false
+                    ? 'warning'
+                    : planData.can_run
+                      ? 'info'
+                      : 'success'
+                "
+                round
+              >
+                {{
+                  planData.reason === "UNINITIALIZED" || planData.initialized === false
+                    ? "尚未初始化"
+                    : planData.can_run
+                      ? "有待补项"
+                      : "已全部最新"
+                }}
               </NTag>
             </div>
-            <div>{{ planData.summary }}</div>
+            <div>{{ planData.summary || planData.reason || "—" }}</div>
+            <div
+              v-if="planData.reason && planData.summary"
+              class="c-muted"
+              style="margin-top: 2px"
+            >
+              状态原因：{{ planData.reason }}
+            </div>
             <div class="c-muted" style="margin-top: 4px">
               新断档日：{{ planData.new_date_count ?? 0 }} · 缺失单源：{{ planData.missing_source_count ?? 0 }} · 跳过已就绪：{{ planData.skipped_ready_sources_count ?? 0 }}
             </div>
@@ -439,6 +482,19 @@ onBeforeUnmount(() => {
               <NCheckbox v-model:checked="initFetchSw">拉取申万 PIT 行业分类与成员</NCheckbox>
               <NCheckbox v-model:checked="initExtendedWaves">拉取 W1 指数与 W2/W3/W4 扩展波段</NCheckbox>
               <NCheckbox v-model:checked="initStockDomains">拉取按股财报、质押与股东筹码域</NCheckbox>
+              <NAlert
+                v-if="needsG3Confirm"
+                type="warning"
+                :bordered="false"
+                style="margin-top: 4px"
+              >
+                当前区间跨度 {{ initSpanDays }} 自然日（&gt;120 天），属于 Stage 3 全历史采集（G3 门禁），须确认 Stage 2 v3.0 门禁已通过并勾选下方确认框。
+                <div style="margin-top: 6px">
+                  <NCheckbox v-model:checked="userConfirmedG3">
+                    我已确认执行 Stage 3 全历史真实采集（user_confirmed_g3=true）
+                  </NCheckbox>
+                </div>
+              </NAlert>
             </NSpace>
             <div class="ops-btns">
               <NButton id="v2-run-init-btn" type="primary" :loading="busy" @click="runInit">

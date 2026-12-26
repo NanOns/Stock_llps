@@ -183,8 +183,23 @@ def create_pro_v2_app(
     # 统一由 FastAPI 接管业务异常，不再在业务方法内层层 try/except 拼状态码
     @api_app.exception_handler(LakeUninitializedError)
     async def _on_uninitialized(
-        _request: Request, exc: LakeUninitializedError
+        request: Request, exc: LakeUninitializedError
     ) -> Response:
+        # R3-P2-14：写端点遇未初始化返回 HTTP 409 且 ok=False；只读 GET 端点维持 200 供空湖引导页面正常展示
+        if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            return _json_response(
+                409,
+                {
+                    "ok": False,
+                    "code": "LAKE_UNINITIALIZED",
+                    "state": "LAKE_UNINITIALIZED",
+                    "initialized": False,
+                    "snapshot_seq": 0,
+                    "schema_contract_version": None,
+                    "trade_date": None,
+                    "message": str(exc),
+                },
+            )
         return _json_response(
             200,
             {

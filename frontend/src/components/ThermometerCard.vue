@@ -18,10 +18,10 @@ const fmtPct = (v) => _fmtPct(v, 2, true);
         size="tiny"
         round
         style="margin-left: 6px"
-        :type="thermometer.warmup_status === 'READY' ? 'success' : 'warning'"
+        :type="thermometer.warmup_status === 'FULL_WINDOW' ? 'success' : 'warning'"
       >
         {{
-          thermometer.warmup_status === "READY"
+          thermometer.warmup_status === "FULL_WINDOW"
             ? `250日分位就绪 (${thermometer.pct_sample_count ?? 250})`
             : `预热中 ${thermometer.warmup_status} (${thermometer.pct_sample_count ?? "—"}/250)`
         }}
@@ -66,7 +66,7 @@ const fmtPct = (v) => _fmtPct(v, 2, true);
         </span>
       </NGi>
       <NGi>
-        <div style="font-size: 12px; color: var(--text-sub); margin-bottom: 4px">昨日变化解释</div>
+        <div style="font-size: 12px; color: var(--text-secondary); margin-bottom: 4px">昨日变化解释</div>
         <div style="font-size: 12.5px; line-height: 1.45">{{ thermometer.change_summary || "—" }}</div>
       </NGi>
     </NGrid>

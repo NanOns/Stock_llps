@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -203,7 +203,10 @@ def _validate_official_trade_date(
             )
 
 
-def _lookup_symbol_names(ctx: Any, ts_codes: list[str]) -> dict[str, str]:
+def _lookup_symbol_names(
+    ctx: Any, ts_codes: list[str], *, as_of_date: date | None = None
+) -> dict[str, str]:
+    """按查看交易日 as_of_date 关联 PIT namechange 获取证券简称（缺失回退 stock_basic）。"""
     if not ts_codes:
         return {}
     try:
@@ -212,13 +215,85 @@ def _lookup_symbol_names(ctx: Any, ts_codes: list[str]) -> dict[str, str]:
                 return {}
             sb_src = leased.read_parquet_sql("dims/stock_basic")
             placeholders = ", ".join(["?"] * len(ts_codes))
-            rows = leased.cursor.execute(
-                f"SELECT ts_code, name FROM {sb_src} WHERE ts_code IN ({placeholders})",
-                ts_codes,
-            ).fetchall()
+            eff_d = as_of_date or leased.latest_trade_date
+            if eff_d is not None and leased.has_table("dims/namechange"):
+                nc_src = leased.read_parquet_sql("dims/namechange")
+                rows = leased.cursor.execute(
+                    f"""
+                    WITH nc AS (
+                        SELECT ts_code, name AS eff_name
+                        FROM {nc_src}
+                        WHERE start_date <= ?
+                          AND (end_date IS NULL OR end_date >= ?)
+                          AND (ann_date IS NULL OR ann_date <= ?)
+                        QUALIFY ROW_NUMBER() OVER (
+                            PARTITION BY ts_code
+                            ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
+                        ) = 1
+                    )
+                    SELECT sb.ts_code, COALESCE(nc.eff_name, sb.name, sb.ts_code)
+                    FROM {sb_src} sb
+                    LEFT JOIN nc ON nc.ts_code = sb.ts_code
+                    WHERE sb.ts_code IN ({placeholders})
+                    """,
+                    [eff_d, eff_d, eff_d, *ts_codes],
+                ).fetchall()
+            else:
+                rows = leased.cursor.execute(
+                    f"SELECT ts_code, name FROM {sb_src} WHERE ts_code IN ({placeholders})",
+                    ts_codes,
+                ).fetchall()
             return {str(r[0]): str(r[1] or "") for r in rows}
     except LakeUninitializedError:
         return {}
+
+
+def _lookup_symbol_meta_and_bar_states(
+    ctx: Any,
+    ts_codes: list[str],
+    *,
+    as_of_date: date,
+    track_dates: list[date],
+) -> tuple[dict[str, tuple[str | None, bool]], dict[tuple[str, date], str]]:
+    """一次性从活跃快照查询观察池股 (sw_l1_code, is_bj) 与各日轨 bar_state（零 PG schema 侵入）。"""
+    sym_meta: dict[str, tuple[str | None, bool]] = {}
+    bar_states: dict[tuple[str, date], str] = {}
+    if not ts_codes:
+        return sym_meta, bar_states
+    try:
+        with ctx.reader.leased_cursor() as leased:
+            ph_c = ", ".join(["?"] * len(ts_codes))
+            if leased.has_table("daily_cross_section"):
+                cs_src = leased.read_parquet_sql("daily_cross_section")
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT CAST(ts_code AS VARCHAR), CAST(sw_l1_code AS VARCHAR), COALESCE(is_bj, FALSE)
+                    FROM {cs_src}
+                    WHERE trade_date = ? AND CAST(ts_code AS VARCHAR) IN ({ph_c})
+                    """,
+                    [as_of_date, *ts_codes],
+                ).fetchall():
+                    sym_meta[str(r[0])] = (
+                        str(r[1]) if r[1] is not None else None,
+                        bool(r[2]),
+                    )
+            if track_dates and leased.has_table("price_features_by_sym"):
+                pf_src = leased.read_parquet_sql("price_features_by_sym")
+                min_td, max_td = min(track_dates), max(track_dates)
+                for r in leased.cursor.execute(
+                    f"""
+                    SELECT CAST(ts_code AS VARCHAR), CAST(trade_date AS DATE), CAST(bar_state AS VARCHAR)
+                    FROM {pf_src}
+                    WHERE CAST(ts_code AS VARCHAR) IN ({ph_c})
+                      AND trade_date BETWEEN ? AND ?
+                    """,
+                    [*ts_codes, min_td, max_td],
+                ).fetchall():
+                    if isinstance(r[1], date):
+                        bar_states[(str(r[0]), r[1])] = str(r[2] or "DATA_MISSING")
+    except LakeUninitializedError:
+        pass
+    return sym_meta, bar_states
 
 
 def _load_snapshot_inputs_for_watch_sync(
@@ -335,25 +410,7 @@ def _load_snapshot_inputs_for_watch_sync(
                     cf = float(c)
                     if math.isfinite(cf) and cf > 0:
                         hs300_map[td] = cf
-        else:
-            raw_idx_dir = reader.config.raw_root / "index_daily"
-            if raw_idx_dir.is_dir():
-                idx_files = sorted(raw_idx_dir.glob("year=*/part.parquet"))
-                if idx_files:
-                    idx_glob = _escape_sql_path(raw_idx_dir / "year=*/part.parquet")
-                    idx_rows = leased.cursor.execute(
-                        f"""
-                        SELECT trade_date, close
-                        FROM read_parquet('{idx_glob}', hive_partitioning=false, union_by_name=true)
-                        WHERE ts_code = ? AND trade_date >= ? AND trade_date <= ?
-                        """,
-                        [large_idx, min_entry, as_of_date],
-                    ).fetchall()
-                    for td, c in idx_rows:
-                        if isinstance(td, date) and c is not None:
-                            cf = float(c)
-                            if math.isfinite(cf) and cf > 0:
-                                hs300_map[td] = cf
+        # R3-P0-10：严禁回退直读可变 raw/index_daily；快照缺失 dims/index_daily 时诚实置空基准（UNKNOWN/NOT_COMPUTED）
     return open_dates, pf_by_sym, cs_by_sym, hs300_map, snap_seq
 
 
@@ -604,12 +661,23 @@ def sync_watch_pool_daily_tracks(
         conn, [int(r["watch_id"]) for r in records], entry_hfq_map
     )
 
+    # R3-P0-06d：当日五波段递进（snapshot_seq 推进）亦须纳入刷新当日观察池日轨，历史日严格冻结
+    active_snap_obj = get_active_snapshot(conn)
+    active_seq_now = active_snap_obj.snapshot_seq if active_snap_obj else None
     pending_records = [
         r
         for r in records
         if (
             int(r["watch_id"]) not in existing_frontiers
             or existing_frontiers[int(r["watch_id"])]["max_date"] < as_of_date
+            or (
+                active_seq_now is not None
+                and existing_frontiers[int(r["watch_id"])]["max_date"] == as_of_date
+                and (
+                    r.get("last_synced_snapshot_seq") is None
+                    or int(r["last_synced_snapshot_seq"]) < int(active_seq_now)
+                )
+            )
         )
     ]
     if not pending_records:
@@ -632,7 +700,8 @@ def sync_watch_pool_daily_tracks(
     except LakeUninitializedError:
         return 0
 
-    batch_track_params: list[tuple[Any, ...]] = []
+    batch_hist_track_params: list[tuple[Any, ...]] = []
+    batch_today_track_params: list[tuple[Any, ...]] = []
     exit_updates: list[tuple[Any, ...]] = []
     active_updates: list[tuple[Any, ...]] = []
 
@@ -640,6 +709,20 @@ def sync_watch_pool_daily_tracks(
         wid = int(rec["watch_id"])
         sym = str(rec["ts_code"])
         frontier = existing_frontiers.get(wid)
+        # 当日已落盘但 snapshot_seq 落后（如 W1 -> W2/W4 -> W3）：回退 1 日重算当日 as_of_date（严禁改动 < as_of_date 历史日）
+        is_same_day_wave_refresh = (
+            frontier is not None
+            and frontier["max_date"] == as_of_date
+            and (
+                rec.get("last_synced_snapshot_seq") is None
+                or int(rec["last_synced_snapshot_seq"]) < int(snap_seq)
+            )
+        )
+        eff_start_after = (
+            (as_of_date - timedelta(days=1))
+            if is_same_day_wave_refresh
+            else (frontier["max_date"] if frontier is not None else None)
+        )
         tracks = compute_watch_daily_track_series(
             watch_record=rec,
             open_trade_dates=open_dates,
@@ -648,7 +731,7 @@ def sync_watch_pool_daily_tracks(
             hs300_close_by_date=hs300_map,
             as_of_date=as_of_date,
             snapshot_seq=snap_seq,
-            start_after_date=frontier["max_date"] if frontier is not None else None,
+            start_after_date=eff_start_after,
             initial_running_peak_hfq=frontier["peak_hfq"]
             if frontier is not None
             else None,
@@ -699,25 +782,27 @@ def sync_watch_pool_daily_tracks(
             tracks[-1]["track_signal_status"] = "STOP_TRIGGERED"
 
         for tr in tracks:
-            batch_track_params.append(
-                (
-                    tr["watch_id"],
-                    tr["trade_date"],
-                    tr["holding_sessions"],
-                    tr["hfq_close"],
-                    tr["cum_return_hfq"],
-                    tr["max_gain_hfq"],
-                    tr["current_drawdown_hfq"],
-                    tr["max_drawdown_hfq"],
-                    tr["excess_return_hs300"],
-                    tr["d2_state"],
-                    tr["alert_flags"],
-                    tr["alert_valid_mask"],
-                    tr["track_signal_status"],
-                    tr["moneyflow_net_yuan"],
-                    tr["synced_snapshot_seq"],
-                )
+            row_tup = (
+                tr["watch_id"],
+                tr["trade_date"],
+                tr["holding_sessions"],
+                tr["hfq_close"],
+                tr["cum_return_hfq"],
+                tr["max_gain_hfq"],
+                tr["current_drawdown_hfq"],
+                tr["max_drawdown_hfq"],
+                tr["excess_return_hs300"],
+                tr["d2_state"],
+                tr["alert_flags"],
+                tr["alert_valid_mask"],
+                tr["track_signal_status"],
+                tr["moneyflow_net_yuan"],
+                tr["synced_snapshot_seq"],
             )
+            if tr["trade_date"] == as_of_date:
+                batch_today_track_params.append(row_tup)
+            else:
+                batch_hist_track_params.append(row_tup)
 
         latest_tr = tracks[-1]
         if exit_tr is not None and auto_reason:
@@ -750,8 +835,11 @@ def sync_watch_pool_daily_tracks(
             )
 
     with conn.cursor() as cur:
-        if batch_track_params:
-            cur.executemany(_WATCH_TRACK_INSERT_ONLY_SQL, batch_track_params)
+        if batch_hist_track_params:
+            cur.executemany(_WATCH_TRACK_INSERT_ONLY_SQL, batch_hist_track_params)
+        if batch_today_track_params:
+            # R3-P0-06d：仅对当日 as_of_date 允许随 snapshot_seq 递增执行幂等刷新（历史日仍严格 DO NOTHING）
+            cur.executemany(_WATCH_TRACK_UPSERT_SQL, batch_today_track_params)
         if exit_updates:
             cur.executemany(
                 """
@@ -785,7 +873,7 @@ def sync_watch_pool_daily_tracks(
                 """,
                 active_updates,
             )
-    return len(batch_track_params)
+    return len(batch_hist_track_params) + len(batch_today_track_params)
 
 
 def repair_watch_pool_history_tracks(
@@ -1023,13 +1111,34 @@ def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     d = dict(zip(t_cols, row, strict=True))
                     tracks_by_wid.setdefault(int(d["watch_id"]), []).append(d)
 
+    all_codes_for_meta = sorted({str(r["ts_code"]) for r in raw_records})
+    all_track_dates = [
+        tr["trade_date"]
+        for tlist in tracks_by_wid.values()
+        for tr in tlist
+        if isinstance(tr.get("trade_date"), date)
+    ]
+    sym_meta, bar_state_map = _lookup_symbol_meta_and_bar_states(
+        ctx, all_codes_for_meta, as_of_date=as_of, track_dates=all_track_dates
+    )
     items: list[dict[str, Any]] = []
     for rec in raw_records:
         wid = int(rec["watch_id"])
+        sym = str(rec["ts_code"])
+        enriched_tracks = [
+            {
+                **tr,
+                "bar_state": bar_state_map.get(
+                    (sym, tr["trade_date"]),
+                    "ACTUAL" if tr.get("hfq_close") is not None else "DATA_MISSING",
+                ),
+            }
+            for tr in tracks_by_wid.get(wid, [])
+        ]
         proj = project_watch_record_as_of(
             rec,
             notes=notes_by_wid.get(wid, []),
-            tracks=tracks_by_wid.get(wid, []),
+            tracks=enriched_tracks,
             as_of_date=as_of,
             include_undone=include_undone,
         )
@@ -1039,14 +1148,21 @@ def get_watch_pool(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             continue
         items.append(proj)
 
-    name_map = _lookup_symbol_names(ctx, sorted({it["ts_code"] for it in items}))
+    name_map = _lookup_symbol_names(
+        ctx, sorted({it["ts_code"] for it in items}), as_of_date=as_of
+    )
     from stock_a.pro_v2.compute.chips_lights_engine import decode_watch_alert_summary
 
     for it in items:
         it["name"] = name_map.get(it["ts_code"], "")
+        sw_l1_v, is_bj_v = sym_meta.get(
+            it["ts_code"], (None, str(it["ts_code"]).endswith(".BJ"))
+        )
         it["alerts_decoded"] = decode_watch_alert_summary(
             alert_flags=it.get("alert_flags"),
             alert_valid_mask=it.get("alert_valid_mask"),
+            sw_l1_code=sw_l1_v,
+            is_bj=is_bj_v,
         )
 
     by_sym: dict[str, dict[str, Any]] = {}
@@ -1570,6 +1686,7 @@ def delete_watch_pool_entry(
                 SELECT watch_id, ts_code, watch_status, created_at
                 FROM stock.watch_pool
                 WHERE watch_id = %s
+                FOR UPDATE
                 """,
                 (watch_id,),
             )
@@ -1596,9 +1713,14 @@ def delete_watch_pool_entry(
                     exit_reason = NULL,
                     updated_at = NOW()
                 WHERE watch_id = %s AND watch_status = 'ACTIVE'
+                RETURNING watch_id
                 """,
                 (watch_id,),
             )
+            if cur.fetchone() is None:
+                raise PermissionError(
+                    f"撤销失败：watch_id={watch_id} 状态已发生并发变更，请刷新后重试"
+                )
         conn.commit()
 
     return build_v2_envelope(
@@ -1626,11 +1748,14 @@ def get_watch_notes(ctx: Any, watch_id: int, query: dict[str, str]) -> dict[str,
         )
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT watch_id FROM stock.watch_pool WHERE watch_id = %s",
+                "SELECT watch_id, watch_status FROM stock.watch_pool WHERE watch_id = %s",
                 (watch_id,),
             )
-            if cur.fetchone() is None:
+            wp_row = cur.fetchone()
+            if wp_row is None:
                 raise KeyError(f"观察记录 watch_id={watch_id} 不存在")
+            if str(wp_row[1] or "").upper() == "UNDONE":
+                raise KeyError(f"观察记录 watch_id={watch_id} 已撤销")
             cur.execute(
                 """
                 SELECT note_id, note_date, content, created_at, updated_at
