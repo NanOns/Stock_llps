@@ -9,6 +9,13 @@ from __future__ import annotations
 
 from fractions import Fraction
 
+# Phase 4 因子截面阈值。
+FACTOR_MIN_SECTION_SIZE = 30
+FACTOR_SECTION_HARD_MIN = 2
+FACTOR_MIN_INDUSTRY_SIZE = 5
+FACTOR_STD_EPSILON = 1e-12
+FACTOR_ORTHOGONALITY_TOLERANCE = 1e-10
+
 # ---------- 财报 / 预告快报 / F-Score / SUE ----------
 HIGH_GROWTH_YOY_THRESHOLD: float = 0.30
 F_SCORE_DILUTION_MAX_RATIO: float = 1.005
