@@ -7,6 +7,7 @@
     {
       "official_code": "399317",
       "source_symbol": "SZ.399317",
+      "ts_code": "399317.SZ",
       "name": "国证A股指数",
       "role": "PRIMARY_MARKET",
       "category": "BROAD_MARKET",
@@ -17,6 +18,7 @@
     {
       "official_code": "000001",
       "source_symbol": "SH.000001",
+      "ts_code": "000001.SH",
       "name": "上证综合指数",
       "role": "OBSERVATION_BENCHMARK",
       "category": "BROAD_MARKET",
@@ -27,6 +29,7 @@
     {
       "official_code": "399001",
       "source_symbol": "SZ.399001",
+      "ts_code": "399001.SZ",
       "name": "深证成份指数",
       "role": "OBSERVATION_BENCHMARK",
       "category": "BROAD_MARKET",
@@ -37,6 +40,7 @@
     {
       "official_code": "399006",
       "source_symbol": "SZ.399006",
+      "ts_code": "399006.SZ",
       "name": "创业板指数",
       "role": "OBSERVATION_BENCHMARK",
       "category": "GROWTH_BOARD",
@@ -45,8 +49,20 @@
       "notes": "创业板与成长风格观察基准。"
     },
     {
+      "official_code": "000688",
+      "source_symbol": "SH.000688",
+      "ts_code": "000688.SH",
+      "name": "科创50指数",
+      "role": "OBSERVATION_BENCHMARK",
+      "category": "GROWTH_BOARD",
+      "enabled": true,
+      "probe_status": "TUSHARE_2000_VERIFIED",
+      "notes": "科创板成长风格观察基准（Stock A 八大核心指数之一）。"
+    },
+    {
       "official_code": "000300",
       "source_symbol": "SH.000300",
+      "ts_code": "000300.SH",
       "name": "沪深300指数",
       "role": "OBSERVATION_BENCHMARK",
       "category": "SIZE_LARGE",
@@ -57,6 +73,7 @@
     {
       "official_code": "000905",
       "source_symbol": "SH.000905",
+      "ts_code": "000905.SH",
       "name": "中证500指数",
       "role": "OBSERVATION_BENCHMARK",
       "category": "SIZE_MID",
@@ -67,6 +84,7 @@
     {
       "official_code": "000852",
       "source_symbol": "SH.000852",
+      "ts_code": "000852.SH",
       "name": "中证1000指数",
       "role": "OBSERVATION_BENCHMARK",
       "category": "SIZE_SMALL",
@@ -82,7 +100,7 @@
       "category": "STYLE_SECTOR",
       "enabled": false,
       "probe_status": "UNVERIFIED_PENDING_PROBE",
-      "notes": "银行权重行业观察候选；BaoStock供应方代码与可用性待获准后实测，缺失时保持NOT_AVAILABLE，不阻断主流程。"
+      "notes": "银行权重行业观察候选；供应方代码与可用性待获准后实测，缺失时保持NOT_AVAILABLE，不阻断主流程。"
     },
     {
       "official_code": "000860",
@@ -92,7 +110,7 @@
       "category": "STYLE_THEME",
       "enabled": false,
       "probe_status": "UNVERIFIED_PENDING_PROBE",
-      "notes": "央企主题观察候选（不代表全部国企）；BaoStock供应方代码与可用性待获准后实测，缺失时保持NOT_AVAILABLE。"
+      "notes": "央企主题观察候选（不代表全部国企）；供应方代码与可用性待获准后实测，缺失时保持NOT_AVAILABLE。"
     }
   ],
   "style_spread_pairs": [

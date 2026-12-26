@@ -28,16 +28,17 @@
 !/src/**/*.css
 !/src/**/*.html
 !/src/**/*.json
-!/web/
-!/web/**/
-!/web/**/*.js
-!/web/**/*.jsx
-!/web/**/*.ts
-!/web/**/*.tsx
-!/web/**/*.css
-!/web/**/*.html
-!/web/**/*.json
-!/web/**/*.svg
+!/frontend/
+!/frontend/**/
+!/frontend/**/*.vue
+!/frontend/**/*.js
+!/frontend/**/*.jsx
+!/frontend/**/*.ts
+!/frontend/**/*.tsx
+!/frontend/**/*.css
+!/frontend/**/*.html
+!/frontend/**/*.json
+!/frontend/**/*.svg
 !/config/
 !/config/**/
 !/config/**/*.json
@@ -69,6 +70,12 @@
 !/docs/changes/
 !/docs/changes/**/
 !/docs/changes/**/*.md
+!/.agents/
+!/.agents/rules/
+!/.agents/rules/*.md
+!/.agents/skills/
+!/.agents/skills/*/
+!/.agents/skills/*/SKILL.md
 
 # 禁止项最后覆盖；不能借允许目录放行测试和产物。
 **/tests/

@@ -4,24 +4,30 @@ build-backend = "flit_core.buildapi"
 
 [project]
 name = "stock-a"
-version = "0.1.0"
+version = "1.0.0"
 description = "A股市场结构研究业务内核"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "psycopg[binary]>=3.2,<4",
     "tzdata>=2026.5; platform_system == 'Windows'",
+    "duckdb>=1.5,<2",
+    "pyarrow>=24.0",
+    "requests>=2.32",
+    "polars>=1.0",
+    "numba>=0.60",
+    "tushare>=1.4",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "tenacity>=9.0",
 ]
 
 [project.optional-dependencies]
-baostock = ["baostock==0.9.3"]
+dev = ["pytest>=8.0", "httpx>=0.27"]
 
 [project.scripts]
-stock-a = "stock_a.application.cli:main"
+stock-a = "stock_a.cli:main"
 
 [tool.flit.module]
 name = "stock_a"
 directory = "src"
-
-[tool.flit.external-data]
-directory = "web"

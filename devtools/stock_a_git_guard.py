@@ -37,7 +37,17 @@ ROOT_FILES = {
 }
 EXTENSIONS = {
     "src": {".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json"},
-    "web": {".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".json", ".svg"},
+    "frontend": {
+        ".vue",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".css",
+        ".html",
+        ".json",
+        ".svg",
+    },
     "config": {".json", ".toml", ".yaml", ".yml"},
     "migrations": {".sql"},
     "resources": {
@@ -96,7 +106,10 @@ FIXED_ISO_DATE = re.compile(
 FIXED_DATE_CALL = re.compile(
     r"\b(?:date|datetime)\(\s*20[0-9]{2}\s*,\s*(?:[1-9]|1[0-2])\s*,\s*(?:[1-9]|[12][0-9]|3[01])\s*\)"
 )
-FIXED_SYMBOL = re.compile(r"\b(?:SH|SZ)[._ ]?[0-9]{6}\b", re.I)
+FIXED_SYMBOL = re.compile(
+    r"\b(?:(?:SH|SZ|BJ)[._ ]?[0-9]{6}|[0-9]{6}\.(?:SH|SZ|BJ)|T[0-9]{6}\.(?:SH|SZ))\b",
+    re.I,
+)
 BARE_FIXED_SYMBOL = re.compile(
     r"(?i)\b(?:symbol|security|stock|证券|股票|来源代码|证券代码|代码)\b.{0,48}(?<![0-9])[0-9]{6}(?![0-9])"
 )
@@ -192,6 +205,8 @@ FORBIDDEN_SIDECAR_IMPORTS = {
     "xlrd",
     "h5py",
 }
+STOCK_A_ALLOWED_IMPORTS = {"duckdb", "pyarrow", "polars", "numba"}
+STOCK_A_ALLOWED_SUFFIXES = {".parquet"}
 SQL_FILE_IO = re.compile(
     r"""(?i)\b(?:COPY\b[^;\r\n]*?\b(?:FROM|TO)\b|pg_read_file|pg_read_binary_file|pg_ls_dir|lo_import|lo_export)\b|\\copy\b"""
 )
@@ -256,34 +271,7 @@ FILE_IO_CALLS = {
     "check_call",
     "system",
 }
-ALLOWED_SOURCE_PATHS = {
-    "src/stock_a/application/runtime_config.py": {
-        "G:/codex work/Stock A",
-        "G:/codex_tmp",
-        "G:/Postgres/data",
-        "G:/Postgres/data/pg_wal",
-        "G:/Postgres/log",
-        "G:/Postgres/backups",
-    },
-    "src/stock_a/storage/postgres/binding.py": {
-        "G:/codex work/Stock A",
-        "G:/codex_tmp",
-        "G:/codex work/Stock A/config/runtime.defaults.json",
-    },
-    "src/stock_a/storage/postgres/identity.py": {
-        "G:/codex work/Stock A/config/private/postgresql.credentials.json",
-        "G:/codex work/Stock A/config/private",
-        "G:/",
-    },
-    # LEGACY_RETIRED：旧TDX价格模块尚未物理移除时的受控临时根登记，退役清理时同步移除。
-    "src/stock_a/storage/postgres/source_raw.py": {"G:/codex_tmp"},
-    "src/stock_a/sources/tdx/vipdata.py": {
-        "G:/codex_tmp",
-        "G:/codex_tmp/stock_a_vipdata",
-    },
-    "src/stock_a/application/cli_commands/parser.py": {"G:/codex_tmp"},
-    "src/stock_a/service/static_assets.py": {"G:/codex work/Stock A"},
-}
+ALLOWED_SOURCE_PATHS: dict[str, set[str]] = {}
 CONFIG_PATH_FIELDS = {
     "paths.workspace_root": "G:/codex work/Stock A",
     "paths.delivery_root": "G:/codex work/Stock A 交付",
@@ -292,12 +280,11 @@ CONFIG_PATH_FIELDS = {
     "paths.private_configuration_root": "G:/codex work/Stock A/config/private",
     "paths.temporary_root": "G:/codex_tmp",
     "paths.configuration_root": "G:/codex work/Stock A/config",
-    "postgresql.data_directory": "G:/Postgres/data",
-    "postgresql.wal_directory": "G:/Postgres/data/pg_wal",
-    "postgresql.log_directory": "G:/Postgres/log",
-    "postgresql.manual_export_and_backup_directory": "G:/Postgres/backups",
-    "source_policy.configured_tdx_source_roots.0": "D:/new_tdx",
     "configuration_policy.root": "G:/codex work/Stock A/config",
+    "runtime.lake_root": "G:/Stock_A_Data/lake",
+    "runtime.work_root": "G:/Stock_A_Data/work_tmp",
+    "runtime.duckdb_spill_root": "G:/codex_tmp/duckdb_spill",
+    "runtime.tdx_root": "D:/new_tdx",
 }
 
 
@@ -389,6 +376,17 @@ def _call_name(node: ast.Call) -> str:
 
 
 def _file_io_path_errors(path: str, text: str) -> list[str]:
+    is_stock_a_pkg = path.startswith("src/stock_a/")
+    forbidden_imports = (
+        FORBIDDEN_SIDECAR_IMPORTS - STOCK_A_ALLOWED_IMPORTS
+        if is_stock_a_pkg
+        else FORBIDDEN_SIDECAR_IMPORTS
+    )
+    sidecar_suffixes = (
+        (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES) - STOCK_A_ALLOWED_SUFFIXES
+        if is_stock_a_pkg
+        else (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES)
+    )
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -424,12 +422,12 @@ def _file_io_path_errors(path: str, text: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".", 1)[0]
-                if top in FORBIDDEN_SIDECAR_IMPORTS:
+                if top in forbidden_imports:
                     errors.add(f"业务源码禁止导入旁路持久化模块：{top}")
         elif isinstance(node, ast.ImportFrom):
             if node.module:
                 top = node.module.split(".", 1)[0]
-                if top in FORBIDDEN_SIDECAR_IMPORTS:
+                if top in forbidden_imports:
                     errors.add(f"业务源码禁止导入旁路持久化模块：{top}")
                 if node.module == "importlib.util" and any(
                     alias.name == "spec_from_file_location" for alias in node.names
@@ -529,8 +527,8 @@ def _file_io_path_errors(path: str, text: str) -> list[str]:
                 errors.add("业务文件I/O使用交付、运行数据或私密配置路径字段")
             suffixes = {
                 suffix
-                for suffix in (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES)
-                if re.search(re.escape(suffix) + r"(?![A-Za-z0-9])", normalized, re.I)
+                for suffix in sidecar_suffixes
+                if re.search(re.escape(suffix) + r"(?![A-Za-z0-9_.])", normalized, re.I)
             }
             if suffixes:
                 errors.add(
@@ -613,16 +611,21 @@ def _json_path_errors(path: str, text: str) -> list[str]:
 
 
 def _sql_content_errors(path: str, text: str) -> list[str]:
-    """检查正式SQL迁移不得执行服务端/客户端外部文件读写。"""
+    """检查正式SQL迁移不得执行服务端/客户端外部文件读写，且建表迁移须附中文注释。"""
     errors: set[str] = set()
     if SQL_FILE_IO.search(text):
         errors.add("SQL迁移禁止COPY FROM/TO、\\copy或PG服务端文件读写函数")
     errors.update(_external_path_errors(path, text))
+    if path.startswith("migrations/") and re.search(r"(?i)\bCREATE\s+TABLE\b", text):
+        if not re.search(
+            r"(?i)COMMENT\s+ON\s+TABLE\b[\s\S]*?[\u4e00-\u9fff]", text
+        ) or not re.search(r"(?i)COMMENT\s+ON\s+COLUMN\b[\s\S]*?[\u4e00-\u9fff]", text):
+            errors.add("SQL迁移建表必须包含原生中文COMMENT ON TABLE与COMMENT ON COLUMN")
     return sorted(errors)
 
 
 def business_content_errors(path: str, raw: bytes) -> list[str]:
-    """检查现役源码/配置/迁移中的固定样例及外部旁路文件引用。"""
+    """检查现役源码/配置/迁移/前端中的固定样例、外部链接及外部旁路文件引用。"""
     if (
         path.startswith("migrations/")
         and PurePosixPath(path).suffix.casefold() == ".sql"
@@ -632,15 +635,29 @@ def business_content_errors(path: str, raw: bytes) -> list[str]:
         except UnicodeError:
             return ["迁移SQL不是有效UTF-8"]
         return _sql_content_errors(path, text)
-    if not path.startswith(("src/", "web/", "config/")):
+    if path.startswith("frontend/src/") or path == "frontend/index.html":
+        if PurePosixPath(path).suffix.casefold() not in EXTENSIONS["frontend"]:
+            return []
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeError:
+            return ["前端文本不是有效UTF-8"]
+        errors = list(_external_path_errors(path, text))
+        if re.search(
+            r"""(?is)(?:fetch|XMLHttpRequest|FileReader|sendBeacon)\s*\([^)]*?\.(?:jsonl|ndjson|csv|tsv|parquet|sqlite|sqlite3|db|duckdb|feather|arrow|xlsx|xls|pkl|pickle)\b""",
+            text,
+        ):
+            errors.append("页面API路径引用每日旁路文件格式")
+        for match in WEB_EXTERNAL_URL.finditer(text):
+            url = match.group(0).rstrip(".,;:)]}")
+            if url not in ALLOWED_WEB_XML_NAMESPACES:
+                errors.append(f"页面包含外部HTTP(S)链接：{url}")
+        return sorted(set(errors))
+    if not path.startswith(("src/", "config/")):
         return []
     if PurePosixPath(path).suffix.casefold() not in BUSINESS_SUFFIXES:
         return []
-    if path.startswith("src/stock_a/research/calendars/cn_equity_sessions_"):
-        # 仅对正式交易所日历允许固定交易日期事实。
-        date_exempt = True
-    else:
-        date_exempt = False
+    date_exempt = path == "config/contracts/regime-calendar.json"
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeError:
@@ -664,17 +681,6 @@ def business_content_errors(path: str, raw: bytes) -> list[str]:
         errors.extend(_json_path_errors(path, text))
     if path.endswith((".py", ".pyi")):
         errors.extend(_file_io_path_errors(path, text))
-    elif path.startswith("web/"):
-        errors.extend(_external_path_errors(path, text))
-        if re.search(
-            r"""(?is)(?:fetch|XMLHttpRequest|FileReader|sendBeacon)\s*\([^)]*?\.(?:jsonl|ndjson|csv|tsv|parquet|sqlite|sqlite3|db|duckdb|feather|arrow|xlsx|xls|pkl|pickle)\b""",
-            text,
-        ):
-            errors.append("页面API路径引用每日旁路文件格式")
-        for match in WEB_EXTERNAL_URL.finditer(text):
-            url = match.group(0).rstrip(".,;:)]}")
-            if url not in ALLOWED_WEB_XML_NAMESPACES:
-                errors.append(f"页面包含外部HTTP(S)链接：{url}")
     return sorted(set(errors))
 
 
@@ -706,6 +712,12 @@ def path_error(path: str) -> str | None:
         ):
             return None
         return "文档仅允许正式需求、设计和明确需求变更"
+    if parts[0] == ".agents":
+        if len(parts) == 3 and parts[1] == "rules" and p.suffix == ".md":
+            return None
+        if len(parts) == 4 and parts[1] == "skills" and parts[3] == "SKILL.md":
+            return None
+        return ".agents 仅允许 rules/*.md 与 skills/<name>/SKILL.md"
     if parts[0] in EXTENSIONS and len(parts) >= 2 and p.suffix in EXTENSIONS[parts[0]]:
         return None
     return "不在业务与正式规范白名单内"
@@ -798,24 +810,15 @@ def check_records(
                     path = "config/" + entry["path"]
                     if (
                         path_error(path)
-                        or (
-                            entry["role"]
-                            not in {
-                                "BUSINESS_RUNTIME_CONFIGURATION",
-                                "BUSINESS_PIPELINE_DESIGN_CONTRACT",
-                                "BUSINESS_PIPELINE_DESIGN_CONTRACT_MODULE",
-                                "BUSINESS_PARAMETER_CONTRACT",
-                                "BUSINESS_SOURCE_CONTRACT",
-                                "BUSINESS_CONFIGURATION_SCHEMA",
-                                "PRICE_PROFILE_SEMANTICS_CONTRACT",
-                                "PRICE_PROFILE_SEMANTICS_MODULE",
-                            }
-                            and not (
-                                path == "config/research-auto/antigravity.template.json"
-                                and entry["role"] == "RESEARCH_AUTO_TEMPLATE"
-                                and entry.get("contract") == "STOCK-A-RESEARCH-AUTO/R1"
-                            )
-                        )
+                        or entry["role"]
+                        not in {
+                            "BUSINESS_RUNTIME_CONFIGURATION",
+                            "BUSINESS_PIPELINE_DESIGN_CONTRACT",
+                            "BUSINESS_PIPELINE_DESIGN_CONTRACT_MODULE",
+                            "BUSINESS_PARAMETER_CONTRACT",
+                            "BUSINESS_SOURCE_CONTRACT",
+                            "BUSINESS_CONFIGURATION_SCHEMA",
+                        }
                         or not entry.get("contract")
                         or not entry.get("consumer")
                     ):
@@ -894,7 +897,7 @@ def check_records(
 
 def check_business_root(root_path: str, errors: set[str]) -> None:
     root = os.path.abspath(root_path)
-    for family in ("src", "web", "config", "migrations"):
+    for family in ("src", "frontend", "config", "migrations"):
         base = os.path.join(root, family)
         if not os.path.isdir(base):
             continue
@@ -954,16 +957,22 @@ def main():
                 raise RuntimeError("EXT01工作树仅允许推送dev-ext")
             if set(local_sha) == {"0"}:
                 continue
-            is_new_remote = set(remote_sha) == {"0"}
-            revision = local_sha if is_new_remote else remote_sha + ".." + local_sha
-            commits = git("rev-list", revision).decode("ascii").splitlines()
-            if not commits:
-                # 无新提交时仅校验目标树路径白名单，不重复全量内容扫描。
-                check_records(tree_records(local_sha), errors, read_blob=None)
-                continue
-            # 对待推送范围内的每个提交仅扫描实际变更文件内容，同一 (path, oid) 去重只扫一次。
+            # 始终严格校验目标分支最新树路径白名单与配置目录，防止最终树夹带退役或违禁文件。
+            check_records(
+                tree_records(local_sha),
+                errors,
+                lambda p, c=local_sha: git("show", c + ":" + p),
+                content_paths={"config/runtime.defaults.json"},
+                checked_blobs=checked_blobs,
+            )
+            # 仅对尚未进入远端的新提交逐提交扫描实际变更内容，避免拿新版规则倒审已入远端的历史过渡提交。
+            commits = (
+                git("rev-list", local_sha, "--not", "--remotes")
+                .decode("ascii")
+                .splitlines()
+            )
             for commit in commits:
-                changed = None if is_new_remote else commit_changed_paths(commit)
+                changed = commit_changed_paths(commit)
                 check_records(
                     tree_records(commit),
                     errors,
