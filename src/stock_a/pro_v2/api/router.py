@@ -10,6 +10,7 @@ from fastapi import APIRouter
 from stock_a.pro_v2.api.queries import (
     assets_queries,
     market_queries,
+    research_job_queries,
     stock_queries,
     stock_tab_queries,
     system_queries,
@@ -18,9 +19,11 @@ from stock_a.pro_v2.api.queries import (
 from stock_a.pro_v2.api.routes.assets import build_assets_routes
 from stock_a.pro_v2.api.routes.factors_backtest import build_factors_backtest_routes
 from stock_a.pro_v2.api.routes.market import build_market_routes
+from stock_a.pro_v2.api.routes.research_jobs import build_research_jobs_routes
 from stock_a.pro_v2.api.routes.stocks import build_stocks_routes
 from stock_a.pro_v2.api.routes.system import build_system_routes
 from stock_a.pro_v2.api.routes.watch_pool import build_watch_pool_routes
+from stock_a.pro_v2.backtest.async_runner import AsyncResearchRunner, ResearchJobStore
 from stock_a.pro_v2.backtest.experiment_store import ExperimentStore
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
 from stock_a.pro_v2.factors.engine import FactorEngine
@@ -41,6 +44,8 @@ class ProV2ApiRouter:
         orchestrator: WaveOrchestrator | None = None,
         factor_engine: FactorEngine | None = None,
         experiment_store: ExperimentStore | None = None,
+        research_job_store: ResearchJobStore | None = None,
+        research_runner: AsyncResearchRunner | None = None,
         factor_sample_origin: str = SAMPLE_ORIGIN_REAL_LAKE,
     ) -> None:
         self.config = config or load_pro_v2_config(
@@ -55,11 +60,20 @@ class ProV2ApiRouter:
         self.experiment_store = experiment_store or ExperimentStore(
             config=self.config, dsn=self.dsn
         )
+        self.research_job_store = research_job_store or ResearchJobStore(
+            config=self.config, dsn=self.dsn
+        )
+        self.research_runner = research_runner or AsyncResearchRunner(
+            reader=self.reader, store=self.research_job_store
+        )
+        if research_runner is None:
+            research_job_queries.register_default_research_handlers(self)
         self.orchestrator = orchestrator or WaveOrchestrator(
             config=self.config, dsn=self.dsn
         )
 
     def close(self) -> None:
+        self.research_runner.close(wait=True)
         self.reader.close_all()
 
     def _get_catalog(self) -> dict[str, Any]:
@@ -170,6 +184,7 @@ def build_fastapi_router(
     api.include_router(build_watch_pool_routes(get_router))
     api.include_router(build_assets_routes(get_router))
     api.include_router(build_factors_backtest_routes(get_router))
+    api.include_router(build_research_jobs_routes(get_router))
     return api
 
 

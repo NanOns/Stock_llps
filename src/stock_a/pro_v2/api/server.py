@@ -166,6 +166,8 @@ def create_pro_v2_app(
                 apply_migrations(config=cfg, dsn=dsn)
             state["router"] = ProV2ApiRouter(config=cfg, dsn=dsn)
             state["owns_router"] = True
+            if should_migrate:
+                state["router"].research_job_store.mark_interrupted_on_startup()
         try:
             yield
         finally:

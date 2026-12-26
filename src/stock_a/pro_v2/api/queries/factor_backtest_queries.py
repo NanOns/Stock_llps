@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from bisect import bisect_left
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import date
@@ -23,8 +24,10 @@ from stock_a.pro_v2.backtest.experiment_store import (
     ResearchConflict,
     ResearchIdentity,
 )
+from stock_a.pro_v2.backtest.performance import compute_portfolio_performance
 from stock_a.pro_v2.backtest.portfolio_sim import (
     PortfolioOptions,
+    PortfolioResult,
     _timed_snapshot_call,
     evaluate_portfolio_snapshot,
 )
@@ -36,6 +39,8 @@ from stock_a.pro_v2.backtest.research_pipeline import (
 )
 from stock_a.pro_v2.compute.backtest_engine import (
     _DeadlineGuard,
+    _extract_sse_open_sessions,
+    _read_leased_table,
     run_signal_stats_from_snapshot,
 )
 from stock_a.pro_v2.compute.decision_contract import normalize_decision_at
@@ -451,6 +456,105 @@ def post_factors(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
     raise Phase4RequestError("UNSUPPORTED_FACTOR_ACTION", "未知因子动作")
 
 
+def attach_portfolio_performance(
+    lease: Any,
+    result: PortfolioResult,
+    *,
+    initial_cash: float,
+    start_date: date,
+    end_date: date,
+    benchmark_index_code: str | None = None,
+    guard: _DeadlineGuard | None = None,
+) -> dict[str, Any]:
+    """基于已锁定快照的最小投影读取基准/日历/行业并计算机构级组合绩效与归因。"""
+
+    def _read(
+        table: str, cols: tuple[str, ...], where: str = "", params: tuple[Any, ...] = ()
+    ) -> pl.DataFrame | None:
+        if guard is not None:
+            return _timed_snapshot_call(
+                lease,
+                guard,
+                lambda: _read_leased_table(
+                    lease,
+                    table,
+                    projected_columns=cols,
+                    where_sql=where,
+                    params=params,
+                ),
+            )
+        return _read_leased_table(
+            lease,
+            table,
+            projected_columns=cols,
+            where_sql=where,
+            params=params,
+        )
+
+    cal_df = _read(
+        "dims/trade_cal",
+        ("exchange", "is_open", "trade_date"),
+        "exchange = ?",
+        ("SSE",),
+    )
+    sessions = _extract_sse_open_sessions(cal_df) if cal_df is not None else ()
+
+    bench_series: dict[date, float] | None = None
+    prev_bench_close: float | None = None
+    if benchmark_index_code and lease.has_table("dims/index_daily"):
+        left_day = (
+            sessions[max(0, bisect_left(sessions, start_date) - 1)]
+            if sessions
+            else start_date
+        )
+        idx_df = _read(
+            "dims/index_daily",
+            ("trade_date", "ts_code", "close"),
+            "ts_code = ? AND trade_date BETWEEN ? AND ?",
+            (benchmark_index_code, left_day, end_date),
+        )
+        if idx_df is not None and idx_df.height > 0:
+            first_day = result.days[0].trade_date if result.days else start_date
+            bench_series = {}
+            for d, close in idx_df.select("trade_date", "close").iter_rows():
+                if d is None or close is None:
+                    continue
+                fval = float(close)
+                if d < first_day:
+                    prev_bench_close = fval
+                else:
+                    bench_series[d] = fval
+
+    ind_map: dict[tuple[date, str], str] = {}
+    if result.positions and lease.has_table("daily_cross_section"):
+        dec_dates = [p.decision_date for p in result.positions]
+        min_d, max_d = min(dec_dates), max(dec_dates)
+        sec_df = _read(
+            "daily_cross_section",
+            ("trade_date", "ts_code", "sw_l1_code"),
+            "trade_date BETWEEN ? AND ?",
+            (min_d, max_d),
+        )
+        if sec_df is not None and sec_df.height > 0:
+            for d, sym, sw1 in sec_df.select(
+                "trade_date", "ts_code", "sw_l1_code"
+            ).iter_rows():
+                if d is not None and sym and sw1:
+                    ind_map[(d, str(sym))] = str(sw1)
+
+    return compute_portfolio_performance(
+        initial_cash=initial_cash,
+        days=result.days,
+        executions=result.executions,
+        positions=result.positions,
+        benchmark_series=bench_series,
+        prev_benchmark_close=prev_bench_close,
+        benchmark_code=benchmark_index_code,
+        industry_by_symbol_date=ind_map,
+        sessions=sessions,
+    )
+
+
 def post_backtest_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
     mode, kind = _nonempty(body, "mode"), _nonempty(body, "source_kind")
     allowed = {
@@ -547,7 +651,20 @@ def post_backtest_run(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                 real_lake_root=_engine(ctx).lake_root,
                 **request,
             )
-            payload = {**asdict(result), "cost_summary": result.cost_summary}
+            performance = attach_portfolio_performance(
+                lease,
+                result,
+                initial_cash=options.initial_cash,
+                start_date=start,
+                end_date=as_of,
+                benchmark_index_code=body.get("benchmark_index_code"),
+                guard=guard,
+            )
+            payload = {
+                **asdict(result),
+                "cost_summary": result.cost_summary,
+                "performance": performance,
+            }
             signal_state = result.signal_state
         else:
             if "events" in request:
