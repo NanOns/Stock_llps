@@ -1175,6 +1175,8 @@ def run_streaming_full_init_pipeline(
                 "cash_div_tax",
                 "record_date",
                 "ex_date",
+                "pay_date",
+                "div_listdate",
                 "imp_ann_date",
             ),
         )

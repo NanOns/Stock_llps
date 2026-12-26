@@ -15,9 +15,18 @@ import pyarrow.parquet as pq
 
 from stock_a.pro_v2.config import get_default_regime_calendar
 
-# 物理数据湖与 PG active_snapshot 契约版本常量（文档 V3.2 对应物理 Schema 契约 'v3.0'，旧基线统一 'v2.7'）
-CURRENT_SCHEMA_CONTRACT_VERSION: str = "v3.0"
+# 物理数据湖与 PG active_snapshot 契约版本常量（E06 升级分红四日期至 'v3.1'，上代 V3 为 'v3.0'，旧基线统一 'v2.7'）
+CURRENT_SCHEMA_CONTRACT_VERSION: str = "v3.1"
+PREVIOUS_V3_SCHEMA_CONTRACT_VERSION: str = "v3.0"
 LEGACY_SCHEMA_CONTRACT_VERSION: str = "v2.7"
+# 经审核支持严格四日分红权责账（record_date/ex_date/pay_date/div_listdate）的物理契约白名单
+STRICT_DIVIDEND_CONTRACT_VERSIONS: frozenset[str] = frozenset({"v3.1"})
+STRICT_DIVIDEND_REQUIRED_DATE_COLS: tuple[str, ...] = (
+    "record_date",
+    "ex_date",
+    "pay_date",
+    "div_listdate",
+)
 
 # ---------- 全仓唯一权威枚举常量表（严禁在计算引擎、门禁 SQL 与 API 中手写魔法字符串） ----------
 STREAK_STATUS_EXACT: str = "EXACT"
@@ -386,31 +395,41 @@ def _words(text: str) -> frozenset[str]:
     return frozenset(text.split())
 
 
-# T1 实测逐列核验：fina_indicator 显式百分数白名单（仅这些列 / 100.0，严禁误除比率/倍数/金额列）
+# 实机接口逐列核验：fina_indicator 显式百分数白名单（仅这些列 / 100.0，严禁误除比率/倍数/金额/天数列；
+# 含双确认新增 14 列：注意 q_salescash_to_or 为百分数，而累计版 salescash_to_or 为比率）
 FINA_INDICATOR_PERCENT_COLS: frozenset[str] = _words(
     "netprofit_margin grossprofit_margin cogs_of_sales expense_of_sales profit_to_gr saleexp_to_gr "
     "adminexp_of_gr finaexp_of_gr gc_of_gr op_of_gr ebit_of_gr roe roe_waa roe_dt roa npta roic "
-    "roe_yearly roa2_yearly debt_to_assets ca_to_assets nca_to_assets tbassets_to_totalassets "
+    "roe_yearly roa2_yearly roe_avg opincome_of_ebt investincome_of_ebt n_op_profit_of_ebt "
+    "tax_to_ebt dtprofit_to_profit op_to_ebt nop_to_ebt ocf_to_profit roic_yearly "
+    "debt_to_assets ca_to_assets nca_to_assets tbassets_to_totalassets "
     "int_to_talcap eqt_to_talcapital currentdebt_to_debt longdeb_to_debt roa_yearly roa_dp "
     "profit_to_op q_netprofit_margin q_gsprofit_margin q_exp_to_sales q_profit_to_gr "
-    "q_saleexp_to_gr q_adminexp_to_gr q_finaexp_to_gr q_impair_to_gr_ttm q_gc_to_gr "
-    "q_opincome_to_ebt q_investincome_to_ebt q_dtprofit_to_profit q_roe q_dt_roe q_npta "
-    "q_ocf_to_sales q_ocf_to_or basic_eps_yoy dt_eps_yoy cfps_yoy op_yoy ebt_yoy netprofit_yoy "
+    "q_saleexp_to_gr q_adminexp_to_gr q_finaexp_to_gr q_impair_to_gr_ttm q_gc_to_gr q_op_to_gr "
+    "q_opincome_to_ebt q_investincome_to_ebt q_dtprofit_to_profit q_salescash_to_or "
+    "q_roe q_dt_roe q_npta q_ocf_to_sales q_ocf_to_or "
+    "basic_eps_yoy dt_eps_yoy cfps_yoy op_yoy ebt_yoy netprofit_yoy "
     "dt_netprofit_yoy ocf_yoy roe_yoy bps_yoy assets_yoy eqt_yoy tr_yoy or_yoy "
-    "q_sales_yoy q_sales_qoq q_op_yoy q_op_qoq q_profit_yoy q_profit_qoq "
-    "q_netprofit_yoy q_netprofit_qoq q_dtprofit_yoy q_dtprofit_qoq equity_yoy"
+    "q_gr_yoy q_gr_qoq q_sales_yoy q_sales_qoq q_op_yoy q_op_qoq q_profit_yoy q_profit_qoq "
+    "q_netprofit_yoy q_netprofit_qoq equity_yoy"
 )
 
-# 显式登记原值保留的比率/倍数/金额/天数/每股列（与百分数白名单严格互斥）
+# 显式登记原值保留的比率/倍数/金额/天数/每股列（与百分数白名单严格互斥，含双确认新增 27 列）
 FINA_INDICATOR_KEEP_RAW_COLS: frozenset[str] = _words(
     "eps dt_eps total_revenue_ps revenue_ps capital_rese_ps surplus_rese_ps undist_profit_ps "
-    "extra_item profit_dedt gross_margin current_ratio quick_ratio cash_ratio ar_turn ca_turn "
-    "fa_turn assets_turn op_income ebit ebitda fcff fcfe current_exint noncurrent_exint "
-    "interestdebt netdebt tangible_asset working_capital networking_capital invest_capital "
-    "retained_earnings diluted2_eps bps ocfps retainedps cfps ebit_ps fcff_ps fcfe_ps "
+    "extra_item profit_dedt gross_margin current_ratio quick_ratio cash_ratio "
+    "invturn_days arturn_days inv_turn ar_turn ca_turn fa_turn assets_turn total_fa_trun "
+    "op_income valuechange_income interst_income daa ebit ebitda fcff fcfe "
+    "current_exint noncurrent_exint interestdebt netdebt tangible_asset "
+    "working_capital networking_capital invest_capital retained_earnings diluted2_eps "
+    "bps ocfps retainedps cfps ebit_ps fcff_ps fcfe_ps "
+    "salescash_to_or ocf_to_or ocf_to_opincome capitalized_to_da "
     "assets_to_eqt dp_assets_to_eqt ocf_to_shortdebt debt_to_eqt eqt_to_debt "
     "eqt_to_interestdebt tangibleasset_to_debt tangasset_to_intdebt tangibleasset_to_netdebt "
-    "ocf_to_debt turn_days fixed_assets impai_ttm"
+    "ocf_to_debt ocf_to_interestdebt ocf_to_netdebt ebit_to_interest "
+    "longdebt_to_workingcapital ebitda_to_debt turn_days fixed_assets impai_ttm "
+    "profit_prefin_exp non_op_profit cash_to_liqdebt cash_to_liqdebt_withinterest "
+    "op_to_liqdebt op_to_debt q_opincome q_investincome q_dtprofit q_eps rd_exp"
 )
 
 
@@ -477,11 +496,17 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
     "daily": ApiUnitSpec(
         "daily",
         6000,
-        {"vol": 100.0, "amount": 1000.0, "pct_chg": 0.01},
+        {
+            "vol": 100.0,
+            "amount": 1000.0,
+            "pct_chg": 0.01,
+            "ah_vol": 100.0,
+            "ah_amount": 1000.0,
+        },
         {},
         ("ts_code", "trade_date"),
         force_float_cols=("open", "high", "low", "close", "pre_close", "change"),
-        note="手->股,千元->元；OHLC/昨收纳入严格浮点校验防脏字符串",
+        note="手->股,千元->元（含盘后 ah_vol/ah_amount）；OHLC/昨收纳入严格浮点校验防脏字符串",
     ),
     "adj_factor": ApiUnitSpec(
         "adj_factor",
@@ -670,7 +695,7 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
     "dividend": ApiUnitSpec(
         "dividend",
         2000,
-        {},
+        {"base_share": 10000.0},
         {},
         ("ts_code", "end_date", "ann_date", "div_proc", "ex_date"),
         force_float_cols=(
@@ -679,8 +704,9 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
             "stk_co_rate",
             "cash_div",
             "cash_div_tax",
+            "base_share",
         ),
-        note="每股送转/分红（主键纳入ex_date保留同公告日多次独立实施）",
+        note="每股送转/分红，base_share 万股->股（主键纳入ex_date保留同公告日多次独立实施）",
     ),
     "forecast": ApiUnitSpec(
         "forecast",
@@ -902,7 +928,9 @@ LAKE_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         "f_score_report_end_date:date f_score_status:cat sue:f64 sloan_accrual:f64"
     ),
     "symbol_details/dividend": _s(
-        "ts_code:cat end_date:date ann_date:date imp_ann_date:date ex_date:date div_proc:str stk_div:f64 cash_div_tax:f64"
+        "ts_code:cat end_date:date ann_date:date imp_ann_date:date "
+        "record_date:date ex_date:date pay_date:date div_listdate:date "
+        "div_proc:str stk_div:f64 cash_div_tax:f64"
     ),
     "symbol_details/forecast_express": _s(
         "ts_code:cat source_kind:cat end_date:date pit_ann_date:date forecast_type:str p_change_min:f64 p_change_max:f64 "

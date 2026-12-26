@@ -128,6 +128,16 @@ class ProV2Config:
     core_index_codes: tuple[str, ...]
     primary_index_code: str
 
+    @property
+    def raw_source_root(self) -> Path:
+        """受控数据湖零损耗纯原始响应归档目录（Bronze：零删列/零删行/零改单位）。"""
+        return self.lake_root / "raw_source"
+
+    @property
+    def raw_source_inbox_root(self) -> Path:
+        """受控临时工作区内的原始响应无锁暂存分片目录。"""
+        return self.inbox_root / "_raw_source"
+
 
 def _parse_iso_date(raw: Any, label: str) -> date:
     if not isinstance(raw, str):
@@ -402,6 +412,7 @@ def load_pro_v2_config(
     if ensure_lake_dirs:
         for d in (
             lake_root / "raw",
+            lake_root / "raw_source",
             snapshots_root,
             staging_root,
             inbox_root,

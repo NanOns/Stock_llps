@@ -25,6 +25,7 @@ import polars as pl
 import psycopg
 import pyarrow.parquet as pq
 
+from stock_a.pro_v2.client.contract_gate import run_gate2_contract_and_manifest_check
 from stock_a.pro_v2.compute._common import (
     A_SHARE_CODE_REGEX,
     sector_member_universe_duckdb_sql,
@@ -38,19 +39,12 @@ from stock_a.pro_v2.config import (
 from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader, _escape_sql_path
 from stock_a.pro_v2.lake.schemas import (
     CURRENT_SCHEMA_CONTRACT_VERSION,
-    LAKE_TABLE_SCHEMAS,
     SAFETY_EVAL_ALL_VERIFIED,
     SCORE_TIER_FULL_4D,
     VALID_SAFETY_EVAL_STATUSES,
     VALID_SCORE_TIERS,
-    compute_all_table_schema_hashes,
-    compute_arrow_schema_hash,
 )
-from stock_a.pro_v2.lake.snapshot_manager import read_snapshot_manifest
-from stock_a.pro_v2.lake.table_registry import (
-    V3_RETIRED_BASELINE_TABLES,
-    YEAR_PARTITIONED_SNAPSHOT_TABLES,
-)
+from stock_a.pro_v2.lake.table_registry import YEAR_PARTITIONED_SNAPSHOT_TABLES
 from stock_a.pro_v2.scheduler.pg_state import (
     connect_v2,
     finish_job_run,
@@ -1079,9 +1073,10 @@ def _run_post_init_quality_gate(
     include_stock_domains: bool | None = None,
     ts_codes_subset: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """执行 V3.2 全部 6 项后置质量门禁（TDD §5.3 + R2-P0-10/11 加固，缺一即 FAILED）：
+    """执行全部 6 项后置质量门禁（TDD §5.3 + E06 四方对账与严格分红四日期校验，缺一即 FAILED）：
     1) 原层物理自洽、adj_factor 正有限与 daily+suspend_d vs stock_basic 在市覆盖精确差集；
-    2) 契约版本 'v3.0'、manifest.json 26 表哈希值精确匹配、全 26 表物理 Parquet Schema 核验与 5 张退役旧表物理不存在；
+    2) 契约版本四方对账（预期契约、PG、manifest.json 与 snapshot_seq）、26 表哈希与物理 Schema 核验、
+       5 张退役旧表物理不存在，以及严格分红契约下 symbol_details/dividend 四日期强类型与时序自洽；
     3) 应成熟核心域精确双向键集差集 + 回查 raw/stock_basic 研究总体边界 + 回查 raw/sw_industry_members PIT 与五分母纯研究池对账；
     4) 未成熟指标诚实态（短窗严禁伪造 RRG 第 74 日前 / MA250 / 5 年估值分位）；
     5) 双榜与位图数学不变量（含 W4 未齐时 BASE_ONLY 与 st_warning 剥离诚实性、按股域未采掩码与 PG 观察池子集）；
@@ -1219,7 +1214,7 @@ def _run_post_init_quality_gate(
     }
 
     # -------------------------------------------------------------------------
-    # 门禁 2：契约版本 'v3.0'、manifest.json 哈希值精确匹配、物理 Parquet Schema 核验与退役表不存在
+    # 门禁 2：契约版本四方对账、manifest 哈希、26 表物理 Schema、退役表不存在与严格分红四日期
     # -------------------------------------------------------------------------
     snap_seq = int(staging_snapshot_seq or 0)
     snap_dir_name = (
@@ -1229,11 +1224,6 @@ def _run_post_init_quality_gate(
         expected_contract_version if staging_snapshot_dir is not None else ""
     )
     snap_path: Path | None = staging_snapshot_dir
-    manifest_ok = False
-    retired_present: list[str] = []
-    missing_hashes: list[str] = []
-    mismatched_manifest_hashes: list[str] = []
-    mismatched_physical_schemas: list[str] = []
     watch_pool_dirty_bits = 0
 
     with connect_v2(config=config, dsn=dsn, read_only=True) as conn:
@@ -1262,83 +1252,15 @@ def _run_post_init_quality_gate(
                     f"[G5] PG 观察池存在 {watch_pool_dirty_bits} 行违反 (alert_flags & ~alert_valid_mask) == 0"
                 )
 
-    if snap_path is not None:
-        if pg_contract_ver != CURRENT_SCHEMA_CONTRACT_VERSION:
-            gate_failures.append(
-                f"[G2] 契约版本为 {pg_contract_ver!r}，要求 {CURRENT_SCHEMA_CONTRACT_VERSION!r}"
-            )
-        manifest = read_snapshot_manifest(snap_path)
-        if manifest is None:
-            gate_failures.append(f"[G2] 快照缺失 manifest.json：{snap_path}")
-        else:
-            m_ver = str(manifest.get("schema_contract_version") or "")
-            hashes = manifest.get("table_schema_hashes") or {}
-            expected_hashes = compute_all_table_schema_hashes()
-            if m_ver != CURRENT_SCHEMA_CONTRACT_VERSION:
-                gate_failures.append(
-                    f"[G2] manifest.json 契约版本为 {m_ver!r}，要求 {CURRENT_SCHEMA_CONTRACT_VERSION!r}"
-                )
-            missing_hashes = sorted(t for t in expected_hashes if t not in hashes)
-            if missing_hashes:
-                gate_failures.append(
-                    f"[G2] manifest.json 缺少 {len(missing_hashes)} 张正式表哈希：{missing_hashes[:5]}"
-                )
-            # R2-P0-11 [G2]：逐表核验 manifest 哈希值精确等于当前契约计算值
-            mismatched_manifest_hashes = sorted(
-                t
-                for t, exp_h in expected_hashes.items()
-                if t in hashes and str(hashes.get(t)) != exp_h
-            )
-            if mismatched_manifest_hashes:
-                gate_failures.append(
-                    f"[G2] manifest.json 存在 {len(mismatched_manifest_hashes)} 张表哈希值与当前契约失配："
-                    f"{mismatched_manifest_hashes[:5]}"
-                )
-            # R2-P0-11 [G2]：全 26 表逐物理 Parquet 文件抽检 schema 哈希精确匹配（防 int32 vs uint32 漂移）
-            for tbl, exp_h in sorted(expected_hashes.items()):
-                pfiles = _list_snapshot_table_files(snap_path, tbl)
-                if not pfiles:
-                    mismatched_physical_schemas.append(f"{tbl}(MISSING_FILE)")
-                    continue
-                for pf in pfiles:
-                    try:
-                        phys_h = compute_arrow_schema_hash(pq.read_schema(pf))
-                    except OSError:
-                        mismatched_physical_schemas.append(f"{tbl}(READ_ERR)")
-                        break
-                    if phys_h != exp_h:
-                        mismatched_physical_schemas.append(tbl)
-                        break
-            if mismatched_physical_schemas:
-                gate_failures.append(
-                    f"[G2] 物理 Parquet Schema 哈希与契约失配（{len(mismatched_physical_schemas)} 表）："
-                    f"{mismatched_physical_schemas[:5]}"
-                )
-            for ret_t in V3_RETIRED_BASELINE_TABLES:
-                if (snap_path / ret_t).exists() or (
-                    snap_path / f"{ret_t}.parquet"
-                ).exists():
-                    retired_present.append(ret_t)
-            if retired_present:
-                gate_failures.append(
-                    f"[G2] 快照残留已退役旧表文件/目录：{retired_present}"
-                )
-            manifest_ok = (
-                m_ver == CURRENT_SCHEMA_CONTRACT_VERSION
-                and not missing_hashes
-                and not mismatched_manifest_hashes
-                and not mismatched_physical_schemas
-                and not retired_present
-            )
-
-    gate_details["gate2_manifest"] = {
-        "ok": manifest_ok and pg_contract_ver == CURRENT_SCHEMA_CONTRACT_VERSION,
-        "pg_contract_version": pg_contract_ver,
-        "missing_hashes": missing_hashes,
-        "mismatched_manifest_hashes": mismatched_manifest_hashes,
-        "mismatched_physical_schemas": mismatched_physical_schemas,
-        "retired_present": retired_present,
-    }
+    g2_failures, g2_detail = run_gate2_contract_and_manifest_check(
+        snap_path=snap_path,
+        snap_seq=snap_seq,
+        pg_contract_ver=pg_contract_ver,
+        expected_contract_version=expected_contract_version,
+        list_table_files_fn=_list_snapshot_table_files,
+    )
+    gate_failures.extend(g2_failures)
+    gate_details["gate2_manifest"] = g2_detail
 
     # -------------------------------------------------------------------------
     # 门禁 3 / 4 / 5 / 6：经只读 DuckDB 游标（直读 _staging 或租约读活跃快照）核验核心派生表

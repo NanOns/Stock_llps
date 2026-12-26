@@ -29,6 +29,10 @@ from stock_a.pro_v2.config import (
     load_pro_v2_config,
     validate_same_volume,
 )
+from stock_a.pro_v2.lake.raw_source_archive import (
+    ALL_RAW_SOURCE_APIS,
+    flush_raw_source_inbox,
+)
 from stock_a.pro_v2.lake.schemas import (
     CURRENT_SCHEMA_CONTRACT_VERSION,
     LAKE_TABLE_SCHEMAS,
@@ -65,6 +69,7 @@ from stock_a.pro_v2.lake.table_registry import (
     V3_SCHEMA_CHANGED_TABLES,
     YEAR_PARTITIONED_RAW_DOMAINS,
     YEAR_PARTITIONED_SNAPSHOT_TABLES,
+    get_contract_changed_tables,
 )
 from stock_a.pro_v2.lake.views_renderer import (
     _append_view_and_col_comments,
@@ -77,6 +82,13 @@ from stock_a.pro_v2.lake.views_renderer import (
 _RE_SNAPSHOT_DIR = re.compile(r"^v_(\d{8}_\d{6})_(\d{6})_([0-9a-f]{6})$")
 MANIFEST_FILENAME = "manifest.json"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_RAW_DOMAIN_TO_SOURCE_API: dict[str, str] = {
+    "hk_trade_cal": "hk_tradecal",
+    "sw_industry_classify": "index_classify",
+    "sw_industry_members": "index_member_all",
+    "holdernumber": "stk_holdernumber",
+    "holdertrade": "stk_holdertrade",
+}
 
 
 @dataclass(frozen=True)
@@ -173,14 +185,15 @@ def _evaluate_parent_table_reuse(
     parent_root: Path | None,
     parent_manifest: dict[str, Any] | None,
     parent_contract: str,
+    target_contract: str = CURRENT_SCHEMA_CONTRACT_VERSION,
     current_hashes: dict[str, str],
 ) -> tuple[bool, bool, list[Path]]:
     """判定父快照指定表是否允许复用文件及是否允许跳过父分区重复 sanitize_df。
 
     返回 (can_reuse_files, trust_parent_skip_sanitize, parent_files)：
-    - 同契约（v3.0 -> v3.0）且 manifest.table_schema_hashes 一致：允许复用且跳过父分区重复清洗；
-    - 跨契约（如 v2.7 -> v3.0）：变更表强拒复用；未变更表（dims/* 与未改动 symbol_details/*）
-      经物理 Parquet Schema 逐文件哈希核验一致后允许硬链复用，但不跳过清洗。
+    - 同契约且 manifest.table_schema_hashes 一致：允许复用且跳过父分区重复清洗；
+    - 跨契约（如 v2.7/v3.0 -> v3.1）：变更表（如 symbol_details/dividend）强拒复用并要求从原始层重建；
+      未变更表经 manifest.table_schema_hashes（若存在）与物理 Parquet Schema 逐文件哈希双重核验一致后允许硬链复用，但不跳过清洗。
     """
     if parent_root is None:
         return False, False, []
@@ -189,13 +202,19 @@ def _evaluate_parent_table_reuse(
         return False, False, []
 
     target_hash = current_hashes[table_name]
-    if parent_contract == CURRENT_SCHEMA_CONTRACT_VERSION and parent_manifest:
+    if parent_contract == target_contract and parent_manifest:
         m_hashes = parent_manifest.get("table_schema_hashes") or {}
         if m_hashes.get(table_name) == target_hash:
             return True, True, parent_files
 
-    if table_name in V3_SCHEMA_CHANGED_TABLES:
+    changed_tables = get_contract_changed_tables(parent_contract, target_contract)
+    if table_name in changed_tables:
         return False, False, parent_files
+
+    if parent_manifest:
+        m_hashes = parent_manifest.get("table_schema_hashes") or {}
+        if table_name in m_hashes and m_hashes.get(table_name) != target_hash:
+            return False, False, parent_files
 
     # 跨契约未变更表：逐文件核验物理 Arrow Schema 哈希完全匹配方可复用
     for pf in parent_files:
@@ -266,12 +285,37 @@ class SnapshotManager:
         validate_same_volume(self.config.trash_root, self.config.snapshots_root)
         for directory in (
             self.config.raw_root,
+            self.config.raw_source_root,
             self.config.snapshots_root,
             self.config.staging_root,
             self.config.inbox_root,
             self.config.trash_root,
         ):
             directory.mkdir(parents=True, exist_ok=True)
+
+    def _flush_source_archive_in_lock(
+        self,
+        conn: psycopg.Connection[Any],
+        *,
+        domain: str | None = None,
+        api_name: str | None = None,
+    ) -> None:
+        """在已持有的 PG 发布锁内将待落盘的纯原始 Tushare 响应归并至 `lake/raw_source/`。"""
+        if domain is None and api_name is None:
+            flush_raw_source_inbox(conn, self.config, check_lock_fn=assert_lock_alive)
+            return
+        raw_key = (api_name or domain or "").strip().strip("/")
+        tail_key = raw_key.split("/")[-1] if raw_key else ""
+        src_api = _RAW_DOMAIN_TO_SOURCE_API.get(
+            raw_key, _RAW_DOMAIN_TO_SOURCE_API.get(tail_key, tail_key)
+        )
+        if src_api in ALL_RAW_SOURCE_APIS:
+            flush_raw_source_inbox(
+                conn,
+                self.config,
+                api_names=[src_api],
+                check_lock_fn=assert_lock_alive,
+            )
 
     # ---------- 锁内 raw/ 合并 ----------
     def merge_df_into_raw(
@@ -305,6 +349,8 @@ class SnapshotManager:
             raise ValueError(
                 f"域 {domain} 必须显式指定 replace_scope='full_day' 或 'symbol_day'，拒绝隐式整日覆盖"
             )
+        # 无论清洗后是否过滤为空（如 margin_detail 剔除 ETF），先把对应接口的纯原始响应归并落盘 raw_source/
+        self._flush_source_archive_in_lock(conn, domain=domain, api_name=api_name)
         clear_list = list(clear_dates or ())
         if incoming_df.is_empty() and not clear_list:
             return []
@@ -512,6 +558,7 @@ class SnapshotManager:
                 f"域 {domain} 归并中止：以下 _inbox 分片物理文件缺失：{missing_files[:5]}"
             )
         if not inbox_files:
+            self._flush_source_archive_in_lock(conn, domain=domain, api_name=api_name)
             return []
         frames = [pl.read_parquet(p) for p in inbox_files]
         non_empty = [f for f in frames if not f.is_empty()]
@@ -525,6 +572,8 @@ class SnapshotManager:
                 api_name=api_name,
                 replace_scope=replace_scope,
             )
+        else:
+            self._flush_source_archive_in_lock(conn, domain=domain, api_name=api_name)
         if delete_inbox_after_merge:
             for p in inbox_files:
                 try:
@@ -894,22 +943,23 @@ class SnapshotManager:
                         parent_root=parent_root,
                         parent_manifest=parent_manifest,
                         parent_contract=parent_contract,
+                        target_contract=schema_contract_version,
                         current_hashes=current_schema_hashes,
                     )
                 )
                 if parent is not None and not can_reuse_parent and parent_files:
                     if _parent_files_have_rows(parent_files):
                         if eff_mode != "FULL_PARTITION" or not has_payload_entry:
-                            if parent_contract == CURRENT_SCHEMA_CONTRACT_VERSION:
+                            if parent_contract == schema_contract_version:
                                 raise ValueError(
                                     f"SCHEMA_EVOLUTION_REBUILD_REQUIRED: 同契约"
-                                    f"（{CURRENT_SCHEMA_CONTRACT_VERSION}）下表 {table_name} "
+                                    f"（{schema_contract_version}）下表 {table_name} "
                                     f"物理 Schema 已演进，禁止硬链接复用或增量混并旧列文件，"
                                     f"必须使用 FULL_PARTITION 全量重建"
                                 )
                             raise ValueError(
                                 f"CROSS_CONTRACT_REBUILD_REQUIRED: 跨契约切换"
-                                f"（{parent_contract} -> {CURRENT_SCHEMA_CONTRACT_VERSION}）"
+                                f"（{parent_contract} -> {schema_contract_version}）"
                                 f"禁止硬链接复用或增量混并变更表 {table_name}，必须使用 FULL_PARTITION 全量重建"
                             )
 
@@ -1103,10 +1153,10 @@ class SnapshotManager:
                     write_empty_placeholder(table_name, dst_file)
                     placeholder_files += 1
 
-            # 原子写出 <snapshot_dir>/manifest.json 绑定契约版本与全部 26 表 Schema 哈希
+            # 原子写出 <snapshot_dir>/manifest.json 绑定契约版本、snapshot_seq 与全部 26 表 Schema 哈希
             built_ts = (now or datetime.now(_SHANGHAI_TZ)).astimezone(_SHANGHAI_TZ)
             manifest_payload = {
-                "schema_contract_version": CURRENT_SCHEMA_CONTRACT_VERSION,
+                "schema_contract_version": schema_contract_version,
                 "snapshot_seq": int(next_seq),
                 "built_at": built_ts.isoformat(),
                 "table_schema_hashes": current_schema_hashes,
@@ -1125,7 +1175,7 @@ class SnapshotManager:
                 reused_files=reused_files,
                 written_files=written_files,
                 placeholder_files=placeholder_files,
-                schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                schema_contract_version=schema_contract_version,
             )
         except Exception:
             if staging_dir.exists():
@@ -1177,6 +1227,7 @@ class SnapshotManager:
         renamed = False
         try:
             assert_lock_alive(conn)
+            self._flush_source_archive_in_lock(conn)
             os.rename(staging_dir, target_dir)
             renamed = True
 
@@ -1186,7 +1237,7 @@ class SnapshotManager:
                 snapshot_seq=next_seq,
                 latest_trade_date=effective_trade_date,
                 updated_by_job_id=job_run_id,
-                schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                schema_contract_version=staged.schema_contract_version,
             )
             if before_commit_cb is not None:
                 before_commit_cb(conn, next_seq, snapshot_name)
@@ -1286,6 +1337,7 @@ class SnapshotManager:
             written_files=staged.written_files,
             placeholder_files=staged.placeholder_files,
             latest_views_sql=latest_views_path,
+            schema_contract_version=staged.schema_contract_version,
         )
 
     def publish_snapshot(

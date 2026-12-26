@@ -895,9 +895,26 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     f"SELECT 1 FROM {dv_src} LIMIT 1"
                 ).fetchone()
                 div_data_available = any_div is not None
+                div_cols = {
+                    str(r[0])
+                    for r in leased.cursor.execute(
+                        f"DESCRIBE SELECT * FROM {dv_src}"
+                    ).fetchall()
+                }
+                rec_sel = (
+                    "record_date"
+                    if "record_date" in div_cols
+                    else "NULL AS record_date"
+                )
+                pay_sel = "pay_date" if "pay_date" in div_cols else "NULL AS pay_date"
+                list_sel = (
+                    "div_listdate"
+                    if "div_listdate" in div_cols
+                    else "NULL AS div_listdate"
+                )
                 raw_div = leased.cursor.execute(
                     f"""
-                    SELECT ts_code, end_date, ann_date, imp_ann_date, ex_date, div_proc, stk_div, cash_div_tax
+                    SELECT ts_code, end_date, ann_date, imp_ann_date, {rec_sel}, ex_date, {pay_sel}, {list_sel}, div_proc, stk_div, cash_div_tax
                     FROM {dv_src}
                     WHERE ts_code = ?
                       AND (
@@ -920,10 +937,13 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                                 "end_date": dr[1],
                                 "ann_date": dr[2],
                                 "imp_ann_date": dr[3],
-                                "ex_date": dr[4],
-                                "div_proc": dr[5],
-                                "stk_div": dr[6],
-                                "cash_div_tax": dr[7],
+                                "record_date": dr[4],
+                                "ex_date": dr[5],
+                                "pay_date": dr[6],
+                                "div_listdate": dr[7],
+                                "div_proc": dr[8],
+                                "stk_div": dr[9],
+                                "cash_div_tax": dr[10],
                             }
                             for dr in raw_div
                         ]
@@ -941,8 +961,17 @@ def get_stock_tab(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                                 "imp_ann_date": d_item["imp_ann_date"].isoformat()
                                 if d_item["imp_ann_date"]
                                 else None,
+                                "record_date": d_item["record_date"].isoformat()
+                                if d_item.get("record_date")
+                                else None,
                                 "ex_date": d_item["ex_date"].isoformat()
                                 if d_item["ex_date"]
+                                else None,
+                                "pay_date": d_item["pay_date"].isoformat()
+                                if d_item.get("pay_date")
+                                else None,
+                                "div_listdate": d_item["div_listdate"].isoformat()
+                                if d_item.get("div_listdate")
                                 else None,
                                 "div_proc": d_item["div_proc"],
                                 "ex_effective": bool(d_item["ex_effective"]),

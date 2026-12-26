@@ -26,7 +26,18 @@ from stock_a.pro_v2.client.rate_limiter import (
     should_split_response,
     split_date_range,
 )
+from stock_a.pro_v2.client.tushare_full_fields import (
+    DAILY_BASIC_FULL_COLS,
+    DAILY_FULL_COLS,
+    DISCLOSURE_DATE_FULL_COLS,
+    MARGIN_DETAIL_FULL_COLS,
+    STK_LIMIT_FULL_COLS,
+    STOCK_BASIC_FULL_COLS,
+    TUSHARE_32_FULL_FIELD_TUPLES,
+    get_full_fields,
+)
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config, load_tushare_token
+from stock_a.pro_v2.lake.raw_source_archive import RawSourceCaptureBuffer
 from stock_a.pro_v2.lake.schemas import (
     TUSHARE_31_UNIT_SPECS,
     apply_unit_standardization,
@@ -56,15 +67,17 @@ EXCLUDED_NON_CONCEPT_GN_IDS: frozenset[str] = frozenset(
     {"880501", "880502", "880515", "880516", "880524", "880529", "880634"}
 )
 
-STOCK_BASIC_FIELDS = "ts_code,symbol,name,area,industry,market,exchange,list_status,list_date,delist_date"
-STK_LIMIT_FIELDS = "trade_date,ts_code,pre_close,up_limit,down_limit"
-NAMECHANGE_FIELDS = "ts_code,name,start_date,end_date,ann_date,change_reason"
-DISCLOSURE_FIELDS = "ts_code,ann_date,end_date,pre_date,actual_date,modify_date"
-SUSPEND_FIELDS = "ts_code,trade_date,suspend_timing,suspend_type"
-TOP_INST_FIELDS = (
-    "trade_date,ts_code,exalter,side,buy,buy_rate,sell,sell_rate,net_buy,reason"
-)
-INDEX_MEMBER_FIELDS = "l1_code,l1_name,l2_code,l2_name,l3_code,l3_name,ts_code,name,in_date,out_date,is_new"
+# 32 接口实测全量字段常量（统一源自 tushare_full_fields，零裁剪留存默认 Y + 默认 N 全部字段）
+STOCK_BASIC_FIELDS = ",".join(STOCK_BASIC_FULL_COLS)
+DAILY_FIELDS = ",".join(DAILY_FULL_COLS)
+DAILY_BASIC_FIELDS = ",".join(DAILY_BASIC_FULL_COLS)
+STK_LIMIT_FIELDS = ",".join(STK_LIMIT_FULL_COLS)
+MARGIN_DETAIL_FIELDS = ",".join(MARGIN_DETAIL_FULL_COLS)
+NAMECHANGE_FIELDS = ",".join(TUSHARE_32_FULL_FIELD_TUPLES["namechange"])
+DISCLOSURE_FIELDS = ",".join(DISCLOSURE_DATE_FULL_COLS)
+SUSPEND_FIELDS = ",".join(TUSHARE_32_FULL_FIELD_TUPLES["suspend_d"])
+TOP_INST_FIELDS = ",".join(TUSHARE_32_FULL_FIELD_TUPLES["top_inst"])
+INDEX_MEMBER_FIELDS = ",".join(TUSHARE_32_FULL_FIELD_TUPLES["index_member_all"])
 
 
 def normalize_ts_code(raw: str) -> str:
@@ -232,6 +245,7 @@ class TushareProClient:
         rate_limiter: TokenBucketRateLimiter | None = None,
         pro_api: Any | None = None,
         on_quota_exhausted: Callable[[str, str], None] | None = None,
+        capture_raw_source: bool | None = None,
     ) -> None:
         self.config = config or load_pro_v2_config(validate_volume=False)
         default_ledger_path = (
@@ -245,6 +259,22 @@ class TushareProClient:
         )
         self._pro_api = pro_api
         self.on_quota_exhausted = on_quota_exhausted
+        should_capture = (
+            (pro_api is None)
+            if capture_raw_source is None
+            else bool(capture_raw_source)
+        )
+        self._raw_capture: RawSourceCaptureBuffer | None = (
+            RawSourceCaptureBuffer(self.config.raw_source_inbox_root)
+            if should_capture
+            else None
+        )
+
+    def flush_raw_source_buffer(self) -> list[Path]:
+        """将内存中尚未刷盘的原始 Tushare 响应立即原子写出到 `_inbox/_raw_source/`。"""
+        if self._raw_capture is None:
+            return []
+        return self._raw_capture.flush()
 
     def _get_api(self) -> Any:
         if self._pro_api is None:
@@ -261,7 +291,7 @@ class TushareProClient:
         fields: str | None = None,
         params: dict[str, Any] | None = None,
     ) -> pl.DataFrame:
-        """执行单次限流保护的 Tushare 原生接口调用并转为 Polars DataFrame。"""
+        """执行单次限流保护的 Tushare 原生接口调用并转为 Polars DataFrame（零损耗自动归档原始响应）。"""
         clean_params = {
             k: v for k, v in (params or {}).items() if v is not None and v != ""
         }
@@ -280,10 +310,14 @@ class TushareProClient:
         if pdf is None:
             return pl.DataFrame()
         if isinstance(pdf, pl.DataFrame):
-            return pdf
-        if len(pdf) == 0:
-            return pl.DataFrame({str(c): [] for c in pdf.columns})
-        return pl.from_pandas(pdf)
+            raw_df = pdf
+        elif len(pdf) == 0:
+            raw_df = pl.DataFrame({str(c): [] for c in pdf.columns})
+        else:
+            raw_df = pl.from_pandas(pdf)
+        if self._raw_capture is not None and not raw_df.is_empty():
+            self._raw_capture.capture(api_name, raw_df)
+        return raw_df
 
     def query_paginated_safe(
         self,
@@ -574,7 +608,7 @@ class TushareMarketFetcher:
                 "hk_tradecal",
                 cursor,
                 chunk_end,
-                fields="cal_date,is_open,pretrade_date",
+                fields=get_full_fields("hk_tradecal"),
             )
             if not df.is_empty():
                 frames.append(df)
@@ -596,7 +630,7 @@ class TushareMarketFetcher:
             for list_status in ("L", "D", "P"):
                 df = self.client.query_paginated_safe(
                     "stock_basic",
-                    fields=STOCK_BASIC_FIELDS,
+                    fields=get_full_fields("stock_basic"),
                     params={"exchange": exchange, "list_status": list_status},
                 )
                 if not df.is_empty():
@@ -647,15 +681,18 @@ class TushareMarketFetcher:
             if end_date is not None:
                 params["end_date"] = format_ts_date(end_date)
             raw = self.client.query_paginated_safe(
-                "namechange", fields=NAMECHANGE_FIELDS, params=params
+                "namechange", fields=get_full_fields("namechange"), params=params
             )
         elif start_date is not None and end_date is not None:
             raw = self.client.query_date_range_safe(
-                "namechange", start_date, end_date, fields=NAMECHANGE_FIELDS
+                "namechange",
+                start_date,
+                end_date,
+                fields=get_full_fields("namechange"),
             )
         else:
             raw = self.client.query_paginated_safe(
-                "namechange", fields=NAMECHANGE_FIELDS
+                "namechange", fields=get_full_fields("namechange")
             )
         return self.clean_namechange(raw)
 
@@ -792,7 +829,9 @@ class TushareMarketFetcher:
         if ts_code is not None:
             params["ts_code"] = normalize_ts_code(ts_code)
         df = self.client.query_paginated_safe(
-            "disclosure_date", fields=DISCLOSURE_FIELDS, params=params
+            "disclosure_date",
+            fields=get_full_fields("disclosure_date"),
+            params=params,
         )
         if df.is_empty():
             return df
@@ -815,11 +854,15 @@ class TushareMarketFetcher:
         if trade_date is not None:
             td_str = format_ts_date(trade_date)
             limit = TUSHARE_31_UNIT_SPECS["daily"].row_limit
-            df = self.client.query("daily", params={"trade_date": td_str})
+            daily_fields = get_full_fields("daily")
+            df = self.client.query(
+                "daily", fields=daily_fields, params={"trade_date": td_str}
+            )
             if df.height >= 5700 or should_split_response(df.height, limit):
                 # 逼近单次上限时优先按 offset/limit 安全分页恢复（复用首查），避免硬崩丢数
                 df = self.client.query_paginated_safe(
                     "daily",
+                    fields=daily_fields,
                     params={"trade_date": td_str},
                     row_limit=min(limit, 6000),
                     page_size=4000,
@@ -830,6 +873,7 @@ class TushareMarketFetcher:
                 "daily",
                 start_date,
                 end_date,
+                fields=get_full_fields("daily"),
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         else:
@@ -883,15 +927,19 @@ class TushareMarketFetcher:
         end_date: date | None = None,
     ) -> pl.DataFrame:
         """拉取每日估值/市值/换手指标（万股->股, 万元->元, 百分比->小数）。"""
+        db_fields = get_full_fields("daily_basic")
         if trade_date is not None:
             df = self.client.query_paginated_safe(
-                "daily_basic", params={"trade_date": format_ts_date(trade_date)}
+                "daily_basic",
+                fields=db_fields,
+                params={"trade_date": format_ts_date(trade_date)},
             )
         elif ts_code is not None and start_date is not None and end_date is not None:
             df = self.client.query_date_range_safe(
                 "daily_basic",
                 start_date,
                 end_date,
+                fields=db_fields,
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         else:
@@ -942,11 +990,12 @@ class TushareMarketFetcher:
     ) -> pl.DataFrame:
         """拉取权威涨跌停价（显式传含 pre_close 的 fields；单日逼近 >=90% 上限自动 offset 分页防截断）。"""
         limit = TUSHARE_31_UNIT_SPECS["stk_limit"].row_limit
+        sl_fields = get_full_fields("stk_limit")
         if trade_date is not None:
             td_str = format_ts_date(trade_date)
             df = self.client.query_paginated_safe(
                 "stk_limit",
-                fields=STK_LIMIT_FIELDS,
+                fields=sl_fields,
                 params={"trade_date": td_str},
                 row_limit=limit,
                 page_size=4000,
@@ -956,7 +1005,7 @@ class TushareMarketFetcher:
                 "stk_limit",
                 start_date,
                 end_date,
-                fields=STK_LIMIT_FIELDS,
+                fields=sl_fields,
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
                 row_limit=limit,
             )
@@ -980,10 +1029,11 @@ class TushareMarketFetcher:
         end_date: date | None = None,
     ) -> pl.DataFrame:
         """拉取停复牌公告记录（保留 suspend_type IN ('S','R') 与 suspend_timing）。"""
+        susp_fields = get_full_fields("suspend_d")
         if trade_date is not None:
             df = self.client.query_paginated_safe(
                 "suspend_d",
-                fields=SUSPEND_FIELDS,
+                fields=susp_fields,
                 params={"trade_date": format_ts_date(trade_date)},
             )
         elif ts_code is not None and start_date is not None and end_date is not None:
@@ -991,7 +1041,7 @@ class TushareMarketFetcher:
                 "suspend_d",
                 start_date,
                 end_date,
-                fields=SUSPEND_FIELDS,
+                fields=susp_fields,
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         elif start_date is not None and end_date is not None:
@@ -999,7 +1049,7 @@ class TushareMarketFetcher:
                 "suspend_d",
                 start_date,
                 end_date,
-                fields=SUSPEND_FIELDS,
+                fields=susp_fields,
             )
         else:
             raise ValueError(
@@ -1100,15 +1150,19 @@ class TushareMarketFetcher:
         valid_stock_codes: Iterable[str] | None = None,
     ) -> pl.DataFrame:
         """拉取两融个股明细；默认强制半连接 stock_basic 剔除 ETF/基金（未传参时自动读取本地 stock_basic 或按股票号段过滤）。"""
+        md_fields = get_full_fields("margin_detail")
         if trade_date is not None:
             df = self.client.query_paginated_safe(
-                "margin_detail", params={"trade_date": format_ts_date(trade_date)}
+                "margin_detail",
+                fields=md_fields,
+                params={"trade_date": format_ts_date(trade_date)},
             )
         elif ts_code is not None and start_date is not None and end_date is not None:
             df = self.client.query_date_range_safe(
                 "margin_detail",
                 start_date,
                 end_date,
+                fields=md_fields,
                 extra_params={"ts_code": normalize_ts_code(ts_code)},
             )
         else:
@@ -1179,7 +1233,7 @@ class TushareMarketFetcher:
         if not params:
             raise ValueError("fetch_top_inst 须至少提供 trade_date 或 ts_code")
         df = self.client.query_paginated_safe(
-            "top_inst", fields=TOP_INST_FIELDS, params=params
+            "top_inst", fields=get_full_fields("top_inst"), params=params
         )
         return self.clean_top_inst(df)
 
@@ -1391,12 +1445,13 @@ class TushareMarketFetcher:
             elif lvl == "L3":
                 l3_by_parent.setdefault(parent, []).append(idx_code)
 
+        mem_fields = get_full_fields("index_member_all")
         frames: list[pl.DataFrame] = []
         for l1_index_code, l1_ind_code in l1_entries:
             for is_new in ("Y", "N"):
                 part = self.client.query(
                     "index_member_all",
-                    fields=INDEX_MEMBER_FIELDS,
+                    fields=mem_fields,
                     params={"l1_code": l1_index_code, "is_new": is_new},
                 )
                 if not should_split_response(part.height, limit):
@@ -1414,7 +1469,7 @@ class TushareMarketFetcher:
                 for l2_index_code, l2_ind_code in l2_list:
                     p2 = self.client.query(
                         "index_member_all",
-                        fields=INDEX_MEMBER_FIELDS,
+                        fields=mem_fields,
                         params={"l2_code": l2_index_code, "is_new": is_new},
                     )
                     if not should_split_response(p2.height, limit):
@@ -1432,7 +1487,7 @@ class TushareMarketFetcher:
                     for l3_index_code in l3_list:
                         p3 = self.client.query(
                             "index_member_all",
-                            fields=INDEX_MEMBER_FIELDS,
+                            fields=mem_fields,
                             params={"l3_code": l3_index_code, "is_new": is_new},
                         )
                         if should_split_response(p3.height, limit):

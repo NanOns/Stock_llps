@@ -9,8 +9,10 @@
 ## 1. 架构总览、存储契约与隔离边界
 
 ### 1.1 双引擎职责与物理隔离原则
-- **Parquet 原始层（`lake/raw/`，ZSTD）**：仅由唯一写者在发布锁内合并写入、Polars/Numba 计算引擎只读（`fundamentals/` 与 `chips/` 按 `ts_code` 哈希拆 16 分桶）；**HTTP API / DuckDB 严禁直读 `raw/`**。
-- **Parquet 不可变派生快照层（`lake/derived/snapshots/v_<ts>_<seq6>_<rand6>/`）**：包含基础维表镜像 `dims/`、核心时序与横截面表（`price_features_by_sym`、`daily_cross_section`、`sector_daily_metrics`、`limit_events`、`limit_daily_status`、`limit_board_coverage_day`、`market_thermometer`、`tdx_gn_today_only`）以及按年/全历史明细 `symbol_details/`；每个快照 `<snapshot_dir>/manifest.json` 与 PG `active_snapshot` 强制绑定 **`schema_contract_version`**（基线旧版统一为 `'v2.7'`，V3 物理契约为 `'v3.0'`，`schemas.py` 声明常量 `CURRENT_SCHEMA_CONTRACT_VERSION = "v3.0"`）。仅在**同一物理 Schema 契约**下未受影响年份允许走 `safe_hardlink_or_copy`（防 NTFS `WinError 1142`）；取消强制 `30s / 8 GB` 性能与内存硬顶，优先成熟稳妥确定性实现（避免整表 `.to_dicts()` 明显爆内存写法；磁盘稳态体积仅作观测参考）。
+- **Parquet 三层物理存储与职责隔离**：
+  - **零损耗纯原始着陆层（Bronze：`lake/raw_source/`，ZSTD）**：覆盖全部 31+1 个 Tushare 接口（12 个显式全量字段接口 + 20 个默认全量接口，实测双确认 812 列，默认 Y + 默认 N 一列不漏）；在任何过滤（如 `margin_detail` 剔 ETF、`namechange` 剔特殊码）、单位缩放、日期裁剪或哨兵填充之前，由 `TushareProClient.query()` 自动缓冲写至 `work_root/_inbox/_raw_source/`（带中断/退出刷盘兜底），并由唯一写者在 PG 发布锁保护下按全行幂等去重原子归并进 `lake/raw_source/`，确保原始采集只做一次、永不丢列丢行；**HTTP API / DuckDB 严禁直读 `raw_source/` 与 `raw/`**；
+  - **标准化原始层（Silver：`lake/raw/`，ZSTD）**：仅由唯一写者在发布锁内合并写入、Polars/Numba 计算引擎只读（`fundamentals/` 与 `chips/` 按 `ts_code` 哈希拆 16 分桶）；保留全量宽表列并按 `TUSHARE_31_UNIT_SPECS` 执行精确单次单位标准化与日期解析（含 `fina_indicator` 167 列精确百分数/原值互斥分类、`daily.ah_vol/ah_amount`、`dividend.base_share/base_date/div_listdate`）；
+- **Parquet 不可变派生快照层（Gold：`lake/derived/snapshots/v_<ts>_<seq6>_<rand6>/`）**：包含基础维表镜像 `dims/`、核心时序与横截面表（`price_features_by_sym`、`daily_cross_section`、`sector_daily_metrics`、`limit_events`、`limit_daily_status`、`limit_board_coverage_day`、`market_thermometer`、`tdx_gn_today_only`）以及按年/全历史明细 `symbol_details/`；每个快照 `<snapshot_dir>/manifest.json`（含 `schema_contract_version`、`snapshot_seq` 与 26 表哈希）与 PG `active_snapshot` 强制绑定 **`schema_contract_version`**（基线旧版 `'v2.7'`，上代 V3 `'v3.0'`，**E06 升级严格分红四日期物理契约为 `'v3.1'`，`schemas.py` 声明单一常量 `CURRENT_SCHEMA_CONTRACT_VERSION = "v3.1"` 与 `STRICT_DIVIDEND_CONTRACT_VERSIONS = frozenset({"v3.1"})`**）。仅在**同一物理 Schema 契约**下未受影响年份允许走 `safe_hardlink_or_copy`（防 NTFS `WinError 1142`）；取消强制 `30s / 8 GB` 性能与内存硬顶，优先成熟稳妥确定性实现（避免整表 `.to_dicts()` 明显爆内存写法；磁盘稳态体积仅作观测参考）。
 - **配置与冷启动解耦**：正式湖根由 `config/runtime.defaults.json` `pro_v2.lake_root`（`G:/Stock_A_Data/lake`）读取，临时工作区由同盘平级 `pro_v2.work_root`（`G:/Stock_A_Data/work_tmp`）读取，强校验同盘且互不包含；支持不依赖旧 BaoStock 凭据的独立冷启动。
 - **进程唯一纯内存 DuckDB + 游标池与租约二次复核**：
   - 严禁创建持久化 `.duckdb` 文件；维护进程唯一 `main_con = duckdb.connect(':memory:')`（`PRAGMA threads=4; SET memory_limit='6GB'`，实例级独立 `duckdb_spill/<pid>_<inst>` 隔离防互删），并发请求经 `main_con.cursor()` 共享 Buffer Pool；
@@ -27,12 +29,15 @@ src/stock_a/pro_v2/
 ├── config.py                     # 路径同盘校验、31+1接口契约、波段计划、制度日历与指数合同读取
 ├── client/
 │   ├── rate_limiter.py           # 令牌桶(180次/60s)+跨进程锁+单接口100,000/日账本+三态错误解析
-│   ├── tushare_market_fetcher.py # 接口 #1–#18 与 #32 hk_trade_cal 拉取清洗 + TDX当日只读GN
-│   ├── tushare_fin_chip_fetcher.py # 接口 #19–#31 财报/预告快报/筹码/大宗拉取清洗
-│   ├── backfill_runner.py        # 无长锁两级刷盘断点续传 + 窗口指纹绑定 + 缺分片硬校验 + 防休眠
-│   └── pilot_drill.py            # Stage 1/2 演练与 V3 6项后置门禁（先VERIFYING_GATE再原子写SUCCESS）
+│   ├── tushare_full_fields.py    # 31+1 接口官方+2000档双确认全量字段唯一真相注册表(812列：12显式全量+20默认全量)
+│   ├── tushare_market_fetcher.py # 接口 #1–#18 与 #32 hk_trade_cal 全量拉取清洗+自动raw_source捕获+TDX当日只读GN
+│   ├── tushare_fin_chip_fetcher.py # 接口 #19–#31 全量财报/预告快报/分红/筹码/大宗拉取清洗
+│   ├── backfill_runner.py        # 无长锁两级刷盘断点续传 + 窗口指纹绑定 + 缺分片硬校验 + 退出刷盘兜底 + 防休眠
+│   ├── contract_gate.py          # 门禁2四方对账(预期/PG/manifest/snapshot_seq)+26表物理Schema+E06严格分红四日期校验
+│   └── pilot_drill.py            # Stage 1/2 演练与 6项后置门禁（先VERIFYING_GATE再原子写SUCCESS）
 ├── lake/
-│   ├── schemas.py                # 强类型Schema(CURRENT_SCHEMA_CONTRACT_VERSION="v3.0")、单位白名单、位图字典、sanitize_df
+│   ├── raw_source_archive.py     # Bronze 零损耗纯原始着陆层(lake/raw_source/)缓冲刷盘与锁内全行幂等归并
+│   ├── schemas.py                # 强类型Schema(CURRENT_SCHEMA_CONTRACT_VERSION="v3.1")、单位白名单、位图字典、sanitize_df
 │   ├── table_registry.py         # 派生表分区、日期列、业务唯一键、排序与契约版本注册表
 │   ├── view_comments.py          # DuckDB 派生视图与列级原生中文注释元数据
 │   ├── snapshot_manager.py       # 锁内合并、manifest.json、跨契约排他切换、同契约免父分区重复sanitize、租约+_trash GC
@@ -187,7 +192,7 @@ src/stock_a/pro_v2/
   - 跨契约升级（`'v2.7'` → `'v3.0'`）时，`snapshot_manager.py` 强制阻断硬链接复用所有 Schema 变更表（`price_features_by_sym / daily_cross_section / sector_daily_metrics / limit_events / limit_daily_status`），必须按 `FULL_PARTITION` 从权威原始层全历史重建并原子发布新快照（同契约不变表如 `dims/*` 与未改动的 `symbol_details/*` 核验 hash 一致后允许复用）；
   - 发布在独立 `_staging` 完成，通过 PG `snapshot_leases` 保证旧活动租约读完原快照、失败则原子回退原 `active_snapshot` 不损坏现役视图；真实历史重刷、清理与发布仍须按 `AGENTS.md` A07 与 G3 获得明确授权。
 - **同契约日更优化分项验收（闭合 `P1-06`）**：在同契约 `UPSERT_DATES` 中，对父快照已发布历史行跳过重复 `sanitize_df`（仅校验增量新行），但脏年仍会读取合并排序写出该年分区；文档与压测严格区分**「免父分区重复清洗」**与**「免整年重写」**两项指标，不混淆宣称。
-- **Phase 4 之后分红四日期严格交割跨契约衔接（E06）**：Phase 4 全程保持现役 `'v3.0'` 26 表 Schema 不变（不破坏现役哈希）；后续在 Phase 4 之后、Stage 3 全量初始化之前单开变更补齐 `symbol_details/dividend` 的 `record_date / pay_date / div_listdate` 三日期时，必须按本节跨契约规则执行——① 在 `schemas.py`、`manifest.json` 与 `active_snapshot` 正式推进至新物理契约版本（如 `'v3.1'`，列明支持严格分红交割的契约集合）；② 跨契约切换时仅对 Schema 变更表（`symbol_details/dividend`）阻断硬链接复用并从原始层重建，其余 `table_schema_hashes` 不变表允许按哈希核验复用；③ 同步按 §5.3 重新通过新版契约 Stage 2 门禁与分红四日期完整度核验，禁止拿旧 `'v3.0'` 门禁凭据放行新版 Stage 3。
+- **Phase 4 之后分红四日期严格交割跨契约升级（E06 已落地 `'v3.1'`）**：已完成从 `'v3.0'` 到 `'v3.1'` 的物理契约升级——① `symbol_details/dividend` 扩展为 11 列（新增强类型 `date32` 列 `record_date / pay_date / div_listdate`，连同 `financial_pit_engine.py`、`streaming_full_pipeline.py`、`stock_tab_queries.py` 与 `view_comments.py` 全链闭合），`schemas.py` 推进 `CURRENT_SCHEMA_CONTRACT_VERSION = "v3.1"` 并声明 `STRICT_DIVIDEND_CONTRACT_VERSIONS = frozenset({"v3.1"})`（由 `experiment_store.py` 统一消费，自动拒斥 `'v3.0'/'v2.7'`）；② `table_registry.py` 声明 `V31_SCHEMA_CHANGED_TABLES = frozenset({"symbol_details/dividend"})`，跨契约 `'v3.0' -> 'v3.1'` 强制阻断变更表硬链复用并从原始层重建，其余 25 张未变表按 `table_schema_hashes` 与物理 Schema 双核验复用；③ TDD §5.3 三处（Stage 2 凭据、门禁 2 `contract_gate.py` 四方对账+分红四日期自洽校验、Stage 3 入口 `has_verified_stage2_in_pg`）与 `pg_state.py` 统一消费 `CURRENT_SCHEMA_CONTRACT_VERSION`，拒绝拿旧 `'v3.0'` 凭据放行新版 `'v3.1'` Stage 3（真实 `'v3.1'` Stage 2 实采与 Stage 3 五年全量仍待用户显式授权）。
 
 ### 3.3 轻量 PG 状态库与 `0005` 观察池统一生命周期前向迁移（闭合 `V3-P0-06 / AUDIT-P0-01,07`）
 在既有 `0001–0004`（含 `0004` 已实现的 `INTEGER` 32 位警报掩码、`chk_watch_pool_exit_consistent` 与 `chk_watch_daily_track_finite_metrics`）基础上，新增 **`migrations_v2/0005_pro_v2_v3_arch_watch_pool.sql`**（严守 A10 不倒改旧迁移，全部新表/列/改约束附原生中文注释）：

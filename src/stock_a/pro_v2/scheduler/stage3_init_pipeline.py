@@ -1320,8 +1320,10 @@ def run_staged_init_pipeline(
         raise ValueError(f"初始化日期区间非法：{start_date} > {end_date}")
     norm_codes = sorted({normalize_ts_code(c) for c in ts_codes}) if ts_codes else None
 
-    # P2-05 / V3-P0-09：下沉 has_verified_stage2_in_pg(conn) 至本入口，彻底消灭外部布尔参数 stage2_verified 旁路，
-    # 且强制核验 schema_contract_version='v3.0' AND gate_verified=TRUE（拒绝旧 'v2.7' SUCCESS）。
+    # P2-05 / V3-P0-09 / E06：下沉 has_verified_stage2_in_pg(conn) 至本入口，彻底消灭外部布尔参数 stage2_verified 旁路，
+    # 且统一消费 CURRENT_SCHEMA_CONTRACT_VERSION 与 gate_verified=TRUE（拒绝旧版契约凭据放行）。
+    from stock_a.pro_v2.lake.schemas import CURRENT_SCHEMA_CONTRACT_VERSION
+
     effective_job_kind = (
         str(job_kind_override).strip()
         if job_kind_override and str(job_kind_override).strip()
@@ -1338,18 +1340,20 @@ def run_staged_init_pipeline(
     if requires_stage3_g3:
         if user_confirmed_g3 is not True:
             raise PermissionError(
-                "G3_USER_CONFIRMATION_REQUIRED: 大范围历史初始化（超过 120 自然日且标的数超过小试上限）"
-                "必须先通过 V3.0 Stage 2 全池短窗实测并经用户显式确认（user_confirmed_g3=True）"
+                f"G3_USER_CONFIRMATION_REQUIRED: 大范围历史初始化（超过 120 自然日且标的数超过小试上限）"
+                f"必须先通过 {CURRENT_SCHEMA_CONTRACT_VERSION} Stage 2 全池短窗实测并经用户显式确认（user_confirmed_g3=True）"
             )
         from stock_a.pro_v2.client.pilot_drill import has_verified_stage2_in_pg
 
         with connect_v2(config=orch.config, dsn=orch.dsn, read_only=True) as gate_conn:
-            pg_stage2_ok = has_verified_stage2_in_pg(gate_conn)
+            pg_stage2_ok = has_verified_stage2_in_pg(
+                gate_conn, required_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION
+            )
         if not pg_stage2_ok:
             raise PermissionError(
-                "G3_STAGE2_REQUIRED: PG stock.job_runs 中未查到已通过 6 项原子门禁（gate_verified=TRUE）"
-                "且 schema_contract_version='v3.0' 的 STAGE2_SHORT_WINDOW SUCCESS 记录"
-                "（已拒绝外部 stage2_verified 旁路及旧 'v2.7' 记录）"
+                f"G3_STAGE2_REQUIRED: PG stock.job_runs 中未查到已通过 6 项原子门禁（gate_verified=TRUE）"
+                f"且 schema_contract_version={CURRENT_SCHEMA_CONTRACT_VERSION!r} 的 STAGE2_SHORT_WINDOW SUCCESS 记录"
+                f"（已拒绝外部 stage2_verified 旁路及旧版契约记录）"
             )
     eff_batch_id = (
         batch_window_id
@@ -1394,6 +1398,7 @@ def run_staged_init_pipeline(
                     else "W1",
                     target_trade_date=end_date,
                     summary_text=f"初始化({effective_job_kind}) {start_date.isoformat()}..{end_date.isoformat()}",
+                    schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                 )
                 conn.commit()
 
@@ -2047,8 +2052,13 @@ def run_staged_init_pipeline(
                             disc_stats.error or "disclosure_date 采集失败"
                         )
 
-            # ---------- 取消或配额耗尽优雅退出（零脏水印、不发半成品快照，断点已完整保留！） ----------
+            # ---------- 取消或配额耗尽优雅退出（零脏水印、不发半成品快照，断点与原始响应分片已完整保留！） ----------
             if cancelled:
+                from stock_a.pro_v2.lake.raw_source_archive import (
+                    flush_registered_capture_buffers,
+                )
+
+                flush_registered_capture_buffers(orch.config.raw_source_inbox_root)
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 summary = (
                     f"初始化({effective_job_kind}) 已按用户请求在安全边界取消"
@@ -2060,6 +2070,7 @@ def run_staged_init_pipeline(
                     status="CANCELLED",
                     elapsed_ms=elapsed_ms,
                     summary_text=summary,
+                    schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                 )
                 conn.commit()
                 return OrchestratorRunResult(
@@ -2075,6 +2086,11 @@ def run_staged_init_pipeline(
                 )
 
             if quota_suspended_msg is not None:
+                from stock_a.pro_v2.lake.raw_source_archive import (
+                    flush_registered_capture_buffers,
+                )
+
+                flush_registered_capture_buffers(orch.config.raw_source_inbox_root)
                 elapsed_ms = int((time.perf_counter() - t0) * 1000)
                 summary = (
                     f"初始化({effective_job_kind}) 触发 Tushare 每日配额上限优雅挂起："
@@ -2088,6 +2104,7 @@ def run_staged_init_pipeline(
                     error_code="TushareDailyQuotaError",
                     error_message=quota_suspended_msg[:400],
                     summary_text=summary,
+                    schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                 )
                 conn.commit()
                 return OrchestratorRunResult(
@@ -2711,7 +2728,7 @@ def run_staged_init_pipeline(
                             snapshot_seq_after=None,
                             summary_text=(
                                 f"初始化({effective_job_kind})候选快照 {staged_snap.snapshot_name} 已暂存于 _staging，"
-                                f"正在执行 V3.0 六项原子质量门禁校验（active_snapshot 未切换）"
+                                f"正在执行 {CURRENT_SCHEMA_CONTRACT_VERSION} 六项原子质量门禁校验（active_snapshot 未切换）"
                             ),
                             coverage_start_date=cov_start_d,
                             coverage_end_date=cov_end_d,
@@ -2777,7 +2794,7 @@ def run_staged_init_pipeline(
                         final_status = "SUCCESS"
                         summary = (
                             f"初始化({effective_job_kind})六项质量门禁全部通过：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
-                            f"{stock_basic_df.height} 只证券，快照 seq={staged_snap.next_seq} (v3.0)"
+                            f"{stock_basic_df.height} 只证券，快照 seq={staged_snap.next_seq} ({CURRENT_SCHEMA_CONTRACT_VERSION})"
                         )
 
                         def _atomic_stage2_commit_cb(
@@ -2899,6 +2916,12 @@ def run_staged_init_pipeline(
             )
             return result_obj
         except Exception as exc:
+            with suppress(Exception):
+                from stock_a.pro_v2.lake.raw_source_archive import (
+                    flush_registered_capture_buffers,
+                )
+
+                flush_registered_capture_buffers(orch.config.raw_source_inbox_root)
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             if job_id is not None and not conn.closed:
                 with suppress(Exception):
@@ -2910,6 +2933,7 @@ def run_staged_init_pipeline(
                         elapsed_ms=elapsed_ms,
                         error_code=type(exc).__name__,
                         error_message=str(exc)[:500],
+                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                     )
                     conn.commit()
             raise

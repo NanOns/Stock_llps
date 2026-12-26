@@ -16,11 +16,15 @@ from psycopg.rows import dict_row
 from stock_a.pro_v2.config import ProV2Config
 from stock_a.pro_v2.factors.neutralizer import NeutralizeSpec
 from stock_a.pro_v2.factors.registry import FactorRegistry, canonical_hash
-from stock_a.pro_v2.lake.schemas import PIT_WAVE_TAG_STRICT, PIT_WAVE_TAG_UNVERIFIED
+from stock_a.pro_v2.lake.schemas import (
+    PIT_WAVE_TAG_STRICT,
+    PIT_WAVE_TAG_UNVERIFIED,
+    STRICT_DIVIDEND_CONTRACT_VERSIONS,
+)
 from stock_a.pro_v2.scheduler.pg_state import connect_v2
 
-# E06 交割契约通过相应复核后方可登记，现役 v3.0 未提供四日所需字段。
-_VERIFIED_STRICT_DIVIDEND_CONTRACTS: frozenset[str] = frozenset()
+# 统一引用 schemas.STRICT_DIVIDEND_CONTRACT_VERSIONS（E06 登记 'v3.1'，自动拒斥旧版 'v3.0'/'v2.7'）
+_VERIFIED_STRICT_DIVIDEND_CONTRACTS: frozenset[str] = STRICT_DIVIDEND_CONTRACT_VERSIONS
 _STRICT_DIVIDEND = "STRICT_DIVIDEND_LEDGER"
 _PASS = "PASSED"
 _FINAL_STATES = {_PASS, "FAILED", "INSUFFICIENT_EVIDENCE", "REJECTED"}

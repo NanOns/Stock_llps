@@ -1018,22 +1018,32 @@ class WaveOrchestrator:
                         has_verified_stage2_in_pg,
                     )
 
+                    from stock_a.pro_v2.lake.schemas import (
+                        CURRENT_SCHEMA_CONTRACT_VERSION,
+                    )
+
                     if user_confirmed_g3 is not True or not has_verified_stage2_in_pg(
-                        conn
+                        conn,
+                        required_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                     ):
                         raise PermissionError(
                             f"G3_CONFIRMATION_REQUIRED: 补日跨度 {(target_end_date - active.latest_trade_date).days} 自然日 (>120)，"
-                            "须先通过 Stage 2 V3.0 门禁并显式传入 user_confirmed_g3=True"
+                            f"须先通过 Stage 2 ({CURRENT_SCHEMA_CONTRACT_VERSION}) 门禁并显式传入 user_confirmed_g3=True"
                         )
                     _ = stage2_verified
 
                 if True:
+                    from stock_a.pro_v2.lake.schemas import (
+                        CURRENT_SCHEMA_CONTRACT_VERSION,
+                    )
+
                     job_id = create_job_run(
                         conn,
                         job_kind="DAILY_CATCHUP",
                         wave_code="W1",
                         target_trade_date=target_end_date,
                         summary_text=f"一键补日至 {target_end_date.isoformat()}",
+                        schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
                     )
                     conn.commit()
 

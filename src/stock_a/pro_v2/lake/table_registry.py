@@ -1,4 +1,4 @@
-"""全湖派生表与原始域的分区、日期列、业务唯一键、排序及契约元数据注册表（V3.2 物理契约 v3.0，26 表）。"""
+"""全湖派生表与原始域的分区、日期列、业务唯一键、排序及契约元数据注册表（物理契约 v3.1，26 表）。"""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ ENTITY_KEY_UPSERT_TABLES: frozenset[str] = frozenset(
     }
 )
 
-# 跨契约升级（v2.7 -> v3.0）发生结构变更的核心派生表（严格禁止硬链复用旧契约历史分区）
+# 跨契约升级（v2.7 -> v3.x）发生结构变更的核心派生表（严格禁止硬链复用旧契约历史分区）
 V3_SCHEMA_CHANGED_TABLES: frozenset[str] = frozenset(
     {
         "price_features_by_sym",
@@ -133,6 +133,21 @@ V3_SCHEMA_CHANGED_TABLES: frozenset[str] = frozenset(
         "limit_daily_status",
     }
 )
+
+# E06 跨契约升级（v3.0 -> v3.1）发生结构变更的派生表（补齐分红四日期，严格阻断硬链复用并强制从原始层重建）
+V31_SCHEMA_CHANGED_TABLES: frozenset[str] = frozenset({"symbol_details/dividend"})
+
+
+def get_contract_changed_tables(from_contract: str, to_contract: str) -> frozenset[str]:
+    """返回跨物理契约升级时必须阻断硬链接复用并从原始层重建的变更表集合。"""
+    if from_contract == to_contract:
+        return frozenset()
+    if from_contract == "v3.0" and to_contract == "v3.1":
+        return V31_SCHEMA_CHANGED_TABLES
+    if from_contract == "v2.7":
+        return V3_SCHEMA_CHANGED_TABLES | V31_SCHEMA_CHANGED_TABLES
+    return V3_SCHEMA_CHANGED_TABLES | V31_SCHEMA_CHANGED_TABLES
+
 
 # 正式退役的基线 5 张旧派生表（门禁核验必须物理不存在）
 V3_RETIRED_BASELINE_TABLES: frozenset[str] = frozenset(

@@ -296,6 +296,28 @@ def compute_ttm_value(
     return cur_cum + v_q4 - v_same
 
 
+def _coerce_opt_date(val: Any) -> date | None:
+    """将 date 对象或 YYYYMMDD/YYYY-MM-DD 字符串安全转为 date（兼容存量 raw/ 字符串列）。"""
+    if isinstance(val, date):
+        return val
+    if val is None:
+        return None
+    text = str(val).strip()
+    if not text:
+        return None
+    if len(text) == 8 and text.isdigit():
+        try:
+            return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+        except ValueError:
+            return None
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            return date.fromisoformat(text)
+        except ValueError:
+            return None
+    return None
+
+
 def filter_pit_dividends(
     dividend_df: pl.DataFrame | None,
     *,
@@ -307,6 +329,8 @@ def filter_pit_dividends(
     - 预案可见：ann_date <= as_of_date
     - 实施公告可见：imp_ann_date <= as_of_date（若为实施行且 imp_ann_date > as_of_date，严禁泄露）
     - 除权生效可见：ex_date <= as_of_date 才标 ex_effective=True
+    - 四日交割字段（record_date/ex_date/pay_date/div_listdate）：已披露实施行保留实施公告日程，
+      非实施行严格脱敏未来日期（仅保留 <= as_of_date）。
     - 同报告期同股若同时可见预案与实施，优先保留实施阶段防重复；不同 ex_date 的独立多次实施并存。
     """
     if dividend_df is None or dividend_df.is_empty():
@@ -317,10 +341,13 @@ def filter_pit_dividends(
         ts_code = row.get("ts_code")
         if not ts_code:
             continue
-        ann_dt = row.get("ann_date")
-        imp_dt = row.get("imp_ann_date")
-        ex_dt = row.get("ex_date")
-        end_dt = row.get("end_date")
+        ann_dt = _coerce_opt_date(row.get("ann_date"))
+        imp_dt = _coerce_opt_date(row.get("imp_ann_date"))
+        rec_dt = _coerce_opt_date(row.get("record_date"))
+        ex_dt = _coerce_opt_date(row.get("ex_date"))
+        pay_dt = _coerce_opt_date(row.get("pay_date"))
+        list_dt = _coerce_opt_date(row.get("div_listdate"))
+        end_dt = _coerce_opt_date(row.get("end_date"))
         div_proc = str(row.get("div_proc") or "").strip()
 
         is_cancelled = any(k in div_proc for k in _DIV_CANCELLED_KEYWORDS)
@@ -339,11 +366,25 @@ def filter_pit_dividends(
             if not isinstance(ann_dt, date) or ann_dt > as_of_date:
                 continue
 
-        # 未来阶段字段脱敏（防预案行携带未来实施日/除权日泄露）
+        # 未来阶段字段脱敏（防预案行携带未来实施日/除权日/派息日/上市日泄露）
         vis_imp_dt = (
             imp_dt if isinstance(imp_dt, date) and imp_dt <= as_of_date else None
         )
         vis_ex_dt = ex_dt if isinstance(ex_dt, date) and ex_dt <= as_of_date else None
+        if div_proc == "实施":
+            vis_rec_dt = rec_dt
+            vis_pay_dt = pay_dt
+            vis_list_dt = list_dt
+        else:
+            vis_rec_dt = (
+                rec_dt if isinstance(rec_dt, date) and rec_dt <= as_of_date else None
+            )
+            vis_pay_dt = (
+                pay_dt if isinstance(pay_dt, date) and pay_dt <= as_of_date else None
+            )
+            vis_list_dt = (
+                list_dt if isinstance(list_dt, date) and list_dt <= as_of_date else None
+            )
 
         visible.append(
             {
@@ -351,7 +392,10 @@ def filter_pit_dividends(
                 "end_date": end_dt if isinstance(end_dt, date) else None,
                 "ann_date": ann_dt if isinstance(ann_dt, date) else None,
                 "imp_ann_date": vis_imp_dt,
+                "record_date": vis_rec_dt,
                 "ex_date": vis_ex_dt,
+                "pay_date": vis_pay_dt,
+                "div_listdate": vis_list_dt,
                 "div_proc": div_proc,
                 "is_cancelled": is_cancelled,
                 "ex_effective": vis_ex_dt is not None and not is_cancelled,
@@ -428,10 +472,13 @@ def build_dividend_history_projection(
     by_pk: dict[tuple[str, date, date, str, date | None], dict[str, Any]] = {}
     for row in dividend_df.to_dicts():
         ts_code = str(row.get("ts_code") or "").strip()
-        end_dt = row.get("end_date")
-        ann_dt = row.get("ann_date")
-        imp_dt = row.get("imp_ann_date")
-        ex_dt = row.get("ex_date")
+        end_dt = _coerce_opt_date(row.get("end_date"))
+        ann_dt = _coerce_opt_date(row.get("ann_date"))
+        imp_dt = _coerce_opt_date(row.get("imp_ann_date"))
+        rec_dt = _coerce_opt_date(row.get("record_date"))
+        ex_dt = _coerce_opt_date(row.get("ex_date"))
+        pay_dt = _coerce_opt_date(row.get("pay_date"))
+        list_dt = _coerce_opt_date(row.get("div_listdate"))
         div_proc = str(row.get("div_proc") or "").strip()
         if not ts_code or not isinstance(end_dt, date):
             continue
@@ -451,17 +498,30 @@ def build_dividend_history_projection(
                 else (imp_dt if isinstance(imp_dt, date) else ex_dt)
             )
             store_imp = imp_dt if isinstance(imp_dt, date) else None
+            # 已披露实施行保留实施公告公开的四日交割日程供到达对应日程日动态生效
+            store_rec = rec_dt if isinstance(rec_dt, date) else None
             store_ex = ex_dt if isinstance(ex_dt, date) else None
+            store_pay = pay_dt if isinstance(pay_dt, date) else None
+            store_list = list_dt if isinstance(list_dt, date) else None
         else:
             if not isinstance(ann_dt, date) or ann_dt > as_of_date:
                 continue
             eff_ann = ann_dt
-            # 非实施行（如预案/股东大会通过）严禁偷带未来实施公告日或未来除权日
+            # 非实施行（如预案/股东大会通过）严禁偷带未来实施公告日或未来交割日程
             store_imp = (
                 imp_dt if isinstance(imp_dt, date) and imp_dt <= as_of_date else None
             )
+            store_rec = (
+                rec_dt if isinstance(rec_dt, date) and rec_dt <= as_of_date else None
+            )
             store_ex = (
                 ex_dt if isinstance(ex_dt, date) and ex_dt <= as_of_date else None
+            )
+            store_pay = (
+                pay_dt if isinstance(pay_dt, date) and pay_dt <= as_of_date else None
+            )
+            store_list = (
+                list_dt if isinstance(list_dt, date) and list_dt <= as_of_date else None
             )
 
         if not isinstance(eff_ann, date):
@@ -473,7 +533,10 @@ def build_dividend_history_projection(
             "end_date": end_dt,
             "ann_date": eff_ann,
             "imp_ann_date": store_imp,
+            "record_date": store_rec,
             "ex_date": store_ex,
+            "pay_date": store_pay,
+            "div_listdate": store_list,
             "div_proc": div_proc,
             "stk_div": _safe_float(row.get("stk_div")),
             "cash_div_tax": _safe_float(row.get("cash_div_tax")),
@@ -2268,10 +2331,13 @@ def _filter_symbol_pit_dividends_from_index(
         ts_code = row.get("ts_code")
         if not ts_code:
             continue
-        ann_dt = row.get("ann_date")
-        imp_dt = row.get("imp_ann_date")
-        ex_dt = row.get("ex_date")
-        end_dt = row.get("end_date")
+        ann_dt = _coerce_opt_date(row.get("ann_date"))
+        imp_dt = _coerce_opt_date(row.get("imp_ann_date"))
+        rec_dt = _coerce_opt_date(row.get("record_date"))
+        ex_dt = _coerce_opt_date(row.get("ex_date"))
+        pay_dt = _coerce_opt_date(row.get("pay_date"))
+        list_dt = _coerce_opt_date(row.get("div_listdate"))
+        end_dt = _coerce_opt_date(row.get("end_date"))
         div_proc = str(row.get("div_proc") or "").strip()
         is_cancelled = any(k in div_proc for k in _DIV_CANCELLED_KEYWORDS)
         if div_proc == "实施":
@@ -2290,6 +2356,18 @@ def _filter_symbol_pit_dividends_from_index(
             imp_dt if isinstance(imp_dt, date) and imp_dt <= as_of_date else None
         )
         vis_ex_dt = ex_dt if isinstance(ex_dt, date) and ex_dt <= as_of_date else None
+        if div_proc == "实施":
+            vis_rec_dt, vis_pay_dt, vis_list_dt = rec_dt, pay_dt, list_dt
+        else:
+            vis_rec_dt = (
+                rec_dt if isinstance(rec_dt, date) and rec_dt <= as_of_date else None
+            )
+            vis_pay_dt = (
+                pay_dt if isinstance(pay_dt, date) and pay_dt <= as_of_date else None
+            )
+            vis_list_dt = (
+                list_dt if isinstance(list_dt, date) and list_dt <= as_of_date else None
+            )
         ed_key = end_dt if isinstance(end_dt, date) else None
         by_end.setdefault(ed_key, []).append(
             {
@@ -2297,7 +2375,10 @@ def _filter_symbol_pit_dividends_from_index(
                 "end_date": ed_key,
                 "ann_date": ann_dt if isinstance(ann_dt, date) else None,
                 "imp_ann_date": vis_imp_dt,
+                "record_date": vis_rec_dt,
                 "ex_date": vis_ex_dt,
+                "pay_date": vis_pay_dt,
+                "div_listdate": vis_list_dt,
                 "div_proc": div_proc,
                 "is_cancelled": is_cancelled,
                 "ex_effective": vis_ex_dt is not None and not is_cancelled,

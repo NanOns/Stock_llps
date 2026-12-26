@@ -29,6 +29,7 @@ from stock_a.pro_v2.client.tushare_market_fetcher import (
     normalize_ts_code,
 )
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
+from stock_a.pro_v2.lake.raw_source_archive import flush_registered_capture_buffers
 from stock_a.pro_v2.lake.snapshot_manager import SnapshotManager
 from stock_a.pro_v2.scheduler.pg_state import connect_v2, publish_lock_guard
 
@@ -546,6 +547,7 @@ class BackfillRunner:
 
             stats.status = "SUCCESS"
         finally:
+            flush_registered_capture_buffers(self.config.raw_source_inbox_root)
             if own_conn:
                 pg_conn.close()
         stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -845,6 +847,7 @@ class BackfillRunner:
 
             stats.status = "SUCCESS"
         finally:
+            flush_registered_capture_buffers(self.config.raw_source_inbox_root)
             if own_conn:
                 pg_conn.close()
         stats.elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -1081,6 +1084,7 @@ class BackfillRunner:
                         st.status = "SUCCESS"
                 st.elapsed_ms = int((time.monotonic() - t_start) * 1000)
         finally:
+            flush_registered_capture_buffers(self.config.raw_source_inbox_root)
             if own_conn:
                 pg_conn.close()
         return results

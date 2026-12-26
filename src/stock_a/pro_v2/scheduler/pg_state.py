@@ -24,6 +24,7 @@ from stock_a.pro_v2.config import (
     ProV2Config,
     load_pro_v2_config,
 )
+from stock_a.pro_v2.lake.schemas import CURRENT_SCHEMA_CONTRACT_VERSION
 
 DSN_ENV_NAME = "STOCK_A_V2_PG_DSN"
 PRO_V2_PUBLISH_LOCK_KEY = 2026122301
@@ -454,7 +455,7 @@ def set_active_snapshot(
     snapshot_seq: int,
     latest_trade_date: date | None,
     updated_by_job_id: int | None = None,
-    schema_contract_version: str = "v3.0",
+    schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION,
 ) -> None:
     """在当前事务内原子更新活跃快照单行指针（须在发布锁保护下调用，显式绑定契约版本）。"""
     if not str(schema_contract_version or "").strip():
@@ -809,7 +810,7 @@ def create_job_run(
     wave_code: str | None = None,
     target_trade_date: date | None = None,
     summary_text: str | None = None,
-    schema_contract_version: str = "v3.0",
+    schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION,
     coverage_start_date: date | None = None,
     coverage_end_date: date | None = None,
 ) -> int:
