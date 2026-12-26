@@ -629,24 +629,30 @@ def _build_g3_raw_evidence_df(
     exp_sec_day_df: pl.DataFrame,
     exp_open_dates: list[date],
 ) -> tuple[pl.DataFrame, bool]:
-    """独立从 raw/daily、raw/adj_factor、raw/suspend_d 推导每个在市证券日键的原层成交与全日停牌证据（P0-02）。
+    """独立从 raw/daily、raw/adj_factor、raw/suspend_d 推导每个在市证券日键的原层成交、参考前收涨跌幅可用性与全日停牌证据（P0-02）。
 
-    复用现有停牌与有效成交口径（对齐 price_features.build_price_panel）：
+    复用现有停牌与有效成交口径（对齐 price_features.build_price_panel / core_profile.build_daily_cross_section）：
     - 当日 raw/daily 存在合法 OHLCV 且（若存在 raw/adj_factor）具合法有限复权因子 -> exp_raw_valid_actual=TRUE；
+    - 在 exp_raw_valid_actual=TRUE 且 raw/daily 未复权 close>0、pre_close>0 且 (close-pre_close)/pre_close 有限 -> exp_raw_pct_available=TRUE；
     - 当日 raw/daily 存在成交（含盘中停复牌 vol>0）或脏成交 -> 绝不判停牌；
     - 否则依据 raw/suspend_d（S/R 区分 + 窗口内 forward_fill + 窗口前续停态继承）判定 exp_raw_suspended；
     - 无停牌证据的缺数恒定 exp_raw_suspended=FALSE（归缺数，绝不误归停牌）。
     """
-    if exp_sec_day_df.is_empty() or not exp_open_dates:
+
+    def _empty_raw_ev() -> tuple[pl.DataFrame, bool]:
         return (
             exp_sec_day_df.with_columns(
                 [
                     pl.lit(False, dtype=pl.Boolean).alias("exp_raw_valid_actual"),
+                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_pct_available"),
                     pl.lit(False, dtype=pl.Boolean).alias("exp_raw_suspended"),
                 ]
             ),
             False,
         )
+
+    if exp_sec_day_df.is_empty() or not exp_open_dates:
+        return _empty_raw_ev()
 
     daily_dir = raw_root / "daily"
     adj_dir = raw_root / "adj_factor"
@@ -659,15 +665,7 @@ def _build_g3_raw_evidence_df(
         sorted(susp_dir.glob("year=*/part.parquet")) if susp_dir.is_dir() else []
     )
     if not daily_parts and not susp_parts:
-        return (
-            exp_sec_day_df.with_columns(
-                [
-                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_valid_actual"),
-                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_suspended"),
-                ]
-            ),
-            False,
-        )
+        return _empty_raw_ev()
 
     def _part_year(p: Path) -> int | None:
         tag = p.parent.name
@@ -687,18 +685,20 @@ def _build_g3_raw_evidence_df(
         }
     )
     if not scope_codes:
-        return (
-            exp_sec_day_df.with_columns(
-                [
-                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_valid_actual"),
-                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_suspended"),
-                ]
-            ),
-            False,
-        )
+        return _empty_raw_ev()
 
-    # 1) 读取窗口内 raw/daily 判定合法 OHLCV 与脏成交
+    # 1) 读取窗口内 raw/daily 判定合法 OHLCV、交易所参考前收涨跌幅可用性与脏成交
     d_win_frames: list[pl.DataFrame] = []
+    daily_want_cols = (
+        "ts_code",
+        "trade_date",
+        "open",
+        "high",
+        "low",
+        "close",
+        "pre_close",
+        "vol",
+    )
     for p in daily_parts:
         yv = _part_year(p)
         if yv is not None and (yv < first_open.year or yv > last_open.year):
@@ -707,11 +707,7 @@ def _build_g3_raw_evidence_df(
         cols = set(lf.collect_schema().names())
         if not {"ts_code", "trade_date"}.issubset(cols):
             continue
-        want = [
-            c
-            for c in ("ts_code", "trade_date", "open", "high", "low", "close", "vol")
-            if c in cols
-        ]
+        want = [c for c in daily_want_cols if c in cols]
         chunk = (
             lf.select(want)
             .filter(
@@ -736,6 +732,26 @@ def _build_g3_raw_evidence_df(
             .unique(subset=["ts_code", "trade_date"], keep="last")
         )
         has_ohlcv = {"open", "high", "low", "close", "vol"}.issubset(set(d_win.columns))
+        if {"close", "pre_close"}.issubset(set(d_win.columns)):
+            d_win = d_win.with_columns(
+                [
+                    pl.col("close").cast(pl.Float64),
+                    pl.col("pre_close").cast(pl.Float64),
+                ]
+            )
+            valid_raw_pct_e = (
+                pl.col("close").is_finite()
+                & pl.col("pre_close").is_finite()
+                & (pl.col("close") > 0.0)
+                & (pl.col("pre_close") > 0.0)
+                & (
+                    (
+                        (pl.col("close") - pl.col("pre_close")) / pl.col("pre_close")
+                    ).is_finite()
+                )
+            )
+        else:
+            valid_raw_pct_e = pl.lit(False, dtype=pl.Boolean)
         if has_ohlcv:
             d_win = d_win.with_columns(
                 [
@@ -744,21 +760,17 @@ def _build_g3_raw_evidence_df(
                 ]
             )
             valid_ohlc_e = (
-                pl.col("open").is_finite()
-                & pl.col("high").is_finite()
-                & pl.col("low").is_finite()
-                & pl.col("close").is_finite()
-                & (pl.col("open") > 0.0)
-                & (pl.col("high") > 0.0)
-                & (pl.col("low") > 0.0)
-                & (pl.col("close") > 0.0)
+                pl.all_horizontal(
+                    [
+                        (pl.col(c).is_finite() & (pl.col(c) > 0.0))
+                        for c in ("open", "high", "low", "close", "vol")
+                    ]
+                )
                 & (pl.col("low") <= pl.col("high"))
                 & (pl.col("low") <= pl.col("open"))
                 & (pl.col("low") <= pl.col("close"))
                 & (pl.col("open") <= pl.col("high"))
                 & (pl.col("close") <= pl.col("high"))
-                & pl.col("vol").is_finite()
-                & (pl.col("vol") > 0.0)
             )
             invalid_vol_e = pl.col("vol").is_not_null() & (
                 ~pl.col("vol").is_finite() | (pl.col("vol") < 0.0)
@@ -766,41 +778,28 @@ def _build_g3_raw_evidence_df(
             dirty_daily_e = (
                 pl.col("vol").is_finite() & (pl.col("vol") > 0.0) & ~valid_ohlc_e
             ) | invalid_vol_e
-            d_ev = d_win.select(
-                [
-                    "ts_code",
-                    "trade_date",
-                    "open",
-                    "high",
-                    "low",
-                    "close",
-                    valid_ohlc_e.alias("_valid_ohlc"),
-                    dirty_daily_e.alias("_dirty_daily"),
-                ]
-            )
+            extra_cols = ["open", "high", "low", "close"]
         elif "vol" in d_win.columns:
             d_win = d_win.with_columns(pl.col("vol").cast(pl.Float64))
             valid_ohlc_e = pl.col("vol").is_finite() & (pl.col("vol") > 0.0)
             dirty_daily_e = pl.col("vol").is_not_null() & (
                 ~pl.col("vol").is_finite() | (pl.col("vol") < 0.0)
             )
-            d_ev = d_win.select(
-                [
-                    "ts_code",
-                    "trade_date",
-                    valid_ohlc_e.alias("_valid_ohlc"),
-                    dirty_daily_e.alias("_dirty_daily"),
-                ]
-            )
+            extra_cols = []
         else:
-            d_ev = d_win.select(
-                [
-                    "ts_code",
-                    "trade_date",
-                    pl.lit(True, dtype=pl.Boolean).alias("_valid_ohlc"),
-                    pl.lit(False, dtype=pl.Boolean).alias("_dirty_daily"),
-                ]
-            )
+            valid_ohlc_e = pl.lit(True, dtype=pl.Boolean)
+            dirty_daily_e = pl.lit(False, dtype=pl.Boolean)
+            extra_cols = []
+        d_ev = d_win.select(
+            [
+                "ts_code",
+                "trade_date",
+                *extra_cols,
+                valid_ohlc_e.alias("_valid_ohlc"),
+                dirty_daily_e.alias("_dirty_daily"),
+                valid_raw_pct_e.alias("_valid_raw_pct"),
+            ]
+        )
     else:
         d_ev = pl.DataFrame(
             schema={
@@ -808,6 +807,7 @@ def _build_g3_raw_evidence_df(
                 "trade_date": pl.Date,
                 "_valid_ohlc": pl.Boolean,
                 "_dirty_daily": pl.Boolean,
+                "_valid_raw_pct": pl.Boolean,
             }
         )
 
@@ -858,27 +858,19 @@ def _build_g3_raw_evidence_df(
             )
         else:
             hfq_fin_e = pl.lit(True, dtype=pl.Boolean)
-        d_ev = d_ev.select(
-            [
-                "ts_code",
-                "trade_date",
-                pl.col("_valid_ohlc"),
-                pl.col("_dirty_daily"),
-                (pl.col("_valid_ohlc") & valid_adj_e & hfq_fin_e).alias(
-                    "_valid_actual"
-                ),
-            ]
-        )
+        valid_actual_e = pl.col("_valid_ohlc") & valid_adj_e & hfq_fin_e
     else:
-        d_ev = d_ev.select(
-            [
-                "ts_code",
-                "trade_date",
-                pl.col("_valid_ohlc"),
-                pl.col("_dirty_daily"),
-                pl.col("_valid_ohlc").alias("_valid_actual"),
-            ]
-        )
+        valid_actual_e = pl.col("_valid_ohlc")
+    d_ev = d_ev.select(
+        [
+            "ts_code",
+            "trade_date",
+            pl.col("_valid_ohlc"),
+            pl.col("_dirty_daily"),
+            pl.col("_valid_raw_pct"),
+            valid_actual_e.alias("_valid_actual"),
+        ]
+    )
 
     # 3) 读取 raw/suspend_d（含 <= last_open 全历史，支持 S/R、盘中复牌与窗口前续停态继承）
     s_all_frames: list[pl.DataFrame] = []
@@ -1029,6 +1021,7 @@ def _build_g3_raw_evidence_df(
         [
             pl.col("_valid_ohlc").fill_null(False),
             pl.col("_dirty_daily").fill_null(False),
+            pl.col("_valid_raw_pct").fill_null(False),
             pl.col("_valid_actual").fill_null(False),
             pl.col("_has_s").fill_null(False),
             pl.col("_has_r").fill_null(False),
@@ -1063,6 +1056,9 @@ def _build_g3_raw_evidence_df(
                 | pl.col("_dirty_daily")
             ).alias("exp_raw_traded"),
             pl.col("_valid_actual").alias("exp_raw_valid_actual"),
+            (pl.col("_valid_actual") & pl.col("_valid_raw_pct")).alias(
+                "exp_raw_pct_available"
+            ),
             pl.col("exp_raw_suspended"),
         ]
     )
@@ -1876,8 +1872,9 @@ def _run_post_init_quality_gate(
                             ).fetchone()[0]
                             or 0
                         )
-                        # P0-02：先依据原层成交与已证全日停牌证据独立核对候选成员 bar_state（拦截停牌误归缺数及无证据伪造停牌）
+                        # P0-02：先依据原层成交、参考前收涨跌幅可用性与已证全日停牌证据独立核对候选成员 bar_state 与 pct_chg 可用状态
                         cs_member_state_bad = 0
+                        cs_pct_avail_bad = 0
                         pf_member_state_bad = 0
                         if g3_has_raw_evidence:
                             exp_bar_state_case = (
@@ -1902,6 +1899,29 @@ def _run_post_init_quality_gate(
                                       ON e.trade_date = cs.trade_date AND e.ts_code = cs.ts_code
                                     WHERE cs.ts_code IS NULL
                                        OR COALESCE(cs.bar_state, '') <> ({exp_bar_state_case})
+                                    """,
+                                    [start_date, end_date],
+                                ).fetchone()[0]
+                                or 0
+                            )
+                            cs_pct_avail_bad = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    SELECT COUNT(*)
+                                    FROM _g3_exp_sec_days e
+                                    JOIN (
+                                        SELECT CAST(trade_date AS DATE) AS trade_date,
+                                               TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                                               pct_chg
+                                        FROM {cs_src}
+                                        WHERE trade_date BETWEEN ? AND ?
+                                    ) cs
+                                      ON e.trade_date = cs.trade_date AND e.ts_code = cs.ts_code
+                                    WHERE (
+                                        cs.pct_chg IS NOT NULL
+                                        AND NOT isnan(cs.pct_chg)
+                                        AND NOT isinf(cs.pct_chg)
+                                    ) <> COALESCE(e.exp_raw_pct_available, FALSE)
                                     """,
                                     [start_date, end_date],
                                 ).fetchone()[0]
@@ -1998,8 +2018,7 @@ def _run_post_init_quality_gate(
                             if g3_has_raw_evidence:
                                 exp_active_pred = (
                                     "el.exp_raw_valid_actual = TRUE "
-                                    "AND (NOT el.in_cs OR COALESCE(el.bar_state, '') <> 'ACTUAL' "
-                                    "     OR (el.pct_chg IS NOT NULL AND NOT isnan(el.pct_chg) AND NOT isinf(el.pct_chg)))"
+                                    "AND el.exp_raw_pct_available = TRUE"
                                 )
                                 exp_susp_pred = (
                                     "el.exp_raw_valid_actual = FALSE "
@@ -2031,6 +2050,7 @@ def _run_post_init_quality_gate(
                                         e.ts_code,
                                         e.exp_raw_traded,
                                         e.exp_raw_valid_actual,
+                                        e.exp_raw_pct_available,
                                         e.exp_raw_suspended,
                                         cs.bar_state,
                                         cs.pct_chg,
@@ -2062,6 +2082,7 @@ def _run_post_init_quality_gate(
                                         u.trade_date,
                                         u.ts_code,
                                         u.exp_raw_valid_actual,
+                                        u.exp_raw_pct_available,
                                         u.exp_raw_suspended,
                                         u.bar_state,
                                         u.pct_chg,
@@ -2077,15 +2098,15 @@ def _run_post_init_quality_gate(
                                 ),
                                 exp_mem_long AS (
                                     SELECT DISTINCT trade_date, 'L1' AS sector_level, l1_code AS sector_code,
-                                           ts_code, exp_raw_valid_actual, exp_raw_suspended, bar_state, pct_chg, in_cs
+                                           ts_code, exp_raw_valid_actual, exp_raw_pct_available, exp_raw_suspended, bar_state, pct_chg, in_cs
                                     FROM matched WHERE l1_code IS NOT NULL
                                     UNION ALL
                                     SELECT DISTINCT trade_date, 'L2' AS sector_level, l2_code AS sector_code,
-                                           ts_code, exp_raw_valid_actual, exp_raw_suspended, bar_state, pct_chg, in_cs
+                                           ts_code, exp_raw_valid_actual, exp_raw_pct_available, exp_raw_suspended, bar_state, pct_chg, in_cs
                                     FROM matched WHERE l2_code IS NOT NULL
                                     UNION ALL
                                     SELECT DISTINCT trade_date, 'L3' AS sector_level, l3_code AS sector_code,
-                                           ts_code, exp_raw_valid_actual, exp_raw_suspended, bar_state, pct_chg, in_cs
+                                           ts_code, exp_raw_valid_actual, exp_raw_pct_available, exp_raw_suspended, bar_state, pct_chg, in_cs
                                     FROM matched WHERE l3_code IS NOT NULL
                                 ),
                                 sym_lvl_cnt AS (
@@ -2321,6 +2342,7 @@ def _run_post_init_quality_gate(
                             + lds_invalid_placeholder
                             + raw_traded_state_bad
                             + cs_member_state_bad
+                            + cs_pct_avail_bad
                             + pf_member_state_bad
                             + sm_missing_keys
                             + sm_extra_keys
@@ -2339,6 +2361,7 @@ def _run_post_init_quality_gate(
                             "lds_invalid_placeholder": lds_invalid_placeholder,
                             "raw_traded_state_bad": raw_traded_state_bad,
                             "cs_member_state_bad": cs_member_state_bad,
+                            "cs_pct_avail_bad": cs_pct_avail_bad,
                             "pf_member_state_bad": pf_member_state_bad,
                             "sm_missing_keys": sm_missing_keys,
                             "sm_extra_keys": sm_extra_keys,
@@ -2353,7 +2376,8 @@ def _run_post_init_quality_gate(
                                 f"lds_miss={lds_missing_exp}, lds_extra={lds_extra_exp}, "
                                 f"lds_bad_placeholder={lds_invalid_placeholder}, "
                                 f"raw_traded_bad={raw_traded_state_bad}, "
-                                f"cs_state_bad={cs_member_state_bad}, pf_state_bad={pf_member_state_bad}, "
+                                f"cs_state_bad={cs_member_state_bad}, cs_pct_avail_bad={cs_pct_avail_bad}, "
+                                f"pf_state_bad={pf_member_state_bad}, "
                                 f"sm_miss={sm_missing_keys}, sm_extra={sm_extra_keys}）"
                             )
 
