@@ -31,15 +31,9 @@ from stock_a.pro_v2.compute.rolling_percentiles import (
     compute_rps_cross_section_batch_nb,
     compute_valuation_pct5y_df,
 )
+from stock_a.pro_v2.compute._common import A_SHARE_CODE_REGEX
 from stock_a.pro_v2.compute.thresholds import CORE_REL_MARKET_MAX_MISSING_RATIO
 from stock_a.pro_v2.lake.schemas import ELIGIBILITY_QUALIFIED, sanitize_df
-
-# 正式研究 A 股代码正则（沪深主板/创业板含302xxx等30[0-9]/科创板 + 5/6 位退市整理码 T\d{5,6}，按后缀隔离防指数/B股混入）
-A_SHARE_CODE_REGEX = (
-    r"^((600|601|603|605|688|689)\d{3}\.SH|"
-    r"(000|001|002|003|30[0-9])\d{3}\.SZ|"
-    r"T\d{5,6}\.(SH|SZ))$"
-)
 
 
 def compute_relative_market_returns(
@@ -595,21 +589,37 @@ def build_daily_cross_section(
             turn_r, st_arr, starts, ends, 60, True
         )
 
-    raw_pct_fallback = (
+    # P0-07：以 (raw_close - raw_pre_close) / raw_pre_close 消除 x/y - 1.0 的浮点相消误差，
+    # 同时严格保留 price_features_by_sym.ret1 的 HFQ 连续收益语义；仅在 ret1 与 raw 涨跌幅同源一致（误差<=1e-9）
+    # 或 ret1 缺失时采用无相消误差的 raw_pct，杜绝 23.00/25.00-1.0=-0.07999999999999996 漏判恰好跌 8%。
+    raw_pct_exact = (
         pl.when(
             (pl.col("bar_state") == "ACTUAL")
             & pl.col("raw_close").is_finite()
             & pl.col("raw_pre_close").is_finite()
             & (pl.col("raw_close") > 0.0)
             & (pl.col("raw_pre_close") > 0.0)
-            & ((pl.col("raw_close") / pl.col("raw_pre_close") - 1.0).is_finite())
+            & (
+                (
+                    (pl.col("raw_close") - pl.col("raw_pre_close"))
+                    / pl.col("raw_pre_close")
+                ).is_finite()
+            )
         )
-        .then(pl.col("raw_close") / pl.col("raw_pre_close") - 1.0)
+        .then((pl.col("raw_close") - pl.col("raw_pre_close")) / pl.col("raw_pre_close"))
         .otherwise(None)
     )
     pct_chg_expr = (
         pl.when(pl.col("bar_state") == "ACTUAL")
-        .then(pl.coalesce([pl.col("ret1"), raw_pct_fallback]))
+        .then(
+            pl.when(
+                pl.col("ret1").is_finite()
+                & raw_pct_exact.is_finite()
+                & ((pl.col("ret1") - raw_pct_exact).abs() <= 1e-9)
+            )
+            .then(raw_pct_exact)
+            .otherwise(pl.coalesce([pl.col("ret1"), raw_pct_exact]))
+        )
         .otherwise(None)
         .alias("pct_chg")
     )

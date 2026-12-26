@@ -11,9 +11,13 @@ from stock_a.pro_v2.api.common import (
     _parse_date_param,
     _parse_int_param,
     _pure_code,
+    build_pit_name_cte,
+    is_pit_latest_date,
+    pit_display_name_sql,
 )
 from stock_a.pro_v2.api.serializers import build_v2_envelope
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
+from stock_a.pro_v2.compute._common import sector_member_universe_duckdb_sql
 from stock_a.pro_v2.compute.limit_commonality_engine import (
     _evaluate_birth_forward_path,
 )
@@ -66,26 +70,19 @@ def _sse_filter_sql(cursor: Any, cal_src: str) -> str:
 
 
 def _build_pit_namechange_cte(leased: Any, eff_date: date) -> tuple[str, list[Any]]:
-    """构造单日 PIT namechange CTE SQL 片段与绑定参数，杜绝历史回看股票简称穿越。"""
-    if leased.has_table("dims/namechange"):
-        nc_src = leased.read_parquet_sql("dims/namechange")
-        return (
-            f"""nc AS (
-                SELECT ts_code, name AS eff_name
-                FROM {nc_src}
-                WHERE start_date <= ?
-                  AND (end_date IS NULL OR end_date >= ?)
-                  AND (ann_date IS NULL OR ann_date <= ?)
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY ts_code
-                    ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
-                ) = 1
-            )""",
-            [eff_date, eff_date, eff_date],
-        )
-    return (
-        "nc AS (SELECT NULL::VARCHAR AS ts_code, NULL::VARCHAR AS eff_name WHERE FALSE)",
-        [],
+    """构造单日 PIT namechange CTE SQL 片段与绑定参数（委托 api.common.build_pit_name_cte 单一真相，闭合 P1-03）。"""
+    cte_sql, params, _ = build_pit_name_cte(leased, eff_date)
+    return cte_sql, params
+
+
+def _pit_name_expr(leased: Any, eff_date: date, ts_code_col: str) -> str:
+    """按日 PIT 证券简称展示表达式：历史日缺证回退证券代码，绝不泄露 stock_basic 最新名录（P1-03）。"""
+    return pit_display_name_sql(
+        ts_code_col,
+        "sb.name",
+        is_latest_date=is_pit_latest_date(
+            eff_date, getattr(leased, "latest_trade_date", None)
+        ),
     )
 
 
@@ -412,7 +409,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             nm_rows = leased.cursor.execute(
                 f"""
                 WITH {nc_sql_w}
-                SELECT sb.ts_code, COALESCE(nc.eff_name, sb.name, sb.ts_code)
+                SELECT sb.ts_code, {_pit_name_expr(leased, eff_date, "sb.ts_code")}
                 FROM {sb_src} sb
                 LEFT JOIN nc ON nc.ts_code = sb.ts_code
                 WHERE sb.ts_code IN ({ph})
@@ -529,7 +526,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 f"""
                 {nc_cte}
                 SELECT
-                    cs.ts_code, COALESCE(nc.eff_name, sb.name, cs.ts_code) AS name,
+                    cs.ts_code, {_pit_name_expr(leased, eff_date, "cs.ts_code")} AS name,
                     cs.raw_close, cs.pct_chg, cs.rps20, cs.ma_bull, cs.sw_l2_code,
                     {_csc("score_tier", "VARCHAR")},
                     {_csc("composite_score")},
@@ -745,7 +742,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             top_st_rows = leased.cursor.execute(
                 f"""
                 WITH {nc_sql_sub}
-                SELECT e.ts_code, COALESCE(nc.eff_name, sb.name, e.ts_code) AS name,
+                SELECT e.ts_code, {_pit_name_expr(leased, eff_date, "e.ts_code")} AS name,
                        e.streak_days, e.streak_status, e.board_group
                 FROM {ev_src} e
                 LEFT JOIN {sb_src} sb ON sb.ts_code = e.ts_code
@@ -796,7 +793,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                       AND board_span = '1D'
                       AND TRIM(CAST(exalter AS VARCHAR)) = '机构专用'
                 )
-                SELECT d.ts_code, COALESCE(nc.eff_name, sb.name, d.ts_code) AS name,
+                SELECT d.ts_code, {_pit_name_expr(leased, eff_date, "d.ts_code")} AS name,
                        SUM(d.buy_r) AS inst_buy_1d,
                        SUM(d.sell_r) AS inst_sell_1d,
                        SUM(d.buy_r - d.sell_r) AS inst_net_buy_1d,
@@ -805,7 +802,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 JOIN {sb_src} sb ON sb.ts_code = d.ts_code
                 LEFT JOIN nc ON nc.ts_code = d.ts_code
                 WHERE COALESCE(sb.is_bj, FALSE) = FALSE
-                GROUP BY d.ts_code, COALESCE(nc.eff_name, sb.name, d.ts_code)
+                GROUP BY d.ts_code, {_pit_name_expr(leased, eff_date, "d.ts_code")}
                 HAVING SUM(d.buy_r - d.sell_r) > 0
                 ORDER BY inst_net_buy_1d DESC, d.ts_code ASC
                 """,
@@ -894,7 +891,7 @@ def get_market_overview(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     FROM latest_by_kind
                     WHERE kind_rn = 1
                 )
-                SELECT p.ts_code, COALESCE(nc.eff_name, sb.name, p.ts_code) AS name,
+                SELECT p.ts_code, {_pit_name_expr(leased, eff_date, "p.ts_code")} AS name,
                        p.source_kind, p.end_date, p.pit_ann_date,
                        p.forecast_type, p.recomputed_yoy, p.is_turnaround
                 FROM pref p
@@ -1136,7 +1133,7 @@ def get_limit_up_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         ev_rows = leased.cursor.execute(
             f"""
             {nc_cte}
-            SELECT e.trade_date, e.ts_code, COALESCE(nc.eff_name, sb.name, e.ts_code) AS name,
+            SELECT e.trade_date, e.ts_code, {_pit_name_expr(leased, eff_date, "e.ts_code")} AS name,
                    e.board_group, e.is_st, e.limit_regime_status, e.limit_reason,
                    e.up_limit, e.down_limit, e.raw_close,
                    e.is_limit_up, e.is_limit_down, e.is_broken_limit_up, e.is_one_word_up,
@@ -1766,6 +1763,22 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 return f"cs.{col}" if col in cs_cols else f"NULL::{cast_t} AS {col}"
 
             nc_sql_mem, nc_p = _build_pit_namechange_cte(leased, eff_date)
+            sec_mem_uni_tm_sql = sector_member_universe_duckdb_sql(
+                ts_code_col="tm.ts_code",
+                bar_state_col=None,
+                is_bj_col=None,
+                is_delisting_col=None,
+            )
+            sec_mem_uni_cs_sql = sector_member_universe_duckdb_sql(
+                ts_code_col="cs.ts_code",
+                bar_state_col="cs.bar_state",
+                is_bj_col="cs.is_bj" if "is_bj" in cs_cols else None,
+                is_delisting_col=(
+                    "cs.is_delisting_period"
+                    if "is_delisting_period" in cs_cols
+                    else None
+                ),
+            )
             if leased.has_table("dims/sw_industry_members"):
                 mem_src = leased.read_parquet_sql("dims/sw_industry_members")
                 mem_rows = leased.cursor.execute(
@@ -1773,13 +1786,14 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     WITH {nc_sql_mem},
                     active_mem AS (
                         SELECT DISTINCT
-                               CAST(ts_code AS VARCHAR) AS ts_code,
-                               CAST({code_col_mem} AS VARCHAR) AS sec_code
+                               TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                               TRIM(CAST({code_col_mem} AS VARCHAR)) AS sec_code
                         FROM {mem_src}
                         WHERE in_date <= ?
                           AND (out_date IS NULL OR ? < out_date)
                           AND {code_col_mem} IS NOT NULL
-                          AND CAST(ts_code AS VARCHAR) NOT LIKE '%.BJ'
+                          AND TRIM(CAST({code_col_mem} AS VARCHAR)) <> ''
+                          AND {sector_member_universe_duckdb_sql(ts_code_col="ts_code", bar_state_col=None, is_bj_col=None, is_delisting_col=None)}
                     ),
                     conflict_syms AS (
                         SELECT ts_code
@@ -1798,7 +1812,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         FROM {cs_src}
                         WHERE trade_date = ?
                     )
-                    SELECT tm.ts_code, COALESCE(nc.eff_name, sb.name, tm.ts_code) AS name,
+                    SELECT tm.ts_code, {_pit_name_expr(leased, eff_date, "tm.ts_code")} AS name,
                            cs.bar_state, cs.is_research_universe, cs.is_st,
                            cs.raw_close, cs.pct_chg, cs.raw_amount, cs.rps20,
                            cs.moneyflow_net_ratio,
@@ -1808,23 +1822,25 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                            {_mc("unknown_risk_count", "INTEGER")},
                            CASE
                                WHEN tm.is_conflict THEN 'SW_CONFLICT'
-                               WHEN cs.ts_code IS NULL OR CAST(cs.bar_state AS VARCHAR) IN ('DATA_MISSING', 'UNKNOWN') OR cs.bar_state IS NULL THEN 'DATA_MISSING'
-                               WHEN CAST(cs.bar_state AS VARCHAR) = 'SUSPENDED' THEN 'SUSPENDED'
-                               ELSE 'NORMAL'
+                               WHEN cs.ts_code IS NOT NULL
+                                    AND CAST(cs.bar_state AS VARCHAR) = 'ACTUAL'
+                                    AND cs.pct_chg IS NOT NULL
+                                    AND NOT isnan(cs.pct_chg)
+                                    AND NOT isinf(cs.pct_chg) THEN 'NORMAL'
+                               WHEN cs.ts_code IS NOT NULL
+                                    AND CAST(cs.bar_state AS VARCHAR) = 'SUSPENDED' THEN 'SUSPENDED'
+                               ELSE 'DATA_MISSING'
                            END AS member_status,
                            sb.list_date, sb.delist_date,
-                           COALESCE(cs.is_delisting_period, FALSE) AS is_delisting_period
+                           cs.is_delisting_period AS is_delisting_period
                     FROM target_mem tm
-                    LEFT JOIN cs_day cs ON CAST(cs.ts_code AS VARCHAR) = tm.ts_code
-                    LEFT JOIN {sb_src} sb ON CAST(sb.ts_code AS VARCHAR) = tm.ts_code
+                    LEFT JOIN cs_day cs ON TRIM(CAST(cs.ts_code AS VARCHAR)) = tm.ts_code
+                    LEFT JOIN {sb_src} sb ON TRIM(CAST(sb.ts_code AS VARCHAR)) = tm.ts_code
                     LEFT JOIN nc ON nc.ts_code = tm.ts_code
-                    WHERE (sb.list_date IS NULL OR sb.list_date <= ?)
+                    WHERE {sec_mem_uni_tm_sql}
+                      AND (sb.list_date IS NULL OR sb.list_date <= ?)
                       AND (sb.delist_date IS NULL OR sb.delist_date >= ?)
-                      AND (cs.ts_code IS NULL OR (
-                          CAST(cs.bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
-                          AND COALESCE(cs.is_bj, FALSE) = FALSE
-                          AND COALESCE(cs.is_delisting_period, FALSE) = FALSE
-                      ))
+                      AND (cs.ts_code IS NULL OR {sec_mem_uni_cs_sql})
                     ORDER BY
                         {_mc("composite_score").split(" AS ")[0]} DESC NULLS LAST,
                         {_mc("score_price_base").split(" AS ")[0]} DESC NULLS LAST,
@@ -1867,7 +1883,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 mem_rows = leased.cursor.execute(
                     f"""
                     {nc_cte}
-                    SELECT cs.ts_code, COALESCE(nc.eff_name, sb.name, cs.ts_code) AS name,
+                    SELECT cs.ts_code, {_pit_name_expr(leased, eff_date, "cs.ts_code")} AS name,
                            cs.bar_state, cs.is_research_universe, cs.is_st,
                            cs.raw_close, cs.pct_chg, cs.raw_amount, cs.rps20,
                            cs.moneyflow_net_ratio,
@@ -1878,7 +1894,9 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                     FROM {cs_src} cs
                     LEFT JOIN {sb_src} sb ON sb.ts_code = cs.ts_code
                     LEFT JOIN nc ON nc.ts_code = cs.ts_code
-                    WHERE cs.trade_date = ? AND CAST(cs.{sw_col} AS VARCHAR) = ?
+                    WHERE cs.trade_date = ?
+                      AND CAST(cs.{sw_col} AS VARCHAR) = ?
+                      AND {sec_mem_uni_cs_sql}
                     ORDER BY
                         {_mc("composite_score").split(" AS ")[0]} DESC NULLS LAST,
                         {_mc("score_price_base").split(" AS ")[0]} DESC NULLS LAST,
@@ -1905,12 +1923,15 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         "score_tier": _opt_str(m[12]),
                         "unknown_risk_count": _opt_int(m[13]),
                         "member_status": (
-                            "SUSPENDED"
-                            if str(m[2] or "") == "SUSPENDED"
+                            "NORMAL"
+                            if (
+                                str(m[2] or "") == "ACTUAL"
+                                and _clean_num(m[6]) is not None
+                            )
                             else (
-                                "DATA_MISSING"
-                                if str(m[2] or "") in ("DATA_MISSING", "UNKNOWN", "")
-                                else "NORMAL"
+                                "SUSPENDED"
+                                if str(m[2] or "") == "SUSPENDED"
+                                else "DATA_MISSING"
                             )
                         ),
                     }
@@ -1940,7 +1961,7 @@ def get_sectors_board(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             s_row = leased.cursor.execute(
                 f"""
                 WITH {nc_sql_sec}
-                SELECT cs.ts_code, COALESCE(nc.eff_name, sb.name, cs.ts_code) AS name,
+                SELECT cs.ts_code, {_pit_name_expr(leased, eff_date, "cs.ts_code")} AS name,
                        cs.sw_l1_code, cs.sw_l2_code, cs.sw_l3_code,
                        {", ".join(extra_s)}
                 FROM {cs_src} cs

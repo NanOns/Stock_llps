@@ -1010,75 +1010,39 @@ def _evaluate_all_staged_statuses(
                             }
                         )
                     continue
-                if not df_day.is_empty():
-                    if src == "margin" and "exchange_id" in df_day.columns:
-                        act_ex = {
-                            str(x).strip().upper()
-                            for x in df_day["exchange_id"].drop_nulls().to_list()
-                        }
-                        miss_ex = sorted({"SSE", "SZSE"} - act_ex)
-                        if miss_ex:
-                            w3_st_map[src] = "TRUNCATED"
-                            source_statuses.append(
-                                {
-                                    "trade_date": td,
-                                    "wave_code": "W3",
-                                    "source_name": src,
-                                    "status": "TRUNCATED",
-                                    "expected_count": 2,
-                                    "actual_count": len({"SSE", "SZSE"} & act_ex),
-                                    "missing_summary": f"两融汇总缺交易所：{', '.join(miss_ex)}",
-                                    "next_probe_at": None,
-                                }
-                            )
-                            missing_records.append(
-                                {
-                                    "trade_date": td.isoformat(),
-                                    "wave_code": "W3",
-                                    "source_name": src,
-                                    "status": "TRUNCATED",
-                                }
-                            )
-                            continue
-                    w3_st_map[src] = "READY"
-                    w3_rows += df_day.height
-                    source_statuses.append(
-                        {
-                            "trade_date": td,
-                            "wave_code": "W3",
-                            "source_name": src,
-                            "status": "READY",
-                            "expected_count": 2 if src == "margin" else df_day.height,
-                            "actual_count": df_day.height,
-                            "missing_summary": None,
-                            "next_probe_at": None,
-                        }
-                    )
-                else:
-                    past_cut, cut_dt = is_past_release_cutoff(
-                        src, td, now_dt=now_dt, next_open_date=next_open.get(td)
-                    )
-                    w3_st_map[src] = "WAIT_SOURCE_READY"
-                    source_statuses.append(
-                        {
-                            "trade_date": td,
-                            "wave_code": "W3",
-                            "source_name": src,
-                            "status": "WAIT_SOURCE_READY",
-                            "expected_count": 1,
-                            "actual_count": 0,
-                            "missing_summary": f"{src} 尚未发布",
-                            "next_probe_at": (
-                                None if past_cut else cut_dt.astimezone(timezone.utc)
-                            ),
-                        }
-                    )
+                from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import (
+                    evaluate_w3_source_status,
+                )
+
+                w3_st, w3_exp, w3_act, w3_sum, w3_probe = evaluate_w3_source_status(
+                    src,
+                    df_day,
+                    trade_date=td,
+                    now_dt=now_dt,
+                    next_open_date=next_open.get(td),
+                )
+                w3_st_map[src] = w3_st
+                if w3_st == "READY":
+                    w3_rows += w3_act
+                source_statuses.append(
+                    {
+                        "trade_date": td,
+                        "wave_code": "W3",
+                        "source_name": src,
+                        "status": w3_st,
+                        "expected_count": w3_exp,
+                        "actual_count": w3_act,
+                        "missing_summary": w3_sum,
+                        "next_probe_at": w3_probe,
+                    }
+                )
+                if w3_st != "READY":
                     missing_records.append(
                         {
                             "trade_date": td.isoformat(),
                             "wave_code": "W3",
                             "source_name": src,
-                            "status": "WAIT_SOURCE_READY",
+                            "status": w3_st,
                         }
                     )
             if w3_attempted > 0:
@@ -2536,9 +2500,20 @@ def run_staged_init_pipeline(
             from stock_a.pro_v2.lake.schemas import CURRENT_SCHEMA_CONTRACT_VERSION
             from stock_a.pro_v2.scheduler.pg_state import mark_job_run_verifying_gate
 
-            def _write_all_staged_watermarks(pg_conn: psycopg.Connection[Any]) -> None:
+            def _write_all_staged_watermarks(
+                pg_conn: psycopg.Connection[Any],
+                *,
+                published_snapshot_seq: int | None = None,
+            ) -> None:
                 for s_rec in staged_statuses:
-                    upsert_wave_source_status(pg_conn, **s_rec)
+                    rec_kw = dict(s_rec)
+                    if published_snapshot_seq is not None and rec_kw.get("status") in {
+                        "READY",
+                        "LEGALLY_EMPTY",
+                    }:
+                        rec_kw["published_snapshot_seq"] = published_snapshot_seq
+                        rec_kw["pending_publish"] = False
+                    upsert_wave_source_status(pg_conn, **rec_kw)
                 for wm_rec in staged_watermarks:
                     upsert_wave_watermark(pg_conn, **wm_rec)
                 # 登记按股域覆盖（财报四表 / top10_floatholders / pledge_stat 非北交实采周日 / 公告域 / disclosure_date）
@@ -2553,6 +2528,7 @@ def run_staged_init_pipeline(
                                 window_start=chips_start,
                                 window_end=end_date,
                                 polled_full_pool=plg_full_polled,
+                                published_snapshot_seq=published_snapshot_seq,
                             )
                     for dom_name in (
                         "income",
@@ -2593,6 +2569,8 @@ def run_staged_init_pipeline(
                                     status="READY",
                                     expected_count=len(target_codes),
                                     actual_count=len(target_codes),
+                                    published_snapshot_seq=published_snapshot_seq,
+                                    pending_publish=(published_snapshot_seq is None),
                                 )
                         else:
                             for c_dt in compute_open_dates:
@@ -2642,6 +2620,16 @@ def run_staged_init_pipeline(
                                 expected_count=disc_stats.rows,
                                 actual_count=disc_stats.rows,
                                 missing_summary=disc_stats.error,
+                                published_snapshot_seq=(
+                                    published_snapshot_seq
+                                    if disc_st in {"READY", "LEGALLY_EMPTY"}
+                                    else None
+                                ),
+                                pending_publish=(
+                                    (published_snapshot_seq is None)
+                                    if disc_st in {"READY", "LEGALLY_EMPTY"}
+                                    else False
+                                ),
                             )
                     # 按公告域 + 按股域统一口径重算窗口内每日 W4 水印
                     for td_w4 in compute_open_dates:
@@ -2797,7 +2785,9 @@ def run_staged_init_pipeline(
                             seq_val: int,
                             _snap_name: str,
                         ) -> None:
-                            _write_all_staged_watermarks(pg_c)
+                            _write_all_staged_watermarks(
+                                pg_c, published_snapshot_seq=seq_val
+                            )
                             finish_job_run(
                                 pg_c,
                                 job_run_id=job_id,
@@ -2824,9 +2814,46 @@ def run_staged_init_pipeline(
                         orch.snapshot_manager.abort_staged_snapshot(staged_snap)
                         raise
                 else:
-                    # ---------- 非 Stage 2 门禁分支：秒级短锁原子提交水印 + 快照发布 ----------
+                    # ---------- 非 Stage 2 门禁分支：秒级短锁单事务原子提交快照 + 水印(绑定seq) + 任务终态 ----------
+                    final_status = (
+                        "SUCCESS" if not missing_records else "WAIT_SOURCE_READY"
+                    )
+                    init_summary_box: dict[str, Any] = {"summary": "", "elapsed_ms": 0}
+
+                    def _atomic_non_gated_commit_cb(
+                        pg_c: psycopg.Connection[Any],
+                        seq_val: int,
+                        _snap_name: str,
+                    ) -> None:
+                        _write_all_staged_watermarks(
+                            pg_c, published_snapshot_seq=seq_val
+                        )
+                        cur_elapsed = int((time.perf_counter() - t0) * 1000)
+                        cur_summary = (
+                            f"初始化({effective_job_kind})完成：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
+                            f"{stock_basic_df.height} 只证券，快照 seq={seq_val}"
+                            + (
+                                f"，尚有 {len(missing_records)} 项单源待补"
+                                if missing_records
+                                else "，核心 W0/W1 齐全"
+                            )
+                        )
+                        init_summary_box["elapsed_ms"] = cur_elapsed
+                        init_summary_box["summary"] = cur_summary
+                        finish_job_run(
+                            pg_c,
+                            job_run_id=job_id,
+                            status=final_status,
+                            elapsed_ms=cur_elapsed,
+                            snapshot_seq_after=seq_val,
+                            summary_text=cur_summary,
+                            gate_verified=False,
+                            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                            coverage_start_date=cov_start_d,
+                            coverage_end_date=cov_end_d,
+                        )
+
                     with publish_lock_guard(conn):
-                        _write_all_staged_watermarks(conn)
                         pub = orch.snapshot_manager.publish_snapshot(
                             conn,
                             table_payloads=payloads,
@@ -2836,33 +2863,17 @@ def run_staged_init_pipeline(
                             job_run_id=job_id,
                             probe_dsn=orch.dsn,
                             schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
+                            before_commit_cb=_atomic_non_gated_commit_cb,
                         )
-                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                        final_status = (
-                            "SUCCESS" if not missing_records else "WAIT_SOURCE_READY"
-                        )
-                        summary = (
-                            f"初始化({effective_job_kind})完成：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
-                            f"{stock_basic_df.height} 只证券，快照 seq={pub.snapshot_seq}"
-                            + (
-                                f"，尚有 {len(missing_records)} 项单源待补"
-                                if missing_records
-                                else "，核心 W0/W1 齐全"
-                            )
-                        )
-                        finish_job_run(
-                            conn,
-                            job_run_id=job_id,
-                            status=final_status,
-                            elapsed_ms=elapsed_ms,
-                            snapshot_seq_after=pub.snapshot_seq,
-                            summary_text=summary,
-                            gate_verified=False,
-                            schema_contract_version=CURRENT_SCHEMA_CONTRACT_VERSION,
-                            coverage_start_date=cov_start_d,
-                            coverage_end_date=cov_end_d,
-                        )
-                        conn.commit()
+                    elapsed_ms = (
+                        int(init_summary_box["elapsed_ms"])
+                        if init_summary_box["summary"]
+                        else int((time.perf_counter() - t0) * 1000)
+                    )
+                    summary = init_summary_box["summary"] or (
+                        f"初始化({effective_job_kind})完成：{len(compute_open_dates)}/{len(open_dates)} 个连续有效交易日，"
+                        f"{stock_basic_df.height} 只证券，快照 seq={pub.snapshot_seq}"
+                    )
             finally:
                 if stream_work_dir is not None and stream_work_dir.exists():
                     import shutil

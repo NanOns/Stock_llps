@@ -111,16 +111,19 @@ def bucket_dir_name(bucket: int) -> str:
 def _ensure_pit_and_update_flag(
     df: pl.DataFrame, *, use_f_ann_date: bool
 ) -> pl.DataFrame:
-    """补齐 pit_ann_date 与 update_flag 列（缺失 update_flag 保留 NULL/UNKNOWN，严禁伪造 '0'）。"""
+    """补齐 pit_ann_date 与 update_flag 列（P0-05：三表可见日不得早于 ann_date/f_ann_date 中较晚者，
+    缺失 update_flag 保留 NULL/UNKNOWN，严禁伪造 '0'）。"""
     if df.is_empty():
         return df
     exprs: list[pl.Expr] = []
     if use_f_ann_date and "f_ann_date" in df.columns and "ann_date" in df.columns:
         exprs.append(
-            pl.coalesce([pl.col("f_ann_date"), pl.col("ann_date")]).alias(
+            pl.max_horizontal([pl.col("f_ann_date"), pl.col("ann_date")]).alias(
                 "pit_ann_date"
             )
         )
+    elif use_f_ann_date and "f_ann_date" in df.columns:
+        exprs.append(pl.col("f_ann_date").alias("pit_ann_date"))
     elif "ann_date" in df.columns:
         exprs.append(pl.col("ann_date").alias("pit_ann_date"))
     else:

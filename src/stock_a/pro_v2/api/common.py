@@ -68,6 +68,90 @@ def _pure_code(ts_code: str) -> str:
     return ts_code.split(".", 1)[0] if "." in ts_code else ts_code
 
 
+def is_pit_latest_date(eff_date: date | None, latest_trade_date: date | None) -> bool:
+    """判断当前查询日期是否为快照最新交易日（用于严格约束是否允许回退 stock_basic 最新名录简称）。"""
+    if eff_date is None or latest_trade_date is None:
+        return False
+    return eff_date >= latest_trade_date
+
+
+def build_pit_name_cte(
+    leased: Any,
+    eff_date: date | None,
+    *,
+    cte_alias: str = "nc",
+) -> tuple[str, list[Any], bool]:
+    """构建全站共享按日 PIT 证券简称 CTE（P1-03 单一真相）。
+
+    返回 `(cte_sql_fragment, bind_params, is_latest_date)`：
+    - `eff_name`：在 `eff_date` 严格满足 `start_date <= eff_date <= end_date` 且
+      `(ann_date IS NULL OR ann_date <= eff_date)` 的最新有效简称；
+    - `has_future_change`：该股在 `dims/namechange` 中是否存在晚于 `eff_date` 生效或公告的未来改名；
+    - 配合 `pit_display_name_sql(...)`：历史日（`eff_date < latest_trade_date`）缺证时严禁使用
+      `stock_basic.name`（最新名录），统一以 `ts_code` 回退，杜绝未来新名污染历史展示与搜索。
+    """
+    is_latest = is_pit_latest_date(eff_date, getattr(leased, "latest_trade_date", None))
+    if eff_date is not None and leased.has_table("dims/namechange"):
+        nc_src = leased.read_parquet_sql("dims/namechange")
+        sql = f"""{cte_alias} AS (
+            WITH _nc_eff AS (
+                SELECT
+                    CAST(ts_code AS VARCHAR) AS ts_code,
+                    NULLIF(TRIM(CAST(name AS VARCHAR)), '') AS eff_name
+                FROM {nc_src}
+                WHERE start_date <= ?
+                  AND (end_date IS NULL OR end_date >= ?)
+                  AND (ann_date IS NULL OR ann_date <= ?)
+                QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY CAST(ts_code AS VARCHAR)
+                    ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
+                ) = 1
+            ),
+            _nc_fut AS (
+                SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
+                FROM {nc_src}
+                WHERE (ann_date IS NOT NULL AND ann_date > ?)
+                   OR (start_date IS NOT NULL AND start_date > ?)
+            )
+            SELECT
+                COALESCE(e.ts_code, f.ts_code) AS ts_code,
+                e.eff_name AS eff_name,
+                (f.ts_code IS NOT NULL) AS has_future_change
+            FROM _nc_eff e
+            FULL OUTER JOIN _nc_fut f ON e.ts_code = f.ts_code
+        )"""
+        return sql, [eff_date, eff_date, eff_date, eff_date, eff_date], is_latest
+    return (
+        f"{cte_alias} AS ("
+        "SELECT NULL::VARCHAR AS ts_code, NULL::VARCHAR AS eff_name, FALSE AS has_future_change WHERE FALSE"
+        ")",
+        [],
+        is_latest,
+    )
+
+
+def pit_display_name_sql(
+    ts_code_expr: str,
+    sb_name_expr: str,
+    *,
+    is_latest_date: bool,
+    cte_alias: str = "nc",
+) -> str:
+    """与 build_pit_name_cte 配对的按日 PIT 简称展示/搜索统一 SQL 表达式（P1-03）。
+
+    - 历史日（`not is_latest_date`）：仅采信 `nc.eff_name`，缺证直接回退证券代码 `ts_code_expr`（绝不读最新名录）；
+    - 最新日（`is_latest_date`）：优先 `nc.eff_name`；仅当无未来未生效改名记录时才回退 `sb_name_expr`，再兜底 `ts_code_expr`。
+    """
+    if not is_latest_date:
+        return f"COALESCE(NULLIF(TRIM({cte_alias}.eff_name), ''), CAST({ts_code_expr} AS VARCHAR))"
+    return (
+        f"COALESCE(NULLIF(TRIM({cte_alias}.eff_name), ''), "
+        f"CASE WHEN COALESCE({cte_alias}.has_future_change, FALSE) THEN NULL "
+        f"ELSE NULLIF(TRIM(CAST({sb_name_expr} AS VARCHAR)), '') END, "
+        f"CAST({ts_code_expr} AS VARCHAR))"
+    )
+
+
 def q_dict(**raw: str | None) -> dict[str, str]:
     """过滤 None 查询参数，构造紧凑字符串字典。"""
     return {k: v for k, v in raw.items() if v is not None}

@@ -36,6 +36,7 @@ import polars as pl
 from stock_a.pro_v2.compute._common import (
     SwPitMembershipResult,
     resolve_sw_pit_membership,
+    sector_member_universe_polars_expr,
 )
 from stock_a.pro_v2.compute.thresholds import (
     RRG_CENTER_LINE,
@@ -1215,29 +1216,15 @@ def aggregate_sector_daily_base(
             else pl.lit("ACTUAL").alias("bar_state"),
         ]
     )
+    # P0-03：接通全链唯一冻结行业成员边界（排除 .BJ/B股/非A股/PRE_LISTING/POST_DELISTING/已证整理期，
+    # 显式保留 is_delisting_period IS NULL 的在市 A 股进入行业五分母，且绝不混淆个股评分资格 is_research_universe）
     cs_base = cs_base.filter(
-        ~pl.col("bar_state").is_in(["PRE_LISTING", "POST_DELISTING"])
-        & ~pl.col("ts_code").str.ends_with(".BJ")
-    )
-    if "is_bj" in cs_base.columns:
-        cs_base = cs_base.filter(pl.col("is_bj").fill_null(False) == False)  # noqa: E712
-    # R3-P1-01：与 limit_commonality_engine 统一口径——排除 .BJ、PRE/POST_DELISTING、已证退市整理期及 B 股等非研究证券，
-    # 同时保留 is_delisting_period IS NULL 的正式 A 股进入行业五分母
-    if "is_delisting_period" in cs_base.columns:
-        cs_base = cs_base.filter(
-            pl.col("is_delisting_period").fill_null(False) == False  # noqa: E712
+        sector_member_universe_polars_expr(
+            has_is_bj=("is_bj" in cs_base.columns),
+            has_is_delisting_period=("is_delisting_period" in cs_base.columns),
+            has_bar_state=True,
         )
-        if "is_research_universe" in cs_base.columns:
-            cs_base = cs_base.filter(
-                (pl.col("is_research_universe") == True)  # noqa: E712
-                | (
-                    pl.col("is_delisting_period").is_null()
-                    & ~pl.col("ts_code").str.starts_with("900")
-                    & ~pl.col("ts_code").str.starts_with("200")
-                )
-            )
-    elif "is_research_universe" in cs_base.columns:
-        cs_base = cs_base.filter(pl.col("is_research_universe") == True)  # noqa: E712
+    )
     if cs_base.is_empty():
         return pl.DataFrame(schema=_SECTOR_BASE_SCHEMA)
 

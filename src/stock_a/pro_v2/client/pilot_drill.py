@@ -14,7 +14,7 @@ import math
 import os
 import time
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -25,7 +25,10 @@ import polars as pl
 import psycopg
 import pyarrow.parquet as pq
 
-from stock_a.pro_v2.compute.core_profile import A_SHARE_CODE_REGEX
+from stock_a.pro_v2.compute._common import (
+    A_SHARE_CODE_REGEX,
+    sector_member_universe_duckdb_sql,
+)
 from stock_a.pro_v2.compute.thresholds import PLEDGE_MAX_AGE_DAYS
 from stock_a.pro_v2.config import (
     ProV2Config,
@@ -907,6 +910,7 @@ def _run_post_init_quality_gate(
     g3_diff_count = 0
     g3_universe_violations = 0
     g3_sw_pit_violations = 0
+    g3_key_breakdown: dict[str, Any] = {}
     g4_premature_violations = 0
     g5_invariant_violations = 0
     g6_sector_violations = 0
@@ -932,7 +936,8 @@ def _run_post_init_quality_gate(
             cs_src = leased.read_parquet_sql("daily_cross_section")
             lds_src = leased.read_parquet_sql("limit_daily_status")
 
-            # 门禁 3：精确双向键集差集（price_features <-> daily_cross_section <-> limit_daily_status）
+            # 门禁 3（P0-02 & P0-03 重建）：完全脱离派生表，独立依据官方会话、日期有效名录、原层成交及停牌事实
+            # 生成应有证券日键集，按每张表合同范围做独立双向差集，并从独立证券日键生成行业键与完整五分母
             pf_rows = int(
                 leased.cursor.execute(
                     f"SELECT COUNT(*) FROM {pf_src} WHERE trade_date BETWEEN ? AND ?",
@@ -961,406 +966,838 @@ def _run_post_init_quality_gate(
                     f"[G3] 核心派生表读回为空（pf={pf_rows}, cs={cs_rows}, lds={lds_rows}）"
                 )
             else:
-                pf_minus_cs = int(
-                    leased.cursor.execute(
-                        f"SELECT COUNT(*) FROM ("
-                        f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {pf_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ? AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')"
-                        f"  EXCEPT "
-                        f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {cs_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ?"
-                        f")",
-                        [start_date, end_date, start_date, end_date],
-                    ).fetchone()[0]
-                    or 0
-                )
-                cs_minus_pf = int(
-                    leased.cursor.execute(
-                        f"SELECT COUNT(*) FROM ("
-                        f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {cs_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ?"
-                        f"  EXCEPT "
-                        f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {pf_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ?"
-                        f")",
-                        [start_date, end_date, start_date, end_date],
-                    ).fetchone()[0]
-                    or 0
-                )
-                lds_minus_pf = int(
-                    leased.cursor.execute(
-                        f"SELECT COUNT(*) FROM ("
-                        f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {lds_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ?"
-                        f"  EXCEPT "
-                        f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {pf_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ?"
-                        f")",
-                        [start_date, end_date, start_date, end_date],
-                    ).fetchone()[0]
-                    or 0
-                )
-                pf_minus_lds = int(
-                    leased.cursor.execute(
-                        f"SELECT COUNT(*) FROM ("
-                        f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {pf_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ? AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')"
-                        f"  EXCEPT "
-                        f"  SELECT trade_date, CAST(ts_code AS VARCHAR) AS ts_code FROM {lds_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ?"
-                        f")",
-                        [start_date, end_date, start_date, end_date],
-                    ).fetchone()[0]
-                    or 0
-                )
-                sm_missing_keys = 0
-                sm_extra_keys = 0
-                if has_sm:
-                    sm_src_g3 = leased.read_parquet_sql("sector_daily_metrics")
-                    cs_sec_union_sql = (
-                        f"  SELECT trade_date, 'L1' AS lvl, CAST(sw_l1_code AS VARCHAR) AS sc FROM {cs_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ? "
-                        f"    AND COALESCE(is_research_universe, FALSE) = TRUE "
-                        f"    AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING') "
-                        f"    AND sw_l1_code IS NOT NULL AND CAST(sw_l1_code AS VARCHAR) <> '' "
-                        f"  UNION "
-                        f"  SELECT trade_date, 'L2' AS lvl, CAST(sw_l2_code AS VARCHAR) AS sc FROM {cs_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ? "
-                        f"    AND COALESCE(is_research_universe, FALSE) = TRUE "
-                        f"    AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING') "
-                        f"    AND sw_l2_code IS NOT NULL AND CAST(sw_l2_code AS VARCHAR) <> '' "
-                        f"  UNION "
-                        f"  SELECT trade_date, 'L3' AS lvl, CAST(sw_l3_code AS VARCHAR) AS sc FROM {cs_src} "
-                        f"  WHERE trade_date BETWEEN ? AND ? "
-                        f"    AND COALESCE(is_research_universe, FALSE) = TRUE "
-                        f"    AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING') "
-                        f"    AND sw_l3_code IS NOT NULL AND CAST(sw_l3_code AS VARCHAR) <> '' "
-                    )
-                    sm_missing_keys = int(
-                        leased.cursor.execute(
-                            f"SELECT COUNT(*) FROM ("
-                            f"  ({cs_sec_union_sql}) "
-                            f"  EXCEPT "
-                            f"  SELECT trade_date, CAST(sector_level AS VARCHAR) AS lvl, CAST(sector_code AS VARCHAR) AS sc FROM {sm_src_g3} "
-                            f"  WHERE trade_date BETWEEN ? AND ?"
-                            f")",
-                            [
-                                start_date,
-                                end_date,
-                                start_date,
-                                end_date,
-                                start_date,
-                                end_date,
-                                start_date,
-                                end_date,
-                            ],
-                        ).fetchone()[0]
-                        or 0
-                    )
-                    # 反向精确差集（sm - cs_sec）：仅放行纯申万冲突导致的零非冲突成分行业行，拦截一切孤儿/残留多余行业键
-                    sm_extra_keys = int(
-                        leased.cursor.execute(
-                            f"SELECT COUNT(*) FROM ("
-                            f"  SELECT trade_date, CAST(sector_level AS VARCHAR) AS lvl, CAST(sector_code AS VARCHAR) AS sc FROM {sm_src_g3} "
-                            f"  WHERE trade_date BETWEEN ? AND ? "
-                            f"    AND NOT ("
-                            f"      COALESCE(active_count, 0) = 0 "
-                            f"      AND COALESCE(suspended_count, 0) = 0 "
-                            f"      AND COALESCE(missing_count, 0) = 0 "
-                            f"      AND COALESCE(conflict_count, 0) > 0"
-                            f"    ) "
-                            f"  EXCEPT "
-                            f"  ({cs_sec_union_sql})"
-                            f")",
-                            [
-                                start_date,
-                                end_date,
-                                start_date,
-                                end_date,
-                                start_date,
-                                end_date,
-                                start_date,
-                                end_date,
-                            ],
-                        ).fetchone()[0]
-                        or 0
-                    )
-                g3_diff_count = (
-                    pf_minus_cs
-                    + cs_minus_pf
-                    + lds_minus_pf
-                    + pf_minus_lds
-                    + sm_missing_keys
-                    + sm_extra_keys
-                )
-                if g3_diff_count > 0:
-                    gate_failures.append(
-                        f"[G3] 双向键集差集非空（pf-cs={pf_minus_cs}, cs-pf={cs_minus_pf}, "
-                        f"lds-pf={lds_minus_pf}, pf-lds={pf_minus_lds}, cs_sec-sm={sm_missing_keys}, sm-cs_sec={sm_extra_keys}）"
-                    )
-
-                # R2-P0-11 [G3]：研究总体边界独立校验（拦 .BJ 混入 + 拦 302xxx 等 SSE/SZSE 非 B 股漏出研究总体）
-                uni_row = leased.cursor.execute(
-                    f"""
-                    SELECT
-                        SUM(CASE WHEN (COALESCE(is_bj, FALSE) = TRUE OR CAST(ts_code AS VARCHAR) LIKE '%.BJ')
-                                      AND COALESCE(is_research_universe, FALSE) = TRUE THEN 1 ELSE 0 END),
-                        SUM(CASE WHEN COALESCE(is_bj, FALSE) = FALSE
-                                      AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
-                                      AND is_delisting_period = FALSE
-                                      AND regexp_matches(CAST(ts_code AS VARCHAR), ?)
-                                      AND COALESCE(is_research_universe, FALSE) = FALSE THEN 1 ELSE 0 END)
-                    FROM {cs_src}
-                    WHERE trade_date BETWEEN ? AND ?
-                    """,
-                    [A_SHARE_CODE_REGEX, start_date, end_date],
-                ).fetchone()
-                v_bj_in_uni, v_ashare_missed = (
-                    int(uni_row[0] or 0),
-                    int(uni_row[1] or 0),
-                )
-                v_raw_sb_missed = 0
-                if raw_sb_path.is_file():
-                    raw_sb_cols = set(pq.read_schema(raw_sb_path).names)
-                    raw_sb_sql = f"read_parquet('{_escape_sql_path(raw_sb_path)}')"
-                    exch_cond = (
-                        "CAST(sb.exchange AS VARCHAR) IN ('SSE', 'SZSE')"
-                        if "exchange" in raw_sb_cols
-                        else "(CAST(sb.ts_code AS VARCHAR) LIKE '%.SH' OR CAST(sb.ts_code AS VARCHAR) LIKE '%.SZ')"
-                    )
-                    v_raw_sb_missed = int(
-                        leased.cursor.execute(
-                            f"""
-                            SELECT COUNT(*)
-                            FROM {cs_src} cs
-                            JOIN {raw_sb_sql} sb
-                              ON CAST(cs.ts_code AS VARCHAR) = CAST(sb.ts_code AS VARCHAR)
-                            WHERE cs.trade_date BETWEEN ? AND ?
-                              AND {exch_cond}
-                              AND CAST(cs.ts_code AS VARCHAR) NOT LIKE '200%'
-                              AND CAST(cs.ts_code AS VARCHAR) NOT LIKE '900%'
-                              AND CAST(cs.bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
-                              AND cs.is_delisting_period = FALSE
-                              AND COALESCE(cs.is_research_universe, FALSE) = FALSE
-                            """,
-                            [start_date, end_date],
-                        ).fetchone()[0]
-                        or 0
-                    )
-                g3_universe_violations = v_bj_in_uni + v_ashare_missed + v_raw_sb_missed
-                if g3_universe_violations > 0:
-                    gate_failures.append(
-                        f"[G3] 研究总体边界违规（bj_in_universe={v_bj_in_uni}, "
-                        f"a_share_missed={v_ashare_missed}, raw_sb_sse_szse_missed={v_raw_sb_missed}）"
-                    )
-
-                # R2-P0-11 [G3]：回查 raw/sw_industry_members 与 sector_daily_metrics 纯研究池五分母对账
-                raw_sw_path = config.raw_root / "sw_industry_members.parquet"
-                snap_sw_path = (
-                    snap_path / "dims" / "sw_industry_members.parquet"
-                    if snap_path is not None
-                    else None
-                )
-                sw_src_path = (
-                    raw_sw_path
-                    if raw_sw_path.is_file()
+                # Step 3.1：独立构造官方开市会话与应有在市证券日键集（严禁拿派生表互查冒充独立基准）
+                cal_gate_path = (
+                    raw_cal_path
+                    if raw_cal_path.is_file()
                     else (
-                        snap_sw_path
-                        if (snap_sw_path is not None and snap_sw_path.is_file())
+                        snap_path / "dims" / "trade_cal.parquet"
+                        if (
+                            snap_path is not None
+                            and (snap_path / "dims" / "trade_cal.parquet").is_file()
+                        )
                         else None
                     )
                 )
-                if sw_src_path is not None and has_sm:
-                    try:
-                        sw_num_rows = pq.read_metadata(sw_src_path).num_rows
-                    except OSError:
-                        sw_num_rows = 0
-                    if sw_num_rows > 0:
-                        # 域1 P2-03：彻底移除生产函数 resolve_sw_pit_membership 依赖，用独立纯 DuckDB SQL 复算左闭右开 PIT、冲突、跨周末换行业空洞与研究池五分母！
-                        sw_cols = set(pq.read_schema(sw_src_path).names)
-                        sw_sql = f"read_parquet('{_escape_sql_path(sw_src_path)}')"
-                        out_expr = (
-                            "CAST(out_date AS DATE)"
-                            if "out_date" in sw_cols
-                            else "CAST(NULL AS DATE)"
+                sb_gate_path = (
+                    raw_sb_path
+                    if raw_sb_path.is_file()
+                    else (
+                        snap_path / "dims" / "stock_basic.parquet"
+                        if (
+                            snap_path is not None
+                            and (snap_path / "dims" / "stock_basic.parquet").is_file()
                         )
-                        l1_expr = (
-                            "NULLIF(TRIM(CAST(l1_code AS VARCHAR)), '')"
-                            if "l1_code" in sw_cols
-                            else "CAST(NULL AS VARCHAR)"
+                        else None
+                    )
+                )
+                raw_nc_path = config.raw_root / "namechange.parquet"
+                nc_gate_path = (
+                    raw_nc_path
+                    if raw_nc_path.is_file()
+                    else (
+                        snap_path / "dims" / "namechange.parquet"
+                        if (
+                            snap_path is not None
+                            and (snap_path / "dims" / "namechange.parquet").is_file()
                         )
-                        l2_expr = (
-                            "NULLIF(TRIM(CAST(l2_code AS VARCHAR)), '')"
-                            if "l2_code" in sw_cols
-                            else "CAST(NULL AS VARCHAR)"
-                        )
-                        l3_expr = (
-                            "NULLIF(TRIM(CAST(l3_code AS VARCHAR)), '')"
-                            if "l3_code" in sw_cols
-                            else "CAST(NULL AS VARCHAR)"
-                        )
-                        sm_src_chk = leased.read_parquet_sql("sector_daily_metrics")
-                        sw_base_cte = f"""
-                            WITH cs_uni AS (
-                                SELECT
-                                    CAST(trade_date AS DATE) AS trade_date,
-                                    TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
-                                    NULLIF(TRIM(CAST(sw_l1_code AS VARCHAR)), '') AS sw_l1_code,
-                                    NULLIF(TRIM(CAST(sw_l2_code AS VARCHAR)), '') AS sw_l2_code,
-                                    NULLIF(TRIM(CAST(sw_l3_code AS VARCHAR)), '') AS sw_l3_code
-                                FROM {cs_src}
-                                WHERE trade_date BETWEEN ? AND ?
-                                  AND COALESCE(is_bj, FALSE) = FALSE
-                                  AND CAST(ts_code AS VARCHAR) NOT LIKE '%.BJ'
-                                  AND CAST(ts_code AS VARCHAR) NOT LIKE '900%'
-                                  AND CAST(ts_code AS VARCHAR) NOT LIKE '200%'
-                                  AND COALESCE(is_delisting_period, FALSE) = FALSE
-                                  AND (COALESCE(is_research_universe, FALSE) = TRUE OR is_delisting_period IS NULL)
-                                  AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
-                            ),
-                            sw_clean AS (
-                                SELECT DISTINCT
-                                    TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
-                                    CAST(in_date AS DATE) AS in_date,
-                                    {out_expr} AS out_date,
-                                    {l1_expr} AS l1_code,
-                                    {l2_expr} AS l2_code,
-                                    {l3_expr} AS l3_code
-                                FROM {sw_sql}
-                                WHERE ts_code IS NOT NULL
-                                  AND TRIM(CAST(ts_code AS VARCHAR)) <> ''
-                                  AND in_date IS NOT NULL
-                            ),
-                            matched AS (
-                                SELECT
-                                    u.trade_date,
-                                    u.ts_code,
-                                    m.l1_code,
-                                    m.l2_code,
-                                    m.l3_code
-                                FROM cs_uni u
-                                LEFT JOIN sw_clean m
-                                  ON u.ts_code = m.ts_code
-                                 AND m.in_date <= u.trade_date
-                                 AND (m.out_date IS NULL OR u.trade_date < m.out_date)
+                        else None
+                    )
+                )
+
+                exp_open_dates_g3: list[date] = []
+                if cal_gate_path is not None:
+                    cal_g3_df = pl.read_parquet(cal_gate_path)
+                    if not cal_g3_df.is_empty() and {
+                        "trade_date",
+                        "is_open",
+                    }.issubset(set(cal_g3_df.columns)):
+                        if "exchange" in cal_g3_df.columns:
+                            cal_g3_df = cal_g3_df.filter(
+                                pl.col("exchange").is_null()
+                                | (
+                                    pl.col("exchange")
+                                    .cast(pl.String, strict=False)
+                                    .str.to_uppercase()
+                                    == "SSE"
+                                )
                             )
-                        """
-                        v_sw_cs_mismatch = int(
-                            leased.cursor.execute(
-                                f"""
-                                {sw_base_cte},
-                                pit_resolved AS (
-                                    SELECT
-                                        trade_date,
-                                        ts_code,
-                                        CASE WHEN COUNT(DISTINCT l1_code) = 1 THEN MIN(l1_code) ELSE NULL END AS exp_l1,
-                                        CASE WHEN COUNT(DISTINCT l2_code) = 1 THEN MIN(l2_code) ELSE NULL END AS exp_l2,
-                                        CASE WHEN COUNT(DISTINCT l3_code) = 1 THEN MIN(l3_code) ELSE NULL END AS exp_l3
-                                    FROM matched
-                                    GROUP BY trade_date, ts_code
-                                )
-                                SELECT COUNT(*)
-                                FROM cs_uni u
-                                LEFT JOIN pit_resolved p
-                                  ON u.trade_date = p.trade_date AND u.ts_code = p.ts_code
-                                WHERE COALESCE(u.sw_l1_code, '') <> COALESCE(p.exp_l1, '')
-                                   OR COALESCE(u.sw_l2_code, '') <> COALESCE(p.exp_l2, '')
-                                   OR COALESCE(u.sw_l3_code, '') <> COALESCE(p.exp_l3, '')
-                                """,
-                                [start_date, end_date],
-                            ).fetchone()[0]
-                            or 0
+                        exp_open_dates_g3 = sorted(
+                            d
+                            for d in cal_g3_df.filter(
+                                (pl.col("is_open").cast(pl.Int64) == 1)
+                                & (pl.col("trade_date") >= start_date)
+                                & (pl.col("trade_date") <= end_date)
+                            )["trade_date"]
+                            .drop_nulls()
+                            .unique()
+                            .to_list()
+                            if isinstance(d, date)
                         )
-                        # 换行业缝隙检测（覆盖 1 日空洞及跨周末/小长假 <=10 自然日换行业导致当日在市研究股蒸发 sw_l2_code）
-                        v_sw_1d_hole = int(
-                            leased.cursor.execute(
-                                f"""
-                                {sw_base_cte},
-                                sw_gaps AS (
-                                    SELECT ts_code, out_date, next_in
-                                    FROM (
-                                        SELECT
-                                            ts_code,
-                                            out_date,
-                                            LEAD(in_date) OVER (
-                                                PARTITION BY ts_code ORDER BY in_date, out_date
-                                            ) AS next_in
-                                        FROM sw_clean
+
+                sb_g3_df = (
+                    pl.read_parquet(sb_gate_path)
+                    if sb_gate_path is not None
+                    else pl.DataFrame()
+                )
+                subset_g3 = (
+                    list(ts_codes_subset) if ts_codes_subset is not None else None
+                )
+                raw_daily_exists = (config.raw_root / "daily").is_dir() and any(
+                    (config.raw_root / "daily").glob("year=*/part.parquet")
+                )
+
+                exp_key_rows: list[tuple[date, str, bool]] = []
+                if exp_open_dates_g3 and not sb_g3_df.is_empty():
+                    for td_d in exp_open_dates_g3:
+                        exp_listed_d = compute_expected_listed_codes(
+                            sb_g3_df, td_d, ts_codes=subset_g3
+                        )
+                        if raw_daily_exists:
+                            _, traded_d = load_daily_codes_for_date(
+                                config.raw_root, td_d, ts_codes=subset_g3
+                            )
+                            susp_d = load_suspended_codes_for_date(
+                                config.raw_root,
+                                td_d,
+                                ts_codes=subset_g3,
+                                daily_traded_codes=traded_d,
+                            )
+                        else:
+                            traded_d = set()
+                            susp_d = set()
+                        # 应有证券日键 = 日期有效在市名录 ∪ 原层成交代码 ∪ 在市停牌代码
+                        union_d = exp_listed_d | traded_d | (susp_d & exp_listed_d)
+                        for code_s in sorted(union_d):
+                            exp_key_rows.append((td_d, code_s, code_s in traded_d))
+
+                if not exp_open_dates_g3 or sb_g3_df.is_empty() or not exp_key_rows:
+                    g3_diff_count += 1
+                    gate_failures.append(
+                        f"[G3] 无法独立生成应有证券日键基准（open_dates={len(exp_open_dates_g3)}, "
+                        f"sb_rows={sb_g3_df.height}, exp_keys={len(exp_key_rows)}）"
+                    )
+                else:
+                    exp_sec_day_df = pl.DataFrame(
+                        {
+                            "trade_date": [r[0] for r in exp_key_rows],
+                            "ts_code": [r[1] for r in exp_key_rows],
+                            "exp_raw_traded": [r[2] for r in exp_key_rows],
+                        },
+                        schema={
+                            "trade_date": pl.Date,
+                            "ts_code": pl.String,
+                            "exp_raw_traded": pl.Boolean,
+                        },
+                    )
+                    # 独立基于 raw/dims namechange 解析 PIT is_delisting_period（缺证据保持 NULL）
+                    nc_g3_df = (
+                        pl.read_parquet(nc_gate_path)
+                        if nc_gate_path is not None
+                        else pl.DataFrame()
+                    )
+                    if not nc_g3_df.is_empty() and {"ts_code", "start_date"}.issubset(
+                        set(nc_g3_df.columns)
+                    ):
+                        has_nc_delist = "is_delisting_period" in nc_g3_df.columns
+                        has_nc_name = "name" in nc_g3_df.columns
+                        has_nc_ann = "ann_date" in nc_g3_df.columns
+                        if has_nc_delist:
+                            dl_expr = pl.col("is_delisting_period").cast(pl.Boolean)
+                        elif has_nc_name:
+                            dl_expr = (
+                                pl.col("name")
+                                .cast(pl.String)
+                                .fill_null("")
+                                .str.contains(r"退市|退$")
+                            )
+                        else:
+                            dl_expr = pl.lit(None, dtype=pl.Boolean)
+                        nc_clean = nc_g3_df.select(
+                            [
+                                pl.col("ts_code").cast(pl.String).str.strip_chars(),
+                                pl.col("start_date").cast(pl.Date),
+                                (
+                                    pl.col("end_date").cast(pl.Date)
+                                    if "end_date" in nc_g3_df.columns
+                                    else pl.lit(None, dtype=pl.Date)
+                                ).alias("end_date"),
+                                (
+                                    pl.col("ann_date").cast(pl.Date)
+                                    if has_nc_ann
+                                    else pl.lit(None, dtype=pl.Date)
+                                ).alias("ann_date"),
+                                dl_expr.alias("exp_is_delisting_period"),
+                            ]
+                        ).filter(
+                            pl.col("ts_code").is_not_null()
+                            & pl.col("start_date").is_not_null()
+                        )
+                        if not nc_clean.is_empty():
+                            nc_hit = (
+                                exp_sec_day_df.select(["trade_date", "ts_code"])
+                                .join(nc_clean, on="ts_code", how="inner")
+                                .filter(
+                                    (pl.col("trade_date") >= pl.col("start_date"))
+                                    & (
+                                        pl.col("end_date").is_null()
+                                        | (pl.col("trade_date") <= pl.col("end_date"))
                                     )
-                                    WHERE out_date IS NOT NULL
-                                      AND next_in IS NOT NULL
-                                      AND out_date < next_in
-                                      AND DATEDIFF('day', out_date, next_in) <= 10
+                                    & (
+                                        pl.col("ann_date").is_null()
+                                        | (pl.col("ann_date") <= pl.col("trade_date"))
+                                    )
                                 )
-                                SELECT COUNT(*)
-                                FROM (
-                                    SELECT DISTINCT u.trade_date, u.ts_code
-                                    FROM cs_uni u
-                                    JOIN sw_gaps g
-                                      ON u.ts_code = g.ts_code
-                                     AND u.trade_date >= g.out_date
-                                     AND u.trade_date < g.next_in
-                                    WHERE u.sw_l2_code IS NULL
+                                .sort(
+                                    ["ts_code", "trade_date", "start_date", "ann_date"],
+                                    descending=[False, False, True, True],
+                                    nulls_last=True,
+                                )
+                                .unique(
+                                    subset=["ts_code", "trade_date"],
+                                    keep="first",
+                                    maintain_order=True,
+                                )
+                                .select(
+                                    ["trade_date", "ts_code", "exp_is_delisting_period"]
+                                )
+                            )
+                            exp_sec_day_df = exp_sec_day_df.join(
+                                nc_hit, on=["trade_date", "ts_code"], how="left"
+                            )
+                        else:
+                            exp_sec_day_df = exp_sec_day_df.with_columns(
+                                pl.lit(None, dtype=pl.Boolean).alias(
+                                    "exp_is_delisting_period"
+                                )
+                            )
+                    else:
+                        exp_sec_day_df = exp_sec_day_df.with_columns(
+                            pl.lit(None, dtype=pl.Boolean).alias(
+                                "exp_is_delisting_period"
+                            )
+                        )
+
+                    leased.cursor.register(
+                        "_g3_exp_sec_days", exp_sec_day_df.to_arrow()
+                    )
+                    try:
+                        # Step 3.2：逐表独立双向键集差集（杜绝多表共同漏股或幽灵键混过！）
+                        pf_missing_exp = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*) FROM (
+                                    SELECT trade_date, ts_code FROM _g3_exp_sec_days
+                                    EXCEPT
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
+                                    FROM {pf_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                      AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
                                 )
                                 """,
                                 [start_date, end_date],
                             ).fetchone()[0]
                             or 0
                         )
-                        # 独立按研究总体复算每日各行业 member_count（含冲突涉事行业）并与 sector_daily_metrics 全外连接对账
-                        v_sm_member_mismatch = int(
+                        pf_extra_exp = int(
                             leased.cursor.execute(
                                 f"""
-                                {sw_base_cte},
-                                exp_mem_long AS (
-                                    SELECT trade_date, 'L1' AS sector_level, l1_code AS sector_code, ts_code
-                                    FROM matched WHERE l1_code IS NOT NULL
-                                    UNION ALL
-                                    SELECT trade_date, 'L2' AS sector_level, l2_code AS sector_code, ts_code
-                                    FROM matched WHERE l2_code IS NOT NULL
-                                    UNION ALL
-                                    SELECT trade_date, 'L3' AS sector_level, l3_code AS sector_code, ts_code
-                                    FROM matched WHERE l3_code IS NOT NULL
-                                ),
-                                exp_mem_cnt AS (
-                                    SELECT
-                                        trade_date,
-                                        sector_level,
-                                        sector_code,
-                                        COUNT(DISTINCT ts_code) AS exp_mc
-                                    FROM exp_mem_long
-                                    GROUP BY trade_date, sector_level, sector_code
-                                ),
-                                act_sm AS (
-                                    SELECT
-                                        CAST(trade_date AS DATE) AS trade_date,
-                                        CAST(sector_level AS VARCHAR) AS sector_level,
-                                        CAST(sector_code AS VARCHAR) AS sector_code,
-                                        member_count
-                                    FROM {sm_src_chk}
+                                SELECT COUNT(*) FROM (
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
+                                    FROM {pf_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                      AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
+                                    EXCEPT
+                                    SELECT trade_date, ts_code FROM _g3_exp_sec_days
+                                )
+                                """,
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        cs_missing_exp = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*) FROM (
+                                    SELECT trade_date, ts_code FROM _g3_exp_sec_days
+                                    EXCEPT
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
+                                    FROM {cs_src}
                                     WHERE trade_date BETWEEN ? AND ?
                                 )
-                                SELECT COUNT(*)
-                                FROM act_sm a
-                                FULL OUTER JOIN exp_mem_cnt e
-                                  ON a.trade_date = e.trade_date
-                                 AND a.sector_level = e.sector_level
-                                 AND a.sector_code = e.sector_code
-                                WHERE COALESCE(a.member_count, -1) <> COALESCE(e.exp_mc, -1)
                                 """,
-                                [start_date, end_date, start_date, end_date],
+                                [start_date, end_date],
                             ).fetchone()[0]
                             or 0
                         )
+                        cs_extra_exp = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*) FROM (
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
+                                    FROM {cs_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                    EXCEPT
+                                    SELECT trade_date, ts_code FROM _g3_exp_sec_days
+                                )
+                                """,
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        lds_missing_exp = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*) FROM (
+                                    SELECT trade_date, ts_code FROM _g3_exp_sec_days
+                                    EXCEPT
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
+                                    FROM {lds_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                )
+                                """,
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        lds_extra_exp = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*) FROM (
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code
+                                    FROM {lds_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                    EXCEPT
+                                    SELECT trade_date, ts_code FROM _g3_exp_sec_days
+                                )
+                                """,
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+                        # 同步核查原层有成交的证券日键在 price_features / cross_section 中不得缺失或降级为非在市
+                        raw_traded_state_bad = int(
+                            leased.cursor.execute(
+                                f"""
+                                SELECT COUNT(*)
+                                FROM _g3_exp_sec_days e
+                                LEFT JOIN (
+                                    SELECT CAST(trade_date AS DATE) AS trade_date,
+                                           TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                                           CAST(bar_state AS VARCHAR) AS bar_state
+                                    FROM {cs_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                ) cs
+                                  ON e.trade_date = cs.trade_date AND e.ts_code = cs.ts_code
+                                WHERE e.exp_raw_traded = TRUE
+                                  AND (cs.ts_code IS NULL OR cs.bar_state IN ('PRE_LISTING', 'POST_DELISTING'))
+                                """,
+                                [start_date, end_date],
+                            ).fetchone()[0]
+                            or 0
+                        )
+
+                        # Step 3.3：从独立 _g3_exp_sec_days + 统一冻结行业研究边界生成行业期望键与完整五分母（P0-02 & P0-03）
+                        sm_missing_keys = 0
+                        sm_extra_keys = 0
+                        v_sw_cs_mismatch = 0
+                        v_sw_1d_hole = 0
+                        v_sm_five_denom_mismatch = 0
+
+                        raw_sw_path = config.raw_root / "sw_industry_members.parquet"
+                        snap_sw_path = (
+                            snap_path / "dims" / "sw_industry_members.parquet"
+                            if snap_path is not None
+                            else None
+                        )
+                        sw_src_path = (
+                            raw_sw_path
+                            if raw_sw_path.is_file()
+                            else (
+                                snap_sw_path
+                                if (snap_sw_path is not None and snap_sw_path.is_file())
+                                else None
+                            )
+                        )
+                        sw_num_rows = 0
+                        if sw_src_path is not None:
+                            try:
+                                sw_num_rows = pq.read_metadata(sw_src_path).num_rows
+                            except OSError:
+                                sw_num_rows = 0
+
+                        has_nc_source = not nc_g3_df.is_empty()
+                        # 当 namechange 原表可用时完全独立取 e.exp_is_delisting_period；无 namechange 原表时退用 cs.is_delisting_period
+                        eff_delist_expr = (
+                            "e.exp_is_delisting_period"
+                            if has_nc_source
+                            else "COALESCE(e.exp_is_delisting_period, cs.is_delisting_period)"
+                        )
+                        sec_uni_pred_sql = sector_member_universe_duckdb_sql(
+                            ts_code_col="e.ts_code",
+                            bar_state_col=None,
+                            is_bj_col=None,
+                            is_delisting_col=eff_delist_expr,
+                        )
+
+                        if sw_src_path is not None and sw_num_rows > 0 and has_sm:
+                            sw_cols = set(pq.read_schema(sw_src_path).names)
+                            sw_sql = f"read_parquet('{_escape_sql_path(sw_src_path)}')"
+                            out_expr = (
+                                "CAST(out_date AS DATE)"
+                                if "out_date" in sw_cols
+                                else "CAST(NULL AS DATE)"
+                            )
+                            l1_expr = (
+                                "NULLIF(TRIM(CAST(l1_code AS VARCHAR)), '')"
+                                if "l1_code" in sw_cols
+                                else "CAST(NULL AS VARCHAR)"
+                            )
+                            l2_expr = (
+                                "NULLIF(TRIM(CAST(l2_code AS VARCHAR)), '')"
+                                if "l2_code" in sw_cols
+                                else "CAST(NULL AS VARCHAR)"
+                            )
+                            l3_expr = (
+                                "NULLIF(TRIM(CAST(l3_code AS VARCHAR)), '')"
+                                if "l3_code" in sw_cols
+                                else "CAST(NULL AS VARCHAR)"
+                            )
+                            sm_src_chk = leased.read_parquet_sql("sector_daily_metrics")
+                            sw_indep_cte = f"""
+                                WITH cs_day AS (
+                                    SELECT
+                                        CAST(trade_date AS DATE) AS trade_date,
+                                        TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                                        CAST(bar_state AS VARCHAR) AS bar_state,
+                                        pct_chg,
+                                        is_delisting_period,
+                                        NULLIF(TRIM(CAST(sw_l1_code AS VARCHAR)), '') AS sw_l1_code,
+                                        NULLIF(TRIM(CAST(sw_l2_code AS VARCHAR)), '') AS sw_l2_code,
+                                        NULLIF(TRIM(CAST(sw_l3_code AS VARCHAR)), '') AS sw_l3_code
+                                    FROM {cs_src}
+                                    WHERE trade_date BETWEEN ? AND ?
+                                ),
+                                exp_sec_uni AS (
+                                    SELECT
+                                        e.trade_date,
+                                        e.ts_code,
+                                        e.exp_raw_traded,
+                                        cs.bar_state,
+                                        cs.pct_chg,
+                                        cs.sw_l1_code,
+                                        cs.sw_l2_code,
+                                        cs.sw_l3_code,
+                                        (cs.ts_code IS NOT NULL) AS in_cs
+                                    FROM _g3_exp_sec_days e
+                                    LEFT JOIN cs_day cs
+                                      ON e.trade_date = cs.trade_date
+                                     AND e.ts_code = cs.ts_code
+                                    WHERE {sec_uni_pred_sql}
+                                ),
+                                sw_clean AS (
+                                    SELECT DISTINCT
+                                        TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                                        CAST(in_date AS DATE) AS in_date,
+                                        {out_expr} AS out_date,
+                                        {l1_expr} AS l1_code,
+                                        {l2_expr} AS l2_code,
+                                        {l3_expr} AS l3_code
+                                    FROM {sw_sql}
+                                    WHERE ts_code IS NOT NULL
+                                      AND TRIM(CAST(ts_code AS VARCHAR)) <> ''
+                                      AND in_date IS NOT NULL
+                                ),
+                                matched AS (
+                                    SELECT
+                                        u.trade_date,
+                                        u.ts_code,
+                                        u.bar_state,
+                                        u.pct_chg,
+                                        u.in_cs,
+                                        m.l1_code,
+                                        m.l2_code,
+                                        m.l3_code
+                                    FROM exp_sec_uni u
+                                    LEFT JOIN sw_clean m
+                                      ON u.ts_code = m.ts_code
+                                     AND m.in_date <= u.trade_date
+                                     AND (m.out_date IS NULL OR u.trade_date < m.out_date)
+                                ),
+                                exp_mem_long AS (
+                                    SELECT DISTINCT trade_date, 'L1' AS sector_level, l1_code AS sector_code,
+                                           ts_code, bar_state, pct_chg, in_cs
+                                    FROM matched WHERE l1_code IS NOT NULL
+                                    UNION ALL
+                                    SELECT DISTINCT trade_date, 'L2' AS sector_level, l2_code AS sector_code,
+                                           ts_code, bar_state, pct_chg, in_cs
+                                    FROM matched WHERE l2_code IS NOT NULL
+                                    UNION ALL
+                                    SELECT DISTINCT trade_date, 'L3' AS sector_level, l3_code AS sector_code,
+                                           ts_code, bar_state, pct_chg, in_cs
+                                    FROM matched WHERE l3_code IS NOT NULL
+                                ),
+                                sym_lvl_cnt AS (
+                                    SELECT trade_date, sector_level, ts_code,
+                                           COUNT(DISTINCT sector_code) AS n_sec_codes
+                                    FROM exp_mem_long
+                                    GROUP BY trade_date, sector_level, ts_code
+                                ),
+                                exp_sm_denoms AS (
+                                    SELECT
+                                        el.trade_date,
+                                        el.sector_level,
+                                        el.sector_code,
+                                        COUNT(DISTINCT el.ts_code) AS exp_member_count,
+                                        SUM(CASE WHEN sc.n_sec_codes >= 2 THEN 1 ELSE 0 END) AS exp_conflict_count,
+                                        SUM(CASE WHEN sc.n_sec_codes = 1
+                                                      AND el.in_cs
+                                                      AND el.bar_state = 'ACTUAL'
+                                                      AND el.pct_chg IS NOT NULL
+                                                      AND NOT isnan(el.pct_chg)
+                                                      AND NOT isinf(el.pct_chg)
+                                                 THEN 1 ELSE 0 END) AS exp_active_count,
+                                        SUM(CASE WHEN sc.n_sec_codes = 1
+                                                      AND NOT (
+                                                          el.in_cs
+                                                          AND el.bar_state = 'ACTUAL'
+                                                          AND el.pct_chg IS NOT NULL
+                                                          AND NOT isnan(el.pct_chg)
+                                                          AND NOT isinf(el.pct_chg)
+                                                      )
+                                                      AND el.in_cs
+                                                      AND el.bar_state = 'SUSPENDED'
+                                                 THEN 1 ELSE 0 END) AS exp_suspended_count,
+                                        SUM(CASE WHEN sc.n_sec_codes = 1
+                                                      AND NOT (
+                                                          el.in_cs
+                                                          AND el.bar_state = 'ACTUAL'
+                                                          AND el.pct_chg IS NOT NULL
+                                                          AND NOT isnan(el.pct_chg)
+                                                          AND NOT isinf(el.pct_chg)
+                                                      )
+                                                      AND NOT (el.in_cs AND el.bar_state = 'SUSPENDED')
+                                                 THEN 1 ELSE 0 END) AS exp_missing_count
+                                    FROM exp_mem_long el
+                                    JOIN sym_lvl_cnt sc
+                                      ON el.trade_date = sc.trade_date
+                                     AND el.sector_level = sc.sector_level
+                                     AND el.ts_code = sc.ts_code
+                                    GROUP BY el.trade_date, el.sector_level, el.sector_code
+                                )
+                            """
+
+                            # 1) 行业期望键集双向差集（独立来源 vs sector_daily_metrics）
+                            sm_missing_keys = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    {sw_indep_cte}
+                                    SELECT COUNT(*) FROM (
+                                        SELECT trade_date, sector_level, sector_code FROM exp_sm_denoms
+                                        EXCEPT
+                                        SELECT CAST(trade_date AS DATE) AS trade_date,
+                                               CAST(sector_level AS VARCHAR) AS sector_level,
+                                               TRIM(CAST(sector_code AS VARCHAR)) AS sector_code
+                                        FROM {sm_src_chk}
+                                        WHERE trade_date BETWEEN ? AND ?
+                                    )
+                                    """,
+                                    [start_date, end_date, start_date, end_date],
+                                ).fetchone()[0]
+                                or 0
+                            )
+                            sm_extra_keys = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    {sw_indep_cte}
+                                    SELECT COUNT(*) FROM (
+                                        SELECT CAST(trade_date AS DATE) AS trade_date,
+                                               CAST(sector_level AS VARCHAR) AS sector_level,
+                                               TRIM(CAST(sector_code AS VARCHAR)) AS sector_code
+                                        FROM {sm_src_chk}
+                                        WHERE trade_date BETWEEN ? AND ?
+                                        EXCEPT
+                                        SELECT trade_date, sector_level, sector_code FROM exp_sm_denoms
+                                    )
+                                    """,
+                                    [start_date, end_date, start_date, end_date],
+                                ).fetchone()[0]
+                                or 0
+                            )
+
+                            # 2) daily_cross_section 申万归属列与独立 PIT 归属对账（含冲突置空验证）
+                            v_sw_cs_mismatch = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    {sw_indep_cte},
+                                    pit_resolved AS (
+                                        SELECT
+                                            trade_date,
+                                            ts_code,
+                                            CASE WHEN COUNT(DISTINCT l1_code) = 1 THEN MIN(l1_code) ELSE NULL END AS exp_l1,
+                                            CASE WHEN COUNT(DISTINCT l2_code) = 1 THEN MIN(l2_code) ELSE NULL END AS exp_l2,
+                                            CASE WHEN COUNT(DISTINCT l3_code) = 1 THEN MIN(l3_code) ELSE NULL END AS exp_l3
+                                        FROM matched
+                                        GROUP BY trade_date, ts_code
+                                    )
+                                    SELECT COUNT(*)
+                                    FROM exp_sec_uni u
+                                    LEFT JOIN pit_resolved p
+                                      ON u.trade_date = p.trade_date AND u.ts_code = p.ts_code
+                                    WHERE u.in_cs
+                                      AND (
+                                          COALESCE(u.sw_l1_code, '') <> COALESCE(p.exp_l1, '')
+                                          OR COALESCE(u.sw_l2_code, '') <> COALESCE(p.exp_l2, '')
+                                          OR COALESCE(u.sw_l3_code, '') <> COALESCE(p.exp_l3, '')
+                                      )
+                                    """,
+                                    [start_date, end_date],
+                                ).fetchone()[0]
+                                or 0
+                            )
+
+                            # 3) 换行业缝隙检测（覆盖 1 日空洞及跨周末/小长假 <=10 自然日换行业空洞）
+                            v_sw_1d_hole = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    {sw_indep_cte},
+                                    sw_gaps AS (
+                                        SELECT ts_code, out_date, next_in
+                                        FROM (
+                                            SELECT
+                                                ts_code,
+                                                out_date,
+                                                LEAD(in_date) OVER (
+                                                    PARTITION BY ts_code ORDER BY in_date, out_date
+                                                ) AS next_in
+                                            FROM sw_clean
+                                        )
+                                        WHERE out_date IS NOT NULL
+                                          AND next_in IS NOT NULL
+                                          AND out_date < next_in
+                                          AND DATEDIFF('day', out_date, next_in) <= 10
+                                    )
+                                    SELECT COUNT(*)
+                                    FROM (
+                                        SELECT DISTINCT u.trade_date, u.ts_code
+                                        FROM exp_sec_uni u
+                                        JOIN sw_gaps g
+                                          ON u.ts_code = g.ts_code
+                                         AND u.trade_date >= g.out_date
+                                         AND u.trade_date < g.next_in
+                                        WHERE u.in_cs AND u.sw_l2_code IS NULL
+                                    )
+                                    """,
+                                    [start_date, end_date],
+                                ).fetchone()[0]
+                                or 0
+                            )
+
+                            # 4) 完整五分母全外连接逐列对账（member / active / suspended / missing / conflict）
+                            v_sm_five_denom_mismatch = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    {sw_indep_cte},
+                                    act_sm AS (
+                                        SELECT
+                                            CAST(trade_date AS DATE) AS trade_date,
+                                            CAST(sector_level AS VARCHAR) AS sector_level,
+                                            TRIM(CAST(sector_code AS VARCHAR)) AS sector_code,
+                                            member_count,
+                                            active_count,
+                                            suspended_count,
+                                            missing_count,
+                                            conflict_count
+                                        FROM {sm_src_chk}
+                                        WHERE trade_date BETWEEN ? AND ?
+                                    )
+                                    SELECT COUNT(*)
+                                    FROM act_sm a
+                                    FULL OUTER JOIN exp_sm_denoms e
+                                      ON a.trade_date = e.trade_date
+                                     AND a.sector_level = e.sector_level
+                                     AND a.sector_code = e.sector_code
+                                    WHERE COALESCE(a.member_count, -1) <> COALESCE(e.exp_member_count, -1)
+                                       OR COALESCE(a.active_count, -1) <> COALESCE(e.exp_active_count, -1)
+                                       OR COALESCE(a.suspended_count, -1) <> COALESCE(e.exp_suspended_count, -1)
+                                       OR COALESCE(a.missing_count, -1) <> COALESCE(e.exp_missing_count, -1)
+                                       OR COALESCE(a.conflict_count, -1) <> COALESCE(e.exp_conflict_count, -1)
+                                    """,
+                                    [start_date, end_date, start_date, end_date],
+                                ).fetchone()[0]
+                                or 0
+                            )
+                        elif has_sm:
+                            # 无申万成员原表时，仍统一使用冻结行业研究边界校验 sector_daily_metrics 与 cs 双向键集
+                            sm_src_g3 = leased.read_parquet_sql("sector_daily_metrics")
+                            cs_sec_uni_pred = sector_member_universe_duckdb_sql(
+                                ts_code_col="ts_code",
+                                bar_state_col="bar_state",
+                                is_bj_col="is_bj",
+                                is_delisting_col="is_delisting_period",
+                            )
+                            cs_sec_union_sql = (
+                                f"  SELECT trade_date, 'L1' AS lvl, TRIM(CAST(sw_l1_code AS VARCHAR)) AS sc FROM {cs_src} "
+                                f"  WHERE trade_date BETWEEN ? AND ? AND {cs_sec_uni_pred} "
+                                f"    AND sw_l1_code IS NOT NULL AND TRIM(CAST(sw_l1_code AS VARCHAR)) <> '' "
+                                f"  UNION "
+                                f"  SELECT trade_date, 'L2' AS lvl, TRIM(CAST(sw_l2_code AS VARCHAR)) AS sc FROM {cs_src} "
+                                f"  WHERE trade_date BETWEEN ? AND ? AND {cs_sec_uni_pred} "
+                                f"    AND sw_l2_code IS NOT NULL AND TRIM(CAST(sw_l2_code AS VARCHAR)) <> '' "
+                                f"  UNION "
+                                f"  SELECT trade_date, 'L3' AS lvl, TRIM(CAST(sw_l3_code AS VARCHAR)) AS sc FROM {cs_src} "
+                                f"  WHERE trade_date BETWEEN ? AND ? AND {cs_sec_uni_pred} "
+                                f"    AND sw_l3_code IS NOT NULL AND TRIM(CAST(sw_l3_code AS VARCHAR)) <> '' "
+                            )
+                            sm_missing_keys = int(
+                                leased.cursor.execute(
+                                    f"SELECT COUNT(*) FROM ("
+                                    f"  ({cs_sec_union_sql}) "
+                                    f"  EXCEPT "
+                                    f"  SELECT trade_date, CAST(sector_level AS VARCHAR) AS lvl, TRIM(CAST(sector_code AS VARCHAR)) AS sc FROM {sm_src_g3} "
+                                    f"  WHERE trade_date BETWEEN ? AND ?"
+                                    f")",
+                                    [start_date, end_date] * 4,
+                                ).fetchone()[0]
+                                or 0
+                            )
+                            sm_extra_keys = int(
+                                leased.cursor.execute(
+                                    f"SELECT COUNT(*) FROM ("
+                                    f"  SELECT trade_date, CAST(sector_level AS VARCHAR) AS lvl, TRIM(CAST(sector_code AS VARCHAR)) AS sc FROM {sm_src_g3} "
+                                    f"  WHERE trade_date BETWEEN ? AND ? "
+                                    f"    AND NOT (COALESCE(active_count, 0) = 0 AND COALESCE(suspended_count, 0) = 0 "
+                                    f"             AND COALESCE(missing_count, 0) = 0 AND COALESCE(conflict_count, 0) > 0) "
+                                    f"  EXCEPT "
+                                    f"  ({cs_sec_union_sql})"
+                                    f")",
+                                    [start_date, end_date] * 4,
+                                ).fetchone()[0]
+                                or 0
+                            )
+
+                        g3_diff_count = (
+                            pf_missing_exp
+                            + pf_extra_exp
+                            + cs_missing_exp
+                            + cs_extra_exp
+                            + lds_missing_exp
+                            + lds_extra_exp
+                            + raw_traded_state_bad
+                            + sm_missing_keys
+                            + sm_extra_keys
+                        )
+                        g3_key_breakdown = {
+                            "expected_sec_day_keys": len(exp_key_rows),
+                            "expected_open_sessions": len(exp_open_dates_g3),
+                            "pf_missing": pf_missing_exp,
+                            "pf_extra": pf_extra_exp,
+                            "cs_missing": cs_missing_exp,
+                            "cs_extra": cs_extra_exp,
+                            "lds_missing": lds_missing_exp,
+                            "lds_extra": lds_extra_exp,
+                            "raw_traded_state_bad": raw_traded_state_bad,
+                            "sm_missing_keys": sm_missing_keys,
+                            "sm_extra_keys": sm_extra_keys,
+                            "sm_five_denom_mismatch": v_sm_five_denom_mismatch,
+                        }
+                        if g3_diff_count > 0:
+                            gate_failures.append(
+                                f"[G3] 独立应有键集双向差集非空（pf_miss={pf_missing_exp}, pf_extra={pf_extra_exp}, "
+                                f"cs_miss={cs_missing_exp}, cs_extra={cs_extra_exp}, "
+                                f"lds_miss={lds_missing_exp}, lds_extra={lds_extra_exp}, "
+                                f"raw_traded_bad={raw_traded_state_bad}, "
+                                f"sm_miss={sm_missing_keys}, sm_extra={sm_extra_keys}）"
+                            )
+
                         g3_sw_pit_violations = (
-                            v_sw_cs_mismatch + v_sw_1d_hole + v_sm_member_mismatch
+                            v_sw_cs_mismatch + v_sw_1d_hole + v_sm_five_denom_mismatch
                         )
                         if g3_sw_pit_violations > 0:
                             gate_failures.append(
                                 f"[G3] 申万行业 PIT 或研究池五分母对账违规"
                                 f"（cs_sw_mismatch={v_sw_cs_mismatch}, switch_gap_hole={v_sw_1d_hole}, "
-                                f"sector_member_count_mismatch={v_sm_member_mismatch}）"
+                                f"sector_five_denom_mismatch={v_sm_five_denom_mismatch}）"
                             )
+
+                        # 个股排名/风控研究总体边界校验（严格区分行业成员覆盖与个股资格：is_delisting_period IS NULL 绝不得进入 is_research_universe）
+                        uni_row = leased.cursor.execute(
+                            f"""
+                            SELECT
+                                SUM(CASE WHEN (COALESCE(is_bj, FALSE) = TRUE
+                                               OR CAST(ts_code AS VARCHAR) LIKE '%.BJ'
+                                               OR NOT regexp_matches(TRIM(CAST(ts_code AS VARCHAR)), ?))
+                                              AND COALESCE(is_research_universe, FALSE) = TRUE THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN (is_delisting_period IS NULL OR is_delisting_period = TRUE)
+                                              AND COALESCE(is_research_universe, FALSE) = TRUE THEN 1 ELSE 0 END),
+                                SUM(CASE WHEN COALESCE(is_bj, FALSE) = FALSE
+                                              AND CAST(bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
+                                              AND is_delisting_period = FALSE
+                                              AND regexp_matches(TRIM(CAST(ts_code AS VARCHAR)), ?)
+                                              AND COALESCE(is_research_universe, FALSE) = FALSE THEN 1 ELSE 0 END)
+                            FROM {cs_src}
+                            WHERE trade_date BETWEEN ? AND ?
+                            """,
+                            [
+                                A_SHARE_CODE_REGEX,
+                                A_SHARE_CODE_REGEX,
+                                start_date,
+                                end_date,
+                            ],
+                        ).fetchone()
+                        v_bj_or_non_a_in_uni = int(uni_row[0] or 0)
+                        v_delist_or_unk_in_uni = int(uni_row[1] or 0)
+                        v_ashare_missed = int(uni_row[2] or 0)
+                        v_raw_sb_missed = 0
+                        if raw_sb_path.is_file():
+                            raw_sb_cols = set(pq.read_schema(raw_sb_path).names)
+                            raw_sb_sql = (
+                                f"read_parquet('{_escape_sql_path(raw_sb_path)}')"
+                            )
+                            exch_cond = (
+                                "CAST(sb.exchange AS VARCHAR) IN ('SSE', 'SZSE')"
+                                if "exchange" in raw_sb_cols
+                                else "(CAST(sb.ts_code AS VARCHAR) LIKE '%.SH' OR CAST(sb.ts_code AS VARCHAR) LIKE '%.SZ')"
+                            )
+                            v_raw_sb_missed = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    SELECT COUNT(*)
+                                    FROM {cs_src} cs
+                                    JOIN {raw_sb_sql} sb
+                                      ON TRIM(CAST(cs.ts_code AS VARCHAR)) = TRIM(CAST(sb.ts_code AS VARCHAR))
+                                    WHERE cs.trade_date BETWEEN ? AND ?
+                                      AND {exch_cond}
+                                      AND regexp_matches(TRIM(CAST(cs.ts_code AS VARCHAR)), ?)
+                                      AND CAST(cs.bar_state AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')
+                                      AND cs.is_delisting_period = FALSE
+                                      AND COALESCE(cs.is_research_universe, FALSE) = FALSE
+                                    """,
+                                    [start_date, end_date, A_SHARE_CODE_REGEX],
+                                ).fetchone()[0]
+                                or 0
+                            )
+                        g3_universe_violations = (
+                            v_bj_or_non_a_in_uni
+                            + v_delist_or_unk_in_uni
+                            + v_ashare_missed
+                            + v_raw_sb_missed
+                        )
+                        if g3_universe_violations > 0:
+                            gate_failures.append(
+                                f"[G3] 个股研究总体边界违规（bj_or_non_a_in_universe={v_bj_or_non_a_in_uni}, "
+                                f"delist_or_unk_in_universe={v_delist_or_unk_in_uni}, "
+                                f"a_share_missed={v_ashare_missed}, raw_sb_sse_szse_missed={v_raw_sb_missed}）"
+                            )
+                    finally:
+                        with suppress(Exception):
+                            leased.cursor.unregister("_g3_exp_sec_days")
 
             # 门禁 4：未成熟指标精确诚实态（短窗严禁伪造 MA250 / 5年估值分位 / RRG第74日前）
             if distinct_days > 0 and distinct_days < 250:
@@ -1566,6 +2003,7 @@ def _run_post_init_quality_gate(
         "diff_count": g3_diff_count,
         "universe_violations": g3_universe_violations,
         "sw_pit_violations": g3_sw_pit_violations,
+        "breakdown": g3_key_breakdown,
     }
     gate_details["gate4_warmup_honesty"] = {
         "ok": g4_premature_violations == 0,

@@ -1071,6 +1071,24 @@ def materialize_m4_domain(
             "rzrqye",
         ),
     )
+    # P0-04：严格按 W3 结算就绪日期裁剪 margin / margin_detail，严禁晚间消费路径读到未过 09:05 截止窗的 W3 提前回包
+    if ready_dates_by_source is not None:
+        m_ready_dates = ready_dates_by_source.get("margin", set())
+        if not margin_df.is_empty():
+            margin_df = (
+                margin_df.filter(pl.col("trade_date").is_in(sorted(m_ready_dates)))
+                if m_ready_dates
+                else margin_df.clear()
+            )
+        md_ready_dates = ready_dates_by_source.get("margin_detail", set())
+        if not margin_detail_df.is_empty():
+            margin_detail_df = (
+                margin_detail_df.filter(
+                    pl.col("trade_date").is_in(sorted(md_ready_dates))
+                )
+                if md_ready_dates
+                else margin_detail_df.clear()
+            )
     top_inst_df = read_raw_domain(
         raw_root,
         "top_inst",
@@ -1729,20 +1747,9 @@ def _backfill_cross_section_m4_columns(
             ]
         )
 
-    # W3 margin_detail 就绪日期（用于区分非两融标 False vs W3 未就绪 NULL）
+    # W3 margin_detail 就绪日期（P0-04 严格 fail-closed：仅采信显式登记的就绪日期，严禁从原始非空回包反推）
     if ready_dates_by_source is not None and "margin_detail" in ready_dates_by_source:
         w3_ready_list = sorted(ready_dates_by_source["margin_detail"])
-    elif not mf_margin_df.is_empty():
-        md_days = (
-            mf_margin_df.filter(
-                pl.col("rzye").is_not_null()
-                | pl.col("rzmre").is_not_null()
-                | pl.col("rzche").is_not_null()
-            )["trade_date"]
-            .unique()
-            .to_list()
-        )
-        w3_ready_list = sorted(d for d in md_days if isinstance(d, date))
     else:
         w3_ready_list = []
 

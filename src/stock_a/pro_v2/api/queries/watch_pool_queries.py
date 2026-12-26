@@ -14,6 +14,8 @@ from stock_a.pro_v2.api.common import (
     _parse_bool_param,
     _parse_date_param,
     _parse_int_param,
+    build_pit_name_cte,
+    pit_display_name_sql,
 )
 from stock_a.pro_v2.api.serializers import build_v2_envelope
 from stock_a.pro_v2.client.rate_limiter import today_shanghai
@@ -216,33 +218,20 @@ def _lookup_symbol_names(
             sb_src = leased.read_parquet_sql("dims/stock_basic")
             placeholders = ", ".join(["?"] * len(ts_codes))
             eff_d = as_of_date or leased.latest_trade_date
-            if eff_d is not None and leased.has_table("dims/namechange"):
-                nc_src = leased.read_parquet_sql("dims/namechange")
-                rows = leased.cursor.execute(
-                    f"""
-                    WITH nc AS (
-                        SELECT ts_code, name AS eff_name
-                        FROM {nc_src}
-                        WHERE start_date <= ?
-                          AND (end_date IS NULL OR end_date >= ?)
-                          AND (ann_date IS NULL OR ann_date <= ?)
-                        QUALIFY ROW_NUMBER() OVER (
-                            PARTITION BY ts_code
-                            ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
-                        ) = 1
-                    )
-                    SELECT sb.ts_code, COALESCE(nc.eff_name, sb.name, sb.ts_code)
-                    FROM {sb_src} sb
-                    LEFT JOIN nc ON nc.ts_code = sb.ts_code
-                    WHERE sb.ts_code IN ({placeholders})
-                    """,
-                    [eff_d, eff_d, eff_d, *ts_codes],
-                ).fetchall()
-            else:
-                rows = leased.cursor.execute(
-                    f"SELECT ts_code, name FROM {sb_src} WHERE ts_code IN ({placeholders})",
-                    ts_codes,
-                ).fetchall()
+            nc_sql_wp, nc_params_wp, is_latest_wp = build_pit_name_cte(leased, eff_d)
+            name_expr_wp = pit_display_name_sql(
+                "sb.ts_code", "sb.name", is_latest_date=is_latest_wp
+            )
+            rows = leased.cursor.execute(
+                f"""
+                WITH {nc_sql_wp}
+                SELECT sb.ts_code, {name_expr_wp}
+                FROM {sb_src} sb
+                LEFT JOIN nc ON CAST(nc.ts_code AS VARCHAR) = CAST(sb.ts_code AS VARCHAR)
+                WHERE sb.ts_code IN ({placeholders})
+                """,
+                [*nc_params_wp, *ts_codes],
+            ).fetchall()
             return {str(r[0]): str(r[1] or "") for r in rows}
     except LakeUninitializedError:
         return {}
@@ -459,11 +448,26 @@ def _load_existing_track_frontiers(
     conn: psycopg.Connection[Any],
     watch_ids: Sequence[int],
     entry_hfq_by_id: dict[int, float | None],
+    *,
+    as_of_date: date | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """读取指定观察记录已落盘的历史日轨边界与连续前态，供增量追加严格冻结历史日轨。"""
+    """读取指定观察记录已落盘的历史日轨边界与连续前态（P1-01 严格隔离当日旧峰值）。
+
+    - `max_date`：全部已落盘日轨的最大日期（含 `== as_of_date`，供判断是否触发同日重算）；
+    - `prior_*`：仅从严格早于 `as_of_date` 的冻结历史日轨恢复峰值、最大收益、最大回撤与最后成交日，
+      杜绝同日价格修正/重算时复用旧当日轨峰值导致误杀回撤退出或残留过期最大收益；
+    - 无 `< as_of_date` 前日轨时，`prior_peak_hfq` 仅从冻结入池价 `entry_hfq_close` 初始化，
+      `prior_max_gain_hfq / prior_max_drawdown_hfq / prior_last_actual_td` 均为 None。
+    """
     if not watch_ids:
         return {}
     frontiers: dict[int, dict[str, Any]] = {}
+
+    def _init_peak(ehfq: float | None) -> float | None:
+        if ehfq is not None and math.isfinite(float(ehfq)) and float(ehfq) > 0:
+            return float(ehfq)
+        return None
+
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -476,58 +480,61 @@ def _load_existing_track_frontiers(
         )
         for wid_raw, td, hfq_v, mg_v, mdd_v in cur.fetchall():
             wid = int(wid_raw)
+            ehfq = entry_hfq_by_id.get(wid)
             st = frontiers.get(wid)
             if st is None:
-                ehfq = entry_hfq_by_id.get(wid)
+                init_p = _init_peak(ehfq)
                 st = {
                     "max_date": td,
-                    "peak_hfq": (
-                        float(ehfq)
-                        if (
-                            ehfq is not None
-                            and math.isfinite(float(ehfq))
-                            and float(ehfq) > 0
-                        )
-                        else None
-                    ),
+                    "peak_hfq": init_p,
                     "max_gain_hfq": None,
                     "max_drawdown_hfq": None,
                     "last_actual_td": None,
+                    "prior_has_track": False,
+                    "prior_peak_hfq": init_p,
+                    "prior_max_gain_hfq": None,
+                    "prior_max_drawdown_hfq": None,
+                    "prior_last_actual_td": None,
                 }
                 frontiers[wid] = st
             if td > st["max_date"]:
                 st["max_date"] = td
-            if hfq_v is not None:
-                fv = float(hfq_v)
-                if math.isfinite(fv) and fv > 0:
-                    st["last_actual_td"] = td
-                    if st["peak_hfq"] is None or fv > st["peak_hfq"]:
-                        st["peak_hfq"] = fv
-            if mg_v is not None:
-                mgf = float(mg_v)
-                if math.isfinite(mgf):
-                    st["max_gain_hfq"] = (
-                        mgf
-                        if st["max_gain_hfq"] is None
-                        else max(st["max_gain_hfq"], mgf)
-                    )
-                    ehfq = entry_hfq_by_id.get(wid)
-                    if (
-                        ehfq is not None
-                        and math.isfinite(float(ehfq))
-                        and float(ehfq) > 0
-                    ):
-                        derived_peak = float(ehfq) * (1.0 + mgf)
-                        if st["peak_hfq"] is None or derived_peak > st["peak_hfq"]:
-                            st["peak_hfq"] = derived_peak
-            if mdd_v is not None:
-                mddf = float(mdd_v)
-                if math.isfinite(mddf):
-                    st["max_drawdown_hfq"] = (
-                        mddf
-                        if st["max_drawdown_hfq"] is None
-                        else min(st["max_drawdown_hfq"], mddf)
-                    )
+
+            is_strictly_prior = as_of_date is None or td < as_of_date
+            if is_strictly_prior:
+                st["prior_has_track"] = True
+
+            def _apply_row(prefix: str) -> None:
+                pk_k = f"{prefix}peak_hfq"
+                mg_k = f"{prefix}max_gain_hfq"
+                mdd_k = f"{prefix}max_drawdown_hfq"
+                lat_k = f"{prefix}last_actual_td"
+                if hfq_v is not None:
+                    fv = float(hfq_v)
+                    if math.isfinite(fv) and fv > 0:
+                        st[lat_k] = td
+                        if st[pk_k] is None or fv > st[pk_k]:
+                            st[pk_k] = fv
+                if mg_v is not None:
+                    mgf = float(mg_v)
+                    if math.isfinite(mgf):
+                        st[mg_k] = mgf if st[mg_k] is None else max(st[mg_k], mgf)
+                        if (
+                            ehfq is not None
+                            and math.isfinite(float(ehfq))
+                            and float(ehfq) > 0
+                        ):
+                            derived_peak = float(ehfq) * (1.0 + mgf)
+                            if st[pk_k] is None or derived_peak > st[pk_k]:
+                                st[pk_k] = derived_peak
+                if mdd_v is not None:
+                    mddf = float(mdd_v)
+                    if math.isfinite(mddf):
+                        st[mdd_k] = mddf if st[mdd_k] is None else min(st[mdd_k], mddf)
+
+            _apply_row("")
+            if is_strictly_prior:
+                _apply_row("prior_")
     return frontiers
 
 
@@ -658,7 +665,10 @@ def sync_watch_pool_daily_tracks(
 
     entry_hfq_map = {int(r["watch_id"]): r.get("entry_hfq_close") for r in records}
     existing_frontiers = _load_existing_track_frontiers(
-        conn, [int(r["watch_id"]) for r in records], entry_hfq_map
+        conn,
+        [int(r["watch_id"]) for r in records],
+        entry_hfq_map,
+        as_of_date=as_of_date,
     )
 
     # R3-P0-06d：当日五波段递进（snapshot_seq 推进）亦须纳入刷新当日观察池日轨，历史日严格冻结
@@ -723,6 +733,27 @@ def sync_watch_pool_daily_tracks(
             if is_same_day_wave_refresh
             else (frontier["max_date"] if frontier is not None else None)
         )
+        # P1-01：同日刷新严格从 < as_of_date 的冻结历史轨恢复峰值/最大收益/最大回撤/最后成交日，严禁复用当日旧峰值
+        init_peak = (
+            frontier["prior_peak_hfq"]
+            if (frontier is not None and is_same_day_wave_refresh)
+            else (frontier["peak_hfq"] if frontier is not None else None)
+        )
+        init_max_gain = (
+            frontier["prior_max_gain_hfq"]
+            if (frontier is not None and is_same_day_wave_refresh)
+            else (frontier["max_gain_hfq"] if frontier is not None else None)
+        )
+        init_max_dd = (
+            frontier["prior_max_drawdown_hfq"]
+            if (frontier is not None and is_same_day_wave_refresh)
+            else (frontier["max_drawdown_hfq"] if frontier is not None else None)
+        )
+        init_last_act = (
+            frontier["prior_last_actual_td"]
+            if (frontier is not None and is_same_day_wave_refresh)
+            else (frontier["last_actual_td"] if frontier is not None else None)
+        )
         tracks = compute_watch_daily_track_series(
             watch_record=rec,
             open_trade_dates=open_dates,
@@ -732,18 +763,10 @@ def sync_watch_pool_daily_tracks(
             as_of_date=as_of_date,
             snapshot_seq=snap_seq,
             start_after_date=eff_start_after,
-            initial_running_peak_hfq=frontier["peak_hfq"]
-            if frontier is not None
-            else None,
-            initial_max_gain_hfq=frontier["max_gain_hfq"]
-            if frontier is not None
-            else None,
-            initial_max_drawdown_hfq=frontier["max_drawdown_hfq"]
-            if frontier is not None
-            else None,
-            initial_last_actual_trade_date=frontier["last_actual_td"]
-            if frontier is not None
-            else None,
+            initial_running_peak_hfq=init_peak,
+            initial_max_gain_hfq=init_max_gain,
+            initial_max_drawdown_hfq=init_max_dd,
+            initial_last_actual_trade_date=init_last_act,
         )
         if not tracks:
             continue

@@ -428,7 +428,14 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         2000,
         {},
         {},
-        ("ts_code", "end_date", "pit_ann_date", "update_flag"),
+        (
+            "ts_code",
+            "end_date",
+            "pit_ann_date",
+            "ann_date",
+            "f_ann_date",
+            "update_flag",
+        ),
         force_float_cols=(
             "basic_eps",
             "diluted_eps",
@@ -445,7 +452,14 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         2000,
         {},
         {},
-        ("ts_code", "end_date", "pit_ann_date", "update_flag"),
+        (
+            "ts_code",
+            "end_date",
+            "pit_ann_date",
+            "ann_date",
+            "f_ann_date",
+            "update_flag",
+        ),
         force_float_cols=(
             "total_assets",
             "total_liab",
@@ -461,7 +475,14 @@ TUSHARE_31_UNIT_SPECS: dict[str, ApiUnitSpec] = {
         2000,
         {},
         {},
-        ("ts_code", "end_date", "pit_ann_date", "update_flag"),
+        (
+            "ts_code",
+            "end_date",
+            "pit_ann_date",
+            "ann_date",
+            "f_ann_date",
+            "update_flag",
+        ),
         force_float_cols=(
             "free_cashflow",
             "n_cashflow_act",

@@ -955,6 +955,147 @@ def fetch_w2_for_date(
     return missing
 
 
+def evaluate_w3_source_status(
+    source_name: str,
+    df: pl.DataFrame | None,
+    *,
+    trade_date: date,
+    now_dt: datetime | None = None,
+    next_open_date: date | None = None,
+) -> tuple[str, int, int, str | None, datetime | None]:
+    """统一日更与初始化的 W3（margin / margin_detail）结算就绪判定（P0-04）。
+
+    合同规则：
+    1. 空表：一律 WAIT_SOURCE_READY；
+    2. 不完整回包（无论时点）：
+       - margin 缺 exchange_id 列或未同时包含 SSE/SZSE -> TRUNCATED；
+       - margin_detail 缺有效 ts_code、无目标日记录或全两融金额列全空/非有限 -> TRUNCATED；
+    3. 合格非空回包但在官方次交易日北京时间 09:05 前（或缺少官方下一交易日 next_open_date）：
+       严禁登记 READY 打开终榜闸门，统一登记 WAIT_SOURCE_READY 并指向截止窗复探；
+    4. 仅当已到达次交易日北京时间 09:05（含）且回包完整时，才登记 READY 开放终榜结算。
+    """
+    past_cutoff, cutoff_dt = is_past_release_cutoff(
+        source_name,
+        trade_date,
+        now_dt=now_dt,
+        next_open_date=next_open_date,
+    )
+    if df is None or df.is_empty():
+        if next_open_date is None:
+            summary = (
+                f"{source_name} 缺少官方下一交易日，保守等待次交易日 09:05 结算截止窗"
+            )
+            probe_at = _next_probe_time(60, now_dt=now_dt)
+        elif not past_cutoff:
+            summary = f"{source_name} 尚未到达次交易日发布截止窗（{cutoff_dt.strftime('%Y-%m-%d %H:%M')}）"
+            probe_at = cutoff_dt.astimezone(timezone.utc)
+        else:
+            summary = f"{source_name} 尚未发布（通常次交易日 09:05 后到达）"
+            probe_at = _next_probe_time(60, now_dt=now_dt)
+        return "WAIT_SOURCE_READY", 1, 0, summary, probe_at
+
+    # 1) 回包完整性核验（不完整回包在任何时点均拒绝开放 READY）
+    if source_name == "margin":
+        if "exchange_id" not in df.columns:
+            return (
+                "TRUNCATED",
+                2,
+                0,
+                "两融汇总回包缺少 exchange_id 列，视为不完整回包",
+                _next_probe_time(60, now_dt=now_dt),
+            )
+        expected_ex = {"SSE", "SZSE"}
+        actual_ex = {
+            str(x).strip().upper()
+            for x in df["exchange_id"].drop_nulls().to_list()
+            if str(x).strip()
+        }
+        missing_ex = sorted(expected_ex - actual_ex)
+        if missing_ex:
+            return (
+                "TRUNCATED",
+                2,
+                len(expected_ex & actual_ex),
+                f"两融汇总缺交易所：{', '.join(missing_ex)}",
+                _next_probe_time(60, now_dt=now_dt),
+            )
+    elif source_name == "margin_detail":
+        if "ts_code" not in df.columns:
+            return (
+                "TRUNCATED",
+                1,
+                0,
+                "两融明细回包缺少 ts_code 列，视为不完整回包",
+                _next_probe_time(60, now_dt=now_dt),
+            )
+        valid_codes = [
+            str(c).strip()
+            for c in df["ts_code"].cast(pl.String).drop_nulls().to_list()
+            if str(c).strip()
+        ]
+        if not valid_codes:
+            return (
+                "TRUNCATED",
+                1,
+                0,
+                "两融明细回包无有效证券代码，视为不完整回包",
+                _next_probe_time(60, now_dt=now_dt),
+            )
+        if "trade_date" in df.columns:
+            day_cnt = int(
+                df.filter(
+                    pl.col("trade_date").cast(pl.Date, strict=False) == trade_date
+                ).height
+            )
+            if day_cnt == 0:
+                return (
+                    "TRUNCATED",
+                    1,
+                    0,
+                    f"两融明细回包不含目标交易日 {trade_date.isoformat()} 记录，视为不完整回包",
+                    _next_probe_time(60, now_dt=now_dt),
+                )
+        val_cols_present = [
+            c for c in ("rzye", "rzmre", "rzche", "rqye", "rzrqye") if c in df.columns
+        ]
+        if val_cols_present:
+            any_finite = any(
+                bool(
+                    df[c]
+                    .cast(pl.Float64, strict=False)
+                    .is_finite()
+                    .fill_null(False)
+                    .any()
+                )
+                for c in val_cols_present
+            )
+            if not any_finite:
+                return (
+                    "TRUNCATED",
+                    df.height,
+                    0,
+                    "两融明细回包两融金额列全空或非有限，视为不完整回包",
+                    _next_probe_time(60, now_dt=now_dt),
+                )
+
+    exp_cnt = 2 if source_name == "margin" else df.height
+    act_cnt = df.height
+    # 2) 官方次交易日北京时间 09:05 结算截止窗门禁（提前非空回包绝不提前打开终榜闸门！）
+    if not past_cutoff:
+        if next_open_date is None:
+            summary = f"{source_name} 缺少官方下一交易日，暂留预览数据待官方日历就绪且过次交易日 09:05 后再开放结算"
+            probe_at = _next_probe_time(60, now_dt=now_dt)
+        else:
+            summary = (
+                f"{source_name} 尚未到达次交易日北京时间 09:05 官方结算截止窗"
+                f"（{cutoff_dt.strftime('%Y-%m-%d %H:%M')}），暂留预览数据待截止后复拉结算"
+            )
+            probe_at = cutoff_dt.astimezone(timezone.utc)
+        return "WAIT_SOURCE_READY", exp_cnt, act_cnt, summary, probe_at
+
+    return "READY", exp_cnt, act_cnt, None, None
+
+
 def fetch_w3_for_date(
     orch: Any,
     conn: psycopg.Connection[Any],
@@ -965,7 +1106,7 @@ def fetch_w3_for_date(
     now_dt: datetime | None = None,
     next_open_date: date | None = None,
 ) -> list[dict[str, Any]]:
-    """Wave 3（次交易日 09:05 两融）：拉取 T 日 margin / margin_detail，独立推进，不被 W4 阻塞。"""
+    """Wave 3（次交易日 09:05 两融）：拉取 T 日 margin / margin_detail，严守 09:05 截止窗与完整性校验。"""
     t0 = time.perf_counter()
     missing: list[dict[str, Any]] = []
     attempted = 0
@@ -983,77 +1124,35 @@ def fetch_w3_for_date(
             df: pl.DataFrame = getattr(market_fetcher, method_name)(
                 trade_date=trade_date
             )
-            if df is not None and not df.is_empty():
+            st, exp_cnt, act_cnt, summary, probe_at = evaluate_w3_source_status(
+                src_name,
+                df,
+                trade_date=trade_date,
+                now_dt=now_dt,
+                next_open_date=next_open_date,
+            )
+            # P0-04：仅当已过次交易日 09:05 截止窗且校验为 READY 时才合并落盘 raw，
+            # 严禁将未结算/截断 W3 提前回包写入 raw 污染晚间消费路径
+            if st == "READY" and df is not None and not df.is_empty():
                 orch.snapshot_manager.merge_df_into_raw(conn, src_name, df)
-                if src_name == "margin" and "exchange_id" in df.columns:
-                    expected_ex = {"SSE", "SZSE"}
-                    actual_ex = {
-                        str(x).strip().upper()
-                        for x in df["exchange_id"].drop_nulls().to_list()
-                    }
-                    missing_ex = sorted(expected_ex - actual_ex)
-                    if missing_ex:
-                        upsert_wave_source_status(
-                            conn,
-                            trade_date=trade_date,
-                            wave_code="W3",
-                            source_name=src_name,
-                            status="TRUNCATED",
-                            expected_count=2,
-                            actual_count=len(expected_ex & actual_ex),
-                            missing_summary=f"两融汇总缺交易所：{', '.join(missing_ex)}",
-                            next_probe_at=_next_probe_time(60, now_dt=now_dt),
-                        )
-                        missing.append(
-                            {
-                                "trade_date": trade_date.isoformat(),
-                                "wave_code": "W3",
-                                "source_name": src_name,
-                                "status": "TRUNCATED",
-                            }
-                        )
-                        continue
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W3",
-                    source_name=src_name,
-                    status="READY",
-                    expected_count=2 if src_name == "margin" else df.height,
-                    actual_count=df.height,
-                )
-            else:
-                past_cutoff, cutoff_dt = is_past_release_cutoff(
-                    src_name,
-                    trade_date,
-                    now_dt=now_dt,
-                    next_open_date=next_open_date,
-                )
-                upsert_wave_source_status(
-                    conn,
-                    trade_date=trade_date,
-                    wave_code="W3",
-                    source_name=src_name,
-                    status="WAIT_SOURCE_READY",
-                    expected_count=1,
-                    actual_count=0,
-                    missing_summary=(
-                        f"{src_name} 尚未到达次交易日发布截止窗（{cutoff_dt.strftime('%Y-%m-%d %H:%M')}）"
-                        if not past_cutoff
-                        else f"{src_name} 尚未发布（通常次交易日 09:05 后到达）"
-                    ),
-                    next_probe_at=(
-                        _next_probe_time(60, now_dt=now_dt)
-                        if past_cutoff
-                        else cutoff_dt.astimezone(timezone.utc)
-                    ),
-                )
+            upsert_wave_source_status(
+                conn,
+                trade_date=trade_date,
+                wave_code="W3",
+                source_name=src_name,
+                status=st,
+                expected_count=exp_cnt,
+                actual_count=act_cnt,
+                missing_summary=summary,
+                next_probe_at=probe_at,
+            )
+            if st != "READY":
                 missing.append(
                     {
                         "trade_date": trade_date.isoformat(),
                         "wave_code": "W3",
                         "source_name": src_name,
-                        "status": "WAIT_SOURCE_READY",
+                        "status": st,
                     }
                 )
         except Exception as exc:
@@ -1341,6 +1440,7 @@ __all__ = [
     "W4_ALL_SOURCES",
     "W4_ANN_SOURCES",
     "W4_STOCK_SOURCES",
+    "evaluate_w3_source_status",
     "fetch_w1_index_for_date",
     "fetch_w1_index_for_date_range",
     "fetch_w2_for_date",

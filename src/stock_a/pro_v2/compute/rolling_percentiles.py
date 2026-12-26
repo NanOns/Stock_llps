@@ -1119,12 +1119,14 @@ def compute_valuation_pct5y_single_date_streaming(
     cur_day_df: pl.DataFrame,
     year_parquet_files_desc: list[Any],
     target_date: date,
-    warmup_start: date,
+    warmup_start: date | None = None,
     window_actual: int = VALUATION_WINDOW_ACTUAL,
     min_positive: int = VALUATION_MIN_POSITIVE,
 ) -> pl.DataFrame | None:
     """按年倒序流式累加单目标日 5 年估值中秩分位（满 window_actual 立即早停，零跨年 concat）。
 
+    P0-06：warmup_start 默认 None（不设自然日硬下界），逐股倒序读满前 window_actual-1 根 ACTUAL
+    或读至已存历史起点；超过首批 6 年的早年分片仅过滤尚未满窗的长停牌股。
     若检测到任一年分片日期乱序，返回 None 供调用方安全回退完整核。
     """
     if cur_day_df.is_empty():
@@ -1227,19 +1229,22 @@ def compute_valuation_pct5y_single_date_streaming(
     v5_cols = ["ts_code", "trade_date", "bar_state", "pe_ttm", "pb", "dv_ttm"]
     prev_chunk_min_td = target_ord
 
-    def _read_year_batch(files_asc: list[Any]) -> pl.DataFrame:
-        # 保留 trade_date 谓词下推跳过无关行组；原生多文件 scan_parquet 发挥 NVMe 并发与 Polars 20 核全速解码
+    def _read_year_batch(
+        files_asc: list[Any], *, restrict_syms: list[str] | None = None
+    ) -> pl.DataFrame:
+        # 保留 trade_date 谓词下推跳过无关行组；warmup_start=None 时不截断长停牌股历史
+        lf = pl.scan_parquet(
+            files_asc[0] if len(files_asc) == 1 else files_asc,
+            hive_partitioning=False,
+        ).select(v5_cols)
+        date_cond = pl.col("trade_date") < target_date
+        if warmup_start is not None:
+            date_cond = (pl.col("trade_date") >= warmup_start) & date_cond
+        lf = lf.filter(date_cond)
+        if restrict_syms is not None:
+            lf = lf.filter(pl.col("ts_code").cast(pl.String).is_in(restrict_syms))
         return (
-            pl.scan_parquet(
-                files_asc[0] if len(files_asc) == 1 else files_asc,
-                hive_partitioning=False,
-            )
-            .select(v5_cols)
-            .filter(
-                (pl.col("trade_date") >= warmup_start)
-                & (pl.col("trade_date") < target_date)
-            )
-            .with_columns(
+            lf.with_columns(
                 [
                     pl.col("ts_code")
                     .cast(pl.String)
@@ -1258,19 +1263,26 @@ def compute_valuation_pct5y_single_date_streaming(
         )
 
     # 首批一次性并行扫描最新最多 6 个年分区（覆盖常规 1,250 ACTUAL ≈ 5.1 自然年，避免 6 次串行文件往返），
-    # 仅当仍有长停牌股未满窗时再逐年向更早历史补读
+    # 仅当仍有长停牌股未满窗时再逐年向更早历史补读（早年分片仅过滤未满窗证券，零全池放大）
     first_6_desc = list(year_parquet_files_desc[:6])
     older_desc = list(year_parquet_files_desc[6:])
-    batches_asc: list[list[Any]] = []
+    batches_asc: list[tuple[list[Any], bool]] = []
     if first_6_desc:
-        batches_asc.append(list(reversed(first_6_desc)))
+        batches_asc.append((list(reversed(first_6_desc)), False))
     for p_old in older_desc:
-        batches_asc.append([p_old])
+        batches_asc.append(([p_old], True))
 
-    for files_asc in batches_asc:
+    for files_asc, is_older_tail in batches_asc:
         if remaining_active <= 0:
             break
-        yr_df = _read_year_batch(files_asc)
+        restrict_syms: list[str] | None = None
+        if is_older_tail:
+            restrict_syms = [
+                target_syms[s] for s in range(n_syms) if bool(need_eval[s])
+            ]
+            if not restrict_syms:
+                break
+        yr_df = _read_year_batch(files_asc, restrict_syms=restrict_syms)
         if yr_df.is_empty():
             continue
         if yr_df["trade_date"].null_count() > 0:

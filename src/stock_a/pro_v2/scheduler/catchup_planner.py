@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import threading
 from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
+from stock_a.pro_v2.compute.thresholds import (
+    BLOCK_DISCOUNT_WINDOW_DAYS,
+    INST_NET_BUY_LOOKBACK_SESSIONS,
+    SCORE_FLOW_20D_WINDOW,
+)
 from stock_a.pro_v2.scheduler.pg_state import connect_v2, get_active_snapshot
 from stock_a.pro_v2.scheduler.w0_w1_fetcher import W1_CORE_SOURCES
 from stock_a.pro_v2.scheduler.w2_w3_w4_fetcher import (
@@ -158,31 +164,45 @@ def build_daily_catchup_plan(
             active.latest_trade_date + timedelta(days=1), target_end_date
         )
 
-        # 单趟扫描 wave_source_status 同时聚合 min_w1_date、skipped_ready、missing_rows 与 existing_keys
+        # 单趟扫描 wave_source_status 同时聚合 min_w1_date、skipped_ready、missing_rows、pending_publish 与 existing_keys
         min_w1_date: date | None = None
         skipped_ready = 0
         missing_by_date: dict[date, list[dict[str, str]]] = {}
         missing_total = 0
+        pending_publish_by_date: dict[date, list[dict[str, str]]] = {}
+        pending_publish_total = 0
         existing_keys: set[tuple[date, str, str]] = set()
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT trade_date, wave_code, source_name, status
+                SELECT trade_date, wave_code, source_name, status, pending_publish
                 FROM stock.wave_source_status
                 WHERE trade_date <= %s
                 """,
                 (target_end_date,),
             )
-            for td_v, wc_raw, src_raw, st_raw in cur.fetchall():
-                wc = str(wc_raw)
-                src = str(src_raw)
-                st = str(st_raw)
+            for row in cur.fetchall():
+                td_v = row[0]
+                wc = str(row[1])
+                src = str(row[2])
+                st = str(row[3])
+                is_pending_pub = bool(row[4]) if len(row) > 4 else False
                 if wc == "W1" and (min_w1_date is None or td_v < min_w1_date):
                     min_w1_date = td_v
                 if td_v <= hist_end:
                     existing_keys.add((td_v, wc, src))
                 if st in ("READY", "LEGALLY_EMPTY"):
-                    skipped_ready += 1
+                    if is_pending_pub and wc in tracked_set:
+                        pending_publish_by_date.setdefault(td_v, []).append(
+                            {
+                                "wave_code": wc,
+                                "source_name": src,
+                                "status": st,
+                            }
+                        )
+                        pending_publish_total += 1
+                    else:
+                        skipped_ready += 1
                 elif wc in tracked_set and st in _MISSING_SOURCE_STATUSES:
                     missing_by_date.setdefault(td_v, []).append(
                         {
@@ -219,7 +239,7 @@ def build_daily_catchup_plan(
         "_snapshot_seq": active.snapshot_seq,
         "_schema_contract_version": active.schema_contract_version,
         "initialized": True,
-        "can_run": bool(new_dates or missing_by_date),
+        "can_run": bool(new_dates or missing_by_date or pending_publish_by_date),
         "latest_trade_date": active.latest_trade_date.isoformat(),
         "target_end_date": target_end_date.isoformat(),
         "new_dates": [d.isoformat() for d in new_dates],
@@ -235,19 +255,182 @@ def build_daily_catchup_plan(
             for d, srcs in sorted(missing_by_date.items())
         ],
         "missing_source_count": missing_total,
+        "pending_publish_dates": [
+            {
+                "trade_date": d.isoformat(),
+                "sources": sorted(
+                    srcs, key=lambda s: (s["wave_code"], s["source_name"])
+                ),
+            }
+            for d, srcs in sorted(pending_publish_by_date.items())
+        ],
+        "pending_publish_count": pending_publish_total,
         "skipped_ready_sources_count": skipped_ready,
         "waves_covered": list(ALL_TRACKED_WAVE_CODES),
         "summary": (
             f"预计补齐 {len(new_dates)} 个断档新日"
             f"{'（含跨年）' if crosses_year else ''}、"
-            f"{len(missing_by_date)} 个历史单源缺口日（共 {missing_total} 项），"
-            f"自动跳过 {skipped_ready} 项已就绪源"
+            f"{len(missing_by_date)} 个历史单源缺口日（共 {missing_total} 项）"
+            + (
+                f"、补发 {len(pending_publish_by_date)} 个已采待发布日（共 {pending_publish_total} 项）"
+                if pending_publish_total > 0
+                else ""
+            )
+            + f"，自动跳过 {skipped_ready} 项已发布就绪源"
         ),
     }
 
 
+@dataclass(frozen=True)
+class BackfillPropagationPlan:
+    """单源补缺滚动窗口传播计划（TDD §5.2，闭合 P1-37a / AUDIT-P0-09）。"""
+
+    w1_core_recompute_dates: tuple[date, ...]
+    m4_score_recompute_dates: tuple[date, ...]
+    rebuild_thermometer_full: bool
+    pending_watch_pool_repair_range: tuple[date, date] | None
+
+
+_W1_PROPAGATE_SOURCES: frozenset[str] = frozenset(
+    {
+        "daily",
+        "adj_factor",
+        "daily_basic",
+        "stk_limit",
+        "suspend_d",
+        "sw_members",
+        "sw_industry_members",
+        "index_daily",
+    }
+)
+_W4_PROPAGATE_SOURCES: frozenset[str] = frozenset(
+    {
+        "income",
+        "balancesheet",
+        "cashflow",
+        "fina_indicator",
+        "forecast",
+        "express",
+        "dividend",
+        "stk_holdernumber",
+        "stk_holdertrade",
+        "pledge_stat",
+        "repurchase",
+        "top10_floatholders",
+    }
+)
+_THERMO_PROPAGATE_SOURCES: frozenset[str] = frozenset(
+    {
+        "daily",
+        "adj_factor",
+        "stk_limit",
+        "suspend_d",
+        "index_daily",
+        "moneyflow_hsgt",
+        "margin",
+        "margin_detail",
+    }
+)
+
+
+def expand_backfill_propagation_dates(
+    *,
+    missing_sources_by_date: dict[date, set[str]],
+    new_dates: list[date],
+    open_dates: list[date],
+    as_of_date: date,
+) -> BackfillPropagationPlan:
+    """按 TDD §5.2 单源补缺规则精确展开受影响的最小滚动重算日期集合。
+
+    传播契约：
+    - 补 D 日 W1 核心源（daily/adj_factor/daily_basic/stk_limit/suspend_d/sw_members/index_daily）-> [D, as_of_date]；
+    - 补 D 日 moneyflow -> [D, D + 19 个官方会话]（覆盖 5/20 日滚动资金比）；
+    - 补 D 日 top_list / top_inst -> [D, D + 4 个官方会话]（覆盖 5 日机构净买正向）；
+    - 补 D 日 margin / margin_detail -> 个股重算 D 日 + `rebuild_thermometer_full = True`（全历史重算温度计）；
+    - 补 D 日 block_trade -> [D, D + 30 自然日] 内官方会话；
+    - 补财报/公告/筹码源 -> [D, as_of_date]；
+    - 观察池物理隔离红线：若存在早于 `as_of_date` 的历史补缺，记录 `pending_watch_pool_repair_range`，
+      严禁自动静默覆写历史 `watch_daily_track`。
+    """
+    ordered_open = sorted(d for d in set(open_dates) if d <= as_of_date)
+    pos_map = {d: i for i, d in enumerate(ordered_open)}
+
+    w1_dates: set[date] = {d for d in new_dates if d <= as_of_date}
+    m4_dates: set[date] = set(w1_dates)
+    rebuild_thermo = bool(w1_dates)
+    hist_touched: list[date] = []
+
+    def _open_slice_from(start_d: date, max_sessions: int | None = None) -> list[date]:
+        if start_d in pos_map:
+            i0 = pos_map[start_d]
+        else:
+            i0 = 0
+            while i0 < len(ordered_open) and ordered_open[i0] < start_d:
+                i0 += 1
+        if max_sessions is None:
+            return ordered_open[i0:]
+        return ordered_open[i0 : i0 + max_sessions]
+
+    for d_miss, srcs in missing_sources_by_date.items():
+        if d_miss > as_of_date or not srcs:
+            continue
+        if d_miss < as_of_date:
+            hist_touched.append(d_miss)
+        if srcs & _THERMO_PROPAGATE_SOURCES:
+            rebuild_thermo = True
+
+        if srcs & _W1_PROPAGATE_SOURCES:
+            span = _open_slice_from(d_miss, None)
+            w1_dates.update(span)
+            m4_dates.update(span)
+
+        if "moneyflow" in srcs:
+            m4_dates.update(_open_slice_from(d_miss, SCORE_FLOW_20D_WINDOW))
+
+        if srcs & {"top_list", "top_inst"}:
+            m4_dates.update(_open_slice_from(d_miss, INST_NET_BUY_LOOKBACK_SESSIONS))
+
+        if srcs & {"margin", "margin_detail"}:
+            if d_miss in pos_map or d_miss <= as_of_date:
+                m4_dates.add(d_miss)
+
+        if "block_trade" in srcs:
+            end_cal = min(
+                as_of_date, d_miss + timedelta(days=BLOCK_DISCOUNT_WINDOW_DAYS)
+            )
+            m4_dates.update(d for d in ordered_open if d_miss <= d <= end_cal)
+
+        if srcs & _W4_PROPAGATE_SOURCES:
+            m4_dates.update(_open_slice_from(d_miss, None))
+
+        if "moneyflow_hsgt" in srcs:
+            rebuild_thermo = True
+            if d_miss in pos_map or d_miss <= as_of_date:
+                m4_dates.add(d_miss)
+
+    # R3-P0-06c：待纠错队列完整涵盖因补缺向后滚动重算的全部历史交易日（排除当日 as_of_date）
+    repair_hist_dates = sorted(d for d in (w1_dates | m4_dates) if d < as_of_date)
+    if not repair_hist_dates and hist_touched:
+        repair_hist_dates = sorted(hist_touched)
+    repair_range: tuple[date, date] | None = (
+        (repair_hist_dates[0], repair_hist_dates[-1]) if repair_hist_dates else None
+    )
+
+    return BackfillPropagationPlan(
+        w1_core_recompute_dates=tuple(sorted(w1_dates)),
+        m4_score_recompute_dates=tuple(sorted(m4_dates)),
+        rebuild_thermometer_full=rebuild_thermo,
+        pending_watch_pool_repair_range=repair_range,
+    )
+
+
 __all__ = [
+    "BackfillPropagationPlan",
+    "_THERMO_PROPAGATE_SOURCES",
+    "_W1_PROPAGATE_SOURCES",
+    "_W4_PROPAGATE_SOURCES",
     "build_daily_catchup_plan",
     "build_expected_wave_source_pairs",
+    "expand_backfill_propagation_dates",
     "load_sse_open_dates_cached",
 ]

@@ -882,6 +882,13 @@ def run_streaming_full_init_pipeline(
     margin_df = read_raw_domain(
         raw_root, "margin", date_col="trade_date", end_date=compute_end
     )
+    if ready_dates_by_source is not None and not margin_df.is_empty():
+        m_ready = ready_dates_by_source.get("margin", set())
+        margin_df = (
+            margin_df.filter(pl.col("trade_date").is_in(sorted(m_ready)))
+            if m_ready
+            else margin_df.clear()
+        )
     timings["raw_io_s"] += time.perf_counter() - t_io
 
     t_c3 = time.perf_counter()
@@ -1330,6 +1337,13 @@ def run_streaming_full_init_pipeline(
                 start_date=yr_win_start,
                 end_date=yr_end,
             )
+            if ready_dates_by_source is not None and not md_yr_win.is_empty():
+                md_ready = ready_dates_by_source.get("margin_detail", set())
+                md_yr_win = (
+                    md_yr_win.filter(pl.col("trade_date").is_in(sorted(md_ready)))
+                    if md_ready
+                    else md_yr_win.clear()
+                )
             ti_yr_win = read_raw_domain(
                 raw_root,
                 "top_inst",

@@ -412,6 +412,7 @@ def register_pledge_stat_readiness_from_raw(
     window_start: date,
     window_end: date,
     polled_full_pool: bool = False,
+    published_snapshot_seq: int | None = None,
 ) -> None:
     """读取 raw/chips/pledge_stat 在窗口内实采周截止日，按非北交口径登记 wave_source_status。
 
@@ -471,6 +472,12 @@ def register_pledge_stat_readiness_from_raw(
                     if full_covered
                     else f"pledge_stat 周报覆盖 {actual_cnt}/{non_bj_expected} 只非北交股，待后续轮询补齐"
                 ),
+                published_snapshot_seq=(
+                    published_snapshot_seq if full_covered else None
+                ),
+                pending_publish=(
+                    (published_snapshot_seq is None) if full_covered else False
+                ),
             )
     elif polled_full_pool:
         _wo_mod.upsert_wave_source_status(
@@ -482,6 +489,8 @@ def register_pledge_stat_readiness_from_raw(
             expected_count=non_bj_expected,
             actual_count=0,
             missing_summary=f"{window_start.isoformat()}..{window_end.isoformat()} 无质押统计周报记录",
+            published_snapshot_seq=published_snapshot_seq,
+            pending_publish=(published_snapshot_seq is None),
         )
     elif window_end not in existing_ready_dates:
         _wo_mod.upsert_wave_source_status(

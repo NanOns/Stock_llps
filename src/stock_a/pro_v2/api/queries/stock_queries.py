@@ -11,6 +11,9 @@ from stock_a.pro_v2.api.common import (
     _parse_date_param,
     _parse_int_param,
     _pure_code,
+    build_pit_name_cte,
+    is_pit_latest_date,
+    pit_display_name_sql,
 )
 from stock_a.pro_v2.api.serializers import build_v2_envelope
 from stock_a.pro_v2.client.tushare_market_fetcher import normalize_ts_code
@@ -80,7 +83,10 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         eff_date = as_of or leased.latest_trade_date
         sb_src = leased.read_parquet_sql("dims/stock_basic")
         cs_src = leased.read_parquet_sql("daily_cross_section")
-        nc_src = leased.read_parquet_sql("dims/namechange")
+        nc_cte_sql, nc_params, is_latest_d = build_pit_name_cte(leased, eff_date)
+        disp_name_sql = pit_display_name_sql(
+            "sb.ts_code", "sb.name", is_latest_date=is_latest_d
+        )
         has_alias = leased.has_table("dims/security_alias_map")
         alias_cte = ""
         alias_join = ""
@@ -88,23 +94,35 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         alias_params: list[Any] = []
         if has_alias:
             alias_src = leased.read_parquet_sql("dims/security_alias_map")
+            # P1-03：严禁拿 PRIMARY_IDENTITY 的终态 alias_name 绕过历史 PIT 简称解析；
+            # 仅允许匹配已生效代码别名，以及 relation_kind='HISTORICAL_NAME' 且 effective_start<=eff_date 的历史曾用名
             alias_cte = f""",
             al AS (
                 SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
                 FROM {alias_src}
                 WHERE (? IS NULL OR effective_start IS NULL OR effective_start <= ?)
                   AND (
-                      UPPER(alias_code) LIKE ?
+                      (
+                          (? IS NULL OR effective_end IS NULL OR effective_end >= ?)
+                          AND UPPER(alias_code) LIKE ?
+                      )
                       OR (
-                          alias_name IS NOT NULL
-                          AND TRIM(alias_name) <> ''
-                          AND UPPER(alias_name) LIKE ?
+                          CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
+                          AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
+                          AND UPPER(CAST(alias_name AS VARCHAR)) LIKE ?
                       )
                   )
             )"""
             alias_join = "LEFT JOIN al ON CAST(sb.ts_code AS VARCHAR) = al.ts_code"
             alias_match_cond = "OR al.ts_code IS NOT NULL"
-            alias_params = [eff_date, eff_date, f"%{q.upper()}%", f"%{q.upper()}%"]
+            alias_params = [
+                eff_date,
+                eff_date,
+                eff_date,
+                eff_date,
+                f"%{q.upper()}%",
+                f"%{q.upper()}%",
+            ]
 
         q_upper = q.upper()
         like_pat = f"%{q_upper}%"
@@ -113,15 +131,7 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 SELECT ts_code, symbol, name, market, exchange, list_status, is_bj, list_date
                 FROM {sb_src}
             ),
-            nc AS (
-                SELECT ts_code, name AS eff_name
-                FROM {nc_src}
-                WHERE ? IS NOT NULL
-                  AND start_date <= ?
-                  AND (end_date IS NULL OR end_date >= ?)
-                  AND (ann_date IS NULL OR ann_date <= ?)
-                QUALIFY ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST) = 1
-            ),
+            {nc_cte_sql},
             cs AS (
                 SELECT ts_code, bar_state, is_research_universe, is_st, raw_close, pct_chg, exclusion_reason
                 FROM {cs_src}
@@ -130,7 +140,7 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             SELECT
                 sb.ts_code,
                 sb.symbol,
-                COALESCE(nc.eff_name, sb.name) AS display_name,
+                {disp_name_sql} AS display_name,
                 sb.market,
                 sb.exchange,
                 sb.list_status,
@@ -144,20 +154,20 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 CASE
                     WHEN UPPER(sb.ts_code) = ? THEN 0
                     WHEN UPPER(sb.symbol) = ? THEN 1
-                    WHEN UPPER(COALESCE(nc.eff_name, sb.name)) = ? THEN 2
+                    WHEN UPPER({disp_name_sql}) = ? THEN 2
                     WHEN UPPER(sb.symbol) LIKE ? THEN 3
-                    WHEN UPPER(COALESCE(nc.eff_name, sb.name)) LIKE ? THEN 4
+                    WHEN UPPER({disp_name_sql}) LIKE ? THEN 4
                     ELSE 5
                 END AS match_rank
             FROM sb
-            LEFT JOIN nc ON sb.ts_code = nc.ts_code
+            LEFT JOIN nc ON CAST(sb.ts_code AS VARCHAR) = CAST(nc.ts_code AS VARCHAR)
             LEFT JOIN cs ON sb.ts_code = cs.ts_code
             {alias_join}
             WHERE (? IS NULL OR sb.list_date IS NULL OR sb.list_date <= ?)
               AND (
                   UPPER(sb.ts_code) LIKE ?
                   OR UPPER(sb.symbol) LIKE ?
-                  OR UPPER(COALESCE(nc.eff_name, sb.name)) LIKE ?
+                  OR UPPER({disp_name_sql}) LIKE ?
                   {alias_match_cond}
               )
             ORDER BY match_rank ASC, sb.ts_code ASC
@@ -167,10 +177,7 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         rows = leased.cursor.execute(
             sql,
             [
-                eff_date,
-                eff_date,
-                eff_date,
-                eff_date,
+                *nc_params,
                 eff_date,
                 *alias_params,
                 q_upper,
@@ -590,9 +597,26 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             else:
                 tdx_gn_status = "NOT_AVAILABLE"
 
-        display_name = (
-            str(nc_row[0]) if (nc_row and nc_row[0]) else str(sb_row[2] or "")
-        )
+        # P1-03：历史日缺证时严禁回退最新名录 sb.name，统一回退证券代码 ts_code
+        is_latest_prof = is_pit_latest_date(eff_date, leased.latest_trade_date)
+        has_future_nc = False
+        if is_latest_prof and leased.has_table("dims/namechange"):
+            fut_row = leased.cursor.execute(
+                f"SELECT 1 FROM {nc_src} WHERE ts_code = ? AND ((ann_date IS NOT NULL AND ann_date > ?) OR (start_date IS NOT NULL AND start_date > ?)) LIMIT 1",
+                [ts_code, eff_date, eff_date],
+            ).fetchone()
+            has_future_nc = fut_row is not None
+        if nc_row and nc_row[0] and str(nc_row[0]).strip():
+            display_name = str(nc_row[0]).strip()
+        elif (
+            is_latest_prof
+            and not has_future_nc
+            and sb_row[2]
+            and str(sb_row[2]).strip()
+        ):
+            display_name = str(sb_row[2]).strip()
+        else:
+            display_name = str(sb_row[0])
         basic_info = {
             "ts_code": str(sb_row[0]),
             "code": _pure_code(str(sb_row[0])),
@@ -755,12 +779,12 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                         if leased.has_table("symbol_details/dividend")
                         else None
                     )
-                    anc_adj, _anc_mode = ctx.reader._resolve_qfq_anchor(
-                        leased.cursor,
-                        pf_src,
-                        cal_src_a,
-                        sb_src_a,
-                        div_src_a,
+                    anc_adj, _anc_mode = ctx.reader.resolve_qfq_anchor(
+                        leased,
+                        price_src=pf_src,
+                        cal_src=cal_src_a,
+                        sb_src=sb_src_a,
+                        div_src=div_src_a,
                         code=ts_code,
                         as_of_date=eff_date,
                     )
@@ -986,7 +1010,6 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             raise LakeUninitializedError("当前快照暂无交易日数据")
         cs_src = leased.read_parquet_sql("daily_cross_section")
         sb_src = leased.read_parquet_sql("dims/stock_basic")
-        nc_src = leased.read_parquet_sql("dims/namechange")
 
         # gn_code 严格防未来与跨日泄漏门禁（仅限 latest_trade_date 且 observed_date == latest_trade_date）
         gn_join_sql = ""
@@ -1122,21 +1145,16 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             preset_score_sql = "NULL::DOUBLE"
             preset_rank_sql = "NULL::INTEGER"
 
+        nc_cte_scr, nc_params_scr, is_latest_scr = build_pit_name_cte(leased, eff_date)
+        scr_name_sql = pit_display_name_sql(
+            "cs.ts_code", "sb.name", is_latest_date=is_latest_scr
+        )
         base_cte = f"""
-            WITH nc AS (
-                SELECT ts_code, name AS eff_name
-                FROM {nc_src}
-                WHERE start_date <= ?
-                  AND (end_date IS NULL OR end_date >= ?)
-                  AND (ann_date IS NULL OR ann_date <= ?)
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY ts_code ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
-                ) = 1
-            ),
+            WITH {nc_cte_scr},
             sc AS (
                 SELECT
                     cs.ts_code,
-                    COALESCE(nc.eff_name, sb.name, '') AS name,
+                    {scr_name_sql} AS name,
                     cs.bar_state,
                     cs.is_research_universe,
                     cs.is_bj,
@@ -1208,11 +1226,11 @@ def post_stocks_screen(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
                     {preset_rank_sql} AS preset_composite_rank
                 FROM {cs_src} cs
                 LEFT JOIN {sb_src} sb ON cs.ts_code = sb.ts_code
-                LEFT JOIN nc ON cs.ts_code = nc.ts_code
+                LEFT JOIN nc ON CAST(cs.ts_code AS VARCHAR) = CAST(nc.ts_code AS VARCHAR)
                 WHERE cs.trade_date = ?
             )
         """
-        cte_params: list[Any] = [eff_date, eff_date, eff_date, eff_date]
+        cte_params: list[Any] = [*nc_params_scr, eff_date]
 
         where_parts: list[str] = ["1 = 1"]
         where_params: list[Any] = []

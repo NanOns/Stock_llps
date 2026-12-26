@@ -324,6 +324,8 @@ def _compute_tech_lights_and_safety_nb(
     hfq_close: np.ndarray,
     hfq_ma20: np.ndarray,
     pct_chg: np.ndarray,
+    raw_close: np.ndarray,
+    raw_pre_close: np.ndarray,
     limit_regime_code: np.ndarray,
     is_limit_down_tri: np.ndarray,
     amount_ratio20: np.ndarray,
@@ -417,10 +419,37 @@ def _compute_tech_lights_and_safety_nb(
             t_unk += 1
             u_tech += pen_t_ma20
 
-        # bit 2: severe_drop (严格 Kleene 三态 OR)
+        # bit 2: severe_drop (严格 Kleene 三态 OR；P0-07 定点精确比较防 23.00/25.00-1.0 浮点误差漏亮)
         pc = pct_chg[i]
         if math.isfinite(pc):
-            cond_drop = _TRI_TRUE if pc <= th_severe_drop else _TRI_FALSE
+            rc = raw_close[i]
+            rpc = raw_pre_close[i]
+            use_raw_cmp = False
+            if math.isfinite(rc) and rc > 0.0 and math.isfinite(rpc) and rpc > 0.0:
+                raw_ret = (rc - rpc) / rpc
+                if abs(pc - raw_ret) <= 1e-9:
+                    use_raw_cmp = True
+            if use_raw_cmp:
+                # 仅当价格与阈值本身均为精确 <=4 位十进制小数（A 股 2-3 位原价）时走四位定点整数比较；
+                # >=5 位小数（如 23.00004 / 25.0）回退无除法相消精确浮点比较 (rc - rpc) <= rpc * th，防四舍五入误亮
+                rc_s = rc * 10000.0
+                rpc_s = rpc * 10000.0
+                th_s = th_severe_drop * 10000.0
+                c_milli = math.floor(rc_s + 0.5)
+                p_milli = math.floor(rpc_s + 0.5)
+                th_bp = math.floor(th_s + 0.5)
+                if (
+                    abs(rc_s - c_milli) <= 1e-6
+                    and abs(rpc_s - p_milli) <= 1e-6
+                    and abs(th_s - th_bp) <= 1e-6
+                ):
+                    is_drop_hit = (c_milli - p_milli) * 10000.0 <= p_milli * th_bp
+                else:
+                    is_drop_hit = (rc - rpc) <= rpc * th_severe_drop
+            else:
+                # 纯 pct_chg 入口严守合同边界，不额外放宽容差
+                is_drop_hit = pc <= th_severe_drop
+            cond_drop = _TRI_TRUE if is_drop_hit else _TRI_FALSE
         else:
             cond_drop = _TRI_UNKNOWN
 
@@ -1333,11 +1362,17 @@ def compute_cross_section_scores(
     else:
         work = work_in
 
-    # 1) 关联 price_features（补 hfq_close, hfq_ma20, amount_ma20）
+    # 1) 关联 price_features（补 hfq_close, hfq_ma20, amount_ma20 及可选 raw_close, raw_pre_close）
     if price_features_df is not None and not price_features_df.is_empty():
         pf_cols = [
             c
-            for c in ("hfq_close", "hfq_ma20", "amount_ma20")
+            for c in (
+                "hfq_close",
+                "hfq_ma20",
+                "amount_ma20",
+                "raw_close",
+                "raw_pre_close",
+            )
             if c in price_features_df.columns
         ]
         if pf_cols:
@@ -1570,6 +1605,8 @@ def compute_cross_section_scores(
         np.ascontiguousarray(_f64("hfq_close"), dtype=np.float64),
         np.ascontiguousarray(_f64("hfq_ma20"), dtype=np.float64),
         np.ascontiguousarray(_f64("pct_chg"), dtype=np.float64),
+        np.ascontiguousarray(_f64("raw_close"), dtype=np.float64),
+        np.ascontiguousarray(_f64("raw_pre_close"), dtype=np.float64),
         limit_regime_code,
         is_limit_down_tri,
         np.ascontiguousarray(_f64("amount_ratio20"), dtype=np.float64),

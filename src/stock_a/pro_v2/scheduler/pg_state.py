@@ -533,17 +533,45 @@ def upsert_wave_source_status(
     missing_summary: str | None = None,
     next_probe_at: datetime | None = None,
     observed_at: datetime | None = None,
+    pending_publish: bool | None = None,
+    published_snapshot_seq: int | None = None,
 ) -> None:
-    """写入或更新指定交易日指定波段单个数据源的就绪与缺口状态（支撑断档与单源缺日补齐）。"""
+    """写入或更新指定交易日指定波段单个数据源的就绪、缺口与待发布状态（P0-01 持久化未发布范围）。
+
+    pending_publish 语义：
+    - 当 status 属于 READY / LEGALLY_EMPTY 时：
+      * 若显式绑定 published_snapshot_seq 且未强制 pending_publish=True，则 pending_publish=False；
+      * 若未绑定 published_snapshot_seq 且未显式指定 pending_publish，默认置 pending_publish=True
+        （表示原层已落地但尚未随新快照原子切换核销），并清空旧 published_snapshot_seq；
+    - 当 status 不属于 READY / LEGALLY_EMPTY（如 FAILED/WAIT_SOURCE_READY/TRUNCATED/PENDING）时，
+      强制 pending_publish=False（改由缺口重采链负责补拉）。
+    """
+    is_raw_settled = status in ("READY", "LEGALLY_EMPTY")
+    if is_raw_settled:
+        if pending_publish is not None:
+            eff_pending = bool(pending_publish)
+        else:
+            eff_pending = published_snapshot_seq is None
+        eff_pub_seq = None if eff_pending else published_snapshot_seq
+    else:
+        eff_pending = False
+        eff_pub_seq = None
+
     sql = (
         "INSERT INTO stock.wave_source_status "
         "(trade_date, wave_code, source_name, status, expected_count, actual_count, "
-        "missing_summary, next_probe_at, observed_at, updated_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), NOW()) "
+        "missing_summary, next_probe_at, observed_at, pending_publish, published_snapshot_seq, updated_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s::timestamptz, NOW()), %s, %s, NOW()) "
         "ON CONFLICT (trade_date, wave_code, source_name) DO UPDATE SET "
         "status = EXCLUDED.status, expected_count = EXCLUDED.expected_count, "
         "actual_count = EXCLUDED.actual_count, missing_summary = EXCLUDED.missing_summary, "
-        "next_probe_at = EXCLUDED.next_probe_at, observed_at = EXCLUDED.observed_at, updated_at = NOW()"
+        "next_probe_at = EXCLUDED.next_probe_at, observed_at = EXCLUDED.observed_at, "
+        "pending_publish = EXCLUDED.pending_publish, "
+        "published_snapshot_seq = CASE "
+        "  WHEN EXCLUDED.pending_publish = TRUE THEN NULL "
+        "  ELSE COALESCE(EXCLUDED.published_snapshot_seq, stock.wave_source_status.published_snapshot_seq) "
+        "END, "
+        "updated_at = NOW()"
     )
     with conn.cursor() as cur:
         cur.execute(
@@ -558,8 +586,111 @@ def upsert_wave_source_status(
                 missing_summary,
                 next_probe_at,
                 observed_at,
+                eff_pending,
+                eff_pub_seq,
             ),
         )
+
+
+def list_pending_publish_wave_sources(
+    conn: psycopg.Connection[Any],
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    wave_codes: tuple[str, ...] | list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """查询原始层已落地（READY/LEGALLY_EMPTY）但派生快照尚未切换核销的待发布逐源范围（P0-01）。"""
+    clauses = [
+        "pending_publish = TRUE",
+        "status IN ('READY', 'LEGALLY_EMPTY')",
+    ]
+    params: list[Any] = []
+    if start_date is not None:
+        clauses.append("trade_date >= %s")
+        params.append(start_date)
+    if end_date is not None:
+        clauses.append("trade_date <= %s")
+        params.append(end_date)
+    if wave_codes:
+        clauses.append("wave_code = ANY(%s)")
+        params.append(list(wave_codes))
+    sql = (
+        "SELECT trade_date, wave_code, source_name, status, expected_count, actual_count, "
+        "missing_summary, published_snapshot_seq FROM stock.wave_source_status "
+        f"WHERE {' AND '.join(clauses)} ORDER BY trade_date ASC, wave_code ASC, source_name ASC"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, tuple(params))
+        return [
+            {
+                "trade_date": row[0],
+                "wave_code": str(row[1]),
+                "source_name": str(row[2]),
+                "status": str(row[3]),
+                "expected_count": int(row[4]),
+                "actual_count": int(row[5]),
+                "missing_summary": row[6],
+                "published_snapshot_seq": int(row[7]) if row[7] is not None else None,
+            }
+            for row in cur.fetchall()
+        ]
+
+
+def mark_wave_sources_published(
+    conn: psycopg.Connection[Any],
+    *,
+    snapshot_seq: int,
+    published_keys: list[tuple[date, str, str]]
+    | set[tuple[date, str, str]]
+    | None = None,
+    end_date: date | None = None,
+    wave_codes: tuple[str, ...] | list[str] | None = None,
+) -> int:
+    """在活跃快照切换同事务内绑定 published_snapshot_seq 并原子核销待重算范围（P0-01）。"""
+    if int(snapshot_seq) < 0:
+        raise ValueError("snapshot_seq 必须为非负整数")
+    if published_keys is not None:
+        unique_keys = sorted(set(published_keys))
+        if not unique_keys:
+            return 0
+        updated = 0
+        with conn.cursor() as cur:
+            for td_k, wc_k, sn_k in unique_keys:
+                cur.execute(
+                    """
+                    UPDATE stock.wave_source_status
+                    SET pending_publish = FALSE,
+                        published_snapshot_seq = %s,
+                        updated_at = NOW()
+                    WHERE trade_date = %s
+                      AND wave_code = %s
+                      AND source_name = %s
+                      AND status IN ('READY', 'LEGALLY_EMPTY')
+                    """,
+                    (int(snapshot_seq), td_k, wc_k, sn_k),
+                )
+                updated += int(cur.rowcount or 0)
+        return updated
+
+    clauses = [
+        "pending_publish = TRUE",
+        "status IN ('READY', 'LEGALLY_EMPTY')",
+    ]
+    params: list[Any] = [int(snapshot_seq)]
+    if end_date is not None:
+        clauses.append("trade_date <= %s")
+        params.append(end_date)
+    if wave_codes:
+        clauses.append("wave_code = ANY(%s)")
+        params.append(list(wave_codes))
+    sql = (
+        "UPDATE stock.wave_source_status "
+        "SET pending_publish = FALSE, published_snapshot_seq = %s, updated_at = NOW() "
+        f"WHERE {' AND '.join(clauses)}"
+    )
+    with conn.cursor() as cur:
+        cur.execute(sql, tuple(params))
+        return int(cur.rowcount or 0)
 
 
 def list_missing_wave_sources(

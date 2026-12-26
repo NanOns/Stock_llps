@@ -79,15 +79,22 @@ def _quarter_num(d: date) -> int | None:
 
 
 def _resolve_pit_ann_date(row: dict[str, Any]) -> date | None:
-    pit = row.get("pit_ann_date")
-    if isinstance(pit, date):
-        return pit
-    candidates = [
+    """解析财报/公告记录的严格 PIT 可见日（P0-05）。
+
+    - 当原始日期列 f_ann_date 与 ann_date 均有效时，可见日严格取两者较晚者 max(f_ann_date, ann_date)，
+      不受旧原层残留的过早 pit_ann_date 污染；
+    - 仅单列有效时取该有效原始日期列；
+    - 仅当原始日期列均缺失（如已物化的 fundamentals_pit 投影行）时，回退使用 pit_ann_date。
+    """
+    raw_candidates = [
         val
         for key in ("f_ann_date", "ann_date")
         if isinstance((val := row.get(key)), date)
     ]
-    return max(candidates) if candidates else None
+    if raw_candidates:
+        return max(raw_candidates)
+    pit = row.get("pit_ann_date")
+    return pit if isinstance(pit, date) else None
 
 
 @dataclass(frozen=True)

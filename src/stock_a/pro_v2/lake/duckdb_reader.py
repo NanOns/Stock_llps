@@ -82,6 +82,7 @@ class LeasedSnapshotCursor:
     lease: SnapshotLease
     _renew_fn: Any
     schema_contract_version: str = LEGACY_SCHEMA_CONTRACT_VERSION
+    dividend_verified_dates: frozenset[date] | None = None
 
     def table_glob(self, table_name: str) -> str:
         """返回快照内指定表的安全只读 Parquet 路径表达式（物理绝缘 raw/）。"""
@@ -388,12 +389,12 @@ class DuckDBReader:
             anchor_adj_factor: float | None = None
             anchor_mode = "NOT_APPLICABLE"
             if coord_norm == "QFQ":
-                anchor_adj_factor, anchor_mode = self._resolve_qfq_anchor(
-                    leased.cursor,
-                    price_src,
-                    cal_src,
-                    sb_src,
-                    div_src,
+                anchor_adj_factor, anchor_mode = self.resolve_qfq_anchor(
+                    leased,
+                    price_src=price_src,
+                    cal_src=cal_src,
+                    sb_src=sb_src,
+                    div_src=div_src,
                     code=code,
                     as_of_date=eff_as_of,
                 )
@@ -634,6 +635,79 @@ class DuckDBReader:
             coord="QFQ",
         )
 
+    def _load_verified_dividend_dates_for_gap(
+        self,
+        *,
+        start_after_date: date,
+        as_of_date: date,
+        snapshot_seq: int | None,
+    ) -> set[date] | None:
+        """从 PG stock.wave_source_status 只读核验 (start_after_date, as_of_date] 区间内分红采集覆盖日（P1-02）。
+
+        严格独立于任何他股分红公告日；仅接受已随 <= snapshot_seq 发布（pending_publish=FALSE）
+        的 W4 dividend READY / LEGALLY_EMPTY 记录。无法连接或查询失败时 fail-closed 返回 None。
+        """
+        if self._closed:
+            return None
+
+        def _query_div_cov(pg_conn: psycopg.Connection[Any]) -> set[date]:
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT trade_date
+                    FROM stock.wave_source_status
+                    WHERE wave_code = 'W4'
+                      AND source_name = 'dividend'
+                      AND status IN ('READY', 'LEGALLY_EMPTY')
+                      AND trade_date > %s
+                      AND trade_date <= %s
+                      AND COALESCE(pending_publish, FALSE) = FALSE
+                      AND (%s IS NULL OR published_snapshot_seq IS NULL OR published_snapshot_seq <= %s)
+                    """,
+                    (start_after_date, as_of_date, snapshot_seq, snapshot_seq),
+                )
+                return {r[0] for r in cur.fetchall() if isinstance(r[0], date)}
+
+        try:
+            return self._run_pg_op(_query_div_cov)
+        except Exception:
+            return None
+
+    def resolve_qfq_anchor(
+        self,
+        leased: LeasedSnapshotCursor,
+        *,
+        price_src: str,
+        cal_src: str,
+        sb_src: str,
+        div_src: str | None,
+        code: str,
+        as_of_date: date,
+    ) -> tuple[float | None, str]:
+        """解析动态 QFQ 锚定复权因子，自动接入可核验分红采集覆盖证据（P1-02）。"""
+        preloaded = getattr(leased, "dividend_verified_dates", None)
+        snap_seq = getattr(leased, "snapshot_seq", None)
+
+        def _cov_loader(prev_adj_d: date, target_d: date) -> set[date] | None:
+            if preloaded is not None:
+                return set(preloaded)
+            return self._load_verified_dividend_dates_for_gap(
+                start_after_date=prev_adj_d,
+                as_of_date=target_d,
+                snapshot_seq=snap_seq,
+            )
+
+        return self._resolve_qfq_anchor(
+            leased.cursor,
+            price_src,
+            cal_src,
+            sb_src,
+            div_src,
+            code=code,
+            as_of_date=as_of_date,
+            dividend_verified_dates_loader=_cov_loader,
+        )
+
     @staticmethod
     def _resolve_qfq_anchor(
         cur: duckdb.DuckDBPyConnection,
@@ -644,14 +718,17 @@ class DuckDBReader:
         *,
         code: str,
         as_of_date: date,
+        dividend_verified_dates: set[date] | frozenset[date] | None = None,
+        dividend_verified_dates_loader: Any | None = None,
     ) -> tuple[float | None, str]:
-        """解析动态 QFQ 锚定复权因子（严格防前视）：
+        """解析动态 QFQ 锚定复权因子（严格防前视，P1-02 杜绝他股未来分红公告伪证覆盖）：
 
-        1. EXACT_AS_OF：as_of_date 当日直接存在合法 adj_factor > 0；
-        2. DELISTED_LAST_VALID：股票已退市（as_of_date > delist_date），退市后不再除权，回退至 <= delist_date 最近合法因子；
+        1. EXACT_AS_OF：as_of_date 当日直接存在合法 adj_factor > 0（始终最高优先级）；
+        2. DELISTED_LAST_VALID：股票已退市（as_of_date > delist_date），回退至 <= delist_date 最近合法因子；
         3. SUSPENDED_NO_EX_DIV_FALLBACK：当日 bar_state='SUSPENDED'、自最近合法因子日后至 as_of_date 全部 SSE 开市日
-           连续为 SUSPENDED（零缺口）且快照内已入湖分红表证明 (last_adj_date, as_of_date] 无除权除息；
-        4. UNAVAILABLE：其余无法证明无除权情形绝不伪造回退。
+           连续为 SUSPENDED（零 DATA_MISSING 缺口）、且存在可核验的分红采集覆盖证据（覆盖全部停牌开市日，
+           严禁拿 symbol_details/dividend 全表他股未来公告 MAX(ann_date) 伪证），且目标股在停牌区间内无除权除息；
+        4. UNAVAILABLE：其余无法证明无除权情形一律 fail-closed，绝不伪造回退。
         """
         row = cur.execute(
             f"""
@@ -690,7 +767,7 @@ class DuckDBReader:
             if dl_adj is not None and dl_adj > 0.0:
                 return dl_adj, "DELISTED_LAST_VALID"
 
-        # 情形 3：当日停牌且 (prev_adj_date, as_of_date] 全部开市日连续停牌且分红表可证期间无除权
+        # 情形 3：当日停牌且 (prev_adj_date, as_of_date] 全部开市日连续停牌且存在可核验分红采集覆盖证明无除权
         as_of_state = str(row[1]) if row[1] is not None else None
         prev_adj = _clean_float(row[2])
         prev_adj_date = row[3] if isinstance(row[3], date) else None
@@ -701,9 +778,7 @@ class DuckDBReader:
             and prev_adj_date is not None
             and div_src is not None
         ):
-            # 注意（R2-P2-04）：此处依赖全市场分红表覆盖水位 >= as_of_date；
-            # 短窗仅按 ann_date 采集的快照存在前期公告漏入湖前置假设，仅供完整历史库回退。
-            gap_row = cur.execute(
+            gap_rows = cur.execute(
                 f"""
                 WITH cal_days AS (
                     SELECT DISTINCT trade_date
@@ -718,38 +793,31 @@ class DuckDBReader:
                     FROM {price_src}
                     WHERE ts_code = ? AND trade_date > ? AND trade_date <= ?
                 )
-                SELECT
-                    COUNT(*)::BIGINT AS total_open,
-                    SUM(CASE WHEN s.bs = 'SUSPENDED' THEN 1 ELSE 0 END)::BIGINT AS susp_cnt
+                SELECT c.trade_date, s.bs
                 FROM cal_days c
                 LEFT JOIN sym_days s ON c.trade_date = s.trade_date
                 """,
                 [prev_adj_date, as_of_date, code, prev_adj_date, as_of_date],
-            ).fetchone()
-            total_open = int(gap_row[0]) if (gap_row and gap_row[0] is not None) else 0
-            susp_cnt = int(gap_row[1]) if (gap_row and gap_row[1] is not None) else 0
-            if total_open > 0 and susp_cnt == total_open:
-                # 严守零假设与 PIT 纪律：
-                # 1) 全市场分红表覆盖水位仅由实际公告日（ann_date/imp_ann_date）计算，严禁纳入远期事件日 ex_date
-                #    （A 股公告日早于除权日 5~30 天属常态，纳入 ex_date 会虚抬覆盖水位导致假阴性放行）；
-                #    覆盖水位必须 >= as_of_date，否则无法证明停牌区间内分红公告已入湖；
-                # 2) 严格按 PIT 过滤（ann_date/imp_ann_date <= as_of_date，或公告日均空时保守计入），
-                #    防止历史回看受未来补录公告污染。
-                cov_row = cur.execute(
-                    f"""
-                    SELECT MAX(
-                        GREATEST(
-                            COALESCE(ann_date, DATE '1900-01-01'),
-                            COALESCE(imp_ann_date, DATE '1900-01-01')
-                        )
-                    )
-                    FROM {div_src}
-                    """
-                ).fetchone()
-                max_div_cov = (
-                    cov_row[0] if (cov_row and isinstance(cov_row[0], date)) else None
+            ).fetchall()
+            gap_open_dates = {r[0] for r in gap_rows if isinstance(r[0], date)}
+            all_suspended = bool(gap_open_dates) and all(
+                str(r[1] or "") == "SUSPENDED" for r in gap_rows
+            )
+            if all_suspended:
+                verified_div_dates: set[date] | frozenset[date] | None = (
+                    dividend_verified_dates
                 )
-                if max_div_cov is not None and max_div_cov >= as_of_date:
+                if (
+                    verified_div_dates is None
+                    and dividend_verified_dates_loader is not None
+                ):
+                    verified_div_dates = dividend_verified_dates_loader(
+                        prev_adj_date, as_of_date
+                    )
+                # P1-02 硬门禁：仅当存在独立可核验的分红采集覆盖证明覆盖全部停牌开市日（绝不查他股未来公告 MAX(ann_date)！）
+                if verified_div_dates is not None and gap_open_dates.issubset(
+                    verified_div_dates
+                ):
                     ex_row = cur.execute(
                         f"""
                         SELECT COUNT(*)::BIGINT

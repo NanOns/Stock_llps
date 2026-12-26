@@ -43,8 +43,69 @@ except ImportError:  # pragma: no cover
 # 申万 2021 一级行业金融类代码（银行、非银金融）
 SW_FINANCIAL_L1_CODES: frozenset[str] = frozenset({"801780.SI", "801790.SI"})
 
+# 正式研究 A 股代码正则（沪深主板/创业板含302xxx等30[0-9]/科创板 + 5/6 位退市整理码 T\d{5,6}，
+# 按后缀隔离物理排除北交所 .BJ、B 股 200xxx/900xxx、指数与基金）
+A_SHARE_CODE_REGEX: str = (
+    r"^((600|601|603|605|688|689)\d{3}\.SH|"
+    r"(000|001|002|003|30[0-9])\d{3}\.SZ|"
+    r"T\d{5,6}\.(SH|SZ))$"
+)
+
 # 申万 PIT 开放结束日默认哨兵（等价于 9999-12-31 的序数，避免导入期读盘）
 _DEFAULT_OPEN_END_ORD: int = date(9999, 12, 31).toordinal()
+
+
+def sector_member_universe_polars_expr(
+    *,
+    has_is_bj: bool = True,
+    has_is_delisting_period: bool = True,
+    has_bar_state: bool = True,
+) -> pl.Expr:
+    """冻结行业成员应有分母边界（P0-03 单一真相，严禁与个股评分资格 is_research_universe 混同）。
+
+    明确口径：
+    - 仅纳入在市沪深 A 股（匹配 A_SHARE_CODE_REGEX，物理排除北交所 .BJ 与 B 股 200/900）；
+    - 排除 PRE_LISTING / POST_DELISTING；
+    - 排除已证退市整理期（is_delisting_period == True）；
+    - 显式保留退市整理状态未知（is_delisting_period IS NULL）的在市 A 股进入行业成员应有分母，
+      同时个股排名/风控评分资格（is_research_universe）仍严格 fail-closed 排除 NULL。
+    """
+    ts_s = pl.col("ts_code").cast(pl.String).str.strip_chars()
+    expr = ts_s.str.contains(A_SHARE_CODE_REGEX) & ~ts_s.str.ends_with(".BJ")
+    if has_is_bj:
+        expr = expr & (pl.col("is_bj").fill_null(False) == False)  # noqa: E712
+    if has_bar_state:
+        expr = expr & ~pl.col("bar_state").cast(pl.String).is_in(
+            ["PRE_LISTING", "POST_DELISTING"]
+        )
+    if has_is_delisting_period:
+        expr = expr & (
+            pl.col("is_delisting_period").fill_null(False) == False  # noqa: E712
+        )
+    return expr
+
+
+def sector_member_universe_duckdb_sql(
+    *,
+    ts_code_col: str = "ts_code",
+    bar_state_col: str | None = "bar_state",
+    is_bj_col: str | None = "is_bj",
+    is_delisting_col: str | None = "is_delisting_period",
+) -> str:
+    """与 sector_member_universe_polars_expr 100% 同构的 DuckDB SQL 行业成员边界谓词（P0-03）。"""
+    parts: list[str] = [
+        f"regexp_matches(TRIM(CAST({ts_code_col} AS VARCHAR)), '{A_SHARE_CODE_REGEX}')",
+        f"TRIM(CAST({ts_code_col} AS VARCHAR)) NOT LIKE '%.BJ'",
+    ]
+    if is_bj_col is not None:
+        parts.append(f"COALESCE({is_bj_col}, FALSE) = FALSE")
+    if bar_state_col is not None:
+        parts.append(
+            f"CAST({bar_state_col} AS VARCHAR) NOT IN ('PRE_LISTING', 'POST_DELISTING')"
+        )
+    if is_delisting_col is not None:
+        parts.append(f"COALESCE({is_delisting_col}, FALSE) = FALSE")
+    return "(" + " AND ".join(parts) + ")"
 
 
 def safe_float(val: Any) -> float | None:
@@ -859,6 +920,7 @@ def reduce_market_environment_display_series(
 
 
 __all__ = [
+    "A_SHARE_CODE_REGEX",
     "PROFIT_TRANSITIONS",
     "ReportChange",
     "SW_FINANCIAL_L1_CODES",
@@ -872,5 +934,7 @@ __all__ = [
     "resolve_sw_pit_membership",
     "safe_float",
     "safe_int",
+    "sector_member_universe_duckdb_sql",
+    "sector_member_universe_polars_expr",
     "to_decimal",
 ]

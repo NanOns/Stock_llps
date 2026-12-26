@@ -435,7 +435,14 @@ class SnapshotManager:
                     / bucket_dir_name(int(b_id))
                     / "part.parquet"
                 )
-                merged = self._merge_with_existing(target, clean_part, dedup_keys)
+                merged = self._merge_with_existing(
+                    target,
+                    clean_part,
+                    dedup_keys,
+                    preserve_value_conflicts=(
+                        domain in {"income", "balancesheet", "cashflow"}
+                    ),
+                )
                 atomic_write_parquet(merged, target)
                 written.append(target)
             return written
@@ -533,6 +540,7 @@ class SnapshotManager:
         dedup_keys: list[str],
         *,
         extra_clear_days: Sequence[date] = (),
+        preserve_value_conflicts: bool = False,
     ) -> pl.DataFrame:
         if target.is_file():
             old_df = pl.read_parquet(target)
@@ -551,6 +559,8 @@ class SnapshotManager:
             )
         else:
             combined = incoming
+        if preserve_value_conflicts:
+            return combined.unique(maintain_order=True)
         keys = [k for k in dedup_keys if k in combined.columns]
         if keys:
             combined = combined.unique(subset=keys, keep="last", maintain_order=True)
@@ -1298,6 +1308,8 @@ class SnapshotManager:
         now: datetime | None = None,
         probe_dsn: str | None = None,
         schema_contract_version: str = CURRENT_SCHEMA_CONTRACT_VERSION,
+        before_commit_cb: Callable[[psycopg.Connection[Any], int, str], None]
+        | None = None,
     ) -> SnapshotPublishResult:
         """在 PG 发布锁内原子构建、硬链接复用、补 0 行占位并发布新不可变快照。
 
@@ -1329,6 +1341,7 @@ class SnapshotManager:
             staged,
             job_run_id=job_run_id,
             probe_dsn=probe_dsn,
+            before_commit_cb=before_commit_cb,
         )
 
     @staticmethod

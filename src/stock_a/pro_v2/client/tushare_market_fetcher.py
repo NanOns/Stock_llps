@@ -196,10 +196,17 @@ def _sanitize_raw_floats(df: pl.DataFrame) -> pl.DataFrame:
     return df.with_columns(exprs) if exprs else df
 
 
+_FIN_CONFLICT_PRESERVE_APIS: frozenset[str] = frozenset(
+    {"income", "balancesheet", "cashflow"}
+)
+
+
 def _dedup_by_spec(df: pl.DataFrame, api_name: str) -> pl.DataFrame:
-    """按 TUSHARE_31_UNIT_SPECS.dedup_keys 执行确定性去重（保留最后一条）。"""
+    """按 TUSHARE_31_UNIT_SPECS.dedup_keys 执行确定性去重（三张正式财报表保留同日数值冲突行防静默吞并）。"""
     if df.is_empty():
         return df
+    if api_name in _FIN_CONFLICT_PRESERVE_APIS:
+        return df.unique(maintain_order=True)
     spec = TUSHARE_31_UNIT_SPECS[api_name]
     keys = [k for k in spec.dedup_keys if k in df.columns]
     if not keys:
