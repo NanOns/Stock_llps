@@ -424,6 +424,178 @@ def expand_backfill_propagation_dates(
     )
 
 
+def build_w4_change_recovery_plan(
+    *,
+    parent_snap_dir: Path,
+    compute_end_date: date,
+    run_stock_inc: bool,
+    include_extended_waves: bool,
+    missing_by_date: dict[date, set[str]],
+    resolved_missing_by_date: dict[date, set[str]],
+    pending_publish_keys_pre: set[tuple[date, str, str]],
+    resolved_missing_keys: set[tuple[date, str, str]],
+    still_missing_keys: set[tuple[date, str, str]],
+    still_missing_no_wc_by_date: dict[date, set[str]],
+    w4_ann_changed_by_src: dict[str, set[str]],
+    w4_ann_nonempty_dates_by_src: dict[str, set[date]],
+    w4_ann_empty_windows_with_td: list[tuple[date, str, date, date]],
+    stock_inc_changed_by_dom: dict[str, set[str]],
+    stock_inc_changed_syms: set[str],
+    w4_source_to_detail_table: dict[str, str],
+    w4_detail_table_date_col: dict[str, str],
+    scan_parquet_fn: Any,
+) -> tuple[
+    dict[str, set[str] | None] | None,
+    dict[str, set[date]],
+    dict[str, set[date]],
+]:
+    """按 (交易日, 波段, 来源) 生成 W4 明细增量/全量重投影计划及实际覆盖日期集合（P0-01）。
+
+    严禁按源名跨日遮蔽：同一源在 E 日失败不得阻断 D 日跨重启待发布撤回的恢复重投影。
+    """
+
+    def _is_missing(td_k: date, wc_k: str, src_k: str) -> bool:
+        return (td_k, wc_k, src_k) in still_missing_keys or (
+            src_k in still_missing_no_wc_by_date.get(td_k, set())
+        )
+
+    pending_w4_pre_ready_keys: set[tuple[date, str, str]] = {
+        (td_k, wc_k, src_k)
+        for (td_k, wc_k, src_k) in pending_publish_keys_pre
+        if wc_k == "W4"
+        and src_k in _W4_PROPAGATE_SOURCES
+        and td_k <= compute_end_date
+        and not _is_missing(td_k, wc_k, src_k)
+    }
+    resolved_w4_ready_keys: set[tuple[date, str, str]] = {
+        (td_k, wc_k, src_k)
+        for (td_k, wc_k, src_k) in resolved_missing_keys
+        if wc_k == "W4"
+        and src_k in _W4_PROPAGATE_SOURCES
+        and td_k <= compute_end_date
+        and not _is_missing(td_k, wc_k, src_k)
+    }
+    has_w4_backfill_miss = bool(
+        pending_w4_pre_ready_keys or resolved_w4_ready_keys
+    ) or any(
+        bool(srcs & _W4_PROPAGATE_SOURCES)
+        for srcs in (
+            list(missing_by_date.values()) + list(resolved_missing_by_date.values())
+        )
+    )
+    w4_partial_covered_dates_by_src: dict[str, set[date]] = {}
+    w4_verified_empty_dates_by_src: dict[str, set[date]] = {}
+    if not (run_stock_inc or include_extended_waves or has_w4_backfill_miss):
+        return None, w4_partial_covered_dates_by_src, w4_verified_empty_dates_by_src
+
+    changed_w4_by_table: dict[str, set[str] | None] = {}
+
+    def _add_table_syms(tbl_name: str, syms: set[str]) -> None:
+        if not syms:
+            return
+        cur_v = changed_w4_by_table.get(tbl_name)
+        if cur_v is None and tbl_name in changed_w4_by_table:
+            return
+        if cur_v is None:
+            changed_w4_by_table[tbl_name] = set(syms)
+        else:
+            cur_v.update(syms)
+
+    for src_k, syms_v in w4_ann_changed_by_src.items():
+        tbl_k = w4_source_to_detail_table.get(src_k)
+        if tbl_k and syms_v:
+            _add_table_syms(tbl_k, syms_v)
+    for src_k, td_set in w4_ann_nonempty_dates_by_src.items():
+        for td_c in td_set:
+            if td_c <= compute_end_date and not _is_missing(td_c, "W4", src_k):
+                w4_partial_covered_dates_by_src.setdefault(src_k, set()).add(td_c)
+    for dom_k, syms_v in stock_inc_changed_by_dom.items():
+        tbl_k = w4_source_to_detail_table.get(dom_k)
+        if tbl_k and syms_v:
+            _add_table_syms(tbl_k, syms_v)
+
+    # 公告域合法空（含上游撤回）：回查父快照在该自然日窗口是否存在残留旧公告，精准纳入重算清除
+    for td_e, src_k, w_start, w_end in w4_ann_empty_windows_with_td:
+        if td_e > compute_end_date or _is_missing(td_e, "W4", src_k):
+            continue
+        tbl_k = w4_source_to_detail_table.get(src_k)
+        if not tbl_k:
+            continue
+        if not parent_snap_dir.is_dir():
+            w4_verified_empty_dates_by_src.setdefault(src_k, set()).add(td_e)
+            continue
+        dcol_k = w4_detail_table_date_col.get(tbl_k, "ann_date")
+        p_files: list[Path] = []
+        p_dir = parent_snap_dir / tbl_k
+        p_single = parent_snap_dir / f"{tbl_k}.parquet"
+        if p_dir.is_dir():
+            p_files = sorted(p_dir.glob("year=*/part.parquet"))
+            if not p_files and (p_dir / "part.parquet").is_file():
+                p_files = [p_dir / "part.parquet"]
+        elif p_single.is_file():
+            p_files = [p_single]
+        if not p_files:
+            w4_verified_empty_dates_by_src.setdefault(src_k, set()).add(td_e)
+            continue
+        try:
+            p_lf = scan_parquet_fn(p_files, columns=["ts_code", dcol_k])
+            if p_lf is not None:
+                d_expr = pl.col(dcol_k).cast(pl.Date, strict=False)
+                stale_syms = {
+                    str(c)
+                    for c in p_lf.filter(
+                        d_expr.is_not_null() & (d_expr >= w_start) & (d_expr <= w_end)
+                    )
+                    .select(pl.col("ts_code").cast(pl.String))
+                    .unique()
+                    .collect()["ts_code"]
+                    .drop_nulls()
+                    .to_list()
+                    if str(c).strip()
+                }
+                if stale_syms:
+                    _add_table_syms(tbl_k, stale_syms)
+                    w4_partial_covered_dates_by_src.setdefault(src_k, set()).add(td_e)
+                elif w4_ann_changed_by_src.get(src_k):
+                    w4_partial_covered_dates_by_src.setdefault(src_k, set()).add(td_e)
+                else:
+                    w4_verified_empty_dates_by_src.setdefault(src_k, set()).add(td_e)
+            else:
+                changed_w4_by_table[tbl_k] = None
+        except Exception:
+            changed_w4_by_table[tbl_k] = None
+
+    # 跨重启待发布 W4 键与已解决历史补缺键按 (td, W4, src) 独立恢复，绝不被同源他日失败遮蔽
+    for td_k, wc_k, src_k in sorted(pending_w4_pre_ready_keys | resolved_w4_ready_keys):
+        tbl_k = w4_source_to_detail_table.get(src_k)
+        if not tbl_k:
+            continue
+        is_cross_restart_pending = (td_k, wc_k, src_k) in pending_w4_pre_ready_keys
+        covered_this_run = td_k in w4_partial_covered_dates_by_src.get(
+            src_k, set()
+        ) or td_k in w4_verified_empty_dates_by_src.get(src_k, set())
+        if is_cross_restart_pending or not covered_this_run:
+            changed_w4_by_table[tbl_k] = None
+
+    if (
+        not stock_inc_changed_by_dom
+        and stock_inc_changed_syms
+        and not w4_ann_changed_by_src
+    ):
+        for tbl_k in (
+            "symbol_details/fundamentals_pit",
+            "symbol_details/pledge",
+            "symbol_details/top10",
+        ):
+            _add_table_syms(tbl_k, stock_inc_changed_syms)
+
+    return (
+        changed_w4_by_table,
+        w4_partial_covered_dates_by_src,
+        w4_verified_empty_dates_by_src,
+    )
+
+
 def filter_published_source_keys_by_coverage(
     candidate_keys: set[tuple[date, str, str]],
     *,
@@ -434,8 +606,12 @@ def filter_published_source_keys_by_coverage(
     published_m4_dates: set[date],
     still_missing_by_date: dict[date, set[str]],
     w4_source_to_detail_table: dict[str, str],
+    still_missing_keys: set[tuple[date, str, str]] | None = None,
+    w4_detail_modes: dict[str, str] | None = None,
+    w4_partial_covered_dates_by_source: dict[str, set[date]] | None = None,
+    w4_verified_empty_dates_by_source: dict[str, set[date]] | None = None,
 ) -> set[tuple[date, str, str]]:
-    """按本次实际随快照发布的表载荷与日期覆盖范围过滤可核销的逐源键（P0-01 杜绝未发先核销）。"""
+    """按本次实际随快照发布的表载荷、明细覆盖/撤回范围与 (交易日, 波段, 来源) 失败集过滤可核销键（P0-01 杜绝未发先核销）。"""
     allow_empty_set = set(full_replace_allow_empty_tables)
     sparse_sets = {k: set(v) for k, v in sparse_clear_ranges.items()}
     payload_keys = set(catchup_payloads)
@@ -453,6 +629,8 @@ def filter_published_source_keys_by_coverage(
 
     verified: set[tuple[date, str, str]] = set()
     for td_k, wc_k, src_k in candidate_keys:
+        if still_missing_keys is not None and (td_k, wc_k, src_k) in still_missing_keys:
+            continue
         if src_k in still_missing_by_date.get(td_k, set()):
             continue
         if wc_k == "W0_PREOPEN":
@@ -523,12 +701,40 @@ def filter_published_source_keys_by_coverage(
         if wc_k == "W4":
             tbl_k = w4_source_to_detail_table.get(src_k)
             if tbl_k is not None:
-                if tbl_k not in payload_keys:
+                if not (has_cs and td_k in published_m4_dates):
                     continue
-                tbl_df = catchup_payloads[tbl_k]
-                if tbl_df.is_empty() and tbl_k not in allow_empty_set:
-                    continue
-                if has_cs and td_k in published_m4_dates:
+                in_payload = tbl_k in payload_keys and (
+                    not catchup_payloads[tbl_k].is_empty() or tbl_k in allow_empty_set
+                )
+                if w4_detail_modes is not None:
+                    mode = w4_detail_modes.get(tbl_k, "skip")
+                    if mode == "full":
+                        if in_payload:
+                            verified.add((td_k, wc_k, src_k))
+                    elif mode == "partial":
+                        covered_dates = (
+                            w4_partial_covered_dates_by_source.get(src_k, set())
+                            if w4_partial_covered_dates_by_source is not None
+                            else set()
+                        )
+                        verified_empty = (
+                            w4_verified_empty_dates_by_source.get(src_k, set())
+                            if w4_verified_empty_dates_by_source is not None
+                            else set()
+                        )
+                        if (in_payload and td_k in covered_dates) or (
+                            td_k in verified_empty
+                        ):
+                            verified.add((td_k, wc_k, src_k))
+                    else:
+                        verified_empty = (
+                            w4_verified_empty_dates_by_source.get(src_k, set())
+                            if w4_verified_empty_dates_by_source is not None
+                            else set()
+                        )
+                        if td_k in verified_empty:
+                            verified.add((td_k, wc_k, src_k))
+                elif in_payload:
                     verified.add((td_k, wc_k, src_k))
             elif has_cs and td_k in published_m4_dates:
                 verified.add((td_k, wc_k, src_k))
@@ -542,6 +748,7 @@ __all__ = [
     "_W4_PROPAGATE_SOURCES",
     "build_daily_catchup_plan",
     "build_expected_wave_source_pairs",
+    "build_w4_change_recovery_plan",
     "expand_backfill_propagation_dates",
     "filter_published_source_keys_by_coverage",
     "load_sse_open_dates_cached",

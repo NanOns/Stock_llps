@@ -322,6 +322,7 @@ def run_v3_linear_dag_pipeline(
     parent_sector_metrics_df: pl.DataFrame | None = None,
     parent_thermometer_df: pl.DataFrame | None = None,
     thermometer_recompute_from_date: date | None = None,
+    w4_table_modes_out: dict[str, str] | None = None,
 ) -> V3PipelineOutputs:
     """执行 V3.2 线性 5 步纯向量化计算 DAG（Step 2 → Step 3 → Step 4 → Step 5，消费 Step 1 产物）。
 
@@ -716,6 +717,7 @@ def run_v3_linear_dag_pipeline(
         thermometer_full_history=thermometer_full_history,
         parent_thermometer_df=parent_thermometer_df,
         thermometer_recompute_from_date=thermometer_recompute_from_date,
+        w4_table_modes_out=w4_table_modes_out,
     )
 
     mf_failed_dates = (
@@ -779,6 +781,7 @@ def run_step4_and_step5_from_parent(
     changed_w4_symbols: set[str] | None = None,
     changed_w4_symbols_by_table: dict[str, set[str] | None] | None = None,
     rebuild_thermometer_full: bool = False,
+    w4_table_modes_out: dict[str, str] | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict[str, pl.DataFrame]]:
     """W2/W4/W3 局部重算入口（TDD §5.1 契约）：直接从父快照直读 Step 1–3 表并执行 Step 4–5。
 
@@ -911,6 +914,7 @@ def run_step4_and_step5_from_parent(
         ),
         precomputed_daily_aggregates=precomputed_thermo_agg,
         thermometer_open_dates_override=thermo_open_override,
+        w4_table_modes_out=w4_table_modes_out,
     )
 
     mf_failed_dates = (
@@ -992,6 +996,60 @@ def _load_raw_sb_bounds(raw_root: Path) -> pl.DataFrame | None:
         return None
 
 
+def _load_open_trade_dates_df(
+    *,
+    trade_cal_df: pl.DataFrame | None,
+    raw_root: Path,
+    prev_snap_dir: Path | None,
+) -> pl.DataFrame | None:
+    """加载完整历史官方开市会话集合（P0-06：原层估值补读严禁纳入官方休市日）。"""
+    cal_src: pl.DataFrame | None = None
+    if (
+        trade_cal_df is not None
+        and not trade_cal_df.is_empty()
+        and {"trade_date", "is_open"}.issubset(set(trade_cal_df.columns))
+    ):
+        cal_src = trade_cal_df
+    else:
+        cand_paths: list[Path] = [raw_root / "trade_cal.parquet"]
+        if prev_snap_dir is not None:
+            cand_paths.append(prev_snap_dir / "dims" / "trade_cal.parquet")
+        for cal_p in cand_paths:
+            if not cal_p.is_file():
+                continue
+            try:
+                lf_cal = pl.scan_parquet(cal_p)
+                cal_cols = set(lf_cal.collect_schema().names())
+                if not {"trade_date", "is_open"}.issubset(cal_cols):
+                    continue
+                sel = ["trade_date", "is_open"] + (
+                    ["exchange"] if "exchange" in cal_cols else []
+                )
+                cal_loaded = lf_cal.select(sel).collect()
+                if not cal_loaded.is_empty():
+                    cal_src = cal_loaded
+                    break
+            except Exception:
+                continue
+    if cal_src is None:
+        return None
+    df_c = cal_src
+    if "exchange" in df_c.columns:
+        df_c = df_c.filter(
+            pl.col("exchange").is_null()
+            | (
+                pl.col("exchange").cast(pl.String, strict=False).str.to_uppercase()
+                == "SSE"
+            )
+        )
+    return (
+        df_c.filter(pl.col("is_open").cast(pl.Int64, strict=False) == 1)
+        .select(pl.col("trade_date").cast(pl.Date))
+        .drop_nulls()
+        .unique()
+    )
+
+
 def _load_raw_valid_actual_year_for_syms(
     *,
     daily_path: Path,
@@ -1001,14 +1059,17 @@ def _load_raw_valid_actual_year_for_syms(
     sym_list: list[str],
     upper_date_exclusive: date,
     lower_date_inclusive: date | None = None,
+    open_dates_df: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """从原层 raw/daily（及可选 raw/adj_factor、raw/stock_basic）按证券日去重读取合法 ACTUAL 行。"""
+    """从原层 raw/daily（及可选 raw/adj_factor、raw/stock_basic、官方开市日历）按证券日去重读取合法 ACTUAL 行。"""
     empty_st = pl.DataFrame(
         schema={"ts_code": pl.String, "trade_date": pl.Date, "bar_state": pl.String}
     )
     if not sym_list:
         return empty_st
     if has_any_raw_adj and adj_path is None:
+        return empty_st
+    if open_dates_df is not None and open_dates_df.is_empty():
         return empty_st
 
     d_names = set(
@@ -1035,6 +1096,10 @@ def _load_raw_valid_actual_year_for_syms(
             pl.col("trade_date").cast(pl.Date),
         ]
     ).unique(subset=["ts_code", "trade_date"], keep="last")
+    if open_dates_df is not None:
+        d_df = d_df.join(open_dates_df, on="trade_date", how="semi")
+        if d_df.is_empty():
+            return empty_st
 
     if has_ohlcv:
         d_df = d_df.with_columns(
@@ -1188,6 +1253,7 @@ def patch_incremental_val5y_columns(
     price_warmup_start: date,
     compute_end_date: date,
     read_raw_yearly_fn: Any,
+    trade_cal_df: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """常规日更 5 年估值分位增量回填（R2-P1-2 / P0-06 消除固定自然日硬截断 + 原层补齐）。
 
@@ -1225,6 +1291,9 @@ def patch_incremental_val5y_columns(
     has_any_raw_adj = bool(raw_adj_by_year)
     raw_basic_by_year = _collect_yearly_parquet_map(
         raw_root / "daily_basic", compute_end_date.year
+    )
+    open_dates_df = _load_open_trade_dates_df(
+        trade_cal_df=trade_cal_df, raw_root=raw_root, prev_snap_dir=prev_snap_dir
     )
     sb_bounds_df: pl.DataFrame | None = None
 
@@ -1328,6 +1397,7 @@ def patch_incremental_val5y_columns(
                             sb_bounds_df=sb_bounds_df,
                             sym_list=s_batch,
                             upper_date_exclusive=t_single,
+                            open_dates_df=open_dates_df,
                         )
                         if st_raw.is_empty():
                             continue
@@ -1499,6 +1569,7 @@ def patch_incremental_val5y_columns(
                 sym_list=target_syms,
                 upper_date_exclusive=earliest_dirty,
                 lower_date_inclusive=val5y_warmup_start,
+                open_dates_df=open_dates_df,
             )
             if not part_d.is_empty():
                 prev_states_parts.append(part_d)
@@ -1587,6 +1658,7 @@ def patch_incremental_val5y_columns(
                     sb_bounds_df=sb_bounds_df,
                     sym_list=sym_list,
                     upper_date_exclusive=earliest_dirty,
+                    open_dates_df=open_dates_df,
                 )
                 if not raw_chunk.is_empty():
                     raw_new = raw_chunk.join(

@@ -85,10 +85,11 @@ def build_pit_name_cte(
 
     返回 `(cte_sql_fragment, bind_params, is_latest_date)`：
     - `eff_name`：在 `eff_date` 严格满足 `start_date <= eff_date <= end_date` 且
-      `(ann_date IS NULL OR ann_date <= eff_date)` 的最新有效简称；
-    - `has_future_change`：该股在 `dims/namechange` 中是否存在晚于 `eff_date` 生效或公告的未来改名；
-    - 配合 `pit_display_name_sql(...)`：历史日（`eff_date < latest_trade_date`）缺证时严禁使用
-      `stock_basic.name`（最新名录），统一以 `ts_code` 回退，杜绝未来新名污染历史展示与搜索。
+      明确具公告证据 `ann_date IS NOT NULL AND ann_date <= eff_date` 的最新有效简称；
+    - `has_future_change`：该股是否存在缺公告证据（`ann_date IS NULL`）或晚于 `eff_date`
+      生效/公告的更名记录；
+    - 当 `dims/namechange` 缺失但存在 `dims/security_alias_map` 时，按同一公告可见条件从
+      `HISTORICAL_NAME` 推导；历史日缺证时严禁回退 `stock_basic.name`，统一以 `ts_code` 回退。
     """
     is_latest = is_pit_latest_date(eff_date, getattr(leased, "latest_trade_date", None))
     if eff_date is not None and leased.has_table("dims/namechange"):
@@ -101,7 +102,8 @@ def build_pit_name_cte(
                 FROM {nc_src}
                 WHERE start_date <= ?
                   AND (end_date IS NULL OR end_date >= ?)
-                  AND (ann_date IS NULL OR ann_date <= ?)
+                  AND ann_date IS NOT NULL
+                  AND ann_date <= ?
                 QUALIFY ROW_NUMBER() OVER (
                     PARTITION BY CAST(ts_code AS VARCHAR)
                     ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST
@@ -110,7 +112,8 @@ def build_pit_name_cte(
             _nc_fut AS (
                 SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
                 FROM {nc_src}
-                WHERE (ann_date IS NOT NULL AND ann_date > ?)
+                WHERE ann_date IS NULL
+                   OR ann_date > ?
                    OR (start_date IS NOT NULL AND start_date > ?)
             )
             SELECT
@@ -121,6 +124,59 @@ def build_pit_name_cte(
             FULL OUTER JOIN _nc_fut f ON e.ts_code = f.ts_code
         )"""
         return sql, [eff_date, eff_date, eff_date, eff_date, eff_date], is_latest
+    if eff_date is not None and leased.has_table("dims/security_alias_map"):
+        al_src = leased.read_parquet_sql("dims/security_alias_map")
+        al_cols = {
+            str(c[0])
+            for c in leased.cursor.execute(
+                f"DESCRIBE SELECT * FROM {al_src}"
+            ).fetchall()
+        }
+        if "ann_date" in al_cols:
+            sql = f"""{cte_alias} AS (
+                WITH _nc_eff AS (
+                    SELECT
+                        CAST(ts_code AS VARCHAR) AS ts_code,
+                        NULLIF(TRIM(CAST(alias_name AS VARCHAR)), '') AS eff_name
+                    FROM {al_src}
+                    WHERE CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
+                      AND effective_start <= ?
+                      AND (effective_end IS NULL OR effective_end >= ?)
+                      AND ann_date IS NOT NULL
+                      AND ann_date <= ?
+                      AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY CAST(ts_code AS VARCHAR)
+                        ORDER BY effective_start DESC NULLS LAST, ann_date DESC NULLS LAST
+                    ) = 1
+                ),
+                _nc_fut AS (
+                    SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
+                    FROM {al_src}
+                    WHERE CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
+                      AND (
+                          ann_date IS NULL
+                          OR ann_date > ?
+                          OR (effective_start IS NOT NULL AND effective_start > ?)
+                      )
+                )
+                SELECT
+                    COALESCE(e.ts_code, f.ts_code) AS ts_code,
+                    e.eff_name AS eff_name,
+                    (f.ts_code IS NOT NULL) AS has_future_change
+                FROM _nc_eff e
+                FULL OUTER JOIN _nc_fut f ON e.ts_code = f.ts_code
+            )"""
+            return sql, [eff_date, eff_date, eff_date, eff_date, eff_date], is_latest
+        sql = f"""{cte_alias} AS (
+            SELECT DISTINCT
+                CAST(ts_code AS VARCHAR) AS ts_code,
+                NULL::VARCHAR AS eff_name,
+                TRUE AS has_future_change
+            FROM {al_src}
+            WHERE CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
+        )"""
+        return sql, [], is_latest
     return (
         f"{cte_alias} AS ("
         "SELECT NULL::VARCHAR AS ts_code, NULL::VARCHAR AS eff_name, FALSE AS has_future_change WHERE FALSE"

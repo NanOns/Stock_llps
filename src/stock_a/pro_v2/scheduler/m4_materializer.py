@@ -1005,6 +1005,7 @@ def materialize_m4_domain(
     thermometer_recompute_from_date: date | None = None,
     precomputed_daily_aggregates: dict[date, dict[str, Any]] | None = None,
     thermometer_open_dates_override: list[date] | None = None,
+    w4_table_modes_out: dict[str, str] | None = None,
 ) -> tuple[pl.DataFrame, dict[str, pl.DataFrame]]:
     """统一物化工作项 20–24 全域表，并逐日严格 PIT 回填 target_cross_section_df。
 
@@ -1463,6 +1464,10 @@ def materialize_m4_domain(
             return df_in
         return df_in.filter(pl.col("ts_code").cast(pl.String).is_in(sorted(scope_syms)))
 
+    def _record_w4_mode(tbl_name: str, mode_val: str) -> None:
+        if w4_table_modes_out is not None:
+            w4_table_modes_out[tbl_name] = mode_val
+
     # 6.1 symbol_details/fundamentals_pit（联动 dividend 变更股 + 父快照 Schema 演进自动全表重建，闭合 8D 域1 P1-01/P1-02 与域2 P1-01）
     fin_mode, fin_syms = _resolve_w4_table_plan(
         "symbol_details/fundamentals_pit",
@@ -1544,10 +1549,21 @@ def materialize_m4_domain(
                 payloads["symbol_details/fundamentals_pit"] = sanitize_df(
                     fund_pit_df, "symbol_details/fundamentals_pit"
                 )
+                _record_w4_mode(
+                    "symbol_details/fundamentals_pit",
+                    "partial" if emit_partial_fin else "full",
+                )
+            else:
+                _record_w4_mode("symbol_details/fundamentals_pit", "skip")
         elif emit_empty_hist:
             payloads["symbol_details/fundamentals_pit"] = create_empty_polars_df(
                 "symbol_details/fundamentals_pit"
             )
+            _record_w4_mode("symbol_details/fundamentals_pit", "full")
+        else:
+            _record_w4_mode("symbol_details/fundamentals_pit", "skip")
+    else:
+        _record_w4_mode("symbol_details/fundamentals_pit", "skip")
 
     # 6.2 symbol_details/dividend
     div_mode, div_syms = _resolve_w4_table_plan(
@@ -1573,6 +1589,13 @@ def materialize_m4_domain(
             or "symbol_details/dividend" in evolved_m4_tables
         ):
             payloads["symbol_details/dividend"] = div_proj
+            _record_w4_mode(
+                "symbol_details/dividend", "partial" if emit_partial_div else "full"
+            )
+        else:
+            _record_w4_mode("symbol_details/dividend", "skip")
+    else:
+        _record_w4_mode("symbol_details/dividend", "skip")
 
     # 6.3 symbol_details/forecast_express
     fe_mode, fe_syms = _resolve_w4_table_plan(
@@ -1608,6 +1631,14 @@ def materialize_m4_domain(
             or "symbol_details/forecast_express" in evolved_m4_tables
         ):
             payloads["symbol_details/forecast_express"] = fe_proj
+            _record_w4_mode(
+                "symbol_details/forecast_express",
+                "partial" if emit_partial_fe else "full",
+            )
+        else:
+            _record_w4_mode("symbol_details/forecast_express", "skip")
+    else:
+        _record_w4_mode("symbol_details/forecast_express", "skip")
 
     # 6.4–6.8 holdernumber / holdertrade / pledge / repurchase / top10
     for tbl, raw_df_i, dcol in (
@@ -1621,6 +1652,7 @@ def materialize_m4_domain(
         if tbl in evolved_m4_tables:
             tbl_mode, tbl_syms = "full", None
         if tbl_mode == "skip":
+            _record_w4_mode(tbl, "skip")
             continue
         emit_partial_tbl = tbl_mode == "partial" and bool(tbl_syms)
         emit_explicit_full_tbl = is_incremental_snap and tbl_mode == "full"
@@ -1640,6 +1672,9 @@ def materialize_m4_domain(
             or tbl in evolved_m4_tables
         ):
             payloads[tbl] = proj
+            _record_w4_mode(tbl, "partial" if emit_partial_tbl else "full")
+        else:
+            _record_w4_mode(tbl, "skip")
 
     # 7. 回填 target_cross_section_df（严格按每个 trade_date 当日 PIT 评估 + 废 coalesce）
     cs_out = _backfill_cross_section_m4_columns(

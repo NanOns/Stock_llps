@@ -623,6 +623,452 @@ def _raw_domain_has_rows_in_window(
     return False
 
 
+def _build_g3_raw_evidence_df(
+    raw_root: Path,
+    *,
+    exp_sec_day_df: pl.DataFrame,
+    exp_open_dates: list[date],
+) -> tuple[pl.DataFrame, bool]:
+    """独立从 raw/daily、raw/adj_factor、raw/suspend_d 推导每个在市证券日键的原层成交与全日停牌证据（P0-02）。
+
+    复用现有停牌与有效成交口径（对齐 price_features.build_price_panel）：
+    - 当日 raw/daily 存在合法 OHLCV 且（若存在 raw/adj_factor）具合法有限复权因子 -> exp_raw_valid_actual=TRUE；
+    - 当日 raw/daily 存在成交（含盘中停复牌 vol>0）或脏成交 -> 绝不判停牌；
+    - 否则依据 raw/suspend_d（S/R 区分 + 窗口内 forward_fill + 窗口前续停态继承）判定 exp_raw_suspended；
+    - 无停牌证据的缺数恒定 exp_raw_suspended=FALSE（归缺数，绝不误归停牌）。
+    """
+    if exp_sec_day_df.is_empty() or not exp_open_dates:
+        return (
+            exp_sec_day_df.with_columns(
+                [
+                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_valid_actual"),
+                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_suspended"),
+                ]
+            ),
+            False,
+        )
+
+    daily_dir = raw_root / "daily"
+    adj_dir = raw_root / "adj_factor"
+    susp_dir = raw_root / "suspend_d"
+    daily_parts = (
+        sorted(daily_dir.glob("year=*/part.parquet")) if daily_dir.is_dir() else []
+    )
+    adj_parts = sorted(adj_dir.glob("year=*/part.parquet")) if adj_dir.is_dir() else []
+    susp_parts = (
+        sorted(susp_dir.glob("year=*/part.parquet")) if susp_dir.is_dir() else []
+    )
+    if not daily_parts and not susp_parts:
+        return (
+            exp_sec_day_df.with_columns(
+                [
+                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_valid_actual"),
+                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_suspended"),
+                ]
+            ),
+            False,
+        )
+
+    def _part_year(p: Path) -> int | None:
+        tag = p.parent.name
+        return int(tag[5:]) if tag.startswith("year=") and tag[5:].isdigit() else None
+
+    first_open = exp_open_dates[0]
+    last_open = exp_open_dates[-1]
+    scope_codes = sorted(
+        {
+            str(c)
+            for c in exp_sec_day_df["ts_code"]
+            .cast(pl.String)
+            .drop_nulls()
+            .unique()
+            .to_list()
+            if str(c).strip()
+        }
+    )
+    if not scope_codes:
+        return (
+            exp_sec_day_df.with_columns(
+                [
+                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_valid_actual"),
+                    pl.lit(False, dtype=pl.Boolean).alias("exp_raw_suspended"),
+                ]
+            ),
+            False,
+        )
+
+    # 1) 读取窗口内 raw/daily 判定合法 OHLCV 与脏成交
+    d_win_frames: list[pl.DataFrame] = []
+    for p in daily_parts:
+        yv = _part_year(p)
+        if yv is not None and (yv < first_open.year or yv > last_open.year):
+            continue
+        lf = pl.scan_parquet(p, hive_partitioning=False)
+        cols = set(lf.collect_schema().names())
+        if not {"ts_code", "trade_date"}.issubset(cols):
+            continue
+        want = [
+            c
+            for c in ("ts_code", "trade_date", "open", "high", "low", "close", "vol")
+            if c in cols
+        ]
+        chunk = (
+            lf.select(want)
+            .filter(
+                (pl.col("trade_date") >= first_open)
+                & (pl.col("trade_date") <= last_open)
+                & pl.col("ts_code").cast(pl.String).is_in(scope_codes)
+            )
+            .collect()
+        )
+        if not chunk.is_empty():
+            d_win_frames.append(chunk)
+
+    if d_win_frames:
+        d_win = (
+            pl.concat(d_win_frames, how="diagonal_relaxed")
+            .with_columns(
+                [
+                    pl.col("ts_code").cast(pl.String).str.strip_chars(),
+                    pl.col("trade_date").cast(pl.Date),
+                ]
+            )
+            .unique(subset=["ts_code", "trade_date"], keep="last")
+        )
+        has_ohlcv = {"open", "high", "low", "close", "vol"}.issubset(set(d_win.columns))
+        if has_ohlcv:
+            d_win = d_win.with_columns(
+                [
+                    pl.col(c).cast(pl.Float64)
+                    for c in ("open", "high", "low", "close", "vol")
+                ]
+            )
+            valid_ohlc_e = (
+                pl.col("open").is_finite()
+                & pl.col("high").is_finite()
+                & pl.col("low").is_finite()
+                & pl.col("close").is_finite()
+                & (pl.col("open") > 0.0)
+                & (pl.col("high") > 0.0)
+                & (pl.col("low") > 0.0)
+                & (pl.col("close") > 0.0)
+                & (pl.col("low") <= pl.col("high"))
+                & (pl.col("low") <= pl.col("open"))
+                & (pl.col("low") <= pl.col("close"))
+                & (pl.col("open") <= pl.col("high"))
+                & (pl.col("close") <= pl.col("high"))
+                & pl.col("vol").is_finite()
+                & (pl.col("vol") > 0.0)
+            )
+            invalid_vol_e = pl.col("vol").is_not_null() & (
+                ~pl.col("vol").is_finite() | (pl.col("vol") < 0.0)
+            )
+            dirty_daily_e = (
+                pl.col("vol").is_finite() & (pl.col("vol") > 0.0) & ~valid_ohlc_e
+            ) | invalid_vol_e
+            d_ev = d_win.select(
+                [
+                    "ts_code",
+                    "trade_date",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    valid_ohlc_e.alias("_valid_ohlc"),
+                    dirty_daily_e.alias("_dirty_daily"),
+                ]
+            )
+        elif "vol" in d_win.columns:
+            d_win = d_win.with_columns(pl.col("vol").cast(pl.Float64))
+            valid_ohlc_e = pl.col("vol").is_finite() & (pl.col("vol") > 0.0)
+            dirty_daily_e = pl.col("vol").is_not_null() & (
+                ~pl.col("vol").is_finite() | (pl.col("vol") < 0.0)
+            )
+            d_ev = d_win.select(
+                [
+                    "ts_code",
+                    "trade_date",
+                    valid_ohlc_e.alias("_valid_ohlc"),
+                    dirty_daily_e.alias("_dirty_daily"),
+                ]
+            )
+        else:
+            d_ev = d_win.select(
+                [
+                    "ts_code",
+                    "trade_date",
+                    pl.lit(True, dtype=pl.Boolean).alias("_valid_ohlc"),
+                    pl.lit(False, dtype=pl.Boolean).alias("_dirty_daily"),
+                ]
+            )
+    else:
+        d_ev = pl.DataFrame(
+            schema={
+                "ts_code": pl.String,
+                "trade_date": pl.Date,
+                "_valid_ohlc": pl.Boolean,
+                "_dirty_daily": pl.Boolean,
+            }
+        )
+
+    # 2) 读取窗口内 raw/adj_factor 校验合法有效复权因子
+    if adj_parts and not d_ev.is_empty():
+        a_win_frames: list[pl.DataFrame] = []
+        for p in adj_parts:
+            yv = _part_year(p)
+            if yv is not None and (yv < first_open.year or yv > last_open.year):
+                continue
+            lf = pl.scan_parquet(p, hive_partitioning=False)
+            cols = set(lf.collect_schema().names())
+            if not {"ts_code", "trade_date", "adj_factor"}.issubset(cols):
+                continue
+            chunk = (
+                lf.select(["ts_code", "trade_date", "adj_factor"])
+                .filter(
+                    (pl.col("trade_date") >= first_open)
+                    & (pl.col("trade_date") <= last_open)
+                    & pl.col("ts_code").cast(pl.String).is_in(scope_codes)
+                )
+                .collect()
+            )
+            if not chunk.is_empty():
+                a_win_frames.append(chunk)
+        if a_win_frames:
+            a_win = (
+                pl.concat(a_win_frames, how="vertical_relaxed")
+                .with_columns(
+                    [
+                        pl.col("ts_code").cast(pl.String).str.strip_chars(),
+                        pl.col("trade_date").cast(pl.Date),
+                        pl.col("adj_factor").cast(pl.Float64),
+                    ]
+                )
+                .unique(subset=["ts_code", "trade_date"], keep="last")
+            )
+            d_ev = d_ev.join(a_win, on=["ts_code", "trade_date"], how="left")
+        else:
+            d_ev = d_ev.with_columns(pl.lit(None, dtype=pl.Float64).alias("adj_factor"))
+        valid_adj_e = pl.col("adj_factor").is_finite() & (pl.col("adj_factor") > 0.0)
+        if {"open", "high", "low", "close"}.issubset(set(d_ev.columns)):
+            hfq_fin_e = (
+                (pl.col("open") * pl.col("adj_factor")).is_finite()
+                & (pl.col("high") * pl.col("adj_factor")).is_finite()
+                & (pl.col("low") * pl.col("adj_factor")).is_finite()
+                & (pl.col("close") * pl.col("adj_factor")).is_finite()
+            )
+        else:
+            hfq_fin_e = pl.lit(True, dtype=pl.Boolean)
+        d_ev = d_ev.select(
+            [
+                "ts_code",
+                "trade_date",
+                pl.col("_valid_ohlc"),
+                pl.col("_dirty_daily"),
+                (pl.col("_valid_ohlc") & valid_adj_e & hfq_fin_e).alias(
+                    "_valid_actual"
+                ),
+            ]
+        )
+    else:
+        d_ev = d_ev.select(
+            [
+                "ts_code",
+                "trade_date",
+                pl.col("_valid_ohlc"),
+                pl.col("_dirty_daily"),
+                pl.col("_valid_ohlc").alias("_valid_actual"),
+            ]
+        )
+
+    # 3) 读取 raw/suspend_d（含 <= last_open 全历史，支持 S/R、盘中复牌与窗口前续停态继承）
+    s_all_frames: list[pl.DataFrame] = []
+    for p in susp_parts:
+        yv = _part_year(p)
+        if yv is not None and yv > last_open.year:
+            continue
+        lf = pl.scan_parquet(p, hive_partitioning=False)
+        cols = set(lf.collect_schema().names())
+        if not {"ts_code", "trade_date"}.issubset(cols):
+            continue
+        want_s = ["ts_code", "trade_date"] + (
+            ["suspend_type"] if "suspend_type" in cols else []
+        )
+        chunk = (
+            lf.select(want_s)
+            .filter(
+                (pl.col("trade_date") <= last_open)
+                & pl.col("ts_code").cast(pl.String).is_in(scope_codes)
+            )
+            .collect()
+        )
+        if not chunk.is_empty():
+            s_all_frames.append(chunk)
+
+    s_agg = pl.DataFrame(
+        schema={
+            "ts_code": pl.String,
+            "trade_date": pl.Date,
+            "_has_s": pl.Boolean,
+            "_has_r": pl.Boolean,
+        }
+    )
+    prior_susp_df: pl.DataFrame | None = None
+    if s_all_frames:
+        s_raw = pl.concat(s_all_frames, how="diagonal_relaxed")
+        has_st_col = "suspend_type" in s_raw.columns
+        s_agg = (
+            s_raw.select(
+                [
+                    pl.col("ts_code").cast(pl.String).str.strip_chars(),
+                    pl.col("trade_date").cast(pl.Date),
+                    (
+                        pl.col("suspend_type").cast(pl.String).str.to_uppercase()
+                        if has_st_col
+                        else pl.lit("S")
+                    ).alias("_st"),
+                ]
+            )
+            .group_by(["ts_code", "trade_date"])
+            .agg(
+                [
+                    (pl.col("_st") == "S").any().alias("_has_s"),
+                    (pl.col("_st") == "R").any().alias("_has_r"),
+                ]
+            )
+        )
+        s_before = s_agg.filter(pl.col("trade_date") < first_open)
+        if not s_before.is_empty():
+            last_s = (
+                s_before.filter(pl.col("_has_s") & ~pl.col("_has_r"))
+                .group_by("ts_code")
+                .agg(pl.col("trade_date").max().alias("_last_s"))
+            )
+            last_r = (
+                s_before.filter(pl.col("_has_r"))
+                .group_by("ts_code")
+                .agg(pl.col("trade_date").max().alias("_last_r"))
+            )
+            cand_prior = last_s.join(last_r, on="ts_code", how="left").filter(
+                pl.col("_last_r").is_null() | (pl.col("_last_s") > pl.col("_last_r"))
+            )
+            if not cand_prior.is_empty():
+                prior_syms = cand_prior["ts_code"].to_list()
+                d_pre_frames: list[pl.DataFrame] = []
+                for p in daily_parts:
+                    yv = _part_year(p)
+                    if yv is not None and yv > first_open.year:
+                        continue
+                    lf = pl.scan_parquet(p, hive_partitioning=False)
+                    cols = set(lf.collect_schema().names())
+                    if not {"ts_code", "trade_date"}.issubset(cols):
+                        continue
+                    sel_p = ["ts_code", "trade_date"] + (
+                        ["vol"] if "vol" in cols else []
+                    )
+                    ch_p = (
+                        lf.select(sel_p)
+                        .filter(
+                            (pl.col("trade_date") < first_open)
+                            & pl.col("ts_code").cast(pl.String).is_in(prior_syms)
+                        )
+                        .collect()
+                    )
+                    if not ch_p.is_empty():
+                        if "vol" in ch_p.columns:
+                            ch_p = ch_p.filter(
+                                pl.col("vol").cast(pl.Float64).is_finite()
+                                & (pl.col("vol").cast(pl.Float64) > 0.0)
+                            )
+                        if not ch_p.is_empty():
+                            d_pre_frames.append(
+                                ch_p.select(
+                                    [
+                                        pl.col("ts_code")
+                                        .cast(pl.String)
+                                        .str.strip_chars(),
+                                        pl.col("trade_date").cast(pl.Date),
+                                    ]
+                                )
+                            )
+                if d_pre_frames:
+                    last_tr = (
+                        pl.concat(d_pre_frames, how="vertical_relaxed")
+                        .group_by("ts_code")
+                        .agg(pl.col("trade_date").max().alias("_last_tr"))
+                    )
+                    cand_prior = cand_prior.join(last_tr, on="ts_code", how="left")
+                else:
+                    cand_prior = cand_prior.with_columns(
+                        pl.lit(None, dtype=pl.Date).alias("_last_tr")
+                    )
+                prior_susp_df = cand_prior.select(
+                    [
+                        pl.col("ts_code"),
+                        (
+                            pl.col("_last_tr").is_null()
+                            | (pl.col("_last_s") > pl.col("_last_tr"))
+                        ).alias("_prior_susp"),
+                    ]
+                )
+
+    work = (
+        exp_sec_day_df.sort(["ts_code", "trade_date"])
+        .join(d_ev, on=["ts_code", "trade_date"], how="left")
+        .join(
+            s_agg.filter(pl.col("trade_date") >= first_open),
+            on=["ts_code", "trade_date"],
+            how="left",
+        )
+    )
+    if prior_susp_df is not None and not prior_susp_df.is_empty():
+        work = work.join(prior_susp_df, on="ts_code", how="left")
+    else:
+        work = work.with_columns(pl.lit(False, dtype=pl.Boolean).alias("_prior_susp"))
+
+    work = work.with_columns(
+        [
+            pl.col("_valid_ohlc").fill_null(False),
+            pl.col("_dirty_daily").fill_null(False),
+            pl.col("_valid_actual").fill_null(False),
+            pl.col("_has_s").fill_null(False),
+            pl.col("_has_r").fill_null(False),
+            pl.col("_prior_susp").fill_null(False),
+        ]
+    )
+    susp_evt = (
+        pl.when(pl.col("_valid_ohlc") | pl.col("_dirty_daily"))
+        .then(pl.lit(False))
+        .when(pl.col("_has_r"))
+        .then(pl.lit(False))
+        .when(pl.col("_has_s"))
+        .then(pl.lit(True))
+        .otherwise(pl.lit(None, dtype=pl.Boolean))
+        .alias("_susp_evt")
+    )
+    work = work.with_columns(susp_evt).with_columns(
+        pl.col("_susp_evt")
+        .forward_fill()
+        .over("ts_code")
+        .fill_null(pl.col("_prior_susp"))
+        .fill_null(False)
+        .alias("exp_raw_suspended")
+    )
+    out = work.select(
+        [
+            pl.col("trade_date"),
+            pl.col("ts_code"),
+            (
+                pl.col("exp_raw_traded")
+                | pl.col("_valid_ohlc")
+                | pl.col("_dirty_daily")
+            ).alias("exp_raw_traded"),
+            pl.col("_valid_actual").alias("exp_raw_valid_actual"),
+            pl.col("exp_raw_suspended"),
+        ]
+    )
+    return out, True
+
+
 def _run_post_init_quality_gate(
     *,
     config: ProV2Config,
@@ -1090,6 +1536,12 @@ def _run_post_init_quality_gate(
                             "exp_raw_traded": pl.Boolean,
                         },
                     )
+                    # P0-02：在现有独立证券日键上保留原层合法成交与已证全日停牌证据（复用现有停牌口径）
+                    exp_sec_day_df, g3_has_raw_evidence = _build_g3_raw_evidence_df(
+                        config.raw_root,
+                        exp_sec_day_df=exp_sec_day_df,
+                        exp_open_dates=exp_open_dates_g3,
+                    )
                     # 独立基于 raw/dims namechange 解析 PIT is_delisting_period（缺证据保持 NULL）
                     nc_g3_df = (
                         pl.read_parquet(nc_gate_path)
@@ -1424,6 +1876,57 @@ def _run_post_init_quality_gate(
                             ).fetchone()[0]
                             or 0
                         )
+                        # P0-02：先依据原层成交与已证全日停牌证据独立核对候选成员 bar_state（拦截停牌误归缺数及无证据伪造停牌）
+                        cs_member_state_bad = 0
+                        pf_member_state_bad = 0
+                        if g3_has_raw_evidence:
+                            exp_bar_state_case = (
+                                "CASE "
+                                "WHEN e.exp_raw_valid_actual = TRUE THEN 'ACTUAL' "
+                                "WHEN e.exp_raw_suspended = TRUE THEN 'SUSPENDED' "
+                                "ELSE 'DATA_MISSING' "
+                                "END"
+                            )
+                            cs_member_state_bad = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    SELECT COUNT(*)
+                                    FROM _g3_exp_sec_days e
+                                    LEFT JOIN (
+                                        SELECT CAST(trade_date AS DATE) AS trade_date,
+                                               TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                                               CAST(bar_state AS VARCHAR) AS bar_state
+                                        FROM {cs_src}
+                                        WHERE trade_date BETWEEN ? AND ?
+                                    ) cs
+                                      ON e.trade_date = cs.trade_date AND e.ts_code = cs.ts_code
+                                    WHERE cs.ts_code IS NULL
+                                       OR COALESCE(cs.bar_state, '') <> ({exp_bar_state_case})
+                                    """,
+                                    [start_date, end_date],
+                                ).fetchone()[0]
+                                or 0
+                            )
+                            pf_member_state_bad = int(
+                                leased.cursor.execute(
+                                    f"""
+                                    SELECT COUNT(*)
+                                    FROM _g3_exp_sec_days e
+                                    LEFT JOIN (
+                                        SELECT CAST(trade_date AS DATE) AS trade_date,
+                                               TRIM(CAST(ts_code AS VARCHAR)) AS ts_code,
+                                               CAST(bar_state AS VARCHAR) AS bar_state
+                                        FROM {pf_src}
+                                        WHERE trade_date BETWEEN ? AND ?
+                                    ) pf
+                                      ON e.trade_date = pf.trade_date AND e.ts_code = pf.ts_code
+                                    WHERE pf.ts_code IS NULL
+                                       OR COALESCE(pf.bar_state, '') <> ({exp_bar_state_case})
+                                    """,
+                                    [start_date, end_date],
+                                ).fetchone()[0]
+                                or 0
+                            )
 
                         # Step 3.3：从独立 _g3_exp_sec_days + 统一冻结行业研究边界生成行业期望键与完整五分母（P0-02 & P0-03）
                         sm_missing_keys = 0
@@ -1492,6 +1995,22 @@ def _run_post_init_quality_gate(
                                 else "CAST(NULL AS VARCHAR)"
                             )
                             sm_src_chk = leased.read_parquet_sql("sector_daily_metrics")
+                            if g3_has_raw_evidence:
+                                exp_active_pred = (
+                                    "el.exp_raw_valid_actual = TRUE "
+                                    "AND (NOT el.in_cs OR COALESCE(el.bar_state, '') <> 'ACTUAL' "
+                                    "     OR (el.pct_chg IS NOT NULL AND NOT isnan(el.pct_chg) AND NOT isinf(el.pct_chg)))"
+                                )
+                                exp_susp_pred = (
+                                    "el.exp_raw_valid_actual = FALSE "
+                                    "AND el.exp_raw_suspended = TRUE"
+                                )
+                            else:
+                                exp_active_pred = (
+                                    "el.in_cs AND el.bar_state = 'ACTUAL' "
+                                    "AND el.pct_chg IS NOT NULL AND NOT isnan(el.pct_chg) AND NOT isinf(el.pct_chg)"
+                                )
+                                exp_susp_pred = f"NOT ({exp_active_pred}) AND el.in_cs AND el.bar_state = 'SUSPENDED'"
                             sw_indep_cte = f"""
                                 WITH cs_day AS (
                                     SELECT
@@ -1511,6 +2030,8 @@ def _run_post_init_quality_gate(
                                         e.trade_date,
                                         e.ts_code,
                                         e.exp_raw_traded,
+                                        e.exp_raw_valid_actual,
+                                        e.exp_raw_suspended,
                                         cs.bar_state,
                                         cs.pct_chg,
                                         cs.sw_l1_code,
@@ -1540,6 +2061,8 @@ def _run_post_init_quality_gate(
                                     SELECT
                                         u.trade_date,
                                         u.ts_code,
+                                        u.exp_raw_valid_actual,
+                                        u.exp_raw_suspended,
                                         u.bar_state,
                                         u.pct_chg,
                                         u.in_cs,
@@ -1554,15 +2077,15 @@ def _run_post_init_quality_gate(
                                 ),
                                 exp_mem_long AS (
                                     SELECT DISTINCT trade_date, 'L1' AS sector_level, l1_code AS sector_code,
-                                           ts_code, bar_state, pct_chg, in_cs
+                                           ts_code, exp_raw_valid_actual, exp_raw_suspended, bar_state, pct_chg, in_cs
                                     FROM matched WHERE l1_code IS NOT NULL
                                     UNION ALL
                                     SELECT DISTINCT trade_date, 'L2' AS sector_level, l2_code AS sector_code,
-                                           ts_code, bar_state, pct_chg, in_cs
+                                           ts_code, exp_raw_valid_actual, exp_raw_suspended, bar_state, pct_chg, in_cs
                                     FROM matched WHERE l2_code IS NOT NULL
                                     UNION ALL
                                     SELECT DISTINCT trade_date, 'L3' AS sector_level, l3_code AS sector_code,
-                                           ts_code, bar_state, pct_chg, in_cs
+                                           ts_code, exp_raw_valid_actual, exp_raw_suspended, bar_state, pct_chg, in_cs
                                     FROM matched WHERE l3_code IS NOT NULL
                                 ),
                                 sym_lvl_cnt AS (
@@ -1579,32 +2102,14 @@ def _run_post_init_quality_gate(
                                         COUNT(DISTINCT el.ts_code) AS exp_member_count,
                                         SUM(CASE WHEN sc.n_sec_codes >= 2 THEN 1 ELSE 0 END) AS exp_conflict_count,
                                         SUM(CASE WHEN sc.n_sec_codes = 1
-                                                      AND el.in_cs
-                                                      AND el.bar_state = 'ACTUAL'
-                                                      AND el.pct_chg IS NOT NULL
-                                                      AND NOT isnan(el.pct_chg)
-                                                      AND NOT isinf(el.pct_chg)
+                                                      AND ({exp_active_pred})
                                                  THEN 1 ELSE 0 END) AS exp_active_count,
                                         SUM(CASE WHEN sc.n_sec_codes = 1
-                                                      AND NOT (
-                                                          el.in_cs
-                                                          AND el.bar_state = 'ACTUAL'
-                                                          AND el.pct_chg IS NOT NULL
-                                                          AND NOT isnan(el.pct_chg)
-                                                          AND NOT isinf(el.pct_chg)
-                                                      )
-                                                      AND el.in_cs
-                                                      AND el.bar_state = 'SUSPENDED'
+                                                      AND ({exp_susp_pred})
                                                  THEN 1 ELSE 0 END) AS exp_suspended_count,
                                         SUM(CASE WHEN sc.n_sec_codes = 1
-                                                      AND NOT (
-                                                          el.in_cs
-                                                          AND el.bar_state = 'ACTUAL'
-                                                          AND el.pct_chg IS NOT NULL
-                                                          AND NOT isnan(el.pct_chg)
-                                                          AND NOT isinf(el.pct_chg)
-                                                      )
-                                                      AND NOT (el.in_cs AND el.bar_state = 'SUSPENDED')
+                                                      AND NOT ({exp_active_pred})
+                                                      AND NOT ({exp_susp_pred})
                                                  THEN 1 ELSE 0 END) AS exp_missing_count
                                     FROM exp_mem_long el
                                     JOIN sym_lvl_cnt sc
@@ -1815,6 +2320,8 @@ def _run_post_init_quality_gate(
                             + lds_extra_exp
                             + lds_invalid_placeholder
                             + raw_traded_state_bad
+                            + cs_member_state_bad
+                            + pf_member_state_bad
                             + sm_missing_keys
                             + sm_extra_keys
                         )
@@ -1831,19 +2338,22 @@ def _run_post_init_quality_gate(
                             "lds_extra": lds_extra_exp,
                             "lds_invalid_placeholder": lds_invalid_placeholder,
                             "raw_traded_state_bad": raw_traded_state_bad,
+                            "cs_member_state_bad": cs_member_state_bad,
+                            "pf_member_state_bad": pf_member_state_bad,
                             "sm_missing_keys": sm_missing_keys,
                             "sm_extra_keys": sm_extra_keys,
                             "sm_five_denom_mismatch": v_sm_five_denom_mismatch,
                         }
                         if g3_diff_count > 0:
                             gate_failures.append(
-                                f"[G3] 独立应有键集双向差集或占位行核验非空（pf_miss={pf_missing_exp}, pf_extra={pf_extra_exp}, "
+                                f"[G3] 独立应有键集双向差集、占位行或原层成员状态核验非空（pf_miss={pf_missing_exp}, pf_extra={pf_extra_exp}, "
                                 f"pf_bad_placeholder={pf_invalid_placeholder}, "
                                 f"cs_miss={cs_missing_exp}, cs_extra={cs_extra_exp}, "
                                 f"cs_bad_placeholder={cs_invalid_placeholder}, "
                                 f"lds_miss={lds_missing_exp}, lds_extra={lds_extra_exp}, "
                                 f"lds_bad_placeholder={lds_invalid_placeholder}, "
                                 f"raw_traded_bad={raw_traded_state_bad}, "
+                                f"cs_state_bad={cs_member_state_bad}, pf_state_bad={pf_member_state_bad}, "
                                 f"sm_miss={sm_missing_keys}, sm_extra={sm_extra_keys}）"
                             )
 

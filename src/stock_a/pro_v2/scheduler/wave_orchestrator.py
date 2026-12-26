@@ -1274,6 +1274,7 @@ class WaveOrchestrator:
                         wave_codes=wave_scope,
                     )
                     pending_publish_by_date: dict[date, set[str]] = {}
+                    pending_publish_keys_pre: set[tuple[date, str, str]] = set()
                     pending_dim_keys_pre: set[tuple[date, str, str]] = set()
                     for pp_row in pending_pub_rows:
                         pp_wc = str(pp_row["wave_code"])
@@ -1285,6 +1286,7 @@ class WaveOrchestrator:
                                 sw_mem_changed = True
                             continue
                         pending_publish_by_date.setdefault(pp_td, set()).add(pp_src)
+                        pending_publish_keys_pre.add((pp_td, pp_wc, pp_src))
                     unreg_rows = self._find_unregistered_expected_sources(
                         conn,
                         cal_df=cal_df,
@@ -1418,7 +1420,11 @@ class WaveOrchestrator:
                         index_dates_to_fetch: list[date] = []
                         w4_ann_changed_syms: set[str] = set()
                         w4_ann_changed_by_src: dict[str, set[str]] = {}
+                        w4_ann_nonempty_dates_by_src: dict[str, set[date]] = {}
                         w4_ann_empty_windows: list[tuple[str, date, date]] = []
+                        w4_ann_empty_windows_with_td: list[
+                            tuple[date, str, date, date]
+                        ] = []
 
                         for td in all_target_dates:
                             if self._cancel_event.is_set():
@@ -1560,6 +1566,10 @@ class WaveOrchestrator:
                                             if prior_cal_days
                                             else td
                                         )
+                                    day_w4_changed_by_src: dict[str, set[str]] = {}
+                                    day_w4_empty_windows: list[
+                                        tuple[str, date, date]
+                                    ] = []
                                     still_missing.extend(
                                         fetch_w4_for_date_range(
                                             self,
@@ -1571,10 +1581,26 @@ class WaveOrchestrator:
                                             only_sources=only_w4,
                                             now_dt=now_dt,
                                             changed_symbols_out=w4_ann_changed_syms,
-                                            changed_symbols_by_source_out=w4_ann_changed_by_src,
-                                            empty_source_windows_out=w4_ann_empty_windows,
+                                            changed_symbols_by_source_out=day_w4_changed_by_src,
+                                            empty_source_windows_out=day_w4_empty_windows,
                                         )
                                     )
+                                    day_empty_srcs: set[str] = set()
+                                    for src_e, w_s, w_e in day_w4_empty_windows:
+                                        day_empty_srcs.add(src_e)
+                                        w4_ann_empty_windows.append((src_e, w_s, w_e))
+                                        w4_ann_empty_windows_with_td.append(
+                                            (td, src_e, w_s, w_e)
+                                        )
+                                    for src_c, syms_c in day_w4_changed_by_src.items():
+                                        if syms_c:
+                                            w4_ann_changed_by_src.setdefault(
+                                                src_c, set()
+                                            ).update(syms_c)
+                                            if src_c not in day_empty_srcs:
+                                                w4_ann_nonempty_dates_by_src.setdefault(
+                                                    src_c, set()
+                                                ).add(td)
                             if is_new_day:
                                 prev_cal_anchor = td
 
@@ -1729,10 +1755,13 @@ class WaveOrchestrator:
                             else valid_dirty_targets[-1]
                         )
 
-                        # R3-P2-08：精确识别本轮真正补齐成功的历史缺口，全失败且无新日/按股/申万变化时不发布空快照
+                        # R3-P2-08 & P0-01：按 (交易日, 波段, 来源) 精确识别失败与已就绪待发范围，严禁跨日按源名互相遮蔽
                         still_missing_by_date: dict[date, set[str]] = {}
+                        still_missing_keys: set[tuple[date, str, str]] = set()
+                        still_missing_no_wc_by_date: dict[date, set[str]] = {}
                         for sm_item in still_missing:
                             sm_dt_raw = sm_item.get("trade_date")
+                            sm_wc = str(sm_item.get("wave_code") or "")
                             sm_src = str(sm_item.get("source_name") or "")
                             sm_dt = (
                                 date.fromisoformat(sm_dt_raw)
@@ -1745,15 +1774,31 @@ class WaveOrchestrator:
                                 still_missing_by_date.setdefault(sm_dt, set()).add(
                                     sm_src
                                 )
+                                if sm_wc:
+                                    still_missing_keys.add((sm_dt, sm_wc, sm_src))
+                                else:
+                                    still_missing_no_wc_by_date.setdefault(
+                                        sm_dt, set()
+                                    ).add(sm_src)
+
+                        def _is_key_still_missing(
+                            td_k: date, wc_k: str, src_k: str
+                        ) -> bool:
+                            return (td_k, wc_k, src_k) in still_missing_keys or (
+                                src_k in still_missing_no_wc_by_date.get(td_k, set())
+                            )
+
                         resolved_missing_by_date: dict[date, set[str]] = {}
-                        for d_m, srcs_m in missing_by_date.items():
+                        resolved_missing_keys: set[tuple[date, str, str]] = set()
+                        for (d_m, wc_m), srcs_m in missing_by_date_wave.items():
                             if d_m > compute_end_date:
                                 continue
-                            done_srcs = srcs_m - still_missing_by_date.get(d_m, set())
-                            if done_srcs:
-                                resolved_missing_by_date.setdefault(d_m, set()).update(
-                                    done_srcs
-                                )
+                            for src_m in srcs_m:
+                                if not _is_key_still_missing(d_m, wc_m, src_m):
+                                    resolved_missing_by_date.setdefault(d_m, set()).add(
+                                        src_m
+                                    )
+                                    resolved_missing_keys.add((d_m, wc_m, src_m))
                         # P0-01：合并本次原层已落地（或上次中断遗留）待发布的受影响逐源范围（<= compute_end_date）
                         pending_pub_now_rows = list_pending_publish_wave_sources(
                             conn,
@@ -1777,26 +1822,25 @@ class WaveOrchestrator:
                                         (pp_td, pp_wc, pp_src)
                                     )
                                 continue
-                            if pp_td <= compute_end_date:
+                            if pp_td <= compute_end_date and not _is_key_still_missing(
+                                pp_td, pp_wc, pp_src
+                            ):
                                 published_source_keys_to_clear.add(
                                     (pp_td, pp_wc, pp_src)
                                 )
-                                if (
-                                    pp_td not in new_date_set
-                                    and pp_src
-                                    not in still_missing_by_date.get(pp_td, set())
-                                ):
+                                if pp_td not in new_date_set:
                                     resolved_missing_by_date.setdefault(
                                         pp_td, set()
                                     ).add(pp_src)
-                        for d_p, srcs_p in pending_publish_by_date.items():
+                                    resolved_missing_keys.add((pp_td, pp_wc, pp_src))
+                        for d_p, wc_p, src_p in pending_publish_keys_pre:
                             if d_p > compute_end_date or d_p in new_date_set:
                                 continue
-                            done_p = srcs_p - still_missing_by_date.get(d_p, set())
-                            if done_p:
-                                resolved_missing_by_date.setdefault(d_p, set()).update(
-                                    done_p
+                            if not _is_key_still_missing(d_p, wc_p, src_p):
+                                resolved_missing_by_date.setdefault(d_p, set()).add(
+                                    src_p
                                 )
+                                resolved_missing_keys.add((d_p, wc_p, src_p))
 
                         if (
                             not new_dates
@@ -1902,135 +1946,37 @@ class WaveOrchestrator:
                             W4_SOURCE_TO_DETAIL_TABLE,
                         )
 
-                        # R2-P0-06 + 域2 P1-02/P2-01 + P0-01：按 8 张详情表精准隔离变更股，单源更新绝不误清他表父快照，
-                        # 且撤回为空或跨重启待发布 W4 源必清旧公告
-                        has_w4_backfill_miss = any(
-                            bool(srcs & _W4_PROPAGATE_SOURCES)
-                            for srcs in (
-                                list(missing_by_date.values())
-                                + list(resolved_missing_by_date.values())
-                            )
+                        # R2-P0-06 + 域2 P1-02/P2-01 + P0-01：按 (交易日, 波段, 来源) 隔离失败与就绪，
+                        # 同源其他日期失败绝不遮蔽已就绪待发日期的撤回重投影，并精确追踪实际覆盖范围供核销使用
+                        from stock_a.pro_v2.scheduler.catchup_planner import (
+                            build_w4_change_recovery_plan,
                         )
-                        still_missing_w4_sources = {
-                            str(item.get("source_name"))
-                            for item in still_missing
-                            if str(item.get("wave_code")) == "W4"
-                            and item.get("source_name")
-                        }
-                        changed_w4_by_table: dict[str, set[str] | None] | None = None
-                        if (
-                            run_stock_inc
-                            or include_extended_waves
-                            or has_w4_backfill_miss
-                        ):
-                            changed_w4_by_table = {}
 
-                            def _add_table_syms(tbl_name: str, syms: set[str]) -> None:
-                                if not syms or changed_w4_by_table is None:
-                                    return
-                                cur_v = changed_w4_by_table.get(tbl_name)
-                                if cur_v is None and tbl_name in changed_w4_by_table:
-                                    return
-                                if cur_v is None:
-                                    changed_w4_by_table[tbl_name] = set(syms)
-                                else:
-                                    cur_v.update(syms)
-
-                            for src_k, syms_v in w4_ann_changed_by_src.items():
-                                tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(src_k)
-                                if tbl_k and syms_v:
-                                    _add_table_syms(tbl_k, syms_v)
-                            for dom_k, syms_v in stock_inc_changed_by_dom.items():
-                                tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(dom_k)
-                                if tbl_k and syms_v:
-                                    _add_table_syms(tbl_k, syms_v)
-
-                            # 公告域合法空（含上游撤回）：回查父快照在该自然日窗口是否存在残留旧公告，精准纳入重算清除
-                            if w4_ann_empty_windows and parent_snap_dir.is_dir():
-                                for src_k, w_start, w_end in w4_ann_empty_windows:
-                                    tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(src_k)
-                                    if not tbl_k:
-                                        continue
-                                    dcol_k = W4_DETAIL_TABLE_DATE_COL.get(
-                                        tbl_k, "ann_date"
-                                    )
-                                    p_files: list[Path] = []
-                                    p_dir = parent_snap_dir / tbl_k
-                                    p_single = parent_snap_dir / f"{tbl_k}.parquet"
-                                    if p_dir.is_dir():
-                                        p_files = sorted(
-                                            p_dir.glob("year=*/part.parquet")
-                                        )
-                                        if (
-                                            not p_files
-                                            and (p_dir / "part.parquet").is_file()
-                                        ):
-                                            p_files = [p_dir / "part.parquet"]
-                                    elif p_single.is_file():
-                                        p_files = [p_single]
-                                    if not p_files:
-                                        continue
-                                    try:
-                                        p_lf = _scan_parquet_relaxed(
-                                            p_files, columns=["ts_code", dcol_k]
-                                        )
-                                        if p_lf is not None:
-                                            d_expr = pl.col(dcol_k).cast(
-                                                pl.Date, strict=False
-                                            )
-                                            stale_syms = {
-                                                str(c)
-                                                for c in p_lf.filter(
-                                                    d_expr.is_not_null()
-                                                    & (d_expr >= w_start)
-                                                    & (d_expr <= w_end)
-                                                )
-                                                .select(
-                                                    pl.col("ts_code").cast(pl.String)
-                                                )
-                                                .unique()
-                                                .collect()["ts_code"]
-                                                .drop_nulls()
-                                                .to_list()
-                                                if str(c).strip()
-                                            }
-                                            if stale_syms:
-                                                _add_table_syms(tbl_k, stale_syms)
-                                    except Exception:
-                                        changed_w4_by_table[tbl_k] = None
-
-                            # 历史单源 W4 补缺与跨重启待发布 W4 源：已就绪（未在 still_missing 失败）的跨重启待发布源
-                            # 或尚未覆盖的目标表显式置为 None（单表全量重投影，含合法空集撤回清旧行）
-                            pending_w4_sources: set[str] = {
-                                src_k
-                                for srcs in pending_publish_by_date.values()
-                                for src_k in (srcs & _W4_PROPAGATE_SOURCES)
-                            }
-                            for srcs in list(missing_by_date.values()) + list(
-                                resolved_missing_by_date.values()
-                            ):
-                                for src_k in srcs & _W4_PROPAGATE_SOURCES:
-                                    if src_k in still_missing_w4_sources:
-                                        continue
-                                    tbl_k = W4_SOURCE_TO_DETAIL_TABLE.get(src_k)
-                                    if tbl_k and (
-                                        tbl_k not in changed_w4_by_table
-                                        or src_k in pending_w4_sources
-                                    ):
-                                        changed_w4_by_table[tbl_k] = None
-
-                            # 兼容外部自定义测试直接往 stock_inc_meta["updated_symbols"] 注入无分域信息的情况
-                            if (
-                                not stock_inc_changed_by_dom
-                                and stock_inc_changed_syms
-                                and not w4_ann_changed_by_src
-                            ):
-                                for tbl_k in (
-                                    "symbol_details/fundamentals_pit",
-                                    "symbol_details/pledge",
-                                    "symbol_details/top10",
-                                ):
-                                    _add_table_syms(tbl_k, stock_inc_changed_syms)
+                        w4_materialized_modes: dict[str, str] = {}
+                        (
+                            changed_w4_by_table,
+                            w4_partial_covered_dates_by_src,
+                            w4_verified_empty_dates_by_src,
+                        ) = build_w4_change_recovery_plan(
+                            parent_snap_dir=parent_snap_dir,
+                            compute_end_date=compute_end_date,
+                            run_stock_inc=run_stock_inc,
+                            include_extended_waves=include_extended_waves,
+                            missing_by_date=missing_by_date,
+                            resolved_missing_by_date=resolved_missing_by_date,
+                            pending_publish_keys_pre=pending_publish_keys_pre,
+                            resolved_missing_keys=resolved_missing_keys,
+                            still_missing_keys=still_missing_keys,
+                            still_missing_no_wc_by_date=still_missing_no_wc_by_date,
+                            w4_ann_changed_by_src=w4_ann_changed_by_src,
+                            w4_ann_nonempty_dates_by_src=w4_ann_nonempty_dates_by_src,
+                            w4_ann_empty_windows_with_td=w4_ann_empty_windows_with_td,
+                            stock_inc_changed_by_dom=stock_inc_changed_by_dom,
+                            stock_inc_changed_syms=stock_inc_changed_syms,
+                            w4_source_to_detail_table=W4_SOURCE_TO_DETAIL_TABLE,
+                            w4_detail_table_date_col=W4_DETAIL_TABLE_DATE_COL,
+                            scan_parquet_fn=_scan_parquet_relaxed,
+                        )
 
                         # 若仅触发 W2/W4/W3 单源补缺（无新日且未补 W1 核心源）：直读父快照 Step 1–3，仅跑 Step 4–5！
                         if not recompute_w1_dates and parent_snap_dir.is_dir():
@@ -2080,6 +2026,7 @@ class WaveOrchestrator:
                                     failed_dates_by_source=m4_failed_dates_by_src,
                                     changed_w4_symbols_by_table=changed_w4_by_table,
                                     rebuild_thermometer_full=prop_plan.rebuild_thermometer_full,
+                                    w4_table_modes_out=w4_materialized_modes,
                                 )
                             )
                             effective_m4_payloads = (
@@ -2336,6 +2283,7 @@ class WaveOrchestrator:
                                 price_warmup_start=price_warmup_start,
                                 compute_end_date=compute_end_date,
                                 read_raw_yearly_fn=_read_raw_yearly,
+                                trade_cal_df=cal_df,
                             )
                             full_ext_cs_win = full_cs_win
 
@@ -2599,6 +2547,7 @@ class WaveOrchestrator:
                                     )
                                     else None
                                 ),
+                                w4_table_modes_out=w4_materialized_modes,
                             )
 
                             effective_m4_payloads = (
@@ -2676,6 +2625,9 @@ class WaveOrchestrator:
                             catchup_payloads["tdx_gn_today_only"] = tdx_gn_df
                             full_replace_dims.append("tdx_gn_today_only")
 
+                        if is_partial_code_subset:
+                            for t_drop in M4_FULL_HISTORY_DETAIL_TABLES:
+                                w4_materialized_modes[t_drop] = "skip"
                         full_replace_m4_details: list[str] = (
                             [
                                 t
@@ -2689,19 +2641,21 @@ class WaveOrchestrator:
                             filter_published_source_keys_by_coverage,
                         )
 
-                        published_source_keys_to_clear = (
-                            filter_published_source_keys_by_coverage(
-                                published_source_keys_to_clear,
-                                catchup_payloads=catchup_payloads,
-                                sparse_clear_ranges=sparse_clear_ranges,
-                                full_replace_allow_empty_tables=full_replace_m4_details,
-                                published_w1_dates=set(recompute_w1_dates)
-                                if "price_features_by_sym" in catchup_payloads
-                                else set(),
-                                published_m4_dates=set(dirty_dates_list),
-                                still_missing_by_date=still_missing_by_date,
-                                w4_source_to_detail_table=W4_SOURCE_TO_DETAIL_TABLE,
-                            )
+                        published_source_keys_to_clear = filter_published_source_keys_by_coverage(
+                            published_source_keys_to_clear,
+                            catchup_payloads=catchup_payloads,
+                            sparse_clear_ranges=sparse_clear_ranges,
+                            full_replace_allow_empty_tables=full_replace_m4_details,
+                            published_w1_dates=set(recompute_w1_dates)
+                            if "price_features_by_sym" in catchup_payloads
+                            else set(),
+                            published_m4_dates=set(dirty_dates_list),
+                            still_missing_by_date=still_missing_by_date,
+                            w4_source_to_detail_table=W4_SOURCE_TO_DETAIL_TABLE,
+                            still_missing_keys=still_missing_keys,
+                            w4_detail_modes=w4_materialized_modes,
+                            w4_partial_covered_dates_by_source=w4_partial_covered_dates_by_src,
+                            w4_verified_empty_dates_by_source=w4_verified_empty_dates_by_src,
                         )
                         # R3-P1-11：纯计算完毕，重新获取短时排他发布锁并复核活跃快照序号未被并发改写
                         if not lock_held:

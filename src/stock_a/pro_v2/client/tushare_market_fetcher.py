@@ -721,12 +721,12 @@ class TushareMarketFetcher:
             )
             .sort(["ts_code", "start_date", "ann_date"], nulls_last=True)
         )
-        # 仅允许非晚公告（ann_date IS NULL 或 ann_date <= start_date）的后继记录参与闭区间裁剪，
-        # 避免晚公告记录提前截断旧记录 end_date，导致 T ∈ [next_start, next_ann_date) 产生 PIT 空洞并回退最新简称
+        # 仅允许明确非晚公告（ann_date IS NOT NULL 且 ann_date <= start_date）的后继记录参与闭区间裁剪，
+        # 避免晚公告或缺公告证据记录提前截断旧记录 end_date，导致历史日 PIT 空洞或错误展示未证新名
         non_late_starts = (
             df.filter(
-                pl.col("ann_date").is_null()
-                | (pl.col("ann_date") <= pl.col("start_date"))
+                pl.col("ann_date").is_not_null()
+                & (pl.col("ann_date") <= pl.col("start_date"))
             )
             .select(["ts_code", pl.col("start_date").alias("_next_start")])
             .unique()

@@ -12,7 +12,6 @@ from stock_a.pro_v2.api.common import (
     _parse_int_param,
     _pure_code,
     build_pit_name_cte,
-    is_pit_latest_date,
     pit_display_name_sql,
 )
 from stock_a.pro_v2.api.serializers import build_v2_envelope
@@ -92,8 +91,8 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         q_upper = q.upper()
         like_pat = f"%{q_upper}%"
 
-        # P1-03：历史曾用名命中须同时受有效起日（start_date <= eff_date）与公告可见日（ann_date <= eff_date）约束，
-        # 优先复用 dims/namechange 的 PIT 证据，杜绝未到公告日的新名经 security_alias_map 提前泄露。
+        # P1-03：历史曾用名命中须同时证明生效起日（start_date <= eff_date）与明确公告可见日
+        # （ann_date IS NOT NULL AND ann_date <= eff_date），缺公告证据严禁经任一路径命中。
         nc_hist_cte = ""
         nc_hist_join = ""
         nc_hist_cond = ""
@@ -105,7 +104,8 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 SELECT DISTINCT CAST(ts_code AS VARCHAR) AS ts_code
                 FROM {nc_src_hist}
                 WHERE (? IS NULL OR start_date IS NULL OR start_date <= ?)
-                  AND (? IS NULL OR ann_date IS NULL OR ann_date <= ?)
+                  AND ann_date IS NOT NULL
+                  AND (? IS NULL OR ann_date <= ?)
                   AND COALESCE(TRIM(CAST(name AS VARCHAR)), '') <> ''
                   AND UPPER(CAST(name AS VARCHAR)) LIKE ?
             )"""
@@ -129,15 +129,16 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             }
             has_alias_ann = "ann_date" in alias_cols
             # 始终保留已生效代码别名（如 BSE_920_CODE / DELISTED_LEGACY_CODE / PRIMARY_IDENTITY）；
-            # HISTORICAL_NAME 在存在 dims/namechange 时已由 nc_hist 权威覆盖，此处仅对不在 dims/namechange 中
-            # 且具备公告日证据（ann_date <= eff_date）的静态/独立曾用名兜底放行。
+            # HISTORICAL_NAME 两条路径统一要求明确公告可见证据（ann_date IS NOT NULL AND ann_date <= eff_date），
+            # 存在 dims/namechange 时由 nc_hist 覆盖该表内标的，此处仅对表外标的或仅有别名表分支兜底放行。
             if has_nc_table:
                 if has_alias_ann:
                     nc_src_excl = leased.read_parquet_sql("dims/namechange")
                     hist_name_branch = f"""
                       OR (
                           CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
-                          AND (? IS NULL OR ann_date IS NULL OR ann_date <= ?)
+                          AND ann_date IS NOT NULL
+                          AND (? IS NULL OR ann_date <= ?)
                           AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
                           AND UPPER(CAST(alias_name AS VARCHAR)) LIKE ?
                           AND CAST(ts_code AS VARCHAR) NOT IN (
@@ -152,19 +153,12 @@ def get_stocks_resolve(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
                 hist_name_branch = """
                       OR (
                           CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
-                          AND (? IS NULL OR ann_date IS NULL OR ann_date <= ?)
+                          AND ann_date IS NOT NULL
+                          AND (? IS NULL OR ann_date <= ?)
                           AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
                           AND UPPER(CAST(alias_name AS VARCHAR)) LIKE ?
                       )"""
                 hist_name_params = [eff_date, eff_date, like_pat]
-            elif is_latest_d:
-                hist_name_branch = """
-                      OR (
-                          CAST(relation_kind AS VARCHAR) = 'HISTORICAL_NAME'
-                          AND COALESCE(TRIM(CAST(alias_name AS VARCHAR)), '') <> ''
-                          AND UPPER(CAST(alias_name AS VARCHAR)) LIKE ?
-                      )"""
-                hist_name_params = [like_pat]
             else:
                 hist_name_branch = ""
                 hist_name_params = []
@@ -441,7 +435,8 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         sb_src = leased.read_parquet_sql("dims/stock_basic")
         cs_src = leased.read_parquet_sql("daily_cross_section")
         pf_src = leased.read_parquet_sql("price_features_by_sym")
-        nc_src = leased.read_parquet_sql("dims/namechange")
+        has_nc_prof = leased.has_table("dims/namechange")
+        nc_src = leased.read_parquet_sql("dims/namechange") if has_nc_prof else ""
 
         sb_row = leased.cursor.execute(
             f"SELECT ts_code, symbol, name, area, industry, market, exchange, list_status, list_date, delist_date, is_bj "
@@ -451,14 +446,18 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
         if sb_row is None:
             raise ValueError(f"未在证券基础名录中找到：{ts_code}")
 
-        nc_row = leased.cursor.execute(
-            f"SELECT name, is_st, is_delisting_period FROM {nc_src} "
-            f"WHERE ts_code = ? AND start_date <= ? "
-            f"AND (end_date IS NULL OR end_date >= ?) "
-            f"AND (ann_date IS NULL OR ann_date <= ?) "
-            f"ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST LIMIT 1",
-            [ts_code, eff_date, eff_date, eff_date],
-        ).fetchone()
+        nc_row = (
+            leased.cursor.execute(
+                f"SELECT name, is_st, is_delisting_period FROM {nc_src} "
+                f"WHERE ts_code = ? AND start_date <= ? "
+                f"AND (end_date IS NULL OR end_date >= ?) "
+                f"AND ann_date IS NOT NULL AND ann_date <= ? "
+                f"ORDER BY start_date DESC NULLS LAST, ann_date DESC NULLS LAST LIMIT 1",
+                [ts_code, eff_date, eff_date, eff_date],
+            ).fetchone()
+            if has_nc_prof
+            else None
+        )
 
         cs_actual_cols = {
             str(c[0])
@@ -666,26 +665,29 @@ def get_stock_profile(ctx: Any, query: dict[str, str]) -> dict[str, Any]:
             else:
                 tdx_gn_status = "NOT_AVAILABLE"
 
-        # P1-03：历史日缺证时严禁回退最新名录 sb.name，统一回退证券代码 ts_code
-        is_latest_prof = is_pit_latest_date(eff_date, leased.latest_trade_date)
-        has_future_nc = False
-        if is_latest_prof and leased.has_table("dims/namechange"):
-            fut_row = leased.cursor.execute(
-                f"SELECT 1 FROM {nc_src} WHERE ts_code = ? AND ((ann_date IS NOT NULL AND ann_date > ?) OR (start_date IS NOT NULL AND start_date > ?)) LIMIT 1",
-                [ts_code, eff_date, eff_date],
-            ).fetchone()
-            has_future_nc = fut_row is not None
-        if nc_row and nc_row[0] and str(nc_row[0]).strip():
-            display_name = str(nc_row[0]).strip()
-        elif (
-            is_latest_prof
-            and not has_future_nc
-            and sb_row[2]
-            and str(sb_row[2]).strip()
-        ):
-            display_name = str(sb_row[2]).strip()
-        else:
-            display_name = str(sb_row[0])
+        # P1-03：复用全站统一按日 PIT 简称逻辑（严格要求 ann_date IS NOT NULL AND ann_date <= eff_date）
+        nc_cte_prof, nc_params_prof, is_latest_prof = build_pit_name_cte(
+            leased, eff_date
+        )
+        prof_disp_sql = pit_display_name_sql(
+            "sb.ts_code", "sb.name", is_latest_date=is_latest_prof
+        )
+        disp_row = leased.cursor.execute(
+            f"""
+            WITH {nc_cte_prof}
+            SELECT {prof_disp_sql}
+            FROM {sb_src} sb
+            LEFT JOIN nc ON CAST(sb.ts_code AS VARCHAR) = CAST(nc.ts_code AS VARCHAR)
+            WHERE sb.ts_code = ?
+            LIMIT 1
+            """,
+            [*nc_params_prof, ts_code],
+        ).fetchone()
+        display_name = (
+            str(disp_row[0]).strip()
+            if (disp_row and disp_row[0] and str(disp_row[0]).strip())
+            else str(sb_row[0])
+        )
         basic_info = {
             "ts_code": str(sb_row[0]),
             "code": _pure_code(str(sb_row[0])),
