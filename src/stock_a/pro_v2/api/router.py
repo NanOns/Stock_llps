@@ -22,10 +22,12 @@ from stock_a.pro_v2.api.routes.factors_backtest import build_factors_backtest_ro
 from stock_a.pro_v2.api.routes.market import build_market_routes
 from stock_a.pro_v2.api.routes.research_jobs import build_research_jobs_routes
 from stock_a.pro_v2.api.routes.stocks import build_stocks_routes
+from stock_a.pro_v2.api.routes.strategies import build_strategies_routes
 from stock_a.pro_v2.api.routes.system import build_system_routes
 from stock_a.pro_v2.api.routes.watch_pool import build_watch_pool_routes
 from stock_a.pro_v2.backtest.async_runner import AsyncResearchRunner, ResearchJobStore
 from stock_a.pro_v2.backtest.experiment_store import ExperimentStore
+from stock_a.pro_v2.backtest.strategy_store import StrategyConfigStore
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
 from stock_a.pro_v2.factors.custom_store import (
     CustomFactorStore,
@@ -50,6 +52,7 @@ class ProV2ApiRouter:
         factor_engine: FactorEngine | None = None,
         experiment_store: ExperimentStore | None = None,
         custom_factor_store: CustomFactorStore | None = None,
+        strategy_store: StrategyConfigStore | None = None,
         research_job_store: ResearchJobStore | None = None,
         research_runner: AsyncResearchRunner | None = None,
         factor_sample_origin: str = SAMPLE_ORIGIN_REAL_LAKE,
@@ -67,6 +70,9 @@ class ProV2ApiRouter:
             config=self.config, dsn=self.dsn
         )
         self.custom_factor_store = custom_factor_store or CustomFactorStore(
+            config=self.config, dsn=self.dsn
+        )
+        self.strategy_store = strategy_store or StrategyConfigStore(
             config=self.config, dsn=self.dsn
         )
         if factor_engine is None:
@@ -206,6 +212,7 @@ def build_fastapi_router(
     api.include_router(build_assets_routes(get_router))
     api.include_router(build_factors_backtest_routes(get_router))
     api.include_router(build_research_jobs_routes(get_router))
+    api.include_router(build_strategies_routes(get_router))
     return api
 
 

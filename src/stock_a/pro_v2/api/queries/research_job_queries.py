@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import date
 from typing import Any
@@ -32,6 +33,10 @@ from stock_a.pro_v2.api.serializers import build_v2_envelope, sanitize_json_valu
 from stock_a.pro_v2.backtest.async_runner import ResearchJobContext
 from stock_a.pro_v2.backtest.performance import compare_equity_curves
 from stock_a.pro_v2.backtest.portfolio_sim import evaluate_portfolio_snapshot
+from stock_a.pro_v2.backtest.strategy_engine import (
+    evaluate_strategy_snapshot,
+    validate_strategy_config,
+)
 from stock_a.pro_v2.compute.backtest_engine import (
     _extract_sse_open_sessions,
     _read_leased_table,
@@ -58,6 +63,7 @@ from stock_a.pro_v2.lake.schemas import (
     RESEARCH_JOB_TYPE_FACTOR_CORRELATION,
     RESEARCH_JOB_TYPE_PORTFOLIO_SIM,
     RESEARCH_JOB_TYPE_SIGNAL_STATS,
+    RESEARCH_JOB_TYPE_STRATEGY_BACKTEST,
     SIGNAL_EVENT_TYPE_SECTOR_INDEX,
     SIGNAL_EVENT_TYPE_STOCK,
     create_empty_polars_df,
@@ -708,6 +714,108 @@ def make_factor_correlation_handler(ctx: Any):
     return _handler
 
 
+def _resolve_strategy_raw_config(ctx: Any, body: Mapping[str, Any]) -> dict[str, Any]:
+    if body.get("strategy_config") is not None:
+        return dict(_map(body.get("strategy_config"), "strategy_config"))
+    if body.get("strategy_id") is not None:
+        rec = ctx.strategy_store.get_strategy(int(body["strategy_id"]))
+        return dict(rec["config_json"])
+    raise ValueError("STRATEGY_BACKTEST 必须提供 strategy_config 或 strategy_id")
+
+
+def make_strategy_backtest_handler(ctx: Any):
+    """构造五段式实战策略长周期回测异步处理器（含完整机构级归因与可选 2x 摩擦压测）。"""
+
+    def _handler(job_ctx: ResearchJobContext) -> tuple[dict[str, Any], dict[str, Any]]:
+        body = dict(job_ctx.request)
+        snap = job_ctx.snapshot
+        engine = _engine(ctx)
+        raw_cfg = _resolve_strategy_raw_config(ctx, body)
+        cfg, cfg_meta = validate_strategy_config(raw_cfg, factor_engine=engine)
+
+        end = _resolve_snapshot_date(snap, body.get("end_date"), "end_date")
+        start = _parse_date_param(body.get("start_date"), "start_date", required=True)
+        assert start is not None
+        as_of = _resolve_snapshot_date(
+            snap, body.get("as_of_date") or end, "as_of_date"
+        )
+        if not start <= end <= as_of:
+            raise ValueError("回测日期须满足起始日 ≤ 信号截止日 ≤ 结算截止日")
+        job_ctx.bind_dates(start, end, as_of)
+
+        def _prog(pct: int, msg: str) -> None:
+            job_ctx.report_progress(pct, msg)
+
+        res = evaluate_strategy_snapshot(
+            snap,
+            config=cfg,
+            regime=ctx.config.regime_calendar,
+            factor_engine=engine,
+            start_date=start,
+            decision_end_date=end,
+            end_date=as_of,
+            sample_origin=_origin(ctx),
+            progress_cb=_prog,
+        )
+        job_ctx.check_alive()
+
+        double_cost_block: dict[str, Any] | None = None
+        if _parse_bool_param(body.get("run_double_cost"), False):
+            job_ctx.report_progress(86, "正在运行 2x 双倍摩擦成本压测对照")
+            d_raw = cfg.to_dict()
+            d_raw["sizing"] = {
+                **d_raw["sizing"],
+                "cost_multiplier": PORTFOLIO_DOUBLE_COST_MULTIPLIER,
+            }
+            d_cfg, _ = validate_strategy_config(d_raw, factor_engine=engine)
+            d_res = evaluate_strategy_snapshot(
+                snap,
+                config=d_cfg,
+                regime=ctx.config.regime_calendar,
+                factor_engine=engine,
+                start_date=start,
+                decision_end_date=end,
+                end_date=as_of,
+                sample_origin=_origin(ctx),
+            )
+            double_cost_block = sanitize_json_value(
+                {
+                    "cost_multiplier": PORTFOLIO_DOUBLE_COST_MULTIPLIER,
+                    "cost_summary": d_res.cost_summary,
+                    "performance_summary": d_res.performance["summary"],
+                }
+            )
+
+        payload = sanitize_json_value(
+            {
+                **asdict(res),
+                "strategy_config": cfg.to_dict(),
+                "strategy_meta": cfg_meta,
+                "double_cost_stress": double_cost_block,
+                "mode": "STRATEGY_BACKTEST",
+                **signal_fields(engine, res.signal_state, None),
+            }
+        )
+        summary = sanitize_json_value(
+            {
+                **res.performance["summary"],
+                "signal_state": payload["signal_state"],
+                "decision_at": res.decision_at,
+                "corporate_action_mode": res.corporate_action_mode,
+                "promotion_eligible": res.promotion_eligible,
+                "total_cost_yuan": float(res.cost_summary["total"]),
+                "double_cost_total_return": (
+                    double_cost_block["performance_summary"].get("total_return")
+                    if double_cost_block
+                    else None
+                ),
+            }
+        )
+        return summary, payload
+
+    return _handler
+
+
 def register_default_research_handlers(ctx: Any) -> None:
     """将当前阶段已就绪的异步任务处理器注册到上下文 runner。"""
     runner = ctx.research_runner
@@ -722,6 +830,9 @@ def register_default_research_handlers(ctx: Any) -> None:
     )
     runner.register_handler(
         RESEARCH_JOB_TYPE_FACTOR_CORRELATION, make_factor_correlation_handler(ctx)
+    )
+    runner.register_handler(
+        RESEARCH_JOB_TYPE_STRATEGY_BACKTEST, make_strategy_backtest_handler(ctx)
     )
 
 
@@ -759,6 +870,9 @@ def post_research_job(ctx: Any, body: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("factor_ids 须为包含 2 至 20 个因子 ID 的列表")
         for fid in raw_ids:
             _require_registered_factor(_engine(ctx), str(fid).strip())
+    elif job_type == RESEARCH_JOB_TYPE_STRATEGY_BACKTEST:
+        raw_cfg = _resolve_strategy_raw_config(ctx, req)
+        validate_strategy_config(raw_cfg, factor_engine=_engine(ctx))
     raw_title = body.get("title")
     title = (
         str(raw_title).strip()
