@@ -249,7 +249,7 @@ const missingColumns = [
   {
     title: "状态",
     key: "status",
-    width: 112,
+    width: 164,
     render: (row) => h(NTag, { size: "tiny", type: "warning", round: true }, () => row.status),
   },
   {
@@ -266,7 +266,7 @@ const runColumns = [
   {
     title: "状态",
     key: "status",
-    width: 124,
+    width: 164,
     render: (row) =>
       h(NTag, { size: "tiny", type: runStatusTagType(row.status), round: true }, () => row.status),
   },
@@ -813,7 +813,7 @@ onBeforeUnmount(() => {
           :columns="missingColumns"
           :data="missingSources"
           :row-key="(row) => `${row.trade_date}-${row.wave_code}-${row.source_name}`"
-          :scroll-x="560"
+          :scroll-x="620"
         />
       </NCard>
 
@@ -830,7 +830,7 @@ onBeforeUnmount(() => {
           :columns="runColumns"
           :data="runs"
           :row-key="(row) => row.job_run_id"
-          :scroll-x="760"
+          :scroll-x="820"
         />
       </NCard>
     </section>

@@ -111,7 +111,7 @@ onBeforeUnmount(() => {
 <template>
   <template v-if="profile?.present">
     <!-- 双层 10 灯（基本面五灯 + 量价五维风控灯）与三项正向催化 -->
-    <div class="bento f-card" style="margin-top: 10px">
+    <div class="bento f-card">
       <div class="f-head">
         <span>双层 10 维风控灯（基本面 5 灯 + 量价 5 灯）与正向三催化</span>
         <span class="c-muted mono" style="font-size: 11px">
@@ -163,7 +163,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 三个按需懒加载深度详情 Tab -->
-    <div class="bento f-card" style="margin-top: 10px">
+    <div class="bento f-card">
       <div class="f-head">
         <span>深度研究详情（按需懒加载 · 严格防未来穿越）</span>
         <span v-if="tabLoading" class="c-muted" style="font-size: 11px">加载中…</span>
@@ -406,3 +406,53 @@ onBeforeUnmount(() => {
     </div>
   </template>
 </template>
+
+<style scoped>
+.f-card {
+  padding: 12px 14px;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.f-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+:deep(.core-kv) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+:deep(.core-kv > div) {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+:deep(.core-kv span) {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+:deep(.core-kv b) {
+  font-size: 12.5px;
+}
+:deep(.mini-detail-tbl) {
+  border-collapse: collapse;
+}
+:deep(.mini-detail-tbl th),
+:deep(.mini-detail-tbl td) {
+  padding: 5px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-glass);
+}
+:deep(.mini-detail-tbl th) {
+  color: var(--text-muted);
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.02);
+}
+</style>

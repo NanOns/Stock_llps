@@ -1,4 +1,4 @@
-"""CORE_5_PRO_V2 五个原子因子与共同样本复合，向量化纯函数。"""
+"""核心五因子（CORE_5 五个原子因子与共同样本等权复合），向量化纯函数。"""
 
 from __future__ import annotations
 
@@ -293,7 +293,7 @@ def _plugin(
     )
 
 
-CORE_5_PRO_V2 = (
+CORE_5_FACTORS = (
     _plugin(
         AMIHUD,
         "20 日非流动性冲击",
@@ -336,7 +336,7 @@ CORE_5_PRO_V2 = (
     ),
     _plugin(
         COMPOSITE,
-        "CORE_5_PRO_V2 等权复合",
+        "核心五因子等权复合",
         "mean(signed_average_rank_0_100) on complete intersection",
         _composite,
         section=True,

@@ -16,8 +16,7 @@ def build_stocks_routes(get_router: Callable[[], Any]) -> APIRouter:
 
     @sub.get("/stocks/resolve", tags=["个股研究"], summary="证券代码/名称解析")
     def stocks_resolve(
-        query: str | None = Query(default=None, description="代码/简称"),
-        q: str | None = Query(default=None, description="query 兼容别名"),
+        query: str = Query(..., description="代码/简称"),
         limit: str | None = Query(default=None, description="返回条数上限（1..50）"),
         trade_date: str | None = Query(
             default=None, description="观察交易日 YYYY-MM-DD"
@@ -25,14 +24,13 @@ def build_stocks_routes(get_router: Callable[[], Any]) -> APIRouter:
     ) -> Response:
         return strict_json(
             get_router()._get_stocks_resolve(
-                q_dict(query=query, q=q, limit=limit, trade_date=trade_date)
+                q_dict(query=query, limit=limit, trade_date=trade_date)
             )
         )
 
     @sub.get("/stock/kline", tags=["个股研究"], summary="个股双坐标日/周/月 K 线")
     def stock_kline(
-        ts_code: str | None = Query(default=None, description="Tushare 规范代码"),
-        symbol: str | None = Query(default=None, description="ts_code 兼容别名"),
+        ts_code: str = Query(..., description="Tushare 规范代码"),
         coord: str | None = Query(default=None, description="价格坐标 QFQ/RAW/HFQ"),
         period: str | None = Query(
             default=None, description="周期 daily/weekly/monthly"
@@ -46,7 +44,6 @@ def build_stocks_routes(get_router: Callable[[], Any]) -> APIRouter:
             get_router()._get_stock_kline(
                 q_dict(
                     ts_code=ts_code,
-                    symbol=symbol,
                     coord=coord,
                     period=period,
                     limit=limit,
@@ -57,15 +54,14 @@ def build_stocks_routes(get_router: Callable[[], Any]) -> APIRouter:
 
     @sub.get("/stock/profile", tags=["个股研究"], summary="个股完整画像与落选原因")
     def stock_profile(
-        ts_code: str | None = Query(default=None, description="Tushare 规范代码"),
-        symbol: str | None = Query(default=None, description="ts_code 兼容别名"),
+        ts_code: str = Query(..., description="Tushare 规范代码"),
         trade_date: str | None = Query(
             default=None, description="研究交易日 YYYY-MM-DD"
         ),
     ) -> Response:
         return strict_json(
             get_router()._get_stock_profile(
-                q_dict(ts_code=ts_code, symbol=symbol, trade_date=trade_date)
+                q_dict(ts_code=ts_code, trade_date=trade_date)
             )
         )
 
@@ -75,8 +71,7 @@ def build_stocks_routes(get_router: Callable[[], Any]) -> APIRouter:
         summary="个股深度详情懒加载 Tab（fund / finance / chips）",
     )
     def stock_tab(
-        ts_code: str | None = Query(default=None, description="Tushare 规范代码"),
-        symbol: str | None = Query(default=None, description="ts_code 兼容别名"),
+        ts_code: str = Query(..., description="Tushare 规范代码"),
         name: str = Query(..., description="Tab 名称：fund | finance | chips"),
         trade_date: str | None = Query(
             default=None, description="研究交易日 YYYY-MM-DD"
@@ -87,7 +82,6 @@ def build_stocks_routes(get_router: Callable[[], Any]) -> APIRouter:
             get_router()._get_stock_tab(
                 q_dict(
                     ts_code=ts_code,
-                    symbol=symbol,
                     name=name,
                     trade_date=trade_date,
                     limit=limit,

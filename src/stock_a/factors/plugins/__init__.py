@@ -1,15 +1,15 @@
-"""Stock A 原生内置因子插件库总入口（30 个：CORE_5_PRO_V2 6 项 + 多维扩展 24 项）。"""
+"""Stock A 原生内置因子插件库总入口（30 个：核心五因子 6 项 + 多维扩展 24 项）。"""
 
 from __future__ import annotations
 
 from stock_a.factors.plugins.composite_presets import COMPOSITE_PRESET_FACTORS
-from stock_a.factors.plugins.core5 import CORE_5_PRO_V2
+from stock_a.factors.plugins.core5 import CORE_5_FACTORS
 from stock_a.factors.plugins.flow_sentiment import FLOW_SENTIMENT_FACTORS
 from stock_a.factors.plugins.momentum_price import MOMENTUM_PRICE_FACTORS
 from stock_a.factors.plugins.valuation_quality import VALUATION_QUALITY_FACTORS
 
 BUILTIN_FACTORS = (
-    *CORE_5_PRO_V2,
+    *CORE_5_FACTORS,
     *MOMENTUM_PRICE_FACTORS,
     *VALUATION_QUALITY_FACTORS,
     *FLOW_SENTIMENT_FACTORS,
@@ -19,7 +19,7 @@ BUILTIN_FACTORS = (
 __all__ = [
     "BUILTIN_FACTORS",
     "COMPOSITE_PRESET_FACTORS",
-    "CORE_5_PRO_V2",
+    "CORE_5_FACTORS",
     "FLOW_SENTIMENT_FACTORS",
     "MOMENTUM_PRICE_FACTORS",
     "VALUATION_QUALITY_FACTORS",
