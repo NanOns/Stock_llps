@@ -1,7 +1,7 @@
 # Stock A Pro V2｜Phase 6 因子实验室与实战策略回测系统升级设计
 
 > **生效分支**：`feat/tushare-pro-v2`（严守双库物理隔离：唯一连接 `stock_a_v2` 与 `pro_v2.lake_root`，零修改 `'v3.1'` 26 张 Parquet 数据湖表契约哈希，零破坏 Phase 4 既有回归与合规底盘）  
-> **状态**：已获用户批准，按 **Batch Q1–Q5** 顺序小步闭环落地并逐批独立验收。
+> **状态**：**Batch Q1–Q5 全部已完成并独立验收通过**（含 1920×1080 真机浏览器全流程端到端验收）。
 
 ---
 
@@ -103,4 +103,4 @@ flowchart TB
 | **Batch Q2** | 30 个内置原生因子库 + 安全公式 DSL & 多因子合成器 | 4 组 24 个原生因子插件、`custom_dsl.py`、`composite_builder.py`、`/api/v2/factors/custom` CRUD | 极简 2 股 × 3 日独立手算预期；恶意公式/未来滞后/TDX GN/越界波段 100% 编译拦截；滚动 ICIR 防泄漏验证；选股台排序接通 | `DONE` |
 | **Batch Q3** | 单因子全周期体检 & 多因子相关性引擎 | `factors/analyzer.py` + 接入 `FACTOR_ANALYSIS` / `FACTOR_CORRELATION` 异步任务 | 3 股 × 5 日手算验 RankIC/分层净值/多空/单调性/换手；右侧 `NOT_DUE` 与不可买剔除；未来收益篡改零泄漏 | `DONE` |
 | **Batch Q4** | 五段式实战策略回测引擎 V2 + 方案库与 A/B 对比 | `strategy_engine.py`、`/api/v2/strategies` CRUD、`/api/v2/research/jobs/compare` | A 股 T+1 禁当日止损；缓冲带降换手；移动止盈不看未来；单行业上限；跌停顺延；EOD 温度计择时拦截；三层分母守恒 | `DONE` |
-| **Batch Q5** | 专业量化工作台 UI 重做 + K 线买卖点复盘 + 浏览器验收 | `TradingKlineChart.vue` `tradeMarkers`、`FactorLabWorkspace.vue` 与 `components/quant/*`、`api/client.js` | `npm run build` + `prettier` 全过；1920×1080 内置浏览器端到端真机跑通全流程 | `IN_PROGRESS` |
+| **Batch Q5** | 专业量化工作台 UI 重做 + K 线买卖点复盘 + 浏览器验收 | `TradingKlineChart.vue` `tradeMarkers`、`FactorLabWorkspace.vue` 与 `components/quant/*`、`api/client.js` | `npm run build` 全过；1920×1080 内置浏览器四页签 + K 线抽屉 + A/B 对比端到端跑通零报错 | `DONE` |

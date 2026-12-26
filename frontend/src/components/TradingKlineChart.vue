@@ -16,6 +16,7 @@ const props = defineProps({
   coordNotice: { type: String, default: "" },
   calendarWarning: { type: String, default: "" },
   loading: { type: Boolean, default: false },
+  tradeMarkers: { type: Array, default: () => [] },
 });
 
 const emit = defineEmits(["update:coord", "update:period"]);
@@ -287,13 +288,13 @@ function applyData(resetRange = true) {
   anchorPriceLines = [];
   const sa = props.structureAnnotations;
   const markers = [];
+  const validTimes = new Set(candles.map((c) => c.time));
   if (
     props.coord === "QFQ" &&
     showAnnotations.value &&
     sa &&
     sa.status === "READY"
   ) {
-    const validTimes = new Set(candles.map((c) => c.time));
     const mapToBarTime = (anchorDate) => {
       if (!anchorDate) return null;
       if (validTimes.has(anchorDate)) return anchorDate;
@@ -334,8 +335,22 @@ function applyData(resetRange = true) {
         });
       }
     }
-    markers.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
   }
+  for (const tm of props.tradeMarkers || []) {
+    const t = String(tm?.time || "").slice(0, 10);
+    if (!t || !validTimes.has(t)) continue;
+    const isBuy = String(tm?.side || "").toUpperCase() === "BUY";
+    markers.push({
+      time: t,
+      position: isBuy ? "belowBar" : "aboveBar",
+      color: isBuy ? "#ff4d6d" : "#00e5a0",
+      shape: isBuy ? "arrowUp" : "arrowDown",
+      text:
+        tm?.text ||
+        `${isBuy ? "B买" : "S卖"}${tm?.price != null ? ` ${Number(tm.price).toFixed(2)}` : ""}`,
+    });
+  }
+  markers.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
   try {
     candleSeries.setMarkers(markers);
   } catch (_) {
@@ -433,6 +448,7 @@ watch(
 );
 watch(() => props.coord, () => applyData(false));
 watch(() => props.structureAnnotations, () => applyData(false));
+watch(() => props.tradeMarkers, () => applyData(false), { deep: true });
 watch(showAnnotations, () => applyData(false));
 watch(showMA, () => applyData(false));
 watch(() => store.theme, applyThemeToChart);
@@ -611,6 +627,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   flex: 1;
+  width: 100%;
+  height: 100%;
   min-height: 0;
 }
 .kc-bar {
@@ -618,13 +636,17 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 10px 14px 8px 14px;
-  gap: 10px;
+  gap: 8px 10px;
   flex-wrap: wrap;
 }
 .kc-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.kc-left button {
+  white-space: nowrap;
 }
 .kc-mas {
   display: inline-flex;
@@ -682,13 +704,17 @@ onBeforeUnmount(() => {
 }
 .kc-stage {
   position: relative;
+  display: flex;
+  flex-direction: column;
   flex: 1;
-  min-height: 260px;
+  min-height: 280px;
   padding: 0 6px 6px 6px;
 }
 .kc-canvas {
+  flex: 1;
   width: 100%;
   height: 100%;
+  min-height: 280px;
 }
 .kc-raw-pill {
   position: absolute;

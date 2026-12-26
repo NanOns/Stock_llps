@@ -9,12 +9,33 @@ from stock_a.pro_v2.api.common import _parse_bool_param, _parse_date_param
 from stock_a.pro_v2.api.queries import watch_pool_queries
 from stock_a.pro_v2.api.serializers import build_v2_envelope
 from stock_a.pro_v2.backtest.strategy_engine import validate_strategy_config
+from stock_a.pro_v2.config import _load_market_reference_indices_json
+
+
+def _enabled_benchmark_indices(ctx: Any) -> list[dict[str, str]]:
+    doc = _load_market_reference_indices_json(ctx.config.config_root)
+    return [
+        {
+            "ts_code": str(item["ts_code"]),
+            "name": str(item.get("name") or item["ts_code"]),
+            "role": str(item.get("role") or ""),
+        }
+        for item in doc.get("indices", [])
+        if item.get("enabled") and isinstance(item.get("ts_code"), str)
+    ]
 
 
 def get_strategies(ctx: Any, query: dict[str, Any]) -> dict[str, Any]:
     starred_only = _parse_bool_param(query.get("starred_only"), False)
     items = ctx.strategy_store.list_strategies(starred_only=starred_only)
-    return build_v2_envelope({"items": items, "total": len(items)}, state="READY")
+    return build_v2_envelope(
+        {
+            "items": items,
+            "total": len(items),
+            "benchmark_indices": _enabled_benchmark_indices(ctx),
+        },
+        state="READY",
+    )
 
 
 def get_strategy_detail(ctx: Any, strategy_id: int) -> dict[str, Any]:
