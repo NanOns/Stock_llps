@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from stock_a.pro_v2.api.queries.assets_queries import AssetsRestoreConflictError
 from stock_a.pro_v2.api.queries.factor_backtest_queries import Phase4RequestError
 from stock_a.pro_v2.api.router import ProV2ApiRouter, build_fastapi_router
 from stock_a.pro_v2.api.serializers import dumps_strict_json
@@ -245,6 +246,22 @@ def create_pro_v2_app(
                 "code": exc.code,
                 "message": str(exc),
                 "reasons": exc.reasons,
+            },
+        )
+
+    @api_app.exception_handler(AssetsRestoreConflictError)
+    async def _on_assets_restore_conflict(
+        _request: Request, exc: AssetsRestoreConflictError
+    ) -> Response:
+        return _json_response(
+            409,
+            {
+                "ok": False,
+                "code": exc.code,
+                "message": str(exc),
+                "conflicts_count": len(exc.conflicts),
+                "conflicts": exc.conflicts,
+                "summary": exc.summary,
             },
         )
 

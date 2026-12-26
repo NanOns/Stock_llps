@@ -17,13 +17,14 @@ import {
   useMessage,
 } from "naive-ui";
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { apiDelete, apiGet, apiPost } from "../api/client.js";
 import WatchlistPanel from "../components/WatchlistPanel.vue";
 import { useTerminalStore } from "../stores/terminal.js";
 import { colorClass, fmtAmt, fmtNum, fmtPct } from "../utils/format.js";
 
 const store = useTerminalStore();
+const route = useRoute();
 const router = useRouter();
 const message = useMessage();
 
@@ -88,6 +89,18 @@ function signalTagType(st) {
   if (st === "HEALTHY") return "success";
   return "default";
 }
+
+watch(
+  () => route.query.add_symbol,
+  (sym) => {
+    if (typeof sym === "string" && sym.trim()) {
+      createForm.ts_code = sym.trim();
+      activeMainTab.value = "focus";
+      createOpen.value = true;
+    }
+  },
+  { immediate: true },
+);
 
 function alertLightType(st) {
   if (st === "HIT") return "error";
@@ -294,6 +307,9 @@ onBeforeUnmount(() => {
               style="width: 170px"
             />
             <NButton size="small" @click="loadWatchPool">刷新</NButton>
+            <NButton size="small" secondary @click="router.push('/operations/diagnostics')">
+              资产备份/恢复
+            </NButton>
             <NButton type="primary" size="small" @click="createOpen = true">
               + 加入观察池
             </NButton>

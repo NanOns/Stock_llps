@@ -1,8 +1,8 @@
 <script setup>
-import { NButton, NCheckbox, NTag, useMessage } from "naive-ui";
+import { NAlert, NButton, NCheckbox, NTag, useMessage } from "naive-ui";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { apiDelete, apiGet, apiPost } from "../api/client.js";
+import { apiDelete, apiGet, apiPost, fetchFactors, screenStocks } from "../api/client.js";
 import StockFundamentalTabs from "../components/StockFundamentalTabs.vue";
 import TradingKlineChart from "../components/TradingKlineChart.vue";
 import { useTerminalStore } from "../stores/terminal.js";
@@ -21,9 +21,23 @@ const filterText = ref("");
 const appliedFilter = ref("");
 const onlyUniverse = ref(false);
 const excludeRiskHit = ref(false);
+const onlyMaBull = ref(false);
 const preset = ref("BALANCED");
 const rankingMode = ref("ALL");
 const sortBy = ref("preset_score");
+const showAdvanced = ref(false);
+const rrgQuadrant = ref("");
+const scoreTierFilter = ref("");
+const safetyStatusFilter = ref("");
+const decisionAt = ref("");
+const factorId = ref("");
+const factorMin = ref("");
+const factorMax = ref("");
+const availableFactors = ref([]);
+const screenErrorMsg = ref("");
+const screenSignalState = ref("");
+const screenWarmupNote = ref("");
+const screenDowngradedNote = ref("");
 const page = ref(1);
 const pageSize = ref(50);
 const listLoading = ref(false);
@@ -49,6 +63,7 @@ const wlBusy = ref(false);
 
 let listCtrl = null;
 let detailCtrl = null;
+let factorListCtrl = null;
 
 const totalPages = computed(() =>
   Math.max(1, Math.ceil(totalCount.value / pageSize.value)),
@@ -117,6 +132,44 @@ function applySearch() {
   loadList();
 }
 
+async function loadAvailableFactors() {
+  if (!store.initialized || !store.tradeDate) {
+    availableFactors.value = [];
+    return;
+  }
+  if (factorListCtrl) factorListCtrl.abort();
+  const ctrl = new AbortController();
+  factorListCtrl = ctrl;
+  try {
+    const res = await fetchFactors(
+      { trade_date: store.tradeDate, page: 1, page_size: 50 },
+      { signal: ctrl.signal },
+    );
+    if (factorListCtrl !== ctrl) return;
+    availableFactors.value = Array.isArray(res?.factors) ? res.factors : [];
+  } catch (err) {
+    if (err?.name === "AbortError" || factorListCtrl !== ctrl) return;
+    availableFactors.value = [];
+  }
+}
+
+function resetAdvancedFilters() {
+  onlyMaBull.value = false;
+  rrgQuadrant.value = "";
+  scoreTierFilter.value = "";
+  safetyStatusFilter.value = "";
+  decisionAt.value = "";
+  factorId.value = "";
+  factorMin.value = "";
+  factorMax.value = "";
+  if (sortBy.value === "factor_value") sortBy.value = "preset_score";
+}
+
+function openAddToWatchPool() {
+  if (!store.selectedSymbol) return;
+  router.push({ path: "/focus", query: { add_symbol: store.selectedSymbol } });
+}
+
 async function loadList() {
   if (!store.initialized || !store.tradeDate) {
     items.value = [];
@@ -127,30 +180,63 @@ async function loadList() {
   const ctrl = new AbortController();
   listCtrl = ctrl;
   listLoading.value = true;
+  screenErrorMsg.value = "";
+  screenSignalState.value = "";
+  screenWarmupNote.value = "";
+  screenDowngradedNote.value = "";
   try {
-    const res = await apiPost(
-      "/api/v2/stocks/screen",
-      {
-        trade_date: store.tradeDate,
-        q: appliedFilter.value,
-        preset: preset.value,
-        ranking_mode: rankingMode.value,
-        only_research_universe: onlyUniverse.value,
-        exclude_st: store.excludeSt,
-        exclude_any_risk_hit: excludeRiskHit.value,
-        page: page.value,
-        page_size: pageSize.value,
-        sort_by: sortBy.value,
-        sort_dir: "desc",
-      },
-      { signal: ctrl.signal },
-    );
+    const payload = {
+      trade_date: store.tradeDate,
+      q: appliedFilter.value,
+      only_research_universe: onlyUniverse.value,
+      exclude_st: store.excludeSt,
+      page: page.value,
+      page_size: pageSize.value,
+      sort_by: sortBy.value,
+      sort_dir: "desc",
+    };
+
+    const waveConstrained = Boolean(decisionAt.value || factorId.value);
+    if (decisionAt.value) payload.decision_at = decisionAt.value;
+    if (factorId.value) {
+      payload.factor_id = factorId.value;
+      if (factorMin.value !== "" && Number.isFinite(Number(factorMin.value))) {
+        payload.factor_min = Number(factorMin.value);
+      }
+      if (factorMax.value !== "" && Number.isFinite(Number(factorMax.value))) {
+        payload.factor_max = Number(factorMax.value);
+      }
+    }
+
+    // 遵守 E05/S04 全链波段约束：启用 EOD_1720 时不自动夹带四维预设，让后端按 AUTO 优雅降级 PRICE_BASE
+    if (!(waveConstrained && decisionAt.value === "EOD_1720")) {
+      payload.preset = preset.value;
+      payload.ranking_mode = rankingMode.value;
+    } else {
+      payload.ranking_mode = rankingMode.value === "ALL" ? "AUTO" : rankingMode.value;
+    }
+
+    if (excludeRiskHit.value) payload.exclude_any_risk_hit = true;
+    if (onlyMaBull.value) payload.only_ma_bull = true;
+    if (rrgQuadrant.value) payload.sw_l2_rrg_quadrant = rrgQuadrant.value;
+    if (scoreTierFilter.value) payload.score_tier = scoreTierFilter.value;
+    if (safetyStatusFilter.value) payload.safety_eval_status = safetyStatusFilter.value;
+
+    const res = await screenStocks(payload, { signal: ctrl.signal });
     if (listCtrl !== ctrl) return { ok: false, symbolChanged: false };
     store.reconcileSnapshotSeq(res?.snapshot_seq);
     items.value = Array.isArray(res?.items) ? res.items : [];
     totalCount.value = Number(res?.total_count ?? res?.total ?? items.value.length);
     rankingUniverse.value = res?.ranking_universe || "ALL";
     lowRiskGateNote.value = res?.low_risk_gate_note || "";
+    screenSignalState.value = res?.signal_state || "";
+    if (res?.ranking_universe_downgraded_for_decision_at) {
+      screenDowngradedNote.value = `已按 ${res.decision_at || decisionAt.value} 波段自动降级至 ${res.ranking_universe} 候选池`;
+    }
+    if (res?.signal_state === "WARMUP_NOT_READY") {
+      const wd = res.warmup_detail || {};
+      screenWarmupNote.value = `因子预热窗不足 (${wd.available_sessions ?? 0}/${wd.required_sessions ?? "—"} 日)`;
+    }
     let symbolChanged = false;
     if (!store.selectedSymbol && items.value.length > 0) {
       store.selectedSymbol = items.value[0].ts_code;
@@ -162,6 +248,7 @@ async function loadList() {
     if (err?.name === "AbortError" || listCtrl !== ctrl) {
       return { ok: false, symbolChanged: false };
     }
+    screenErrorMsg.value = err?.message || "筛选请求失败";
     items.value = [];
     totalCount.value = 0;
     return { ok: false, symbolChanged: false };
@@ -244,10 +331,20 @@ function goPage(nextPage) {
 }
 
 watch(
-  () => route.query.symbol,
-  (sym) => {
+  () => [route.query.symbol, route.query.factor_id, route.query.decision_at],
+  ([sym, fid, dat]) => {
     if (typeof sym === "string" && sym.trim() && sym !== store.selectedSymbol) {
       store.selectedSymbol = sym.trim();
+    }
+    if (typeof fid === "string" && fid.trim()) {
+      factorId.value = fid.trim();
+      showAdvanced.value = true;
+      sortBy.value = "factor_value";
+      if (typeof dat === "string" && dat.trim()) {
+        decisionAt.value = dat.trim();
+      } else if (!decisionAt.value) {
+        decisionAt.value = "EOD_1720";
+      }
     }
   },
   { immediate: true },
@@ -257,18 +354,52 @@ watch(
   () => [store.initialized, store.tradeDate, store.snapshotVersion],
   async () => {
     page.value = 1;
+    loadAvailableFactors();
     const r = await loadList();
     if (r.ok && !r.symbolChanged) await loadDetail();
   },
 );
 watch(() => [store.selectedSymbol, coord.value, period.value], loadDetail);
-watch([onlyUniverse, excludeRiskHit, preset, rankingMode, sortBy, () => store.excludeSt], () => {
-  page.value = 1;
-  loadList();
-});
+watch(
+  [
+    onlyUniverse,
+    excludeRiskHit,
+    onlyMaBull,
+    preset,
+    rankingMode,
+    sortBy,
+    rrgQuadrant,
+    scoreTierFilter,
+    safetyStatusFilter,
+    decisionAt,
+    factorId,
+    () => store.excludeSt,
+  ],
+  () => {
+    if (factorId.value) {
+      if (!decisionAt.value) {
+        decisionAt.value = "EOD_1720";
+      }
+      if (["preset_score", "flow_5d_ratio", "f_score"].includes(sortBy.value)) {
+        sortBy.value = "factor_value";
+      }
+    } else if (
+      decisionAt.value === "EOD_1720" &&
+      ["preset_score", "flow_5d_ratio", "f_score"].includes(sortBy.value)
+    ) {
+      sortBy.value = "score_price_base";
+    }
+    if (!factorId.value && sortBy.value === "factor_value") {
+      sortBy.value = "preset_score";
+    }
+    page.value = 1;
+    loadList();
+  },
+);
 
 onMounted(async () => {
   refreshWatchlistSet();
+  loadAvailableFactors();
   if (store.initialized && store.tradeDate) {
     const r = await loadList();
     if (r.ok && !r.symbolChanged) await loadDetail();
@@ -277,6 +408,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   listCtrl?.abort();
   detailCtrl?.abort();
+  factorListCtrl?.abort();
 });
 </script>
 
@@ -313,6 +445,7 @@ onBeforeUnmount(() => {
         <select v-model="sortBy" class="m-select sf-sort">
           <option value="preset_score">综合预设分</option>
           <option value="score_price_base">W1 基础分</option>
+          <option v-if="factorId" value="factor_value">原生因子值</option>
           <option value="rps20">RPS20 强度</option>
           <option value="flow_5d_ratio">5日资金比</option>
           <option value="f_score">F-Score</option>
@@ -351,6 +484,82 @@ onBeforeUnmount(() => {
       <div class="sf-checks">
         <NCheckbox v-model:checked="onlyUniverse" size="small">沪深池</NCheckbox>
         <NCheckbox v-model:checked="excludeRiskHit" size="small">零红灯(全已核)</NCheckbox>
+        <button class="sf-adv-toggle" @click="showAdvanced = !showAdvanced">
+          {{ showAdvanced ? "收起共振/因子 ▲" : "共振/因子筛选 ▼" }}
+        </button>
+      </div>
+
+      <div v-if="showAdvanced" class="sf-adv-box">
+        <div class="sf-filters">
+          <select v-model="rrgQuadrant" class="m-select sf-mini">
+            <option value="">L2 RRG 全部象限</option>
+            <option value="LEADING">RRG 领涨</option>
+            <option value="IMPROVING">RRG 改善</option>
+            <option value="WEAKENING">RRG 转弱</option>
+            <option value="LAGGING">RRG 滞后</option>
+          </select>
+          <select v-model="scoreTierFilter" class="m-select sf-mini">
+            <option value="">全部评分层</option>
+            <option value="FULL_4D">FULL_4D 四维</option>
+            <option value="PARTIAL_COVERAGE">PARTIAL 部分</option>
+            <option value="BASE_ONLY">BASE_ONLY</option>
+          </select>
+        </div>
+        <div class="sf-filters">
+          <select v-model="safetyStatusFilter" class="m-select sf-mini">
+            <option value="">全部安全态</option>
+            <option value="ALL_VERIFIED">全已核</option>
+            <option value="PARTIAL_UNKNOWN">部分未知</option>
+            <option value="ALL_UNKNOWN">全未知</option>
+          </select>
+          <NCheckbox v-model:checked="onlyMaBull" size="small">多头排列</NCheckbox>
+        </div>
+        <div class="sf-filters">
+          <select v-model="factorId" class="m-select sf-mini">
+            <option value="">不叠加原生因子</option>
+            <option
+              v-for="f in availableFactors"
+              :key="f.factor_id"
+              :value="f.factor_id"
+            >
+              α {{ f.factor_id }}
+            </option>
+          </select>
+          <select v-model="decisionAt" class="m-select sf-mini">
+            <option value="">默认波段(不锁)</option>
+            <option value="EOD_1720">EOD_1720 (纯W1)</option>
+            <option value="EVENING_2110">EVENING_2110</option>
+            <option value="NEXT_OPEN_0905">NEXT_OPEN_0905</option>
+          </select>
+        </div>
+        <div v-if="factorId" class="sf-filters">
+          <input
+            v-model="factorMin"
+            type="text"
+            class="m-input sf-mini"
+            placeholder="因子下限(回车)"
+            @keyup.enter="applySearch"
+          />
+          <input
+            v-model="factorMax"
+            type="text"
+            class="m-input sf-mini"
+            placeholder="因子上限(回车)"
+            @keyup.enter="applySearch"
+          />
+        </div>
+        <div class="sf-adv-foot">
+          <button class="sf-adv-toggle" @click="resetAdvancedFilters">重置高级筛选</button>
+          <button class="sf-adv-toggle" @click="router.push('/factors')">去因子实验室 →</button>
+        </div>
+      </div>
+
+      <NAlert v-if="screenErrorMsg" type="warning" :show-icon="false" style="font-size: 11px; padding: 4px 8px">
+        {{ screenErrorMsg }}
+      </NAlert>
+      <div v-if="screenDowngradedNote || screenWarmupNote" class="c-muted" style="font-size: 11px; line-height: 1.35; padding: 2px 10px">
+        <span v-if="screenDowngradedNote">{{ screenDowngradedNote }}</span>
+        <span v-if="screenWarmupNote" style="color: var(--warn); margin-left: 4px">{{ screenWarmupNote }}</span>
       </div>
       <div
         v-if="lowRiskGateNote"
@@ -464,6 +673,14 @@ onBeforeUnmount(() => {
                   @click="toggleWatchlist"
                 >
                   {{ isInWatchlist ? "★ 已加自选" : "☆ 加自选" }}
+                </NButton>
+                <NButton
+                  size="tiny"
+                  type="info"
+                  secondary
+                  @click="openAddToWatchPool"
+                >
+                  + 入观察池
                 </NButton>
               </div>
 
@@ -752,8 +969,35 @@ onBeforeUnmount(() => {
 .sf-checks {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
   padding: 0 12px 8px 12px;
+}
+.sf-adv-toggle {
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.sf-adv-toggle:hover {
+  text-decoration: underline;
+}
+.sf-adv-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 10px 8px 10px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--bg-pill);
+  border: 1px solid var(--border-glass);
+}
+.sf-adv-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
 }
 .sf-search {
   flex: 1;

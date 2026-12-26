@@ -32,8 +32,13 @@ function initChart() {
   renderOption();
 }
 
+let resizeRaf = 0;
 useResizeObserver(hostRef, () => {
-  instance?.resize();
+  if (resizeRaf) cancelAnimationFrame(resizeRaf);
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    instance?.resize();
+  });
 });
 
 watch(() => props.option, renderOption);
@@ -41,6 +46,7 @@ watch(() => store.isDark, initChart);
 
 onMounted(initChart);
 onBeforeUnmount(() => {
+  if (resizeRaf) cancelAnimationFrame(resizeRaf);
   if (instance) {
     instance.dispose();
     instance = null;

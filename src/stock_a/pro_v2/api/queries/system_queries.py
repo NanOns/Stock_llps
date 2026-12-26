@@ -423,6 +423,7 @@ def get_initialize_status(ctx: Any) -> dict[str, Any]:
         else ("READY" if latest_td is not None else "EMPTY_SNAPSHOT")
     )
     raw_st["state"] = state_val
+    raw_st["expected_schema_contract_version"] = CURRENT_SCHEMA_CONTRACT_VERSION
     return build_v2_envelope(
         raw_st,
         snapshot_seq=int(raw_st.get("snapshot_seq") or 0),

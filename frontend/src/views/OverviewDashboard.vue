@@ -533,6 +533,25 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="ov-bento">
+    <NCard size="small" class="quick-nav-strip">
+      <div class="quick-nav-row">
+        <div class="quick-nav-title">
+          <b>Stock A Pro V2 盘后研究驾驶舱</b>
+          <NTag size="tiny" round type="info">
+            {{ store.dayStatus === "ALL_READY" ? "W3 全维主榜就绪" : "纯 W1 / 分波就绪中" }}
+          </NTag>
+        </div>
+        <div class="quick-nav-actions">
+          <NButton size="tiny" secondary @click="router.push('/stocks')">行情与选股</NButton>
+          <NButton size="tiny" secondary @click="router.push('/sectors')">RRG 行业轮动</NButton>
+          <NButton size="tiny" secondary @click="router.push('/limit-up')">涨停共性复盘</NButton>
+          <NButton size="tiny" secondary @click="router.push('/focus')">持续观察池</NButton>
+          <NButton size="tiny" type="primary" secondary @click="router.push('/factors')">因子与回测</NButton>
+          <NButton size="tiny" quaternary @click="router.push('/operations/diagnostics')">诊断与资产备份</NButton>
+        </div>
+      </div>
+    </NCard>
+
     <NGrid :cols="4" :x-gap="10" :y-gap="10">
       <NGi>
         <NCard size="small">
@@ -620,7 +639,7 @@ onBeforeUnmount(() => {
             :columns="sectorSignalColumns"
             :data="sectorSignals"
             :row-key="(row) => `${row.sector_level}-${row.sector_code}`"
-            :row-props="(row) => ({ style: { cursor: 'pointer' }, onClick: () => router.push('/sectors') })"
+            :row-props="(row) => ({ style: { cursor: 'pointer' }, onClick: () => router.push({ path: '/sectors', query: { level: row.sector_level || 'L2', code: row.sector_code } }) })"
             :scroll-x="720"
           />
         </NTabPane>
@@ -742,5 +761,23 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 10px;
+}
+.quick-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.quick-nav-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+}
+.quick-nav-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 </style>

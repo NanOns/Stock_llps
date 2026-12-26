@@ -8,12 +8,14 @@ from typing import Any
 from fastapi import APIRouter
 
 from stock_a.pro_v2.api.queries import (
+    assets_queries,
     market_queries,
     stock_queries,
     stock_tab_queries,
     system_queries,
     watch_pool_queries,
 )
+from stock_a.pro_v2.api.routes.assets import build_assets_routes
 from stock_a.pro_v2.api.routes.factors_backtest import build_factors_backtest_routes
 from stock_a.pro_v2.api.routes.market import build_market_routes
 from stock_a.pro_v2.api.routes.stocks import build_stocks_routes
@@ -148,6 +150,12 @@ class ProV2ApiRouter:
     def _delete_watchlist(self, query: dict[str, str]) -> dict[str, Any]:
         return watch_pool_queries.delete_watchlist_item(self, query)
 
+    def _get_assets_backup(self) -> dict[str, Any]:
+        return assets_queries.get_assets_backup(self)
+
+    def _post_assets_restore(self, body: dict[str, Any]) -> dict[str, Any]:
+        return assets_queries.post_assets_restore(self, body)
+
 
 def build_fastapi_router(
     get_router: Callable[[], ProV2ApiRouter],
@@ -160,6 +168,7 @@ def build_fastapi_router(
     api.include_router(build_stocks_routes(get_router))
     api.include_router(build_market_routes(get_router))
     api.include_router(build_watch_pool_routes(get_router))
+    api.include_router(build_assets_routes(get_router))
     api.include_router(build_factors_backtest_routes(get_router))
     return api
 

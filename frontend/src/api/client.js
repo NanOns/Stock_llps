@@ -113,3 +113,17 @@ export function runBacktest(payload, options = {}) {
 export function screenStocks(payload = {}, options = {}) {
   return apiPost("/api/v2/stocks/screen", payload, options);
 }
+
+/**
+ * 导出轻量个人研究资产包（GET /api/v2/assets/backup）：仅含自选股、观察池主记录与日期化笔记，排除日轨与 Token。
+ */
+export function exportPersonalAssets(options = {}) {
+  return apiGet("/api/v2/assets/backup", null, options);
+}
+
+/**
+ * 事务化恢复个人研究资产包（POST /api/v2/assets/restore）：支持 dry_run 预览与 SKIP / FAIL 冲突策略。
+ */
+export function restorePersonalAssets(payload = {}, options = {}) {
+  return apiPost("/api/v2/assets/restore", payload, options);
+}

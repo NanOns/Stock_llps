@@ -47,6 +47,8 @@ def _to_shanghai_date(ts: datetime) -> date:
 def _validate_optional_pos_price(raw: Any, field_name: str) -> float | None:
     if raw is None:
         return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} 必须为合法正数，不能为布尔值")
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
@@ -59,6 +61,8 @@ def _validate_optional_pos_price(raw: Any, field_name: str) -> float | None:
 def _validate_optional_exit_pct(raw: Any, field_name: str) -> float | None:
     if raw is None:
         return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} 必须为 (-1, 0) 区间内小数，不能为布尔值")
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
@@ -71,12 +75,17 @@ def _validate_optional_exit_pct(raw: Any, field_name: str) -> float | None:
 def _validate_optional_max_hold(raw: Any) -> int | None:
     if raw is None:
         return None
-    if isinstance(raw, bool):
+    if isinstance(raw, (bool, float)):
+        raise ValueError("max_hold_sessions 必须为正整数（禁止布尔或浮点截断）")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or not (s.isdigit() or (s.startswith("+") and s[1:].isdigit())):
+            raise ValueError(f"max_hold_sessions 必须为正整数，收到：{raw}")
+        val = int(s)
+    elif isinstance(raw, int):
+        val = raw
+    else:
         raise ValueError("max_hold_sessions 必须为正整数")
-    try:
-        val = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("max_hold_sessions 必须为正整数") from exc
     if val <= 0:
         raise ValueError(f"max_hold_sessions 必须 > 0，收到：{raw}")
     return val

@@ -8,6 +8,7 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NSelect,
   NSpace,
   NTabPane,
   NTabs,
@@ -16,7 +17,12 @@ import {
 } from "naive-ui";
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { apiGet, apiPost } from "../api/client.js";
+import {
+  apiGet,
+  apiPost,
+  exportPersonalAssets,
+  restorePersonalAssets,
+} from "../api/client.js";
 import { useTerminalStore } from "../stores/terminal.js";
 
 const store = useTerminalStore();
@@ -75,6 +81,107 @@ const runs = ref([]);
 const missingSources = ref([]);
 const runningAsync = ref(false);
 const pollingActive = ref(false);
+
+// 轻量个人研究资产备份与恢复状态（/api/v2/assets/backup|restore）
+const backupBusy = ref(false);
+const restoreBusy = ref(false);
+const backupExportInfo = ref(null);
+const restoreJsonText = ref("");
+const restoreConflictMode = ref("SKIP");
+const restoreResult = ref(null);
+const restoreError = ref("");
+
+const expectedContractVer = computed(
+  () =>
+    initStatusData.value?.expected_schema_contract_version ||
+    diagData.value?.schema_contract_version ||
+    "v3.1",
+);
+
+async function handleExportAssets() {
+  backupBusy.value = true;
+  restoreError.value = "";
+  try {
+    const res = await exportPersonalAssets();
+    backupExportInfo.value = res;
+    const text = JSON.stringify(res, null, 2);
+    restoreJsonText.value = text;
+    // 触发本地 JSON 备份文件下载
+    const blob = new Blob([text], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `stock_a_v2_assets_backup_${isoOffset(0)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const c = res?.counts || {};
+    message.success(
+      `个人资产已导出：自选 ${c.user_watchlist ?? 0} 条 / 观察池 ${c.watch_pool ?? 0} 条 / 笔记 ${c.watch_notes ?? 0} 条`,
+    );
+  } catch (err) {
+    const msg = err?.message || "导出个人资产失败";
+    restoreError.value = msg;
+    message.error(msg);
+  } finally {
+    backupBusy.value = false;
+  }
+}
+
+function handleBackupFileChange(ev) {
+  const input = ev?.target;
+  const file = input?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    restoreJsonText.value = String(reader.result || "");
+    restoreResult.value = null;
+    restoreError.value = "";
+    message.info(`已载入备份文件：${file.name}`);
+  };
+  reader.onerror = () => {
+    restoreError.value = "读取本地备份文件失败";
+  };
+  reader.readAsText(file, "utf-8");
+  if (input) input.value = "";
+}
+
+async function handleRestoreAssets(dryRun = true) {
+  restoreError.value = "";
+  restoreResult.value = null;
+  const rawText = restoreJsonText.value.trim();
+  if (!rawText) {
+    restoreError.value = "请先导出、载入或粘贴个人资产备份 JSON";
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    restoreError.value = `JSON 格式解析失败：${err?.message || err}`;
+    return;
+  }
+  restoreBusy.value = true;
+  try {
+    const res = await restorePersonalAssets({
+      backup: parsed,
+      conflict_mode: restoreConflictMode.value,
+      dry_run: dryRun,
+      verify_checksum: true,
+    });
+    restoreResult.value = res;
+    const s = res?.summary || {};
+    const label = dryRun ? "干跑校验预览通过" : "个人资产事务恢复完成";
+    message.success(
+      `${label}：自选 +${s.user_watchlist?.inserted ?? 0} / 观察池 +${s.watch_pool?.inserted ?? 0} / 笔记 +${s.watch_notes?.inserted ?? 0}`,
+    );
+  } catch (err) {
+    const msg = err?.message || "恢复个人资产失败";
+    restoreError.value = msg;
+    message.error(msg);
+  } finally {
+    restoreBusy.value = false;
+  }
+}
 
 const activeTab = computed({
   get() {
@@ -358,9 +465,6 @@ watch(
   () => [store.tradeDate, store.snapshotSeq, store.snapshotVersion],
   () => {
     refreshAll();
-    if (diagData.value?.initialized && store.tradeDate) {
-      loadLineage();
-    }
   },
 );
 
@@ -463,7 +567,11 @@ onBeforeUnmount(() => {
                 round
                 :type="initStatusData?.stage2_verified ? 'success' : 'warning'"
               >
-                {{ initStatusData?.stage2_verified ? "v3.0 已验 PASS" : "未验 / 冻结 Stage 3" }}
+                {{
+                  initStatusData?.stage2_verified
+                    ? `${expectedContractVer} 已验 PASS`
+                    : `未验 ${expectedContractVer} / 冻结 Stage 3`
+                }}
               </NTag>
             </p>
             <NFormItem label="起始日期（YYYY-MM-DD）">
@@ -488,7 +596,7 @@ onBeforeUnmount(() => {
                 :bordered="false"
                 style="margin-top: 4px"
               >
-                当前区间跨度 {{ initSpanDays }} 自然日（&gt;120 天），属于 Stage 3 全历史采集（G3 门禁），须确认 Stage 2 v3.0 门禁已通过并勾选下方确认框。
+                当前区间跨度 {{ initSpanDays }} 自然日（&gt;120 天），属于 Stage 3 全历史采集（G3 门禁），须确认 Stage 2 {{ expectedContractVer }} 门禁已通过并勾选下方确认框。
                 <div style="margin-top: 6px">
                   <NCheckbox v-model:checked="userConfirmedG3">
                     我已确认执行 Stage 3 全历史真实采集（user_confirmed_g3=true）
@@ -592,6 +700,98 @@ onBeforeUnmount(() => {
               </div>
             </template>
           </div>
+
+          <div id="v2-assets-backup-box" class="plan-box num" style="margin-top: 10px">
+            <div class="plan-head">
+              <b>轻量个人资产备份与事务恢复（空湖冷启动亦可用）</b>
+              <NTag size="tiny" round type="info">仅 stock_a_v2</NTag>
+            </div>
+            <div class="c-muted" style="font-size: 11px; margin-bottom: 6px">
+              仅含自选股、观察池主记录与日期化笔记；排除可重算日轨、幂等键与 Token；严禁从老库 stock_a 导入。
+            </div>
+            <NSpace size="small" align="center" style="margin-bottom: 6px">
+              <NButton
+                id="v2-export-assets-btn"
+                size="tiny"
+                type="primary"
+                :loading="backupBusy"
+                @click="handleExportAssets"
+              >
+                导出并下载 JSON 备份
+              </NButton>
+              <label class="file-pick-lbl">
+                载入本地 JSON
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  style="display: none"
+                  @change="handleBackupFileChange"
+                />
+              </label>
+            </NSpace>
+            <div v-if="backupExportInfo" class="c-muted mono" style="font-size: 11px; margin-bottom: 6px">
+              最新导出：自选 {{ backupExportInfo.counts?.user_watchlist ?? 0 }} · 观察池
+              {{ backupExportInfo.counts?.watch_pool ?? 0 }} · 笔记
+              {{ backupExportInfo.counts?.watch_notes ?? 0 }} · SHA256
+              {{ String(backupExportInfo.checksum_sha256 || "").slice(0, 12) }}…
+            </div>
+            <NInput
+              v-model:value="restoreJsonText"
+              type="textarea"
+              :autosize="{ minRows: 3, maxRows: 6 }"
+              size="tiny"
+              placeholder="点击上方导出或载入 .json 备份包，也可直接粘贴备份 JSON"
+            />
+            <div style="display: flex; gap: 6px; align-items: center; margin-top: 6px; flex-wrap: wrap">
+              <NSelect
+                v-model:value="restoreConflictMode"
+                size="tiny"
+                style="width: 155px"
+                :options="[
+                  { label: 'SKIP 跳过冲突(幂等)', value: 'SKIP' },
+                  { label: 'FAIL 遇冲突中止(409)', value: 'FAIL' },
+                ]"
+              />
+              <NButton
+                id="v2-restore-dryrun-btn"
+                size="tiny"
+                secondary
+                :loading="restoreBusy"
+                @click="handleRestoreAssets(true)"
+              >
+                干跑校验预览
+              </NButton>
+              <NButton
+                id="v2-restore-commit-btn"
+                size="tiny"
+                type="warning"
+                :loading="restoreBusy"
+                @click="handleRestoreAssets(false)"
+              >
+                确认事务恢复
+              </NButton>
+            </div>
+            <NAlert v-if="restoreError" type="error" :show-icon="false" style="margin-top: 6px">
+              {{ restoreError }}
+            </NAlert>
+            <NAlert
+              v-if="restoreResult"
+              :type="restoreResult.dry_run ? 'info' : 'success'"
+              :show-icon="false"
+              style="margin-top: 6px"
+            >
+              <div>
+                <b>{{ restoreResult.dry_run ? "干跑预览（零写入）" : "已事务提交" }}</b> ·
+                自选 +{{ restoreResult.summary?.user_watchlist?.inserted ?? 0 }}（跳过 {{ restoreResult.summary?.user_watchlist?.skipped ?? 0 }}）·
+                观察池 +{{ restoreResult.summary?.watch_pool?.inserted ?? 0 }}（跳过 {{ restoreResult.summary?.watch_pool?.skipped ?? 0 }}）·
+                笔记 +{{ restoreResult.summary?.watch_notes?.inserted ?? 0 }}（跳过 {{ restoreResult.summary?.watch_notes?.skipped ?? 0 }}）·
+                冲突 {{ restoreResult.conflicts_count ?? 0 }}
+              </div>
+              <div class="c-muted" style="font-size: 11px; margin-top: 2px">
+                {{ restoreResult.track_sync_notice }}
+              </div>
+            </NAlert>
+          </div>
         </NTabPane>
       </NTabs>
 
@@ -609,7 +809,6 @@ onBeforeUnmount(() => {
         </template>
         <NDataTable
           size="small"
-          virtual-scroll
           :max-height="220"
           :columns="missingColumns"
           :data="missingSources"
@@ -627,7 +826,6 @@ onBeforeUnmount(() => {
         </template>
         <NDataTable
           size="small"
-          virtual-scroll
           :max-height="260"
           :columns="runColumns"
           :data="runs"
@@ -646,7 +844,8 @@ onBeforeUnmount(() => {
   gap: 10px;
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
   padding-bottom: 10px;
 }
 .ops-form {
@@ -709,5 +908,19 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+}
+.file-pick-lbl {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+  border: 1px solid var(--border-glass);
+  color: var(--text-primary);
+  background: transparent;
+}
+.file-pick-lbl:hover {
+  border-color: var(--accent-text);
 }
 </style>

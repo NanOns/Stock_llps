@@ -108,6 +108,7 @@ const menuOptions = computed(() => [
   { label: "申万行业板块", key: "/sectors", icon: renderIcon("S") },
   { label: "涨停复盘", key: "/limit-up", icon: renderIcon("L") },
   { label: "研究驾驶舱", key: "/overview", icon: renderIcon("O") },
+  { label: "因子与回测", key: "/factors", icon: renderIcon("α") },
   {
     type: "divider",
     key: "d-ops",
