@@ -27,15 +27,15 @@ from stock_a.pro_v2.factors.neutralizer import (
     neutralize_section,
     top_k_style_drift,
 )
-from stock_a.pro_v2.factors.plugins.core5 import CORE_5_PRO_V2
+from stock_a.pro_v2.factors.plugins import BUILTIN_PRO_V2_FACTORS
 from stock_a.pro_v2.factors.protocol import (
     PANEL_KEYS,
     PANEL_SCHEMA,
     FactorContext,
     FactorPanelResult,
     FactorPlugin,
-    InputField,
     InputEvidence,
+    InputField,
     InputVersion,
 )
 from stock_a.pro_v2.factors.registry import FactorRegistry, canonical_hash
@@ -494,12 +494,27 @@ def _events(
 
 class FactorEngine:
     def __init__(
-        self, registry: FactorRegistry | None = None, *, lake_root: Path | None = None
+        self,
+        registry: FactorRegistry | None = None,
+        *,
+        lake_root: Path | None = None,
+        builtin_plugins: Iterable[FactorPlugin] | None = None,
     ) -> None:
+        self._builtin_plugins: tuple[FactorPlugin, ...] = tuple(
+            builtin_plugins if builtin_plugins is not None else BUILTIN_PRO_V2_FACTORS
+        )
         self.registry = (
-            registry if registry is not None else FactorRegistry(CORE_5_PRO_V2)
+            registry if registry is not None else FactorRegistry(self._builtin_plugins)
         )
         self.lake_root = lake_root
+
+    @property
+    def builtin_plugins(self) -> tuple[FactorPlugin, ...]:
+        return self._builtin_plugins
+
+    def reload_custom_plugins(self, custom_plugins: Iterable[FactorPlugin]) -> None:
+        """原子替换不可变 FactorRegistry，使新增/修改/删除的自定义因子立即全域生效。"""
+        self.registry = FactorRegistry((*self._builtin_plugins, *custom_plugins))
 
     @staticmethod
     def _extra_fields(

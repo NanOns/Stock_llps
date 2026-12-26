@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter
+from psycopg import errors as pg_errors
 
 from stock_a.pro_v2.api.queries import (
     assets_queries,
@@ -26,6 +27,10 @@ from stock_a.pro_v2.api.routes.watch_pool import build_watch_pool_routes
 from stock_a.pro_v2.backtest.async_runner import AsyncResearchRunner, ResearchJobStore
 from stock_a.pro_v2.backtest.experiment_store import ExperimentStore
 from stock_a.pro_v2.config import ProV2Config, load_pro_v2_config
+from stock_a.pro_v2.factors.custom_store import (
+    CustomFactorStore,
+    compile_custom_definitions,
+)
 from stock_a.pro_v2.factors.engine import FactorEngine
 from stock_a.pro_v2.lake.duckdb_reader import DuckDBReader
 from stock_a.pro_v2.lake.schemas import SAMPLE_ORIGIN_REAL_LAKE
@@ -44,6 +49,7 @@ class ProV2ApiRouter:
         orchestrator: WaveOrchestrator | None = None,
         factor_engine: FactorEngine | None = None,
         experiment_store: ExperimentStore | None = None,
+        custom_factor_store: CustomFactorStore | None = None,
         research_job_store: ResearchJobStore | None = None,
         research_runner: AsyncResearchRunner | None = None,
         factor_sample_origin: str = SAMPLE_ORIGIN_REAL_LAKE,
@@ -60,6 +66,21 @@ class ProV2ApiRouter:
         self.experiment_store = experiment_store or ExperimentStore(
             config=self.config, dsn=self.dsn
         )
+        self.custom_factor_store = custom_factor_store or CustomFactorStore(
+            config=self.config, dsn=self.dsn
+        )
+        if factor_engine is None:
+            try:
+                custom_rows = self.custom_factor_store.list_definitions(
+                    include_archived=False
+                )
+                if custom_rows:
+                    custom_plugins = compile_custom_definitions(
+                        custom_rows, builtin_plugins=self.factor_engine.builtin_plugins
+                    )
+                    self.factor_engine.reload_custom_plugins(custom_plugins)
+            except pg_errors.UndefinedTable:
+                pass
         self.research_job_store = research_job_store or ResearchJobStore(
             config=self.config, dsn=self.dsn
         )

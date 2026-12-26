@@ -45,6 +45,9 @@ class FactorSpec:
     params_schema: tuple[FactorParameter, ...] = ()
     actual_window_sessions: int = 0
     prior_session: bool = False
+    group_cn: str = "基准核心"
+    description_cn: str = ""
+    formula_display: str = ""
 
 
 @dataclass(frozen=True)

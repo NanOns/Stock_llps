@@ -7,7 +7,40 @@ from fastapi import APIRouter, Response
 from pydantic import BaseModel, ConfigDict
 
 from stock_a.pro_v2.api.common import q_dict, strict_json
+from stock_a.pro_v2.api.queries import custom_factor_queries as custom_queries
 from stock_a.pro_v2.api.queries import factor_backtest_queries as queries
+
+
+class CustomFactorValidateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    def_kind: str
+    factor_id: str | None = None
+    formula_expr: str | None = None
+    composite_spec: dict[str, Any] | None = None
+    direction: int = 1
+
+
+class CustomFactorCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    factor_id: str
+    name_cn: str
+    def_kind: str
+    group_cn: str | None = None
+    description_cn: str = ""
+    formula_expr: str | None = None
+    composite_spec: dict[str, Any] | None = None
+    direction: int = 1
+
+
+class CustomFactorUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    name_cn: str | None = None
+    group_cn: str | None = None
+    description_cn: str | None = None
+    def_kind: str | None = None
+    formula_expr: str | None = None
+    composite_spec: dict[str, Any] | None = None
+    direction: int | None = None
 
 
 class FactorRequest(BaseModel):
@@ -83,5 +116,60 @@ def build_factors_backtest_routes(get_router: Callable[[], Any]) -> APIRouter:
                 get_router(), payload.model_dump(exclude_unset=True)
             )
         )
+
+    @sub.get(
+        "/factors/custom",
+        tags=["因子与回测"],
+        summary="自定义公式/合成因子列表及 DSL 白名单字段目录",
+    )
+    def list_custom_factors() -> Response:
+        return strict_json(custom_queries.get_custom_factors(get_router()))
+
+    @sub.post(
+        "/factors/custom/validate",
+        tags=["因子与回测"],
+        summary="编译校验自定义因子公式或合成配置（不落库）",
+    )
+    def validate_custom_factor(payload: CustomFactorValidateRequest) -> Response:
+        return strict_json(
+            custom_queries.post_validate_custom_factor(
+                get_router(), payload.model_dump(exclude_unset=True)
+            )
+        )
+
+    @sub.post(
+        "/factors/custom",
+        tags=["因子与回测"],
+        summary="保存自定义因子并原子注册至全域因子引擎",
+    )
+    def create_custom_factor(payload: CustomFactorCreateRequest) -> Response:
+        return strict_json(
+            custom_queries.post_create_custom_factor(
+                get_router(), payload.model_dump(exclude_unset=True)
+            ),
+            status_code=201,
+        )
+
+    @sub.put(
+        "/factors/custom/{factor_id}",
+        tags=["因子与回测"],
+        summary="更新自定义因子定义并刷新注册表",
+    )
+    def update_custom_factor(
+        factor_id: str, payload: CustomFactorUpdateRequest
+    ) -> Response:
+        return strict_json(
+            custom_queries.put_update_custom_factor(
+                get_router(), factor_id, payload.model_dump(exclude_unset=True)
+            )
+        )
+
+    @sub.delete(
+        "/factors/custom/{factor_id}",
+        tags=["因子与回测"],
+        summary="删除未被下游引用的自定义因子",
+    )
+    def delete_custom_factor(factor_id: str) -> Response:
+        return strict_json(custom_queries.delete_custom_factor(get_router(), factor_id))
 
     return sub

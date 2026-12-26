@@ -183,7 +183,16 @@ PIT_WAVE_TAG_UNVERIFIED: str = "UNVERIFIED_RESEARCH_PATH"
 
 # 研究层值域。独立于下方 26 张 Parquet 表的物理契约。
 FACTOR_CATEGORIES = frozenset(
-    {"PROPRIETARY", "PUBLIC_486", "FUND_CHIP_2000", "V4_PROMOTED", "AI_CANDIDATE"}
+    {
+        "PROPRIETARY",
+        "PUBLIC_486",
+        "FUND_CHIP_2000",
+        "V4_PROMOTED",
+        "AI_CANDIDATE",
+        "BUILTIN_LIBRARY",
+        "CUSTOM_EXPRESSION",
+        "CUSTOM_COMPOSITE",
+    }
 )
 FACTOR_STAGES = frozenset({"DRAFT", "VERIFIED", "SHADOW", "PRODUCTION", "RETIRED"})
 FACTOR_WINDOW_TYPES = frozenset(
