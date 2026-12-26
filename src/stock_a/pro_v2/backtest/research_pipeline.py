@@ -74,8 +74,12 @@ class StudyOptions:
             or self.embargo_sessions < 0
             or not 0 < self.alpha < 1
             or not self.benchmark_index_code.strip()
+            or self.portfolio.cost_multiplier != 1.0
+            or self.portfolio.scale_stamp_duty
         ):
-            raise ValueError("研究组合的选入数量、禁隔期、显著性水平或宽指配置非法")
+            raise ValueError(
+                "研究组合的选入数量、禁隔期、显著性水平、宽指或单倍成本基线非法"
+            )
 
 
 @dataclass(frozen=True)
@@ -548,6 +552,16 @@ def run_research(
             return ResearchRun(
                 "REJECTED", exp.experiment_id, reservation.reuse, reason=reason
             )
+        except Exception as failure:
+            reservation = store.reserve(identity, plan_id, config_hash)
+            reason = (
+                "HOLDOUT_WINDOW_REUSED" if reservation.reuse else type(failure).__name__
+            )
+            status = "REJECTED" if reservation.reuse else "FAILED"
+            store.record(
+                identity, reservation, result_evidence(status, reason), exposed=False
+            )
+            raise
 
         reservation = store.reserve(identity, plan_id, config_hash)
         if reservation.reuse:

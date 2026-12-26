@@ -394,6 +394,7 @@ def _distributions(
                 type(announced) is date and announced > through
             ):
                 continue
+            raise ValueError("严格分红模式的实施记录缺有效除权日")
         cash = (
             _decimal(row["cash_div_tax"]) if row["cash_div_tax"] is not None else _ZERO
         )
@@ -402,8 +403,6 @@ def _distributions(
             raise ValueError("实施分红记录的金额或送转比例非法")
         if not cash and not bonus:
             continue
-        if type(ex) is not date:
-            raise ValueError("严格分红模式的实施记录缺有效除权日")
         if row["ann_date"] is not None and row["ann_date"] > ex:
             raise ValueError("实施分红记录的公告晚于除权日")
         i = bisect_left(sessions, ex)
