@@ -70,7 +70,7 @@ async function loadDetailTab(tabName) {
   tabError.value = "";
   try {
     const res = await apiGet(
-      "/api/v2/stock/tab",
+      "/api/stock/tab",
       { ts_code: props.tsCode, name: tabName, trade_date: props.tradeDate },
       { signal: ctrl.signal },
     );

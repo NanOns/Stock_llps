@@ -49,7 +49,7 @@ async function loadWatchlist() {
   errorText.value = "";
   try {
     const res = await apiGet(
-      "/api/v2/watchlist",
+      "/api/watchlist",
       { group_name: selectedGroup.value || undefined },
       { signal: ctrl.signal },
     );
@@ -94,7 +94,7 @@ async function handleUpsert() {
   }
   submitting.value = true;
   try {
-    await apiPost("/api/v2/watchlist", {
+    await apiPost("/api/watchlist", {
       ts_code: form.ts_code.trim(),
       group_name: form.group_name.trim() || "默认自选",
       sort_order: Number(form.sort_order) || 0,
@@ -113,7 +113,7 @@ async function handleUpsert() {
 
 async function handleDelete(row) {
   try {
-    await apiDelete("/api/v2/watchlist", {
+    await apiDelete("/api/watchlist", {
       ts_code: row.ts_code,
       group_name: row.group_name,
     });
@@ -200,7 +200,7 @@ onBeforeUnmount(() => abortCtrl?.abort());
   <div class="wl-wrap">
     <div class="wl-bar">
       <div class="c-muted" style="font-size: 12px">
-        自选股分组（<code>/api/v2/watchlist</code>）与持续观察池完全物理分离，可自由增删改组且绝不影响观察池留痕。
+        自选股分组（<code>/api/watchlist</code>）与持续观察池完全物理分离，可自由增删改组且绝不影响观察池留痕。
       </div>
       <NSpace align="center">
         <NSelect

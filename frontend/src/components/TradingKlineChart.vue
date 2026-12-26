@@ -465,7 +465,7 @@ onBeforeUnmount(() => {
   <div class="kc-wrap">
     <div class="kc-bar">
       <div class="kc-left">
-        <div class="m-pill-group" id="v2-period-tabs">
+        <div class="m-pill-group" id="sa-period-tabs">
           <button
             data-period="daily"
             :class="{ active: period === 'daily' }"
@@ -489,7 +489,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="m-pill-group" id="v2-range-tabs">
+        <div class="m-pill-group" id="sa-range-tabs">
           <button
             v-for="item in RANGE_PRESETS[period] || RANGE_PRESETS.daily"
             :key="item.label"
@@ -500,7 +500,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="m-pill-group" id="v2-coord-tabs">
+        <div class="m-pill-group" id="sa-coord-tabs">
           <button
             data-coord="QFQ"
             :class="{ active: coord === 'QFQ' }"
@@ -582,18 +582,18 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="kc-stage">
-      <div v-if="coord === 'RAW' && coordNotice" id="v2-coord-notice" class="kc-raw-pill">
+      <div v-if="coord === 'RAW' && coordNotice" id="sa-coord-notice" class="kc-raw-pill">
         {{ coordNotice }}
       </div>
       <div
         v-if="calendarWarning"
-        id="v2-cal-warning"
+        id="sa-cal-warning"
         class="kc-raw-pill"
         :style="{ top: coord === 'RAW' && coordNotice ? '44px' : '10px' }"
       >
         {{ calendarWarning }}
       </div>
-      <div v-if="isCoordUnavailable && !loading" id="v2-coord-unavailable" class="kc-unavail">
+      <div v-if="isCoordUnavailable && !loading" id="sa-coord-unavailable" class="kc-unavail">
         <div class="kc-unavail-box">
           <strong>当前研究日暂不支持前复权（COORD_SCALE_UNAVAILABLE）</strong>
           <p>

@@ -386,7 +386,7 @@ onMounted(loadJobs);
                 已勾选 {{ checkedRowKeys.length }} 项（2–5 项可同图对比）
               </span>
               <NButton
-                id="v2-compare-jobs-btn"
+                id="sa-compare-jobs-btn"
                 size="small"
                 type="primary"
                 :disabled="checkedRowKeys.length < 2 || checkedRowKeys.length > 5"

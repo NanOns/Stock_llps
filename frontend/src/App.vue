@@ -193,7 +193,7 @@ onMounted(async () => {
                   </div>
                   <div v-if="!store.siderCollapsed" class="brand-copy">
                     <span class="brand-name">Stock A</span>
-                    <span class="brand-sub mono">PRO V2 · TERMINAL</span>
+                    <span class="brand-sub mono">QUANT · TERMINAL</span>
                   </div>
                 </div>
                 <NMenu

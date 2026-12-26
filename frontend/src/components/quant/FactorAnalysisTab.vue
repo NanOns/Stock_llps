@@ -371,7 +371,7 @@ onBeforeUnmount(() => {
         </NGi>
         <NGi style="display: flex; align-items: flex-end; gap: 8px">
           <NButton
-            id="v2-run-factor-analysis-btn"
+            id="sa-run-factor-analysis-btn"
             size="small"
             type="primary"
             :loading="busy"

@@ -49,7 +49,7 @@ EXTENSIONS = {
         ".svg",
     },
     "config": {".json", ".toml", ".yaml", ".yml"},
-    "migrations_v2": {".sql"},
+    "migrations": {".sql"},
     "resources": {
         ".svg",
         ".png",
@@ -205,8 +205,8 @@ FORBIDDEN_SIDECAR_IMPORTS = {
     "xlrd",
     "h5py",
 }
-PRO_V2_ALLOWED_IMPORTS = {"duckdb", "pyarrow", "polars", "numba"}
-PRO_V2_ALLOWED_SUFFIXES = {".parquet"}
+STOCK_A_ALLOWED_IMPORTS = {"duckdb", "pyarrow", "polars", "numba"}
+STOCK_A_ALLOWED_SUFFIXES = {".parquet"}
 SQL_FILE_IO = re.compile(
     r"""(?i)\b(?:COPY\b[^;\r\n]*?\b(?:FROM|TO)\b|pg_read_file|pg_read_binary_file|pg_ls_dir|lo_import|lo_export)\b|\\copy\b"""
 )
@@ -281,10 +281,10 @@ CONFIG_PATH_FIELDS = {
     "paths.temporary_root": "G:/codex_tmp",
     "paths.configuration_root": "G:/codex work/Stock A/config",
     "configuration_policy.root": "G:/codex work/Stock A/config",
-    "pro_v2.lake_root": "G:/Stock_A_Data/lake",
-    "pro_v2.work_root": "G:/Stock_A_Data/work_tmp",
-    "pro_v2.duckdb_spill_root": "G:/codex_tmp/duckdb_spill",
-    "pro_v2.tdx_root": "D:/new_tdx",
+    "runtime.lake_root": "G:/Stock_A_Data/lake",
+    "runtime.work_root": "G:/Stock_A_Data/work_tmp",
+    "runtime.duckdb_spill_root": "G:/codex_tmp/duckdb_spill",
+    "runtime.tdx_root": "D:/new_tdx",
 }
 
 
@@ -376,15 +376,15 @@ def _call_name(node: ast.Call) -> str:
 
 
 def _file_io_path_errors(path: str, text: str) -> list[str]:
-    is_pro_v2 = path.startswith("src/stock_a/pro_v2/")
+    is_stock_a_pkg = path.startswith("src/stock_a/")
     forbidden_imports = (
-        FORBIDDEN_SIDECAR_IMPORTS - PRO_V2_ALLOWED_IMPORTS
-        if is_pro_v2
+        FORBIDDEN_SIDECAR_IMPORTS - STOCK_A_ALLOWED_IMPORTS
+        if is_stock_a_pkg
         else FORBIDDEN_SIDECAR_IMPORTS
     )
     sidecar_suffixes = (
-        (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES) - PRO_V2_ALLOWED_SUFFIXES
-        if is_pro_v2
+        (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES) - STOCK_A_ALLOWED_SUFFIXES
+        if is_stock_a_pkg
         else (PERSISTENT_SIDE_CAR_SUFFIXES | RETIRED_IO_SUFFIXES)
     )
     try:
@@ -611,25 +611,23 @@ def _json_path_errors(path: str, text: str) -> list[str]:
 
 
 def _sql_content_errors(path: str, text: str) -> list[str]:
-    """检查正式SQL迁移不得执行服务端/客户端外部文件读写，且V2迁移须附中文注释。"""
+    """检查正式SQL迁移不得执行服务端/客户端外部文件读写，且建表迁移须附中文注释。"""
     errors: set[str] = set()
     if SQL_FILE_IO.search(text):
         errors.add("SQL迁移禁止COPY FROM/TO、\\copy或PG服务端文件读写函数")
     errors.update(_external_path_errors(path, text))
-    if path.startswith("migrations_v2/") and re.search(r"(?i)\bCREATE\s+TABLE\b", text):
+    if path.startswith("migrations/") and re.search(r"(?i)\bCREATE\s+TABLE\b", text):
         if not re.search(
             r"(?i)COMMENT\s+ON\s+TABLE\b[\s\S]*?[\u4e00-\u9fff]", text
         ) or not re.search(r"(?i)COMMENT\s+ON\s+COLUMN\b[\s\S]*?[\u4e00-\u9fff]", text):
-            errors.add(
-                "V2 SQL迁移建表必须包含原生中文COMMENT ON TABLE与COMMENT ON COLUMN"
-            )
+            errors.add("SQL迁移建表必须包含原生中文COMMENT ON TABLE与COMMENT ON COLUMN")
     return sorted(errors)
 
 
 def business_content_errors(path: str, raw: bytes) -> list[str]:
     """检查现役源码/配置/迁移/前端中的固定样例、外部链接及外部旁路文件引用。"""
     if (
-        path.startswith("migrations_v2/")
+        path.startswith("migrations/")
         and PurePosixPath(path).suffix.casefold() == ".sql"
     ):
         try:
@@ -659,7 +657,7 @@ def business_content_errors(path: str, raw: bytes) -> list[str]:
         return []
     if PurePosixPath(path).suffix.casefold() not in BUSINESS_SUFFIXES:
         return []
-    date_exempt = path == "config/contracts/pro-v2-regime-calendar.json"
+    date_exempt = path == "config/contracts/regime-calendar.json"
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeError:
@@ -899,7 +897,7 @@ def check_records(
 
 def check_business_root(root_path: str, errors: set[str]) -> None:
     root = os.path.abspath(root_path)
-    for family in ("src", "frontend", "config", "migrations_v2"):
+    for family in ("src", "frontend", "config", "migrations"):
         base = os.path.join(root, family)
         if not os.path.isdir(base):
             continue

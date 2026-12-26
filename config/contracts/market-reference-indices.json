@@ -57,7 +57,7 @@
       "category": "GROWTH_BOARD",
       "enabled": true,
       "probe_status": "TUSHARE_2000_VERIFIED",
-      "notes": "科创板成长风格观察基准（Tushare Pro V2 八大核心指数之一）。"
+      "notes": "科创板成长风格观察基准（Stock A 八大核心指数之一）。"
     },
     {
       "official_code": "000300",
@@ -100,7 +100,7 @@
       "category": "STYLE_SECTOR",
       "enabled": false,
       "probe_status": "UNVERIFIED_PENDING_PROBE",
-      "notes": "银行权重行业观察候选；BaoStock供应方代码与可用性待获准后实测，缺失时保持NOT_AVAILABLE，不阻断主流程。"
+      "notes": "银行权重行业观察候选；供应方代码与可用性待获准后实测，缺失时保持NOT_AVAILABLE，不阻断主流程。"
     },
     {
       "official_code": "000860",
@@ -110,7 +110,7 @@
       "category": "STYLE_THEME",
       "enabled": false,
       "probe_status": "UNVERIFIED_PENDING_PROBE",
-      "notes": "央企主题观察候选（不代表全部国企）；BaoStock供应方代码与可用性待获准后实测，缺失时保持NOT_AVAILABLE。"
+      "notes": "央企主题观察候选（不代表全部国企）；供应方代码与可用性待获准后实测，缺失时保持NOT_AVAILABLE。"
     }
   ],
   "style_spread_pairs": [

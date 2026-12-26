@@ -45,19 +45,19 @@
         "path": "runtime.defaults.json",
         "role": "BUSINESS_RUNTIME_CONFIGURATION",
         "contract": "STOCK-A-RUNTIME-DEFAULTS/R10",
-        "consumer": "stock_a.pro_v2.config.load_pro_v2_config（唯一正式运行配置）"
+        "consumer": "stock_a.config.load_config（唯一正式运行配置）"
       },
       {
         "path": "contracts/market-reference-indices.json",
         "role": "BUSINESS_SOURCE_CONTRACT",
         "contract": "STOCK-A-MARKET-REFERENCE-INDICES/R1",
-        "consumer": "stock_a.pro_v2.config._load_market_reference_indices_json（核心参考指数合同）"
+        "consumer": "stock_a.config._load_market_reference_indices_json（核心参考指数合同）"
       },
       {
-        "path": "contracts/pro-v2-regime-calendar.json",
+        "path": "contracts/regime-calendar.json",
         "role": "BUSINESS_PARAMETER_CONTRACT",
-        "contract": "STOCK-A-PRO-V2-REGIME-CALENDAR/R1",
-        "consumer": "stock_a.pro_v2.config.load_regime_calendar_contract（制度变更日历与初始化起点）"
+        "contract": "STOCK-A-REGIME-CALENDAR/R1",
+        "consumer": "stock_a.config.load_regime_calendar_contract（制度变更日历与初始化起点）"
       }
     ],
     "private_files": {
@@ -76,8 +76,8 @@
             "username",
             "password"
           ],
-          "consumer": "stock_a.pro_v2.scheduler.pg_state.connect_v2（强制覆写 dbname=stock_a_v2）",
-          "lifecycle": "STOCK_A_V2_PG_DSN优先；仅在其缺失时由pro_v2进程内存读取并强校验目标库为stock_a_v2；不得输出、摘要、记录、复制或传入子进程参数"
+          "consumer": "stock_a.scheduler.pg_state.connect_pg（强校验目标库为stock_a）",
+          "lifecycle": "STOCK_A_PG_DSN优先；仅在其缺失时由进程内存读取并强校验目标库为stock_a；不得输出、摘要、记录、复制或传入子进程参数"
         },
         {
           "path": "private/tushare.credentials.json",
@@ -89,8 +89,8 @@
             "timeout_seconds",
             "note"
           ],
-          "consumer": "stock_a.pro_v2.config.load_tushare_token（仅pro_v2）",
-          "lifecycle": "STOCK_A_TUSHARE_TOKEN优先；仅在其缺失时由pro_v2进程内存读取；不得输出、摘要、记录、复制或入Git"
+          "consumer": "stock_a.config.load_tushare_token",
+          "lifecycle": "STOCK_A_TUSHARE_TOKEN优先；仅在其缺失时由进程内存读取；不得输出、摘要、记录、复制或入Git"
         }
       ]
     },
@@ -117,8 +117,8 @@
     "original_source_locator_is_runtime_dependency": false,
     "default_daily_source_archive_enabled": false
   },
-  "pro_v2": {
-    "contract": "STOCK-A-PRO-V2-RUNTIME/R1",
+  "runtime": {
+    "contract": "STOCK-A-RUNTIME/R1",
     "enabled": true,
     "lake_root": "G:/Stock_A_Data/lake",
     "work_root": "G:/Stock_A_Data/work_tmp",
@@ -127,7 +127,7 @@
     "postgresql": {
       "host": "127.0.0.1",
       "port": 5432,
-      "database": "stock_a_v2",
+      "database": "stock_a",
       "business_schema": "stock",
       "business_login": "stock_a"
     },

@@ -645,7 +645,7 @@ async function fetchBoard() {
   errorMsg.value = "";
   try {
     const res = await apiGet(
-      "/api/v2/sectors/board",
+      "/api/sectors/board",
       {
         trade_date: store.tradeDate,
         sector_level: level.value,
@@ -694,7 +694,7 @@ async function openSectorDetail(row) {
   detailError.value = "";
   try {
     const res = await apiGet(
-      "/api/v2/sectors/board",
+      "/api/sectors/board",
       {
         trade_date: store.tradeDate,
         sector_level: level.value,

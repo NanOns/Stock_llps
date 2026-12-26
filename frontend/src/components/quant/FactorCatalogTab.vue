@@ -587,7 +587,7 @@ onBeforeUnmount(() => {
             </NFormItem>
             <NSpace>
               <NButton
-                id="v2-eval-factor-btn"
+                id="sa-eval-factor-btn"
                 type="primary"
                 size="small"
                 :loading="evalBusy"
@@ -764,7 +764,7 @@ onBeforeUnmount(() => {
                 静态校验与波段推导
               </NButton>
               <NButton
-                id="v2-save-custom-factor-btn"
+                id="sa-save-custom-factor-btn"
                 size="small"
                 type="primary"
                 :loading="customBusy"

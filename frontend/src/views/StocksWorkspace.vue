@@ -57,7 +57,7 @@ const period = ref("daily");
 const coordNotice = ref("");
 const calendarWarning = ref("");
 
-// 自选状态联动（/api/v2/watchlist）
+// 自选状态联动（/api/watchlist）
 const watchlistCodes = ref(new Set());
 const wlBusy = ref(false);
 
@@ -86,7 +86,7 @@ const isQualified = computed(() => {
 async function refreshWatchlistSet() {
   try {
     // 严格按 DEFAULT_WATCHLIST_GROUP 拉取，避免混入其他分组导致误判“已在默认自选”
-    const res = await apiGet("/api/v2/watchlist", {
+    const res = await apiGet("/api/watchlist", {
       group_name: DEFAULT_WATCHLIST_GROUP,
     });
     const arr = Array.isArray(res?.items) ? res.items : [];
@@ -102,7 +102,7 @@ async function toggleWatchlist() {
   wlBusy.value = true;
   try {
     if (isInWatchlist.value) {
-      const res = await apiDelete("/api/v2/watchlist", {
+      const res = await apiDelete("/api/watchlist", {
         ts_code: sym,
         group_name: DEFAULT_WATCHLIST_GROUP,
       });
@@ -112,7 +112,7 @@ async function toggleWatchlist() {
         message.warning(`${sym} 当前不在「${DEFAULT_WATCHLIST_GROUP}」分组中，已同步状态`);
       }
     } else {
-      await apiPost("/api/v2/watchlist", {
+      await apiPost("/api/watchlist", {
         ts_code: sym,
         group_name: DEFAULT_WATCHLIST_GROUP,
       });
@@ -277,12 +277,12 @@ async function loadDetail() {
   try {
     const [prof, kline] = await Promise.all([
       apiGet(
-        "/api/v2/stock/profile",
+        "/api/stock/profile",
         { ts_code: sym, trade_date: store.tradeDate },
         { signal: ctrl.signal },
       ),
       apiGet(
-        "/api/v2/stock/kline",
+        "/api/stock/kline",
         {
           ts_code: sym,
           trade_date: store.tradeDate,
@@ -563,7 +563,7 @@ onBeforeUnmount(() => {
       </div>
       <div
         v-if="lowRiskGateNote"
-        id="v2-low-risk-gate-note"
+        id="sa-low-risk-gate-note"
         class="c-muted"
         style="font-size: 11px; line-height: 1.35; padding: 2px 4px"
       >
@@ -685,7 +685,7 @@ onBeforeUnmount(() => {
               </div>
 
               <div
-                id="v2-exclusion-reason"
+                id="sa-exclusion-reason"
                 class="hq-diag"
                 :class="isQualified ? 'pass' : 'drop'"
               >

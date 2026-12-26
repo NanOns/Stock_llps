@@ -88,7 +88,7 @@ async function runSearch(raw) {
   dropdownOpen.value = true;
   try {
     const res = await apiGet(
-      "/api/v2/stocks/resolve",
+      "/api/stocks/resolve",
       { query: text, trade_date: store.tradeDate, limit: 12 },
       { signal: ctrl.signal },
     );

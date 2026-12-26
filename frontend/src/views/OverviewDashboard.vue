@@ -195,7 +195,7 @@ async function loadTop() {
   loading.value = true;
   try {
     const res = await apiPost(
-      "/api/v2/stocks/screen",
+      "/api/stocks/screen",
       {
         trade_date: store.tradeDate,
         ranking_mode: "ALL",
@@ -483,7 +483,7 @@ async function loadOverview() {
   overviewLoading.value = true;
   try {
     const res = await apiGet(
-      "/api/v2/market/overview",
+      "/api/market/overview",
       { trade_date: store.tradeDate },
       { signal: ctrl.signal },
     );
@@ -536,7 +536,7 @@ onBeforeUnmount(() => {
     <NCard size="small" class="quick-nav-strip">
       <div class="quick-nav-row">
         <div class="quick-nav-title">
-          <b>Stock A Pro V2 盘后研究驾驶舱</b>
+          <b>Stock A 盘后研究驾驶舱</b>
           <NTag size="tiny" round type="info">
             {{ store.dayStatus === "ALL_READY" ? "W3 全维主榜就绪" : "纯 W1 / 分波就绪中" }}
           </NTag>

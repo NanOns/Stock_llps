@@ -321,7 +321,7 @@ async function fetchLimitBoard() {
   errorMsg.value = "";
   try {
     const res = await apiGet(
-      "/api/v2/limit-up/board",
+      "/api/limit-up/board",
       {
         trade_date: store.tradeDate,
         as_of_date: store.effectiveAsOfDate,

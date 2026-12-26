@@ -732,7 +732,7 @@ onBeforeUnmount(() => {
           />
           <NCheckbox v-model:checked="runDoubleCost">附带 2× 摩擦压测</NCheckbox>
           <NButton
-            id="v2-run-strategy-bt-btn"
+            id="sa-run-strategy-bt-btn"
             size="small"
             type="primary"
             :loading="busy"

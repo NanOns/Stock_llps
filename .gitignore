@@ -45,9 +45,9 @@
 !/config/**/*.toml
 !/config/**/*.yaml
 !/config/**/*.yml
-!/migrations_v2/
-!/migrations_v2/**/
-!/migrations_v2/**/*.sql
+!/migrations/
+!/migrations/**/
+!/migrations/**/*.sql
 !/resources/
 !/resources/**/
 !/resources/**/*.svg

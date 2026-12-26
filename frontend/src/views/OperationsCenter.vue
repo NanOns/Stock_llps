@@ -82,7 +82,7 @@ const missingSources = ref([]);
 const runningAsync = ref(false);
 const pollingActive = ref(false);
 
-// 轻量个人研究资产备份与恢复状态（/api/v2/assets/backup|restore）
+// 轻量个人研究资产备份与恢复状态（/api/assets/backup|restore）
 const backupBusy = ref(false);
 const restoreBusy = ref(false);
 const backupExportInfo = ref(null);
@@ -111,7 +111,7 @@ async function handleExportAssets() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `stock_a_v2_assets_backup_${isoOffset(0)}.json`;
+    a.download = `stock_a_assets_backup_${isoOffset(0)}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     const c = res?.counts || {};
@@ -312,8 +312,8 @@ async function refreshAll() {
   refreshCtrl = ctrl;
   try {
     const [initSt, diag] = await Promise.all([
-      apiGet("/api/v2/initialize/status", null, { signal: ctrl.signal }),
-      apiGet("/api/v2/diagnostics", null, { signal: ctrl.signal }),
+      apiGet("/api/initialize/status", null, { signal: ctrl.signal }),
+      apiGet("/api/diagnostics", null, { signal: ctrl.signal }),
     ]);
     if (disposed || refreshCtrl !== ctrl) return;
     initStatusData.value = initSt;
@@ -344,7 +344,7 @@ async function loadLineage() {
   try {
     const sym = lineageSymbol.value.trim();
     const res = await apiGet(
-      "/api/v2/diagnostics/lineage",
+      "/api/diagnostics/lineage",
       {
         trade_date: store.tradeDate || undefined,
         ts_code: sym || undefined,
@@ -367,7 +367,7 @@ async function loadLineage() {
 async function previewDailyPlan() {
   planBusy.value = true;
   try {
-    const res = await apiGet("/api/v2/jobs/plan", {
+    const res = await apiGet("/api/jobs/plan", {
       target_end_date: dailyEnd.value,
       include_extended_waves: dailyExtendedWaves.value ? "true" : "false",
     });
@@ -383,7 +383,7 @@ async function previewDailyPlan() {
 
 async function cancelRunningJob() {
   try {
-    const res = await apiPost("/api/v2/jobs/cancel", {});
+    const res = await apiPost("/api/jobs/cancel", {});
     feedback.value = res?.message || "已发出协作取消请求";
     message.warning(feedback.value);
     await refreshAll();
@@ -394,7 +394,7 @@ async function cancelRunningJob() {
 
 async function recoverInterruptedJobs() {
   try {
-    const res = await apiPost("/api/v2/jobs/recover", {});
+    const res = await apiPost("/api/jobs/recover", {});
     feedback.value = res?.message || `已恢复 ${res?.recovered_count ?? 0} 条任务`;
     message.success(feedback.value);
     await refreshAll();
@@ -418,7 +418,7 @@ async function runInit() {
       .split(/[,，\s]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const resp = await apiPost("/api/v2/initialize/run", {
+    const resp = await apiPost("/api/initialize/run", {
       start_date: initStart.value,
       end_date: initEnd.value,
       ts_codes: tsCodes.length ? tsCodes : undefined,
@@ -444,7 +444,7 @@ async function runDaily() {
   busy.value = true;
   feedback.value = "正在提交一键补日任务…";
   try {
-    const resp = await apiPost("/api/v2/jobs/trigger", {
+    const resp = await apiPost("/api/jobs/trigger", {
       target_end_date: dailyEnd.value,
       include_extended_waves: dailyExtendedWaves.value,
       include_stock_domains: dailyStockDomains.value,
@@ -512,7 +512,7 @@ onBeforeUnmount(() => {
               </NCheckbox>
             </NSpace>
             <div class="ops-btns">
-              <NButton id="v2-run-daily-btn" type="primary" :loading="busy" @click="runDaily">
+              <NButton id="sa-run-daily-btn" type="primary" :loading="busy" @click="runDaily">
                 一键补日
               </NButton>
               <NButton :loading="planBusy" @click="previewDailyPlan">计划预览</NButton>
@@ -561,7 +561,7 @@ onBeforeUnmount(() => {
         <NTabPane name="initialize" tab="初始">
           <NForm label-placement="top" size="small" class="ops-form">
             <p class="ops-hint">
-              在独立新库 <code>stock_a_v2</code> 与 Parquet 湖执行初始化，零触碰老库。Stage 2 门禁状态：
+              在 <code>stock_a</code> 与 Parquet 数据湖执行初始化。Stage 2 门禁状态：
               <NTag
                 size="tiny"
                 round
@@ -605,7 +605,7 @@ onBeforeUnmount(() => {
               </NAlert>
             </NSpace>
             <div class="ops-btns">
-              <NButton id="v2-run-init-btn" type="primary" :loading="busy" @click="runInit">
+              <NButton id="sa-run-init-btn" type="primary" :loading="busy" @click="runInit">
                 执行初始化
               </NButton>
               <NButton type="warning" secondary @click="cancelRunningJob">协作取消</NButton>
@@ -619,7 +619,7 @@ onBeforeUnmount(() => {
             <div class="diag-tile">
               <span>目标数据库 / Schema 契约版本</span>
               <code class="mono">
-                {{ diagData?.database || "stock_a_v2" }} · {{ diagData?.schema_contract_version || "未初始化" }}
+                {{ diagData?.database || "stock_a" }} · {{ diagData?.schema_contract_version || "未初始化" }}
               </code>
             </div>
             <div class="diag-tile">
@@ -701,17 +701,17 @@ onBeforeUnmount(() => {
             </template>
           </div>
 
-          <div id="v2-assets-backup-box" class="plan-box num" style="margin-top: 10px">
+          <div id="sa-assets-backup-box" class="plan-box num" style="margin-top: 10px">
             <div class="plan-head">
               <b>轻量个人资产备份与事务恢复（空湖冷启动亦可用）</b>
-              <NTag size="tiny" round type="info">仅 stock_a_v2</NTag>
+              <NTag size="tiny" round type="info">stock_a</NTag>
             </div>
             <div class="c-muted" style="font-size: 11px; margin-bottom: 6px">
               仅含自选股、观察池主记录与日期化笔记；排除可重算日轨、幂等键与 Token；严禁从老库 stock_a 导入。
             </div>
             <NSpace size="small" align="center" style="margin-bottom: 6px">
               <NButton
-                id="v2-export-assets-btn"
+                id="sa-export-assets-btn"
                 size="tiny"
                 type="primary"
                 :loading="backupBusy"
@@ -753,7 +753,7 @@ onBeforeUnmount(() => {
                 ]"
               />
               <NButton
-                id="v2-restore-dryrun-btn"
+                id="sa-restore-dryrun-btn"
                 size="tiny"
                 secondary
                 :loading="restoreBusy"
@@ -762,7 +762,7 @@ onBeforeUnmount(() => {
                 干跑校验预览
               </NButton>
               <NButton
-                id="v2-restore-commit-btn"
+                id="sa-restore-commit-btn"
                 size="tiny"
                 type="warning"
                 :loading="restoreBusy"

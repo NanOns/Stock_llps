@@ -116,7 +116,7 @@ async function loadWatchPool() {
   errorText.value = "";
   try {
     const res = await apiGet(
-      "/api/v2/watch-pool",
+      "/api/watch-pool",
       {
         trade_date: store.tradeDate || undefined,
         status: statusFilter.value || undefined,
@@ -183,7 +183,7 @@ async function handleCreate() {
     if (createForm.max_hold_sessions != null && createForm.max_hold_sessions > 0) {
       body.max_hold_sessions = Math.floor(Number(createForm.max_hold_sessions));
     }
-    await apiPost("/api/v2/watch-pool", body);
+    await apiPost("/api/watch-pool", body);
     message.success("已冻结入池基准价与理由并加入观察池");
     createOpen.value = false;
     createForm.ts_code = "";
@@ -215,7 +215,7 @@ async function handleExit() {
   }
   submitting.value = true;
   try {
-    await apiPost(`/api/v2/watch-pool/${exitTarget.value.watch_id}/exit`, {
+    await apiPost(`/api/watch-pool/${exitTarget.value.watch_id}/exit`, {
       exit_date: store.tradeDate || undefined,
       exit_reason: exitReason.value.trim(),
     });
@@ -231,7 +231,7 @@ async function handleExit() {
 
 async function handleUndo(entry) {
   try {
-    await apiDelete(`/api/v2/watch-pool/${entry.watch_id}`, { mode: "undo" });
+    await apiDelete(`/api/watch-pool/${entry.watch_id}`, { mode: "undo" });
     message.success("已撤销当日入池记录");
     await loadWatchPool();
   } catch (err) {
@@ -252,7 +252,7 @@ async function handleAddNote() {
   }
   submitting.value = true;
   try {
-    await apiPost(`/api/v2/watch-pool/${noteTarget.value.watch_id}/notes`, {
+    await apiPost(`/api/watch-pool/${noteTarget.value.watch_id}/notes`, {
       note_date: store.tradeDate || undefined,
       content: noteContent.value.trim(),
     });

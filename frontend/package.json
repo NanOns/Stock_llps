@@ -1,6 +1,6 @@
 {
-  "name": "stock-a-pro-v2-terminal",
-  "version": "2.0.0",
+  "name": "stock-a-terminal",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
