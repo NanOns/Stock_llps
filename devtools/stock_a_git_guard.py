@@ -707,11 +707,11 @@ def path_error(path: str) -> str | None:
     if parts[0] == "docs":
         if (
             len(parts) >= 3
-            and parts[1] in {"requirements", "design", "changes"}
+            and parts[1] in {"requirements", "design", "changes", "todo"}
             and p.suffix == ".md"
         ):
             return None
-        return "文档仅允许正式需求、设计和明确需求变更"
+        return "文档仅允许正式需求、设计、明确需求变更与项目待办"
     if parts[0] == ".agents":
         if len(parts) == 3 and parts[1] == "rules" and p.suffix == ".md":
             return None

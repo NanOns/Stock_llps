@@ -70,6 +70,9 @@
 !/docs/changes/
 !/docs/changes/**/
 !/docs/changes/**/*.md
+!/docs/todo/
+!/docs/todo/**/
+!/docs/todo/**/*.md
 !/.agents/
 !/.agents/rules/
 !/.agents/rules/*.md

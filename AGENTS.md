@@ -1,6 +1,6 @@
 # Stock A AGENTS.md：共同开发、数据安全与交付规范 R15
 
-合同：`STOCK-A-AGENT-RULES/R15`。对 Codex、Antigravity 与获准工具共同生效。`GEMINI.md` 不改规则或授权。常驻规则单文件硬上限 24,000 B（零截断）；改业务前按需读取 [PROJECT_SPEC.md](PROJECT_SPEC.md)、[产品需求.md](docs/requirements/产品需求.md)、[技术详细设计.md](docs/design/技术详细设计.md)、[开发实施计划.md](docs/design/开发实施计划.md)、[因子与回测详细设计与实施计划.md](docs/design/因子与回测详细设计与实施计划.md)、[因子与策略回测升级设计.md](docs/design/因子与策略回测升级设计.md) 及 [开发与独立验收通用清单](docs/design/Stock_A_开发与独立验收通用清单_含双端提示词.md)，禁凭记忆编码。
+合同：`STOCK-A-AGENT-RULES/R15`。对 Codex、Antigravity 与获准工具共同生效。`GEMINI.md` 不改规则或授权。常驻规则单文件硬上限 24,000 B（零截断）；改业务前按需读取 [PROJECT_SPEC.md](PROJECT_SPEC.md)、[产品需求.md](docs/requirements/产品需求.md)、[技术详细设计.md](docs/design/技术详细设计.md)、[开发实施计划.md](docs/design/开发实施计划.md)、[因子与回测详细设计与实施计划.md](docs/design/因子与回测详细设计与实施计划.md)、[因子与策略回测升级设计.md](docs/design/因子与策略回测升级设计.md)、[开发与独立验收通用清单](docs/design/Stock_A_开发与独立验收通用清单_含双端提示词.md) 及 [待办与问题追踪](docs/todo/Stock_A_待办与问题追踪.md)，禁凭记忆编码。
 
 ## A01 项目身份
 - 个人 Windows 本地 A 股盘后研究软件，非商业平台、自动交易或分布式系统。优先级：金融数值、时间语义与数据安全 → 正常用户路径与真实闭环 → 原功能保护与必要回归 → 效率与 Token → 文档形式。
@@ -75,7 +75,7 @@
 - 正式 CLI（`stock-a` / `python -m stock_a`）具动态参数、退出码、必要超时/幂等与中文帮助，干净子进程可运行，不靠仓外修补脚本。一次性脚本仅建于 `G:/codex_tmp` 用后即删；任务/测试 SQL 不进 `migrations/`。
 
 ## A19 配置登记与文档分离
-- `config/` 公共无密文件须在 `config/runtime.defaults.json` 的 `configuration_policy.public_files` 登记角色、合同与消费者，未知未登记文件及含 `test_cases/fixtures/oracle` 的配置拒绝提交；不放报告或每日结果。正式文档仅限根规范与 `docs/requirements|design|changes/`，禁把任务卡、状态或验收报告包装入库。
+- `config/` 公共无密文件须在 `config/runtime.defaults.json` 的 `configuration_policy.public_files` 登记角色、合同与消费者，未知未登记文件及含 `test_cases/fixtures/oracle` 的配置拒绝提交；不放报告或每日结果。正式文档仅限根规范与 `docs/requirements|design|changes|todo/`，禁把任务卡、状态或验收报告包装入库。
 
 ## A20 性能与资源效率
 - 优先采用简单、确定、稳妥的 Polars/Numba 向量化与 DuckDB 列式查询，避免会爆内存的整表 Python 对象图；仅在真实性能目标或受影响正常路径实测对应规模耗时与峰值内存，不把小样本外推全市场。
@@ -85,7 +85,7 @@
 
 ## A22 Git 白名单、分支授权与禁止 LFS
 - 日常开发分支 `dev`，主发布基线 `main`，远端 `origin=https://github.com/NanOns/Stock_llps.git`，授权内正常中文提交并 `git push origin dev`；涉及 `main` 合并或推送须经用户明确授权。禁 force push、改远端或建无关长期分支。推送不等于生产切换。
-- 白名单仅限：`src/`、`frontend/`、`migrations/`、`resources/`、`config/` 无密生产内容，根 `AGENTS.md / GEMINI.md / PROJECT_SPEC.md / README.md`，`docs/requirements|design|changes/` 正式规范，`.agents/rules/*.md` 与 `.agents/skills/*/SKILL.md`，必要业务依赖/锁定/打包清单，最小 `.gitignore / .gitattributes` 及唯一守卫 `devtools/stock_a_git_guard.py`。测试、fixture、任务卡、`RESULT_*.md`、回执、日志、截图、缓存、快照、安装包、密钥及 IDE 状态严禁入 Git。
+- 白名单仅限：`src/`、`frontend/`、`migrations/`、`resources/`、`config/` 无密生产内容，根 `AGENTS.md / GEMINI.md / PROJECT_SPEC.md / README.md`，`docs/requirements|design|changes|todo/` 正式规范与项目待办，`.agents/rules/*.md` 与 `.agents/skills/*/SKILL.md`，必要业务依赖/锁定/打包清单，最小 `.gitignore / .gitattributes` 及唯一守卫 `devtools/stock_a_git_guard.py`。测试、fixture、任务卡、`RESULT_*.md`、回执、日志、截图、缓存、快照、安装包、密钥及 IDE 状态严禁入 Git。
 - 保持本地 `pre-commit / pre-push` 守卫有效，守卫不入业务依赖；禁 `git add -f`、`--no-verify` 或关钩子。提交前逐文件查 `git diff --cached`，误暂存仅撤索引不删用户文件。全面禁 Git LFS（`.gitattributes` 禁 `lfs`）。
 
 ## A23 已知问题追踪
